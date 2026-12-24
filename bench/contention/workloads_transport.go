@@ -14,21 +14,19 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
 
 // The transport A/B (rmp #2711).
 //
 // # The question these arms exist to settle
 //
-// EVERY committed Bolt workload in this package runs over [sim.SimListener], an
+// EVERY committed Bolt workload in this package runs over [pipeListener], an
 // in-memory pipe, so no published Bolt scaling number has ever been taken over a
 // socket. Two observations put that in doubt:
 //
 //   - bolt-wire-rows scales 1.087x at 8, the worst Bolt path measured, and its
 //     block profile is 38-53% sync.(*Cond).Wait in the pipe's OWN condvar
-//     (internal/sim/simconn.go, halfPipe.waitDeadline).
+//     ([halfPipe.waitDeadline], boltpipe.go).
 //   - over a real TCP socket with the official neo4j-go-driver,
 //     examples/23_bolt_server scales 2.96x at 8 and 3.97x at 64.
 //
@@ -42,20 +40,19 @@ import (
 // [net.Listener], and in nothing else:
 //
 //   - the same [server.Server], built by [newTransportServer] from one options
-//     literal, with the same engine constructor ([sim.SimEngineForServer]), the
+//     literal, with the same engine constructor ([newPipeEngine]), the
 //     same [server.NoAuthHandler], the same 30 s ConnTimeout and the same
 //     discarding logger on BOTH arms (so the slog.Default confound priced by
 //     bolt-connect-churn-quiet cannot appear here at all);
-//   - the same client: [sim.WireClient], whose [sim.NewWireClientNetConn]
-//     constructor exists for exactly this, so both arms emit byte-identical
-//     request bytes through the same packstream encoder and the same chunked
+//   - the same client: [wireClient], built over the [net.Conn] interface, so
+//     both arms emit byte-identical request bytes through the same packstream encoder and the same chunked
 //     framer;
 //   - the same Cypher TEXT, character for character, and the same expected row
 //     count, asserted on every operation;
 //   - the same operation count, the same [drive] machinery, and connections
 //     PRE-ESTABLISHED in Setup so that no part of connection setup lands inside
 //     the measured window. That last point matters asymmetrically: a TCP connect
-//     costs far more than a [sim.SimListener] Dial, and leaving it in the window
+//     costs far more than a [pipeListener] Dial, and leaving it in the window
 //     would depress the TCP arm at high levels — biasing the result towards the
 //     very conclusion the spike must be able to refute.
 //
@@ -81,8 +78,10 @@ import (
 const transportRowLimit = boltRowLimit
 
 const (
-	// TransportSim is the in-memory [sim.SimListener] pipe every committed
-	// Bolt workload runs over.
+	// TransportSim is the in-memory [pipeListener] pipe every committed Bolt
+	// workload runs over. The name predates the removal of the deterministic
+	// simulator (rmp #3723), whose pipe this is a copy of; it is kept so
+	// stored campaign outputs keep their keys.
 	TransportSim = "sim"
 	// TransportTCP is a real loopback socket on 127.0.0.1.
 	TransportTCP = "tcp"
@@ -102,19 +101,19 @@ const (
 	//
 	// bolt/server calls conn.SetReadDeadline before EVERY read
 	// (bolt/server/serve.go:1109) and conn.SetWriteDeadline before every
-	// response record (serve.go:1409). On a [sim.SimConn] each of those costs
+	// response record (serve.go:1409). On a [pipeConn] each of those costs
 	// more than it does on a socket, and for two independent reasons:
 	//
 	//  1. halfPipe.setReadDeadline / setWriteDeadline take the pipe's mutex and
-	//     Broadcast its condvar (internal/sim/simconn.go). The two directions
-	//     of a SimConn each have ONE mutex and ONE cond shared by that
+	//     Broadcast its condvar (boltpipe.go). The two directions
+	//     of a pipeConn each have ONE mutex and ONE cond shared by that
 	//     direction's reader and writer, so a Broadcast issued to arm a
 	//     deadline also wakes the peer that is parked waiting for BYTES. That
 	//     is a spurious wake-up, and on a 100-row response there is one per
 	//     record.
 	//  2. halfPipe.waitDeadline, when the deadline is non-zero, arms a
 	//     clock.Timer AND SPAWNS A GOROUTINE, per blocking wait
-	//     (simconn.go:143-154). A request/response server blocks on every
+	//     ([halfPipe.waitDeadline]). A request/response server blocks on every
 	//     inbound read, so that is one goroutine, one timer and one channel per
 	//     inbound message. A socket pays neither: SetReadDeadline on a netFD
 	//     updates a runtime poller deadline and wakes nobody.
@@ -150,10 +149,10 @@ const (
 	// campaign rests on an unchecked assumption. The sim arm is built to stand
 	// in for bolt-wire-rows and bolt-wire-read, but it is not identical to
 	// them: it discards the server log where they let it fall through to
-	// slog.Default, it pre-dials its connections where they dial lazily inside
-	// the first operation, and it reaches the client through
-	// [sim.NewWireClientNetConn] rather than [sim.NewWireClient]. Whether those
-	// three differences move the number is a question, not a given — and it
+	// slog.Default, and it pre-dials its connections where they dial lazily
+	// inside the first operation. (A third difference, the client constructor,
+	// disappeared with the deterministic simulator, rmp #3723.) Whether those
+	// differences move the number is a question, not a given — and it
 	// became a live one when the sim arm read 0.920 at level 8 against the
 	// published bolt-wire-rows row's 1.087.
 	//
@@ -164,9 +163,9 @@ const (
 	// stops being balanced.
 	TransportCommitted = "committed"
 
-	// The three arms below BISECT the gap between the sim arm and the
+	// The two arms below BISECT the gap between the sim arm and the
 	// committed workload it stands in for. Each reverts exactly one of the
-	// three known construction differences and leaves the other two, so the
+	// known construction differences and leaves the other two, so the
 	// delta against plain sim prices that one difference.
 	//
 	// They exist because the fidelity control found a gap and an unexplained
@@ -178,13 +177,9 @@ const (
 	// does, instead of pre-dialling every connection in Setup.
 	TransportSimLazyDial = "sim-lazydial"
 	// TransportSimDefaultLog leaves Options.Logger nil, so server.NewServer
-	// falls through to slog.Default as [sim.NewSimServer] does, instead of
-	// installing a discarding handler.
+	// falls through to slog.Default, instead of installing a discarding
+	// handler.
 	TransportSimDefaultLog = "sim-defaultlog"
-	// TransportSimConnClient builds the client with [sim.NewWireClient] over
-	// the concrete *SimConn, as every committed Bolt workload does, instead of
-	// [sim.NewWireClientNetConn] over the net.Conn interface.
-	TransportSimConnClient = "sim-simconn-client"
 
 	// TransportTCPLazyDial is [TransportSimLazyDial] on the socket, and it is
 	// REQUIRED, not optional.
@@ -207,7 +202,7 @@ const (
 	// deadlinePass installs the deadline the server asked for.
 	deadlinePass deadlineMode = iota
 	// deadlineClear installs the ZERO time instead, which means "no deadline"
-	// to both a [sim.SimConn] and a socket.
+	// to both a [pipeConn] and a socket.
 	deadlineClear
 	// deadlineDrop does not call the underlying connection at all.
 	deadlineDrop
@@ -224,9 +219,6 @@ type transportSpec struct {
 	lazyDial bool
 	// defaultLog leaves Options.Logger nil. See [TransportSimDefaultLog].
 	defaultLog bool
-	// simConnClient builds the client over the concrete *SimConn. See
-	// [TransportSimConnClient].
-	simConnClient bool
 }
 
 // transportSpecs is the complete set of arms, keyed by name.
@@ -241,7 +233,6 @@ var transportSpecs = map[string]transportSpec{
 	TransportTCPNoDeadlines:          {base: TransportTCP, readMode: deadlineDrop, writeMode: deadlineDrop},
 	TransportSimLazyDial:             {base: TransportSim, lazyDial: true},
 	TransportSimDefaultLog:           {base: TransportSim, defaultLog: true},
-	TransportSimConnClient:           {base: TransportSim, simConnClient: true},
 	TransportTCPLazyDial:             {base: TransportTCP, lazyDial: true},
 }
 
@@ -482,22 +473,12 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		return nil, nil, err
 	}
 	// connect turns a fresh transport connection into a ready-to-query client.
-	connect := func(ctx context.Context) (*sim.WireClient, error) {
+	connect := func(ctx context.Context) (*wireClient, error) {
 		conn, err := ts.dial()
 		if err != nil {
 			return nil, fmt.Errorf("dial %s: %w", kind, err)
 		}
-		var c *sim.WireClient
-		if spec.simConnClient {
-			sc, ok := conn.(*sim.SimConn)
-			if !ok {
-				_ = conn.Close()
-				return nil, fmt.Errorf("arm %s wants a *sim.SimConn, got %T", kind, conn)
-			}
-			c = sim.NewWireClient(sc, clock.Real())
-		} else {
-			c = sim.NewWireClientNetConn(conn, clock.Real())
-		}
+		c := newWireClient(conn)
 		if err := c.Connect(ctx); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("connect %s: %w", kind, err)
@@ -509,7 +490,7 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		return setupTransportArmLazy(q, ts, connect)
 	}
 
-	clients := make([]*sim.WireClient, 0, level)
+	clients := make([]*wireClient, 0, level)
 	teardown := func() error {
 		var errs []error
 		for _, c := range clients {
@@ -535,7 +516,7 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 		if err != nil {
 			return Out{}, err
 		}
-		reply, err := c.Run(q.cypher, nil)
+		reply, err := c.Run(q.cypher)
 		if err != nil {
 			return Out{}, fmt.Errorf("run: %w", err)
 		}
@@ -566,12 +547,12 @@ func setupTransportArm(kind string, q transportQuery, level int) (Op, func() err
 func setupTransportArmLazy(
 	q transportQuery,
 	ts *transportServer,
-	connect func(context.Context) (*sim.WireClient, error),
+	connect func(context.Context) (*wireClient, error),
 ) (Op, func() error, error) {
-	clients := newPerWorker[*sim.WireClient]()
+	clients := newPerWorker[*wireClient]()
 	teardown := func() error {
 		var errs []error
-		clients.each(func(c **sim.WireClient) {
+		clients.each(func(c **wireClient) {
 			if *c != nil {
 				if err := (*c).Close(); err != nil {
 					errs = append(errs, err)
@@ -599,7 +580,7 @@ func setupTransportArmLazy(
 		if err != nil {
 			return Out{}, err
 		}
-		reply, err := c.Run(q.cypher, nil)
+		reply, err := c.Run(q.cypher)
 		if err != nil {
 			return Out{}, fmt.Errorf("run: %w", err)
 		}
@@ -635,7 +616,7 @@ type transportServer struct {
 	serveErr chan error
 }
 
-// transportConnTimeout matches the 30 s a [sim.SimServer] installs, so the
+// transportConnTimeout matches the 30 s a [pipeServer] installs, so the
 // server-side per-read deadline behaves identically on both arms.
 const transportConnTimeout = 30 * time.Second
 
@@ -655,7 +636,7 @@ func newTransportServer(kind string) (*transportServer, error) {
 	)
 	switch spec.base {
 	case TransportSim:
-		sl := sim.NewSimListener(clock.Real())
+		sl := newPipeListener()
 		ln = sl
 		dial = func() (net.Conn, error) {
 			c, err := sl.Dial()
@@ -704,7 +685,7 @@ func newTransportServer(kind string) (*transportServer, error) {
 	if !spec.defaultLog {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	eng, err := sim.SimEngineForServer()
+	eng, err := newPipeEngine()
 	if err != nil {
 		_ = ln.Close()
 		return nil, fmt.Errorf("new engine (%s): %w", kind, err)

@@ -30,12 +30,16 @@ import (
 // is retired (Clock.ReadTS, after the SMO was logged), and freed when the test
 // of mvcc.AbortedEntryReclaimable(horizon, stamp, frontier), sampled once per
 // pass, holds: every reader registered at the check began after the stamp, or
-// none is registered (3390 C10, the rule purge applies to aborted entries).
+// none is registered once the page is queued (3390 C10, the rule purge applies
+// to aborted entries).
 // Readers that do not register in the horizon (purge, checkpoint) descend
 // with optimistic lock coupling, whose parent re-validation fails once the
 // SMO changed the parent, so they never follow a retired page's number into
 // a reused page undetected. A reader that still lands
 // on a reused page detects the new page type or owner and restarts (§11.1).
+// The release or drop of a whole tree changes no parent page: it excludes
+// the deletes of background rollbacks, which do not register either, for its
+// duration (btree.Tree.Delete, rmp #3952).
 //
 // The free is one redo-only SYS PAGE_FREE record per space-map page (MAP_SET
 // RETIRED → FREE for each page, §6, §14.5).
@@ -163,6 +167,10 @@ type PageReclaimer struct {
 	running atomic.Bool
 
 	failed atomic.Pointer[error]
+
+	// beforeScan, when set, runs in pass after the reader horizon was sampled
+	// and before the queue is locked. Test-only seam (rmp #3949).
+	beforeScan atomic.Pointer[func()]
 
 	// Worker scratch: used by the worker, or by Close after the worker
 	// stopped.
@@ -387,11 +395,20 @@ func (r *PageReclaimer) run(ctx context.Context) {
 // return to the head of the queue.
 func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 	// mvcc.AbortedEntryReclaimable, sampled once per pass: the frontier
-	// before the horizon (Horizon.Oldest contract), then the idle test.
+	// before the horizon (Horizon.Oldest contract), then the idle test. The
+	// frontier bounds what oldest admits: a page retired after this point is
+	// stamped at or above it. The idle test has no such bound, so it is
+	// sampled under the queue lock: every page it is applied to was unlinked
+	// and queued before the sample, and a reader that registers after it
+	// cannot reach them. Sampled before the lock, it freed pages retired in
+	// between under readers registered in between (rmp #3949).
 	frontier := r.clock.ReadTS()
 	oldest := r.horizon.Oldest(frontier)
-	idle := r.horizon.Active() == 0 && r.horizon.Unregistered() == 0
+	if f := r.beforeScan.Load(); f != nil {
+		(*f)() // test seam (rmp #3949); nil in production
+	}
 	r.mu.Lock()
+	idle := r.horizon.Active() == 0 && r.horizon.Unregistered() == 0
 	n := 0
 	for n < len(r.queue) && n < limit && (idle || oldest > r.queue[n].ts) {
 		n++

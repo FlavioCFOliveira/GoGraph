@@ -22,7 +22,8 @@ package exec
 // an IN entry of a with neighbour c; a self-loop of a is a LOOP entry of a with
 // neighbour a, returned once per directed traversal). Cyphermorphism is the
 // middle hop's sibling set for r2, and that set plus r2 for r3, which is the
-// closing hop's set.
+// closing hop's set. The rows come in the same order: by r2, then by the type and
+// the id of r3.
 //
 // # Row layout
 //
@@ -81,7 +82,7 @@ type PagedExpandIntersect struct {
 	// noMatch is set when a leg names types none of which exists.
 	noMatch bool
 
-	ends     []pagedEnd // N_in(a) of the current row, sorted by (nbr, rel)
+	ends     []pagedEnd // N_in(a) of the current row, sorted by nbr; see collectEnds
 	inputRow Row
 	pull     Row
 	outBuf   []expr.Value
@@ -248,8 +249,8 @@ func (op *PagedExpandIntersect) loadInput() (bool, error) {
 	}
 }
 
-// collectEnds reads a's in-relationships of the closing types into ends,
-// sorted by (neighbour, relationship id).
+// collectEnds reads a's in-relationships of the closing types into ends, sorted
+// by neighbour and, for one neighbour, in the order the cursor returns them.
 func (op *PagedExpandIntersect) collectEnds(a uint64) error {
 	op.ends = op.ends[:0]
 	op.in.Init(op.ctx, op.snap, a, record.Incoming, op.endTypes)
@@ -260,16 +261,14 @@ func (op *PagedExpandIntersect) collectEnds(a uint64) error {
 	if err := op.in.Err(); err != nil {
 		return fmt.Errorf("exec: paged cyclic expand of node %d: %w", a, err)
 	}
-	// The cursor orders by type, then segment, then neighbour: one type's IN run
-	// is sorted, but LOOP entries and further types interleave.
-	byNbr := func(x, y pagedEnd) int {
-		if c := cmp.Compare(x.nbr, y.nbr); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.rel, y.rel)
-	}
+	// The cursor orders by type, then segment, then neighbour, then relationship
+	// id: one type's IN run is sorted by neighbour, but LOOP entries and further
+	// types interleave. The sort is stable because the relationships c→a, which
+	// share a segment, must stay in the order of type and id: the closing hop the
+	// operator replaces reads them from c in that order (rmp #3821).
+	byNbr := func(x, y pagedEnd) int { return cmp.Compare(x.nbr, y.nbr) }
 	if !slices.IsSortedFunc(op.ends, byNbr) {
-		slices.SortFunc(op.ends, byNbr)
+		slices.SortStableFunc(op.ends, byNbr)
 	}
 	return nil
 }

@@ -11,8 +11,8 @@ package funcs
 // # Supported aggregators
 //
 //   - [CountAgg] / [CountStarAgg] — row count, NULL-skipping unless count(*)
-//   - [SumAgg] — numeric sum, NULL-skipping
-//   - [AvgAgg] — arithmetic mean, NULL-skipping
+//   - [SumAgg] — sum of numbers or of durations, NULL-skipping
+//   - [AvgAgg] — arithmetic mean of numbers or of durations, NULL-skipping
 //   - [MinAgg] — minimum value, NULL-skipping
 //   - [MaxAgg] — maximum value, NULL-skipping
 //   - [CollectAgg] — collect non-NULL values into a list
@@ -25,7 +25,14 @@ package funcs
 //
 // All aggregators skip NULL inputs except [CountStarAgg] which counts every row
 // regardless. When no non-NULL values have been accumulated, the result is NULL
-// (except count(*) / count(x) which return 0).
+// (except count(*) / count(x) / sum(x) which return 0).
+//
+// # Input types
+//
+// sum and avg accept numbers or durations, not both in one group; the standard
+// deviations and the percentiles accept numbers. Any other value makes Step
+// return an InvalidArgumentType [expr.EvalError] (rmp #3919). count, min, max
+// and collect accept every type.
 //
 // # Per-group element budget
 //
@@ -48,9 +55,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -121,10 +130,10 @@ type Aggregator interface {
 	// Step incorporates a single input value into the running accumulation.
 	// NULL handling is defined per aggregator (most skip NULLs).
 	//
-	// Step returns a non-nil error when the input cannot be accepted without
-	// violating a resource bound — specifically, a buffering aggregator returns
-	// [ErrCollectItemsExceeded] once its per-group element budget is exceeded.
-	// The streaming aggregators hold O(1) state and always return nil. A
+	// Step returns a non-nil error when it cannot accept the input: a buffering
+	// aggregator returns [ErrCollectItemsExceeded] once its per-group element
+	// budget is exceeded, and an aggregator over numbers returns an
+	// [expr.EvalError] for a value of another type or a sum out of range. A
 	// non-nil error aborts the enclosing aggregation: the caller must propagate
 	// it rather than continue stepping.
 	Step(v expr.Value) error
@@ -196,11 +205,12 @@ func (a *CountStarAgg) Step(_ expr.Value) error { a.n++; return nil }
 func (a *CountStarAgg) Result() expr.Value { return expr.IntegerValue(a.n) }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SumAgg — sum(expr), NULL-skipping, promotes Int+Float → Float
+// SumAgg — sum(expr) of numbers or durations, NULL-skipping
 // ─────────────────────────────────────────────────────────────────────────────
 
-// SumAgg accumulates a numeric sum. Integer-only inputs produce an integer
-// result; any float input causes the result to be a float.
+// SumAgg accumulates a sum of numbers or of durations. Integer-only inputs
+// produce an integer result; any float input causes the result to be a float.
+// Durations are added component by component.
 //
 // SumAgg is NOT safe for concurrent use.
 type SumAgg struct {
@@ -208,6 +218,7 @@ type SumAgg struct {
 	fSum   float64
 	isF    bool
 	hasAny bool
+	dur    *expr.DurationValue // the sum of a group of durations; nil for any other
 }
 
 // NewSumAgg returns an AggregatorFactory for SumAgg.
@@ -221,14 +232,20 @@ func (a *SumAgg) Init() {
 	a.fSum = 0
 	a.isF = false
 	a.hasAny = false
+	a.dur = nil
 }
 
 // Step adds v to the running sum, skipping NULLs. Promotes to float on the
 // first FloatValue encountered. Returns [expr.EvalError] with an
-// ArithmeticOverflow message if an integer accumulation would overflow int64.
+// ArithmeticOverflow message if an integer or duration accumulation would
+// overflow int64, and with an InvalidArgumentType message for a value that is
+// neither a number nor a duration or that mixes the two in the group.
 func (a *SumAgg) Step(v expr.Value) error {
 	switch val := v.(type) {
 	case expr.IntegerValue:
+		if a.dur != nil {
+			return errMixedDuration("sum")
+		}
 		a.hasAny = true
 		if a.isF {
 			a.fSum += float64(int64(val))
@@ -246,6 +263,9 @@ func (a *SumAgg) Step(v expr.Value) error {
 			a.iSum += iv
 		}
 	case expr.FloatValue:
+		if a.dur != nil {
+			return errMixedDuration("sum")
+		}
 		a.hasAny = true
 		if !a.isF {
 			// Promote: carry over integer sum.
@@ -254,17 +274,31 @@ func (a *SumAgg) Step(v expr.Value) error {
 		} else {
 			a.fSum += float64(val)
 		}
+	case expr.DurationValue:
+		if a.hasAny {
+			return errMixedDuration("sum")
+		}
+		if err := addToDuration("sum", &a.dur, val); err != nil {
+			return err
+		}
+		if !calendar.DurationFits(a.dur.Months, a.dur.Days, a.dur.Seconds) {
+			return &expr.EvalError{Msg: "ArithmeticOverflow: sum() of durations is out of range"}
+		}
+	default:
+		return refuseUnlessNull("sum", "numbers or durations", v)
 	}
-	// NULLs and non-numeric values are silently skipped.
 	return nil
 }
 
-// Result returns the sum as IntegerValue or FloatValue. Per openCypher (Neo4j
+// Result returns the sum as IntegerValue, FloatValue or DurationValue. Per openCypher (Neo4j
 // Cypher Manual: "sum(null) returns 0"; null values are excluded), an empty or
 // all-NULL input yields integer 0 — NOT NULL. This mirrors the EagerAggregation
 // contract (cypher/exec/eager_aggregation.go: "sum → 0"); contrast avg, which
 // returns NULL on no input.
 func (a *SumAgg) Result() expr.Value {
+	if a.dur != nil {
+		return *a.dur
+	}
 	if !a.hasAny {
 		return expr.IntegerValue(0)
 	}
@@ -278,12 +312,15 @@ func (a *SumAgg) Result() expr.Value {
 // AvgAgg — avg(expr), arithmetic mean, NULL-skipping
 // ─────────────────────────────────────────────────────────────────────────────
 
-// AvgAgg computes the arithmetic mean of numeric inputs, skipping NULLs.
+// AvgAgg computes the arithmetic mean of numbers or of durations, skipping
+// NULLs. The mean of durations is their sum divided by their number, as the
+// expression `sum / n` computes it.
 //
 // AvgAgg is NOT safe for concurrent use.
 type AvgAgg struct {
 	sum float64
 	n   int64
+	dur *expr.DurationValue // the sum of a group of durations; nil for any other
 }
 
 // NewAvgAgg returns an AggregatorFactory for AvgAgg.
@@ -292,26 +329,44 @@ func NewAvgAgg() AggregatorFactory {
 }
 
 // Init resets the accumulator.
-func (a *AvgAgg) Init() { a.sum = 0; a.n = 0 }
+func (a *AvgAgg) Init() { a.sum = 0; a.n = 0; a.dur = nil }
 
-// Step adds v to the running total, skipping NULLs and non-numeric values.
+// Step adds v to the running total, skipping NULLs. It refuses the values that
+// [SumAgg.Step] refuses for their type, and a sum of durations out of range.
 func (a *AvgAgg) Step(v expr.Value) error {
 	switch val := v.(type) {
 	case expr.IntegerValue:
+		if a.dur != nil {
+			return errMixedDuration("avg")
+		}
 		a.sum += float64(int64(val))
 		a.n++
 	case expr.FloatValue:
+		if a.dur != nil {
+			return errMixedDuration("avg")
+		}
 		a.sum += float64(val)
 		a.n++
+	case expr.DurationValue:
+		if a.n > 0 && a.dur == nil {
+			return errMixedDuration("avg")
+		}
+		a.n++
+		return addToDuration("avg", &a.dur, val)
+	default:
+		return refuseUnlessNull("avg", "numbers or durations", v)
 	}
 	return nil
 }
 
-// Result returns NULL if no non-NULL values were accumulated, otherwise a
-// FloatValue representing the mean.
+// Result returns NULL if no non-NULL values were accumulated, otherwise the
+// mean: a DurationValue for durations, a FloatValue for numbers.
 func (a *AvgAgg) Result() expr.Value {
 	if a.n == 0 {
 		return expr.Null
+	}
+	if a.dur != nil {
+		return expr.DivDurationFloat(*a.dur, float64(a.n))
 	}
 	return expr.FloatValue(a.sum / float64(a.n))
 }
@@ -469,10 +524,10 @@ func (a *CollectAgg) Result() expr.Value {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // StdDevAgg computes the sample standard deviation using Welford's numerically
-// stable online algorithm. NULLs and non-numeric values are skipped.
+// stable online algorithm. NULLs are skipped.
 //
-// Returns NULL if fewer than 2 non-NULL values were accumulated (sample std dev
-// of a single value is undefined). Returns 0.0 for exactly 2 identical values.
+// Returns NULL if no non-NULL values were accumulated, and 0.0 for a single value,
+// as Neo4j does.
 //
 // StdDevAgg is NOT safe for concurrent use.
 type StdDevAgg struct {
@@ -489,11 +544,12 @@ func NewStdDevAgg() AggregatorFactory {
 // Init resets the accumulator.
 func (a *StdDevAgg) Init() { a.n = 0; a.mean = 0; a.m2 = 0 }
 
-// Step incorporates v via Welford's online update, skipping NULLs.
+// Step incorporates v via Welford's online update, skipping NULLs. A value that
+// is not a number is an InvalidArgumentType [expr.EvalError].
 func (a *StdDevAgg) Step(v expr.Value) error {
 	f, ok := toFloat64(v)
 	if !ok {
-		return nil
+		return refuseUnlessNull("stDev", "numbers", v)
 	}
 	a.n++
 	delta := f - a.mean
@@ -502,10 +558,14 @@ func (a *StdDevAgg) Step(v expr.Value) error {
 	return nil
 }
 
-// Result returns NULL if n < 2, otherwise FloatValue(sqrt(M2/(n-1))).
+// Result returns NULL if n == 0, 0.0 if n == 1, and otherwise
+// FloatValue(sqrt(M2/(n-1))).
 func (a *StdDevAgg) Result() expr.Value {
-	if a.n < 2 {
+	switch a.n {
+	case 0:
 		return expr.Null
+	case 1:
+		return expr.FloatValue(0)
 	}
 	return expr.FloatValue(math.Sqrt(a.m2 / float64(a.n-1)))
 }
@@ -515,8 +575,7 @@ func (a *StdDevAgg) Result() expr.Value {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // StdDevPAgg computes the population standard deviation using Welford's
-// numerically stable online algorithm. NULLs and non-numeric values are
-// skipped. Returns NULL if no non-NULL values were accumulated.
+// numerically stable online algorithm. NULLs are skipped. Returns NULL if no non-NULL values were accumulated.
 //
 // StdDevPAgg is NOT safe for concurrent use.
 type StdDevPAgg struct {
@@ -533,11 +592,12 @@ func NewStdDevPAgg() AggregatorFactory {
 // Init resets the accumulator.
 func (a *StdDevPAgg) Init() { a.n = 0; a.mean = 0; a.m2 = 0 }
 
-// Step incorporates v via Welford's online update, skipping NULLs.
+// Step incorporates v via Welford's online update, skipping NULLs. A value that
+// is not a number is an InvalidArgumentType [expr.EvalError].
 func (a *StdDevPAgg) Step(v expr.Value) error {
 	f, ok := toFloat64(v)
 	if !ok {
-		return nil
+		return refuseUnlessNull("stDevP", "numbers", v)
 	}
 	a.n++
 	delta := f - a.mean
@@ -546,10 +606,14 @@ func (a *StdDevPAgg) Step(v expr.Value) error {
 	return nil
 }
 
-// Result returns NULL if n == 0, otherwise FloatValue(sqrt(M2/n)).
+// Result returns NULL if n == 0, 0.0 if n == 1, also for NaN and the infinities,
+// and otherwise FloatValue(sqrt(M2/n)).
 func (a *StdDevPAgg) Result() expr.Value {
-	if a.n == 0 {
+	switch a.n {
+	case 0:
 		return expr.Null
+	case 1:
+		return expr.FloatValue(0)
 	}
 	return expr.FloatValue(math.Sqrt(a.m2 / float64(a.n)))
 }
@@ -560,7 +624,7 @@ func (a *StdDevPAgg) Result() expr.Value {
 
 // PercentileContAgg computes a percentile by linear interpolation (ANSI SQL
 // PERCENTILE_CONT semantics). p must be in [0.0, 1.0]; it is clamped to that
-// range. NULLs and non-numeric values are skipped.
+// range. NULLs are skipped.
 //
 // Returns NULL if no non-NULL values were accumulated.
 //
@@ -588,13 +652,13 @@ func NewPercentileContAggN(p float64, limit int) AggregatorFactory {
 // Init resets the accumulated values.
 func (a *PercentileContAgg) Init() { a.values = a.values[:0] }
 
-// Step appends v to the list, skipping NULLs and non-numerics. It returns
-// [ErrCollectItemsExceeded] when the append would push the buffer past the
-// configured budget.
+// Step appends v to the list, skipping NULLs. A value that is not a number is an
+// InvalidArgumentType [expr.EvalError]. It returns [ErrCollectItemsExceeded] when
+// the append would push the buffer past the configured budget.
 func (a *PercentileContAgg) Step(v expr.Value) error {
 	f, ok := toFloat64(v)
 	if !ok {
-		return nil
+		return refuseUnlessNull("percentileCont", "numbers", v)
 	}
 	if a.budget.exceeded(len(a.values)) {
 		return ErrCollectItemsExceeded
@@ -609,7 +673,7 @@ func (a *PercentileContAgg) Result() expr.Value {
 	if len(a.values) == 0 {
 		return expr.Null
 	}
-	sort.Float64s(a.values)
+	sortNumbers(a.values)
 	p := clamp01(a.p)
 	n := len(a.values)
 	if n == 1 {
@@ -641,18 +705,20 @@ func (a *PercentileContAgg) Result() expr.Value {
 
 // PercentileDiscAgg computes a percentile by choosing the nearest discrete
 // value in the sorted set (ANSI SQL PERCENTILE_DISC semantics). p must be in
-// [0.0, 1.0]; it is clamped to that range. NULLs and non-numeric values are
-// skipped.
+// [0.0, 1.0]; it is clamped to that range. NULLs are skipped.
 //
 // Returns NULL if no non-NULL values were accumulated.
 //
+// The result is the chosen element itself: an Integer stays an exact Integer,
+// whatever else the group holds. Integers and Floats are kept in one slice each,
+// 8 bytes per value.
+//
 // PercentileDiscAgg is NOT safe for concurrent use.
 type PercentileDiscAgg struct {
-	values    []float64
-	p         float64
-	budget    maxItems
-	allInt    bool
-	hasValues bool
+	ints   []int64
+	floats []float64
+	p      float64
+	budget maxItems
 }
 
 // NewPercentileDiscAgg returns an AggregatorFactory for PercentileDiscAgg with
@@ -675,62 +741,118 @@ func NewPercentileDiscAggN(p float64, limit int) AggregatorFactory {
 
 // Init resets the accumulated values.
 func (a *PercentileDiscAgg) Init() {
-	a.values = a.values[:0]
-	a.allInt = true
-	a.hasValues = false
+	a.ints, a.floats = a.ints[:0], a.floats[:0]
 }
 
-// Step appends v to the list, skipping NULLs and non-numerics. It returns
-// [ErrCollectItemsExceeded] when the append would push the buffer past the
-// configured budget.
+// Step appends v to the list, skipping NULLs. A value that is not a number is an
+// InvalidArgumentType [expr.EvalError]. It returns [ErrCollectItemsExceeded] when
+// the append would push the buffer past the configured budget.
 func (a *PercentileDiscAgg) Step(v expr.Value) error {
 	switch n := v.(type) {
 	case expr.IntegerValue:
-		if a.budget.exceeded(len(a.values)) {
+		if a.budget.exceeded(len(a.ints) + len(a.floats)) {
 			return ErrCollectItemsExceeded
 		}
-		a.values = append(a.values, float64(int64(n)))
-		a.hasValues = true
+		a.ints = append(a.ints, int64(n))
 	case expr.FloatValue:
-		if a.budget.exceeded(len(a.values)) {
+		if a.budget.exceeded(len(a.ints) + len(a.floats)) {
 			return ErrCollectItemsExceeded
 		}
-		a.values = append(a.values, float64(n))
-		a.allInt = false
-		a.hasValues = true
+		a.floats = append(a.floats, float64(n))
+	default:
+		return refuseUnlessNull("percentileDisc", "numbers", v)
 	}
 	return nil
 }
 
-// Result sorts the values and picks the element at the floor of p*(n-1).
-// Returns NULL if the list is empty. When every input was IntegerValue,
-// the result is also IntegerValue (PERCENTILE_DISC preserves the
-// representation of the chosen element).
+// Result sorts the n values and returns the element at index ⌈p·n⌉−1, clamped to
+// [0, n−1]. Returns NULL if the list is empty.
 func (a *PercentileDiscAgg) Result() expr.Value {
-	if !a.hasValues {
+	n := len(a.ints) + len(a.floats)
+	if n == 0 {
 		return expr.Null
 	}
-	sort.Float64s(a.values)
-	p := clamp01(a.p)
-	n := len(a.values)
-	// Index: ceil(p * n) - 1, clamped to [0, n-1].
-	idx := int(math.Ceil(p*float64(n))) - 1
-	if idx < 0 {
-		idx = 0
+	slices.Sort(a.ints)
+	sortNumbers(a.floats)
+	return a.element(clampIndex(int(math.Ceil(clamp01(a.p)*float64(n)))-1, n))
+}
+
+// element returns the element of rank k (from 0) in the merge of the sorted
+// slices, comparing an Integer with a Float exactly ([expr.Compare]).
+func (a *PercentileDiscAgg) element(k int) expr.Value {
+	ints, floats := a.ints, a.floats
+	// The k elements before the wanted one are i integers and k-i floats: i is
+	// the least count whose next integer is not below the last of those floats.
+	lo, hi := max(0, k-len(floats)), min(k, len(ints))
+	i := lo + sort.Search(hi-lo, func(d int) bool {
+		return expr.Compare(expr.IntegerValue(ints[lo+d]), expr.FloatValue(floats[k-lo-d-1])) >= 0
+	})
+	j := k - i
+	if j == len(floats) || i < len(ints) &&
+		expr.Compare(expr.IntegerValue(ints[i]), expr.FloatValue(floats[j])) <= 0 {
+		return expr.IntegerValue(ints[i])
 	}
-	if idx >= n {
-		idx = n - 1
-	}
-	v := a.values[idx]
-	if a.allInt {
-		return expr.IntegerValue(int64(v))
-	}
-	return expr.FloatValue(v)
+	return expr.FloatValue(floats[j])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Private helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+// sortNumbers sorts fs in the order of [expr.Compare]: NaN after every number
+// (CIP2016-06-14), where [slices.Sort] puts it first.
+func sortNumbers(fs []float64) {
+	slices.Sort(fs)
+	nans := 0
+	for nans < len(fs) && math.IsNaN(fs[nans]) {
+		nans++
+	}
+	if nans == 0 {
+		return
+	}
+	n := copy(fs, fs[nans:])
+	for i := n; i < len(fs); i++ {
+		fs[i] = math.NaN()
+	}
+}
+
+// refuseUnlessNull returns nil for NULL, and otherwise the InvalidArgumentType
+// error of the aggregate fn, which accepts only the given values.
+func refuseUnlessNull(fn, accepts string, v expr.Value) error {
+	if expr.IsNull(v) {
+		return nil
+	}
+	return &expr.EvalError{Msg: fmt.Sprintf("InvalidArgumentType: %s() accepts %s, got %s", fn, accepts, v.Kind())}
+}
+
+// errMixedDuration is the error of the aggregate fn over a group that holds
+// numbers and durations.
+func errMixedDuration(fn string) error {
+	return &expr.EvalError{Msg: fmt.Sprintf("InvalidArgumentType: %s() cannot mix numbers and durations", fn)}
+}
+
+// addToDuration adds d to the sum *acc of the aggregate fn, nil when no duration
+// came before. A component of the sum outside int64 is an ArithmeticOverflow.
+func addToDuration(fn string, acc **expr.DurationValue, d expr.DurationValue) error {
+	if *acc == nil {
+		*acc = &d
+		return nil
+	}
+	s := *acc
+	carry := (int64(s.Nanos) + int64(d.Nanos)) / 1_000_000_000
+	sum := expr.AddDurations(*s, d)
+	if addOverflows(s.Months, d.Months) || addOverflows(s.Days, d.Days) ||
+		addOverflows(s.Seconds, d.Seconds) || addOverflows(s.Seconds+d.Seconds, carry) {
+		return &expr.EvalError{Msg: fmt.Sprintf("ArithmeticOverflow: %s() of durations exceeds the Int64 range at %s + %s", fn, s, d)}
+	}
+	*s = sum
+	return nil
+}
+
+// addOverflows reports whether x + y is outside int64.
+func addOverflows(x, y int64) bool {
+	return (y > 0 && x > math.MaxInt64-y) || (y < 0 && x < math.MinInt64-y)
+}
 
 // toFloat64 extracts a float64 from an IntegerValue or FloatValue. Returns
 // (0, false) for NULLs and all other types.

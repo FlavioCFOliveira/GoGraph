@@ -1,0 +1,259 @@
+package storecheck
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
+
+// walInfo is what level 1 learned from the log for the levels above it.
+type walInfo struct {
+	// read reports that the log was opened and iterated.
+	read bool
+	// end is the logical position just past the last valid frame.
+	end int64
+	// ckpt reports that a CHECKPOINT record whose redoLSN equals the control
+	// file's checkpoint redo position was read.
+	ckpt bool
+	// maxCommitTS is the largest commit timestamp the last checkpoint and
+	// the COMMIT records after it name.
+	maxCommitTS uint64
+	// losers are the transactions active at the end of the log: the last
+	// checkpoint's active-transaction table plus transactions begun after it
+	// with no COMMIT or END.
+	losers map[uint64]bool
+}
+
+// level1 runs the checksum level (§3, §4, §5.1, §14).
+func (c *checker) level1() error {
+	c.cur = LevelChecksum
+	if err := c.readControl(); err != nil {
+		return err
+	}
+	for _, k := range pagefile.FileKinds() {
+		if err := c.openData(k); err != nil {
+			return err
+		}
+	}
+	c.checkFileHeaders()
+	tail, err := c.checkLog()
+	if err != nil {
+		return err
+	}
+	if err := c.redoTail(tail); err != nil {
+		return err
+	}
+	for _, k := range pagefile.FileKinds() {
+		if err := c.checkPages(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readControl reads the WAL control file (§3.1).
+func (c *checker) readControl() error {
+	walPath := filepath.Join(c.in.Dir, walBaseName)
+	ctl, ok, err := wal.ReadControlFS(logFS{c.in.WALFS}, walPath)
+	switch {
+	case err != nil:
+		if errors.Is(err, wal.ErrControlCorrupt) {
+			c.add(KindWALControl, walBaseName+".control", NoPage, -1, "control file corrupt: %v", err)
+			return nil
+		}
+		return fmt.Errorf("storecheck: read WAL control file: %w", err)
+	case !ok:
+		c.add(KindWALControl, walBaseName+".control", NoPage, -1, "control file missing")
+		return nil
+	case ctl.Version != wal.ControlVersionPaged:
+		c.add(KindWALControl, walBaseName+".control", NoPage, -1, "control version %d, want %d", ctl.Version, wal.ControlVersionPaged)
+	}
+	c.ctl, c.ctlOK = ctl, true
+	return nil
+}
+
+// checkFileHeaders verifies page 0 of every data file and the store-wide
+// parameters across files (§5.1).
+func (c *checker) checkFileHeaders() {
+	for _, k := range pagefile.FileKinds() {
+		if c.files[k] == nil {
+			continue
+		}
+		if c.pages[k] < 2 {
+			c.addPage(KindFile, k, NoPage, -1, "file holds %d page(s), want at least the file header and meta page", c.pages[k])
+		}
+		if err := c.readPage(k, 0, &c.scratch); err != nil {
+			c.addPage(KindFileHeader, k, 0, -1, "read: %v", err)
+			continue
+		}
+		h, err := pagefile.DecodeFileHeader(&c.scratch, k)
+		if err != nil {
+			kind := KindFileHeader
+			if errors.Is(err, pagefile.ErrCorrupt) {
+				if _, cerr := pagefile.VerifyCRC(&c.scratch, 0, k); cerr != nil {
+					kind = KindChecksum
+				}
+			}
+			c.addPage(kind, k, 0, -1, "file header: %v", err)
+			continue
+		}
+		if c.ctlOK && h.StoreID != c.ctl.StoreID {
+			c.addPage(KindStoreID, k, 0, 48, "store id %016x, control file %016x", h.StoreID, c.ctl.StoreID)
+		}
+		if !c.hdrOK {
+			c.hdr, c.hdrOK = h, true
+			continue
+		}
+		if h.StoreID != c.hdr.StoreID {
+			c.addPage(KindStoreID, k, 0, 48, "store id %016x differs from %016x of the other files", h.StoreID, c.hdr.StoreID)
+		}
+		if h.Weight != c.hdr.Weight || h.FormatMinor != c.hdr.FormatMinor {
+			c.addPage(KindFileHeader, k, 0, -1, "weight %+v minor %d differ from %+v minor %d of the other files",
+				h.Weight, h.FormatMinor, c.hdr.Weight, c.hdr.FormatMinor)
+		}
+	}
+}
+
+// checkPages verifies the checksum and common header of every page of k
+// (§1.8, §4.1–§4.4) and records each page's type and LSN. A page the WAL
+// tail changed is taken from the redo overlay; its on-disk copy is verified
+// unless the tail rebuilds it from an image or an init (§15.7).
+func (c *checker) checkPages(k pagefile.FileKind) error {
+	for pg := range c.pages[k] {
+		if err := c.tick(); err != nil {
+			return err
+		}
+		key := pageKey{k, pg}
+		_, redone := c.redo.pages[key]
+		if !redone || !c.redo.reinit[key] {
+			if err := c.readDisk(k, pg, &c.scratch); err != nil {
+				return err
+			}
+			c.rep.Stats.Pages++
+			if _, err := pagefile.VerifyCRC(&c.scratch, pg, k); err != nil {
+				c.bad[k][pg] = true
+				if pg != 0 { // page 0 was reported by checkFileHeaders
+					c.addPage(KindChecksum, k, pg, 8, "%v", err)
+				}
+				continue
+			}
+		} else {
+			// Rebuilt by the tail: the on-disk copy may be torn and is not
+			// verified, but it is read, so every byte of the file is read.
+			if err := c.readDisk(k, pg, &c.scratch); err != nil {
+				return err
+			}
+			c.rep.Stats.Pages++
+		}
+		if err := c.readPage(k, pg, &c.scratch); err != nil {
+			return err
+		}
+		if pagefile.IsZeroPage(&c.scratch) {
+			if pg <= pagefile.MetaPageNo {
+				c.bad[k][pg] = true
+				c.addPage(KindPageHeader, k, pg, 0, "fixed page is all-zero")
+			}
+			continue
+		}
+		h, err := pagefile.DecodeHeader(c.scratch[:])
+		if err == nil {
+			err = h.Validate(k, pg)
+		}
+		if err != nil {
+			c.bad[k][pg] = true
+			if pg != 0 {
+				c.addPage(KindPageHeader, k, pg, 12, "%v", err)
+			}
+			continue
+		}
+		c.types[k][pg] = h.Type
+		c.lsn[k][pg] = h.LSN
+	}
+	return nil
+}
+
+// checkLog reads every retained frame of the log through the WAL read path
+// and decodes each payload as a v5 record (§14.1, §14.2), collects the
+// checkpoint, commit timestamps and losers for level 3, and returns the
+// records at or after the checkpoint's redo position for redo.
+func (c *checker) checkLog() ([]tailRecord, error) {
+	if !c.ctlOK {
+		return nil, nil
+	}
+	walPath := filepath.Join(c.in.Dir, walBaseName)
+	lg, err := wal.OpenLogFSWithOptions(logFS{c.in.WALFS}, walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	if err != nil {
+		c.add(KindWALFrame, walFile, NoPage, -1, "open log: %v", err)
+		return nil, nil
+	}
+	defer func() { _ = lg.Close() }() // Close releases nothing (wal.Log.Close)
+	info := walInfo{read: true, losers: map[uint64]bool{}}
+	p0 := c.ctl.CheckpointRedoPos
+	var tail []tailRecord
+	for f := range lg.Frames() {
+		if err := c.tick(); err != nil {
+			return nil, err
+		}
+		c.rep.Stats.Frames++
+		pos := int64(f.Pos) //nolint:gosec // G115: log positions are bounded by int64 file arithmetic
+		rv, err := wal.DecodeRecord(f.Payload)
+		if err != nil {
+			c.add(KindWALRecord, walFile, NoPage, pos, "frame payload: %v", err)
+			continue
+		}
+		c.noteRecord(&info, rv, p0, pos)
+		if f.Pos >= p0 {
+			tail = append(tail, tailRecord{payload: f.Payload, pos: pos, lsn: f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload))})
+		}
+	}
+	info.end = lg.TailOffset()
+	if terr := lg.TailError(); terr != nil {
+		seg, off := lg.TailSegment()
+		if errors.Is(terr, wal.ErrTornFrame) {
+			c.add(KindTornTail, walFile, NoPage, info.end, "torn final frame after segment %d offset %d: %v", seg, off, terr)
+		} else {
+			c.add(KindWALFrame, walFile, NoPage, info.end, "log stops after segment %d offset %d: %v", seg, off, terr)
+		}
+	}
+	c.log = info
+	return tail, nil
+}
+
+// noteRecord folds one decoded record into info: the CHECKPOINT at the
+// control file's redo position resets the losers to its active-transaction
+// table; later TX_BEGIN, COMMIT and END records update them.
+func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos int64) {
+	switch rv.Type() {
+	case wal.RecCheckpoint:
+		cv, err := wal.DecodeCheckpointMain(rv.Main())
+		if err != nil {
+			c.add(KindWALRecord, walFile, NoPage, pos, "CHECKPOINT main data: %v", err)
+			return
+		}
+		if cv.RedoLSN() != p0 {
+			return
+		}
+		info.ckpt = true
+		info.maxCommitTS = max(info.maxCommitTS, cv.MaxCommitTS())
+		clear(info.losers)
+		for i := range cv.ATTCount() {
+			if e, ok := cv.ATT(i); ok {
+				info.losers[e.TxID] = true
+			}
+		}
+	case wal.RecTxBegin:
+		info.losers[rv.TxID()] = true
+	case wal.RecCommit:
+		if cv, err := wal.DecodeCommitMain(rv.Main()); err == nil {
+			info.maxCommitTS = max(info.maxCommitTS, cv.CommitTS())
+		} else {
+			c.add(KindWALRecord, walFile, NoPage, pos, "COMMIT main data: %v", err)
+		}
+		delete(info.losers, rv.TxID())
+	case wal.RecEnd:
+		delete(info.losers, rv.TxID())
+	}
+}

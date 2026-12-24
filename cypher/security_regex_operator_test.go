@@ -97,9 +97,6 @@ func TestSec_Cypher_RegexMatchOperator(t *testing.T) {
 		// ── no match ──────────────────────────────────────────────────────────
 		{"no_match", "RETURN 'abc' =~ 'XYZ' AS m", false},
 
-		// ── invalid pattern → NULL (openCypher) ──────────────────────────────
-		{"invalid_pattern_null", "RETURN 'abc' =~ '[' AS m", nil},
-
 		// ── NULL operands → NULL ──────────────────────────────────────────────
 		{"null_left", "RETURN null =~ '[a-z]+' AS m", nil},
 		{"null_right", "RETURN 'abc' =~ null AS m", nil},

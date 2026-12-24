@@ -24,7 +24,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
-	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 // relKindOfIR maps a parsed CREATE INDEX to the relationship index flavour.
@@ -36,18 +35,6 @@ func relKindOfIR(t ir.IndexType) relprop.Kind {
 		return relprop.KindLookup
 	default:
 		return relprop.KindHash
-	}
-}
-
-// txnRelKind maps a relationship index flavour to its durable wire kind.
-func txnRelKind(k relprop.Kind) txn.IndexKind {
-	switch k {
-	case relprop.KindBTree:
-		return txn.IndexKindRelBTree
-	case relprop.KindLookup:
-		return txn.IndexKindRelLookup
-	default:
-		return txn.IndexKindRelHash
 	}
 }
 

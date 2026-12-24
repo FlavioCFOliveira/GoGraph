@@ -1,0 +1,19 @@
+-- MATCH (p:Person) WITH p ORDER BY p.age DESC LIMIT 3 RETURN p.name
+-- ExplainTable
++----------------------------------------+----------+--------+
+| Operator                               | Est.Rows | Vars   |
++----------------------------------------+----------+--------+
+| ProduceResults                         |        - | p.name |
+| └─ Projection                          |        - | p.name |
+|    └─ Top                              |        - | p      |
+|       └─ Projection                    |        - | p      |
+|          └─ NodeByLabelScan [p:Person] |       12 | p      |
++----------------------------------------+----------+--------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ Top
+      └─ Projection
+         └─ NodeByLabelScan [p:Person] (est. rows=12, exact)
+

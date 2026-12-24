@@ -3,11 +3,10 @@ package relprop
 import (
 	"testing"
 
-	"go.uber.org/goleak"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestMain verifies no goroutine leaks at the end of the test run, as every
-// index package does.
-func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
-}
+// TestMain runs the package's tests under the test framework: seed line,
+// configuration check, and a package-level goroutine-leak check that fails
+// the binary when a goroutine started during the run outlives the tests.
+func TestMain(m *testing.M) { testfw.Main(m) }

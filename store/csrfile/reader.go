@@ -138,9 +138,9 @@ func Open(path string) (r *Reader, err error) {
 
 // OpenWith opens a csrfile through a caller-supplied filesystem backend.
 // For the production OS backend it is byte-for-byte equivalent to [Open]
-// (it mmaps the file). For an alternate (in-memory) backend — supplied by
-// the deterministic-simulation harness (internal/sim) — it reads the whole
-// file into an 8-byte-aligned buffer and binds the typed slices off it,
+// (it mmaps the file). For an alternate (in-memory) backend — such as
+// [github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk.CSRFS] — it
+// reads the whole file into an 8-byte-aligned buffer and binds the typed slices off it,
 // because there is no real file to mmap. The backend parameter type is
 // unexported, mirroring
 // [github.com/FlavioCFOliveira/GoGraph/store/wal.OpenWith]; production code
@@ -169,10 +169,9 @@ func OpenWith(fsys fs, path string) (r *Reader, err error) {
 // openBytes builds a Reader over an already-read, 8-byte-aligned byte
 // buffer instead of an mmap. It runs the identical header/CRC/semantic
 // validation [Open] runs over the mmap region, then binds the typed
-// slices off buf. It backs the in-memory DST filesystem, where there is
-// no real file to mmap: the simulator reads the whole csrfile image out
-// of its [github.com/FlavioCFOliveira/GoGraph/internal/sim.SimDisk] and
-// hands the bytes here.
+// slices off buf. It backs in-memory filesystems, where there is no real
+// file to mmap: [OpenWith] reads the whole csrfile image out of the
+// backend and hands the bytes here.
 //
 // Precondition: buf's base address is 8-byte aligned (the only callers
 // allocate it via [allocAligned8]). The bind below reuses the same

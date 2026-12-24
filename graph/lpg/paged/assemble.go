@@ -150,6 +150,9 @@ type Components struct {
 	admit *admission
 	// quiesceWait overrides DefaultCloseQuiesceWait; set only by tests.
 	quiesceWait time.Duration
+	// onStart, set by tests only, runs in Start after each background service
+	// has started, with the name of the service.
+	onStart func(service string)
 	// purgeActions is the record purger chain (index → user keys → dense →
 	// slots → schema), kept between two assembly steps.
 	purgeActions undo.RecordPurger
@@ -162,10 +165,16 @@ type Components struct {
 	// walLog is the read view of [Options.WALFS]; nil reads the WAL from the
 	// operating-system filesystem.
 	walLog wal.LogFS
+	// spill is the index builds' run store over the data filesystem; nil
+	// when that filesystem lacks pagefile.DirFS (or the components were not
+	// assembled): the builds then spill to the operating system (indexsort.go).
+	spill *spillFS
 	// populating lists the ids of the definitions [Components.Start] loaded
-	// POPULATING — an index build or a constraint validation a crash
-	// interrupted — in schema order, for [New] to resume (task 3458). Set
-	// once by Start, read once by New.
+	// POPULATING — the definition of a CREATE INDEX or CREATE CONSTRAINT
+	// that was never acknowledged (a crash, or a failure whose drop the
+	// store refused) — in schema order, for
+	// [Graph.DropUnacknowledgedSchema] to drop (rmp #3752). Set once by
+	// Start, moved to the graph by New.
 	populating []populatingDef
 	// life is the lifetime context of the background goroutines; stop
 	// cancels it at Close.
@@ -198,11 +207,16 @@ type Components struct {
 //  2. The six data files are opened and every page 0 validated against the
 //     control file's store id.
 //  3. The page cache is built (evictor → pager → evictor start), then the
-//     transaction machinery and the rollback pool. A store whose log holds no
-//     frame also builds its count store here; any other store builds it inside
-//     recovery, after redo (no page of a data file is read before redo).
+//     active-transaction table. A store whose log holds no frame also builds
+//     its count store and its transaction tables (commit-status table, undo
+//     store, rollback pool) over Options.Streams here; any other store builds
+//     them inside recovery, after redo (no page of a data file is read before
+//     redo).
 //  4. When the log holds a frame, recovery runs
-//     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the clock
+//     (store/recovery.RecoverPaged): redo from the checkpoint's P0, the
+//     transaction tables built over max(Options.Streams, the undo streams
+//     the losers and unpurged history occupy) with only Options.Streams
+//     handed to new transactions (rmp #3740), the clock
 //     and stream floors, the count store opened and the count deltas replayed, losers recorded ABORTING and queued to
 //     the rollback pool, interrupted tree releases completed, the
 //     statistics cleanup (record.StatsStore.Recover) and the RETIRED pages
@@ -211,6 +225,19 @@ type Components struct {
 //  5. The id allocators are built from the high-waters of the meta pages as
 //     recovery left them, then the record stores, the indexes, the kernel,
 //     the purge chain and the background services.
+//  6. When recovery ran, the end-of-recovery checkpoint (rmp #3751;
+//     PostgreSQL's CHECKPOINT_END_OF_RECOVERY, xlog.c) runs unthrottled on
+//     the caller's goroutine before the store accepts any work: the pages
+//     redo dirtied are written back and fsynced and the control file's redo
+//     position moves to the recovered end, so the next recovery replays only
+//     the WAL appended after this open. It is skipped when the log ended
+//     with the CHECKPOINT record recovery started from
+//     (recovery.PagedOutcome.EndsAtCheckpoint): that tail is bounded by one
+//     checkpoint and does not grow across reopens. A failure fails Open.
+//     If it fails before wal.Writer.MarkCheckpoint, the previous redo
+//     position stays in force. If it fails in or after MarkCheckpoint,
+//     either position may be in force, and each has a complete checkpoint
+//     behind it. Either way the store recovers from the WAL.
 //
 // A store whose log holds no frame (just created, nothing logged) runs no
 // recovery: its data files are its whole state, and the system trees absent
@@ -275,6 +302,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 		return fmt.Errorf("paged: open data files: %w", err)
 	}
 	c.add(c.Files.Close)
+	c.spill = newSpillFS(fsys, c.Files.Dir())
 
 	c.Clock = &mvcc.Clock{}
 	c.Horizon = &mvcc.Horizon{}
@@ -290,25 +318,45 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	c.Arena, c.Frames, c.Pages, c.Evictor, c.Pager, c.Logger = cache.Arena, cache.Frames, cache.Pages, cache.Evictor, cache.Pager, cache.Logger
 	c.Allocs, c.Reclaimer, c.Directory, c.Forest, c.Dyn, c.Chains = cache.Allocs, cache.Reclaimer, cache.Directory, cache.Forest, cache.Dyn, cache.Chains
 
-	if err := c.assembleTx(o); err != nil {
-		return err
+	if c.ATT, err = checkpoint.NewATT(0); err != nil {
+		return fmt.Errorf("paged: active-transaction table: %w", err)
 	}
+	c.Waits = &mvcc.WaitTable{}
 	// A log without any frame has nothing to redo: the data files are the
 	// whole state (a just-created store), and absent system trees may be
-	// created. Otherwise nothing is written before recovery has run.
-	fresh := c.WAL.InsertPos() == 0
-	if err := c.assembleRecoveryInputs(ctx, fresh, o.Label); err != nil {
-		return err
-	}
-	if !fresh {
-		if err := c.recover(ctx); err != nil {
+	// created. Otherwise nothing is written before recovery has run, and
+	// recovery builds the transaction tables once it knows the undo streams
+	// the store still uses (rmp #3740).
+	if c.WAL.InsertPos() == 0 {
+		if _, err := c.openCounts(ctx, true); err != nil {
 			return err
 		}
+		if err := c.assembleTx(o, o.Streams); err != nil {
+			return err
+		}
+	} else if err := c.recover(ctx, o); err != nil {
+		return err
 	}
 	if err := c.assembleRecords(ctx, o); err != nil {
 		return err
 	}
-	return c.assembleServices(ctx, o)
+	if err := c.assembleServices(ctx, o); err != nil {
+		return err
+	}
+	return c.endOfRecoveryCheckpoint(ctx)
+}
+
+// endOfRecoveryCheckpoint runs step 6 of the open protocol ([Assemble]): one
+// checkpoint after a recovery whose log did not end with the CHECKPOINT
+// record it started from.
+func (c *Components) endOfRecoveryCheckpoint(ctx context.Context) error {
+	if c.Recovery == nil || c.Recovery.EndsAtCheckpoint {
+		return nil
+	}
+	if err := c.Checkpoint.RunOnce(ctx); err != nil {
+		return fmt.Errorf("paged: end-of-recovery checkpoint of %s: %w", c.Dir, err)
+	}
+	return nil
 }
 
 // openWAL checks the control file, charges the WAL buffer to the budget and
@@ -366,22 +414,22 @@ func (c *Components) openWAL(o *Options) error {
 	return nil
 }
 
-// assembleTx builds the transaction machinery: commit-status table,
-// active-transaction table and undo store.
-func (c *Components) assembleTx(o *Options) error {
+// assembleTx builds the transaction tables over streams undo streams (at
+// least o.Streams): the commit-status table, which hands only o.Streams of
+// them to new transactions, the undo store and the rollback pool (its
+// goroutines labelled store=o.Label), whose router is filled once the record
+// stores exist. A store reopened with fewer streams than its losers and
+// unpurged history occupy covers those streams too (rmp #3740).
+func (c *Components) assembleTx(o *Options, streams int) error {
 	acct, err := c.account("mvcc.commit_status")
 	if err != nil {
 		return err
 	}
-	if c.Status, err = mvcc.NewCommitStatus(mvcc.CommitStatusConfig{Streams: o.Streams, Account: acct}); err != nil {
+	if c.Status, err = mvcc.NewCommitStatus(mvcc.CommitStatusConfig{Streams: max(streams, o.Streams), Serve: o.Streams, Account: acct}); err != nil {
 		return fmt.Errorf("paged: commit-status table: %w", err)
 	}
 	c.add(func() error { c.Status.Close(); return nil })
-	c.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
-	c.Waits = &mvcc.WaitTable{}
-	if c.ATT, err = checkpoint.NewATT(0); err != nil {
-		return fmt.Errorf("paged: active-transaction table: %w", err)
-	}
+	c.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	uacct, err := c.account("undo.streams")
 	if err != nil {
 		return err
@@ -394,25 +442,8 @@ func (c *Components) assembleTx(o *Options) error {
 		return fmt.Errorf("paged: undo store: %w", err)
 	}
 	c.add(func() error { c.Undo.Close(); return nil })
-	return nil
-}
-
-// assembleRecoveryInputs builds what recovery writes through besides the
-// page cache: the rollback pool (its goroutines labelled store=label), whose
-// router is filled once the record stores exist, and, for a fresh store only,
-// the count store. A committed store's count store is opened by recovery at
-// its count-replay step, after redo ([Components.openCounts]): the COUNTS
-// tree is reached through the root-directory page (index.bin page 3), which a
-// torn write may leave unreadable until redo installs its full-page image.
-func (c *Components) assembleRecoveryInputs(ctx context.Context, fresh bool, label string) error {
-	if fresh {
-		if _, err := c.openCounts(ctx, true); err != nil {
-			return err
-		}
-	}
-	var err error
 	c.router = &record.RollbackRouter{}
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: label}); err != nil {
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: o.Label}); err != nil {
 		return fmt.Errorf("paged: rollback pool: %w", err)
 	}
 	c.add(func() error { c.Rollback.Close(); return nil })
@@ -453,14 +484,20 @@ func (c *Components) openCounts(ctx context.Context, fresh bool) (*count.Counts,
 // and the queueing of the RETIRED pages. Its outcome must be clean: the WAL
 // writer already refused a log that does not end cleanly, so an unclean
 // outcome here is reported the same way.
-func (c *Components) recover(ctx context.Context) error {
+func (c *Components) recover(ctx context.Context, o *Options) error {
 	racct, err := c.account("recovery")
 	if err != nil {
 		return err
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
 		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Status: c.Status, Clock: c.Clock, ATT: c.ATT, Rollback: c.Rollback,
+		Clock: c.Clock, ATT: c.ATT,
+		TxTables: func(_ context.Context, streams int) (*mvcc.CommitStatus, *undo.RollbackPool, error) {
+			if err := c.assembleTx(o, streams); err != nil {
+				return nil, nil, err
+			}
+			return c.Status, c.Rollback, nil
+		},
 		OpenCounts: func(ctx context.Context) (*count.Counts, error) { return c.openCounts(ctx, false) },
 		Directory:  c.Directory, Reclaimer: c.Reclaimer, Acct: racct,
 		BeforeReclaim: c.recoverStats, Allocators: c.Allocs[:],
@@ -633,6 +670,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	}
 	if c.Indexes, err = index.New(ctx, index.Config{
 		Dir: c.Directory, Logger: c.Logger, WAL: c.WAL, Undo: c.Undo, Vis: c.Vis,
+		Status: c.Status, Clock: c.Clock, Horizon: c.Horizon,
 		Nodes: c.Nodes, Rels: c.Rels, Chains: c.Chains,
 	}); err != nil {
 		return fmt.Errorf("paged: indexes: %w", err)
@@ -645,7 +683,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	}
 	if c.Kernel, err = kernel.New(&kernel.Config{
 		Vis: c.Vis, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains,
-		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, Indexes: c.Indexes, Counts: c.Counts,
+		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, FreeIDs: c.FreeIDs, Indexes: c.Indexes, Counts: c.Counts,
 		Pager: c.Pager, Evictor: c.Evictor,
 	}); err != nil {
 		return fmt.Errorf("paged: kernel: %w", err)
@@ -658,7 +696,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	// no rollback before Start, which follows this assignment.
 	*c.router = record.RollbackRouter{
 		Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Schema: c.Schema,
-		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes,
+		UserKeys: c.UserKeys, Chains: c.Chains, Index: c.Indexes, Undone: c.Indexes,
 	}
 	c.purgeActions = purge
 	return nil
@@ -934,9 +972,10 @@ func (c *Cache) Close(ctx context.Context) error {
 
 // Start loads the schema registries — every committed constraint
 // (index.Constraints.Load) and every committed property index
-// (index.Indexes.Register) — and starts the background services: rollback
-// pool (which then rolls back the losers recovery queued), page reclaimer,
-// purge, prefetcher (after the evictor, which runs since Assemble),
+// (index.Indexes.Register) — and starts the background services: page
+// reclaimer, purge, rollback pool (which then rolls back the losers recovery
+// queued; it may link undo pages, which purge must have counted before),
+// prefetcher (after the evictor, which runs since Assemble),
 // checkpointer and metrics publisher. It runs once, after the recovery
 // [Assemble] ran (format §15.7) and before the first transaction; ctx bounds
 // the schema reads only, the goroutines live until [Components.Close]. When
@@ -962,15 +1001,21 @@ func (c *Components) Start(ctx context.Context) error {
 		name  string
 		start func(context.Context) error
 	}{
-		{"rollback pool", c.Rollback.Start},
 		{"page reclaimer", c.Reclaimer.Start},
+		// Purge reads the undo streams and counts their pages before its Start
+		// returns. The rollback of a loser may link an undo page (rmp #3972), so
+		// the pool starts after that.
 		{"purge", c.Purger.Start},
+		{"rollback pool", c.Rollback.Start},
 		{"prefetcher", c.Prefetch.Start},
 		{"checkpointer", c.Checkpoint.Start},
 	}
 	for _, s := range steps {
 		if err := s.start(c.life); err != nil {
 			return fmt.Errorf("paged: start %s: %w", s.name, err)
+		}
+		if c.onStart != nil {
+			c.onStart(s.name)
 		}
 	}
 	if err := c.Publisher.Start(); err != nil {
@@ -980,11 +1025,11 @@ func (c *Components) Start(ctx context.Context) error {
 }
 
 // loadSchema registers the committed constraints and property indexes. A
-// POPULATING property index — a build a crash interrupted — and the backing
-// index of a POPULATING UNIQUE constraint are registered populating
-// (index.Indexes.RegisterPopulating): writers maintain them, readers do not
-// seek them until their build or validation makes them ONLINE
-// ([Graph.PopulateIndex]; never run from open). The backing indexes are
+// POPULATING property index — the definition of a CREATE never acknowledged
+// — and the backing index of a POPULATING UNIQUE constraint are registered
+// populating (index.Indexes.RegisterPopulating): writers maintain them,
+// readers do not seek them, until [Graph.DropUnacknowledgedSchema] drops
+// them before the open returns (resume.go, rmp #3752). The backing indexes are
 // registered before [index.Constraints.Load], whose Register then returns
 // them unchanged. A FAILED definition registers nothing.
 func (c *Components) loadSchema(ctx context.Context) error {
@@ -997,7 +1042,7 @@ func (c *Components) loadSchema(ctx context.Context) error {
 			continue
 		case record.SchemaPopulating:
 			if def.Kind == record.SchemaConstraint || (def.Kind == record.SchemaIndex && needsTree(&def)) {
-				c.populating = append(c.populating, populatingDef{id: def.ID, constraint: def.Kind == record.SchemaConstraint})
+				c.populating = append(c.populating, populatingDef{id: def.ID})
 			}
 			if !needsTree(&def) {
 				continue
@@ -1168,4 +1213,14 @@ func (c *Components) awaitQuiescent(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// runStore returns where c's index builds spill their runs: the data
+// filesystem when it implements pagefile.DirFS, else the operating system,
+// in the data-file directory.
+func (c *Components) runStore() runStore {
+	if c.spill != nil {
+		return c.spill
+	}
+	return osRuns{parent: c.Files.Dir()}
 }

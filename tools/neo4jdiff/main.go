@@ -33,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/diffrun"
+	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/scopediff"
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/target"
 )
 
@@ -84,7 +85,7 @@ type journalEntry struct {
 type flags struct {
 	uri, user, pwFile, out, rev, journal string
 	seed, astNodes                       int64
-	seqs, perSeq, child                  int
+	seqs, perSeq, child, scope           int
 	budget, stmtTO                       time.Duration
 }
 
@@ -109,6 +110,7 @@ func parse(args []string) (flags, error) {
 	fs.DurationVar(&f.stmtTO, "statement-timeout", 10*time.Second, "per-statement timeout on each engine")
 	fs.StringVar(&f.out, "out", "", "report path (JSON); empty writes to stdout")
 	fs.StringVar(&f.rev, "gograph-rev", "", "GoGraph revision under test, recorded in the report")
+	fs.IntVar(&f.scope, "scope", 0, "compare this many statements of internal/testfw/cyphergen's scope profile instead; touches only nodes of its own label")
 	fs.IntVar(&f.child, "child-sequence", -1, "internal: run this one sequence and print its report")
 	fs.StringVar(&f.journal, "journal", "", "internal: the child's journal path")
 	return f, fs.Parse(args)
@@ -144,6 +146,16 @@ func run(args []string, stdout io.Writer) error {
 	logrus.SetLevel(logrus.WarnLevel)
 	pw, err := password(&f)
 	if err != nil {
+		return err
+	}
+	if f.scope > 0 {
+		rep, err := scopediff.Run(&scopediff.Config{
+			URI: f.uri, User: f.user, Password: pw, Seed: uint64(f.seed), //nolint:gosec // G115: any 64 bits seed the workload
+			Statements: f.scope, Budget: f.budget, ShrinkLimit: 300,
+		}, stdout)
+		if err == nil && rep.Defects > 0 {
+			err = fmt.Errorf("%d defects", rep.Defects)
+		}
 		return err
 	}
 	ctx := context.Background()

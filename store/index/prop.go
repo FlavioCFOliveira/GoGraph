@@ -10,7 +10,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
-	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
 // PropIndex is one property index (docs/storage-format-v1.md §12.6, N55;
@@ -39,18 +38,25 @@ type PropIndex struct {
 // Def returns the index definition.
 func (p *PropIndex) Def() PropDef { return p.def }
 
-// Insert adds the entry (v, id) as part of w's transaction. When the entry
-// exists nothing is written; otherwise it is inserted in one WRITE record with
-// its IDXINS undo record, prepared under the leaf's exclusive latch (FINDING
-// 4274). An encoding longer than MaxInlineValueBytes takes the oversize form
-// (D21); no write is refused for its size.
+// Insert adds the entry (v, id) as part of w's transaction. An absent entry
+// is inserted in one WRITE record with its IDXINS undo record, prepared under
+// the leaf's exclusive latch; rollback deletes it. An existing entry is not
+// changed (FINDING 4274: rollback must not delete what another version may
+// need), and an undo-only WRITE record logs the no-flip IDXINS record, whose
+// rollback changes nothing and which purge of the transaction, if it rolls
+// back, re-checks (rmp #3739). An encoding longer than MaxInlineValueBytes
+// takes the oversize form (D21); no write is refused for its size.
 //
 // The caller has already written the record version that holds v (the
 // write-before-index protocol, doc.go) and holds no page latch. Insert waits
 // for id's stripe, page I/O, undo space and WAL credits, honouring ctx. It
 // fails with an error wrapping record.ErrInvalidValue for a value the property
-// store refuses, btree.ErrTreeDropped once the index is dropped, and the
-// errors of the undo handle, the tree and the WAL.
+// store refuses, btree.ErrTreeDropped or btree.ErrTreeNotFound once purge has
+// dropped or released the tree of an index the caller still holds, and the
+// errors of the undo handle, the tree and the WAL. A transaction that takes the
+// index from the registry does not meet that error: a DROP unregisters the
+// index before it is published, and purge waits for the older transactions
+// (rmp #3962).
 func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue, id uint64) error {
 	if w == nil {
 		return ErrInvalidConfig
@@ -63,7 +69,7 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue
 	if err != nil {
 		return err
 	}
-	if err := w.begin(ctx, undo.IndexInsertBytes(len(key))); err != nil {
+	if err := w.begin(ctx, insertReserve(len(key))); err != nil {
 		return err
 	}
 	defer w.end(p.x)
@@ -76,7 +82,7 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue
 	err = p.tree.Insert(ctx, btree.Entry{Key: key, Flags: flags}, &w.log)
 	w.log.AbandonFill()
 	if errors.Is(err, btree.ErrKeyExists) {
-		return nil
+		return w.logNoFlipInsert(ctx, p.def.TreeID, key)
 	}
 	return err
 }

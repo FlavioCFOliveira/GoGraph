@@ -322,6 +322,10 @@ A writer of an older frame version still reports them at once.
 | `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
 | `store.wal.segment.created` | counter | WAL segment files created. |
 | `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
+| `store.wal.SyncGroup` | timer | Latency of one `wal.Writer.SyncGroup` call on a segmented writer (a paged writer delegates and records no timing). |
+| `store.wal.SyncGroup.leader` | counter | Group-commit rounds that issued the fsync. Leaders plus coalesced followers account for every round on either writer kind. |
+| `store.wal.SyncGroup.coalesced` | counter | Callers whose target was made durable by another round's fsync, without issuing their own. |
+| `store.wal.SyncGroup.errors` | counter | `SyncGroup` calls that returned an error (closed or poisoned writer, failed fsync). |
 
 ### `store/csrfile`
 
@@ -411,7 +415,8 @@ once per checkpoint by `Paged.RunOnce` and by the trigger loop.
 ### `store/undo`
 
 Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
-(`undo.space.*`, `undo.purge.*`), `store/undo/retention.go`
+(`undo.space.live_bytes`, `undo.purge.*`), `store/undo/space.go`
+(`undo.space.pace_waits`), `store/undo/retention.go`
 (`undo.retention.*`) and `store/undo/rollback.go` (`undo.rollback.*`); task
 3472. None is emitted while a page latch is held.
 
@@ -419,6 +424,7 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | --- | --- | --- |
 | `undo.pages.allocated` | counter | Undo pages linked into a stream. |
 | `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass. |
+| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
 | `undo.purge.failures` | counter | Purge fail-stops. |
@@ -432,6 +438,14 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | `undo.rollback.handoffs` | counter | Rollbacks that `RollbackPool.Rollback` handed to the background rollback pool after an inline step returned a non-fatal error; the transaction stays ABORTING until the pool ends it. |
 | `undo.rollback.failures` | counter | Rollback jobs that failed; each fail-stops the undo store, and the transaction stays ABORTING for the next open to roll back. |
 | `undo.rollback.panics` | counter | A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
+
+### `store/index`
+
+Source: `store/index/undone.go`.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full (rmp #3972). Such an entry may stay in the index; every reader rejects it. |
 
 ### `store/pagecache`
 
@@ -474,8 +488,7 @@ counters as deltas since the previous publication. See
 Source: `internal/memtrack/budget.go` (`Budget.Publish`, sprint 382 D17a). The
 store's metrics publisher emits them on its interval; the counter is the delta
 since the previous publication. `consumer` = `page_cache` (the fixed page-cache
-reservation), `query` (open statements: shared-pool usage minus the metadata
-accounts) or a metadata account name.
+reservation), `query` (what open statements hold) or a metadata account name.
 
 | Metric | Type | Description |
 | --- | --- | --- |
@@ -799,8 +812,9 @@ built once.
 
 `<store>` is one of `node_labels`, `node_properties`, `node_existence`,
 `adjacency`, `edge_types`, `edge_types_by_handle`, `edge_types_by_ordinal`,
-`edge_props_by_handle`, `edge_props_by_ordinal`, `node_constraint`, `other`
-(`graph/mvcc/stores.go`).
+`edge_props_by_handle`, `edge_props_by_ordinal`, `node_constraint`, `schema`,
+`other` (`graph/mvcc/stores.go`). `schema` counts conflicts on index and
+constraint definitions (`store/record` schema store).
 
 Commit latency (`graph/lpg/lpg.go`):
 

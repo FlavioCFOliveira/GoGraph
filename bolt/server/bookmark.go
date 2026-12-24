@@ -7,18 +7,25 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 )
 
-// bookmarkCounter is the monotonically increasing transaction counter used to
-// generate bookmark strings. It is incremented atomically so NextBookmark is
-// safe for concurrent use.
-var bookmarkCounter atomic.Uint64
-
-// NextBookmark generates a new bookmark string for a committed transaction.
-// The format is "FB:kXXXXXX" where XXXXXX is a monotonically increasing
-// counter expressed as a zero-padded 8-digit hexadecimal value.
+// bookmarkSeq is the bookmark numbering of one Server (rmp #3772): each Server
+// owns one and hands it to every session it creates, so two Servers in one
+// process never perturb each other's numbering. The counter starts at 0, so
+// the first bookmark is "FB:k00000001". A bookmark names work committed on
+// its own Server; incoming bookmarks are logged and otherwise ignored (single
+// host), so a bookmark issued by another Server is never interpreted.
 //
-// NextBookmark is safe for concurrent use.
-func NextBookmark() string {
-	n := bookmarkCounter.Add(1)
+// bookmarkSeq is safe for concurrent use.
+type bookmarkSeq struct {
+	n atomic.Uint64
+}
+
+// next returns the sequence's next bookmark: "FB:kXXXXXXXX", where XXXXXXXX is
+// the counter as a zero-padded 8-digit hexadecimal value.
+func (q *bookmarkSeq) next() string {
+	return formatBookmark(q.n.Add(1))
+}
+
+func formatBookmark(n uint64) string {
 	return fmt.Sprintf("FB:k%08x", n)
 }
 

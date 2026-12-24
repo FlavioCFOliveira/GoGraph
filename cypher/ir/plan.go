@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -412,12 +413,21 @@ type VarLengthExpand struct {
 	// against the current schema; unresolved names are silently dropped
 	// (the variable is not yet bound).
 	ExcludedRelVars []string
+	// ListVar, when non-empty, is the variable of an earlier clause the pattern names
+	// as this hop's relationships (`WITH [r1, r2] AS rs MATCH (a)-[rs*]->(b)`). The
+	// only path the hop can match is the one its list spells, so the list is walked
+	// and no other path is searched (rmp #3904).
+	ListVar string
 	// MinDepth is the minimum number of hops (inclusive, ≥1).
 	MinDepth int
 	// MaxDepth is the maximum number of hops (inclusive). Zero means unbounded.
 	MaxDepth int
 	// Direction is the traversal direction relative to FromVar.
 	Direction Direction
+	// BindsFrom is set, with ListVar only, when nothing binds FromVar below: the ends
+	// of the list's first relationship are the only nodes the walk can start from, and
+	// this node binds FromVar to them.
+	BindsFrom bool
 }
 
 // NewVarLengthExpand creates a VarLengthExpand operator.
@@ -440,7 +450,12 @@ func NewVarLengthExpand(fromVar, relVar string, relTypes []string, dir Direction
 func (v *VarLengthExpand) Children() []LogicalPlan { return []LogicalPlan{v.Child} }
 
 // Vars implements LogicalPlan.
-func (v *VarLengthExpand) Vars() []string { return []string{v.RelVar, v.ToVar} }
+func (v *VarLengthExpand) Vars() []string {
+	if v.BindsFrom {
+		return []string{v.FromVar, v.RelVar, v.ToVar}
+	}
+	return []string{v.RelVar, v.ToVar}
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1031,6 +1046,21 @@ type Apply struct {
 	Outer LogicalPlan
 	// Inner is the correlated (right) subplan.
 	Inner LogicalPlan
+	// Disjoint, when non-nil, names relationship variables of the two arms that
+	// must bind different relationships: the arms are comma-separated paths of
+	// one MATCH, and neither arm sees the other's columns (rmp #3778). Whatever
+	// builds the join must apply it to the combined row.
+	Disjoint *RelDisjoint
+}
+
+// RelDisjoint requires every relationship bound by a variable of Outer to differ
+// from every relationship bound by a variable of Inner. A variable-length
+// variable binds all the relationships of its list; a null binds none.
+//
+// A RelDisjoint is immutable once its plan is built and safe for concurrent
+// reads.
+type RelDisjoint struct {
+	Outer, Inner []string
 }
 
 // NewApply creates an Apply operator.
@@ -1560,6 +1590,28 @@ func (e *Eager) Vars() []string { return e.Child.Vars() }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+// EntityCheck passes its child's rows on and fails on the first in which a variable
+// that a pattern names as a node or a relationship holds something else. The
+// translator puts it below a clause whose pattern names a variable of unknown kind,
+// such as an UNWIND element: the compiler refuses the ones it knows (TCK Match1
+// [11], Match2 [13]), and no operator above may read a number as the id of an
+// entity. A null passes: it matches nothing, which the pattern decides.
+type EntityCheck struct {
+	// Child is the subplan whose rows are checked.
+	Child LogicalPlan
+	// Nodes, Rels and RelLists are the variables that must hold a node, a
+	// relationship, and a list of relationships (`[rs*]`).
+	Nodes, Rels, RelLists []string
+}
+
+// Children implements LogicalPlan.
+func (c *EntityCheck) Children() []LogicalPlan { return []LogicalPlan{c.Child} }
+
+// Vars implements LogicalPlan. EntityCheck does not introduce new variables.
+func (c *EntityCheck) Vars() []string { return c.Child.Vars() }
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 // Unwind expands a list-valued expression into one row per element, binding
 // each element to ElementVar. It corresponds to the UNWIND clause.
 type Unwind struct {
@@ -2078,6 +2130,14 @@ func (d *DetachDelete) Vars() []string {
 // if absent. OnCreate and OnMatch hold the update expressions applied under each
 // branch (opaque strings; a dedicated expression IR is introduced later).
 type Merge struct {
+	// Labels are the labels of the merged node, exactly as the parser read them.
+	// The physical builder uses them; Pattern is display text, in which a label
+	// holding punctuation is ambiguous (rmp #3780).
+	Labels []string
+	// OnCreateItems and OnMatchItems are the property and label items of the
+	// ON CREATE SET and ON MATCH SET sub-clauses, in structured form. OnCreate
+	// and OnMatch hold the same items as display text.
+	OnCreateItems, OnMatchItems []MergeSetItem
 	// NodePropsAST carries the property-map AST of the first node pattern in
 	// the MERGE pattern, when present. The physical builder consults it to
 	// decide whether the property map contains row-driven expressions (e.g.
@@ -2116,6 +2176,20 @@ type Merge struct {
 	// (#2031).
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+}
+
+// MergeSetItem is one property item (`SET <TargetVar>.<Key> = <Value>`) or label
+// item (`SET <TargetVar>:<Labels>`) of a MERGE's ON CREATE or ON MATCH list.
+// Names are the parser's, never re-read from printed text (rmp #3780).
+type MergeSetItem struct {
+	TargetVar string
+	// Key and Value are set for a property item; Value is the printed
+	// right-hand side, which the exec layer parses when it is a literal.
+	Key, Value string
+	// Labels is set for a label item.
+	Labels []string
+	// Ord is the item's position in its list; see [MergeSetAll].
+	Ord int
 }
 
 // MergeSetAll carries a whole-entity ON CREATE / ON MATCH SET item
@@ -2373,12 +2447,13 @@ type MergePattern struct {
 	// Hops holds one entry per relationship; Hops[i] connects Nodes[i] to
 	// Nodes[i+1].
 	Hops []MergePatternHop
-	// OnCreate / OnMatch are opaque SET-item strings (the same representation
-	// [Merge] uses), parsed by the physical builder via the shared
-	// parseMergeActions helper into actions addressable by any pattern
-	// variable — any Nodes[i].Var or Hops[i].RelVar, not just one entity.
+	// OnCreate / OnMatch are the SET items as display text, the representation
+	// [Merge] uses.
 	OnCreate []string
 	OnMatch  []string
+	// OnCreateItems and OnMatchItems are those items in structured form, the one
+	// the physical builder uses; see [Merge.OnCreateItems] (rmp #3780).
+	OnCreateItems, OnMatchItems []MergeSetItem
 	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
 	// ON CREATE / ON MATCH property-set items whose right-hand side is a
 	// non-literal expression. See [MergeSetExpr]; literal RHS items are
@@ -2390,6 +2465,23 @@ type MergePattern struct {
 	// path drops. See [MergeSetAll] (#2031).
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+}
+
+// NodesRead returns the positions of the fresh nodes of m whose variables props reads,
+// the first position of a repeated one.
+func (m *MergePattern) NodesRead(props ast.Expression) []int {
+	if props == nil {
+		return nil
+	}
+	var out []int
+	readsName(props, func(name string) bool {
+		i := slices.IndexFunc(m.Nodes, func(n MergePatternEndpoint) bool { return !n.Bound && n.Var == name })
+		if i >= 0 && !slices.Contains(out, i) {
+			out = append(out, i)
+		}
+		return false
+	})
+	return out
 }
 
 // NewMergePattern creates a MergePattern operator for the chain described by
@@ -2446,9 +2538,13 @@ type ProcedureCall struct {
 	// Namespace is the optional namespace path of the procedure
 	// (e.g. ["apoc", "algo"] for apoc.algo.dijkstra).
 	Namespace []string
-	// Arguments is the list of opaque string representations of the call
-	// argument expressions.
+	// Arguments holds the text of the argument expressions, which is what a plan
+	// shows.
 	Arguments []string
+	// ArgExprs holds the argument expressions, parallel to Arguments. It is what
+	// the executor evaluates. The translator sets it; it is nil on a node built from
+	// text alone, whose arguments can only be variables and literals.
+	ArgExprs []ast.Expression
 	// YieldVars is the ordered list of variable names produced by the YIELD
 	// clause. An empty slice means YIELD * (all output columns).
 	YieldVars []string

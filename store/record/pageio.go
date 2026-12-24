@@ -3,6 +3,7 @@ package record
 import (
 	"context"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -104,6 +105,22 @@ func (io *frameIO) unchangedSince(sc copySection) bool {
 	return sc.ok && io.frames.Validate(sc.frame, sc.version)
 }
 
+// stampedBy reports whether the record header whose first word is word of page
+// of file k is stamped by the uncommitted transaction stamp.
+func (io *frameIO) stampedBy(ctx context.Context, k pagefile.FileKind, page uint64, word int, stamp uint64) (bool, error) {
+	var w [1]uint64
+	if err := io.copyWords(ctx, k, page, nil, word, w[:]); err != nil {
+		return false, err
+	}
+	return sameWriter(w[0], stamp), nil
+}
+
+// sameWriter reports whether the stamps a and b name one uncommitted
+// transaction.
+func sameWriter(a, b uint64) bool {
+	return a >= mvcc.TxIDBase && b >= mvcc.TxIDBase && mvcc.SameTx(a, b)
+}
+
 // fault makes page of file k resident through ring r, or through the pager's
 // default strategy when r is nil, and returns its frame.
 func (io *frameIO) fault(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64) (uint32, error) {
@@ -119,6 +136,26 @@ func (io *frameIO) fault(ctx context.Context, r *pagecache.Ring, k pagefile.File
 // holding other latches never waits on an unrelated page (FINDING 4651).
 func (io *frameIO) latchX(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
 	return io.pager.LatchExclusive(ctx, k, page)
+}
+
+// latchS makes page of file k resident, through ring r when r is not nil, and
+// returns its frame with the shared latch held and the binding checked. Like
+// latchX it never waits on a frame that eviction gave to another page.
+func (io *frameIO) latchS(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, page uint64) (uint32, error) {
+	b := pagecache.MakeBinding(uint8(k), page)
+	for {
+		f, err := io.fault(ctx, r, k, page)
+		if err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		ok, err := io.frames.SharedAcquireBound(ctx, f, b)
+		if err != nil {
+			return pagecache.UnmappedFrame, err
+		}
+		if ok {
+			return f, nil
+		}
+	}
 }
 
 // pin faults page of file k and pins its frame, so it stays resident until

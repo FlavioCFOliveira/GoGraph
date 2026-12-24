@@ -63,6 +63,7 @@ var everyRequestMessage = []struct {
 	{&proto.Commit{}, msgCommit},
 	{&proto.Rollback{}, msgRollback},
 	{&proto.Route{}, msgRoute},
+	{&proto.Telemetry{}, msgTelemetry},
 }
 
 // TestMsgKind_EveryProtoRequestTypeIsClassified asserts the type switch covers

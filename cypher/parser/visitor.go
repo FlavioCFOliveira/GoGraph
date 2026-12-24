@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,8 @@ type visitor struct {
 	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
 	// the item's Text is then left empty.
 	src *sourceMap
+	// hostExists makes exists() a call like any other ([ParseStatementHostExists]).
+	hostExists bool
 }
 
 // newVisitor allocates a zero-value visitor ready to use.
@@ -271,9 +274,11 @@ func (v *visitor) VisitRegularQuery(ctx *gen.RegularQueryContext) interface{} {
 // expression text as the column name, and openCypher implementations
 // vary on whether two anonymous columns with different expression text
 // can UNION. The TCK only exercises the aliased / column-count
-// mismatch cases, which we cover with this conservative rule.
+// mismatch cases, which we cover with this conservative rule. The semantic
+// analysis, which knows the scope, compares the columns of a `*` and the names
+// without AS (rmp #3847).
 func checkUnionColumns(parts []*ast.SingleQuery, ctx antlr.ParserRuleContext) error {
-	if len(parts) < 2 {
+	if len(parts) < 2 || slices.ContainsFunc(parts, returnsStar) {
 		return nil
 	}
 	first, firstHasAlias := unionBranchColumns(parts[0])
@@ -297,6 +302,11 @@ func checkUnionColumns(parts []*ast.SingleQuery, ctx antlr.ParserRuleContext) er
 		}
 	}
 	return nil
+}
+
+// returnsStar reports whether the RETURN of sq projects `*`.
+func returnsStar(sq *ast.SingleQuery) bool {
+	return sq != nil && sq.Return != nil && sq.Return.Projection != nil && sq.Return.Projection.All
 }
 
 // unionBranchColumns returns (column names, hasAlias) for the trailing
@@ -1292,12 +1302,9 @@ func (v *visitor) visitProjectionBody(ctx gen.IProjectionBodyContext) (*ast.Proj
 	return proj, nil
 }
 
-// VisitProjectionItems handles * or item, item, ….
+// VisitProjectionItems handles item, item, … and *, which items may follow.
 func (v *visitor) VisitProjectionItems(ctx *gen.ProjectionItemsContext) interface{} {
-	if ctx.MULT() != nil {
-		return &projItems{all: true}
-	}
-	pi := &projItems{}
+	pi := &projItems{all: ctx.MULT() != nil}
 	for _, item := range ctx.AllProjectionItem() {
 		r := v.visit(item)
 		if err := firstError(r); err != nil {
@@ -2204,18 +2211,15 @@ func (v *visitor) visitPropertyExpression(ctx gen.IPropertyExpressionContext) (a
 				// token: int64 cannot represent -0, so an input like
 				// `-0.001` reaches this branch as IntLit{Value: 0} and the
 				// sign is lost when we format the float string. When the
-				// integer's source text starts with '-' AND the fractional
-				// key has a non-zero digit we re-add the sign so ParseFloat
-				// produces the negative value the literal denotes. A
-				// fractional key that is all zeros (e.g. `-0.0`,
-				// `-0.000`) collapses to a positive zero per the
-				// openCypher canonical form (signed zero is not exposed at
-				// the literal level). The non-zero-integer branch keeps
-				// its sign in intLit.Value already.
+				// integer's source text starts with '-' we re-add the sign so
+				// ParseFloat produces the value the literal denotes — for an
+				// all-zero fraction (`-0.0`) IEEE-754 negative zero, as
+				// Neo4j's literal interpreter yields (rmp #3735). The
+				// non-zero-integer branch keeps its sign in intLit.Value
+				// already.
 				sign := ""
 				if intLit.Value == 0 && ctx.Atom() != nil &&
-					strings.HasPrefix(ctx.Atom().GetText(), "-") &&
-					!isAllZeroDigits(key) {
+					strings.HasPrefix(ctx.Atom().GetText(), "-") {
 					sign = "-"
 				}
 				f, ferr := strconv.ParseFloat(fmt.Sprintf("%s%d.%s", sign, intLit.Value, key), 64)
@@ -2259,23 +2263,6 @@ func isAllDigits(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// isAllZeroDigits reports whether s is a non-empty run of ASCII '0'
-// characters. Used to detect canonical-zero fractional parts so a
-// negated integer literal whose fraction collapses to zero (e.g.
-// `-0.0`, `-0.000`) is normalised to a positive zero rather than
-// IEEE-754 negative zero.
-func isAllZeroDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] != '0' {
 			return false
 		}
 	}
@@ -2492,9 +2479,9 @@ func (v *visitor) VisitLhs(ctx *gen.LhsContext) interface{} {
 
 // VisitParenthesizedExpression returns the inner expression (no wrapper node).
 // When the inner expression is a list/string predicate BinaryOp (IN, CONTAINS,
-// STARTS WITH, ENDS WITH) the Parenthesized flag is set so the precedence-
-// rebalancing pass run by [Parse] knows not to lift that predicate out of an
-// enclosing arithmetic chain.
+// STARTS WITH, ENDS WITH) the Parenthesized flag is set so that
+// [liftListPredicate] does not lift that predicate out of an enclosing
+// arithmetic chain.
 func (v *visitor) VisitParenthesizedExpression(ctx *gen.ParenthesizedExpressionContext) interface{} {
 	inner := v.visit(ctx.Expression())
 	if bo, ok := inner.(*ast.BinaryOp); ok {
@@ -2542,7 +2529,10 @@ func (v *visitor) VisitFunctionInvocation(ctx *gen.FunctionInvocationContext) in
 		}
 		fi.Args = args
 	}
-	return fi
+	if v.hostExists {
+		return fi
+	}
+	return existsFunction(fi)
 }
 
 // VisitInvocationName is only called transitively; handled inline above.
@@ -3143,12 +3133,9 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 			}
 			return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "invalid number: " + text}
 		}
-		// A float literal has no signed zero: `-0.0` and `-.0` are 0.0 (TCK
-		// Literals5 [9], [10]). f == 0 holds for -0, and the assignment drops
-		// the sign.
-		if f == 0 {
-			f = 0
-		}
+		// `-0.0` keeps its sign: IEEE-754 negative zero, as Neo4j's literal
+		// interpreter yields (rmp #3735), so `1.0 / -0.0` is -Infinity. TCK
+		// Literals5 [9], [10] expect `0.0` for it, which -0.0 equals.
 		return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
 	}
 	// Hex / octal / decimal integer.
@@ -3201,9 +3188,62 @@ func (v *visitor) VisitListLit(ctx *gen.ListLitContext) interface{} {
 		if err != nil {
 			return err
 		}
+		if len(args) == 1 {
+			if src, name, ok := stripLeadingIn(args[0], positionOf(ec.AllExpression()[0]).Offset); ok {
+				return &ast.ListComprehension{Pos: ll.Pos, EndPos: ll.EndPos, Variable: name, Source: src}
+			}
+		}
 		ll.Elements = args
 	}
 	return ll
+}
+
+// stripLeadingIn recognises the bare list comprehension `[v IN source]` (rmp
+// #3733). The grammar's atom lists literal before listComprehension, so ANTLR
+// reads `[x IN [1, 2]]` as a one-element list literal holding `x IN [1, 2]`.
+// openCypher 9 admits the comprehension without WHERE and projection
+// (ListComprehension = '[' FilterExpression ['|' Expression] ']'), and Neo4j's
+// Cypher5Parser.g4 tries listComprehension before listLiteral, reading
+// everything after IN as the source.
+//
+// e is the element and start the offset of its first token. The rewrite
+// applies when the first token is a variable that is the left operand of IN:
+// the IN on e's left spine is replaced by its right operand, which yields the
+// source exactly as Neo4j parses it (`[x IN a = b]` iterates `a = b`). It
+// returns the source, the variable and true; otherwise false. A parenthesised
+// first operand (`[(x IN l)]`) starts with `(` and stays a list literal.
+func stripLeadingIn(e ast.Expression, start uint32) (ast.Expression, string, bool) {
+	switch x := e.(type) {
+	case *ast.BinaryOp:
+		if x.Parenthesized {
+			return nil, "", false
+		}
+		if x.Operator == "IN" {
+			if v, ok := x.Left.(*ast.Variable); ok && v.Pos.Offset == start {
+				return x.Right, v.Name, true
+			}
+		}
+		left, name, ok := stripLeadingIn(x.Left, start)
+		if !ok {
+			return nil, "", false
+		}
+		cp := *x
+		cp.Left = left
+		return &cp, name, true
+	case *ast.UnaryOp:
+		// Only a postfix operator keeps the variable as the first token.
+		if x.Operator != "IS NULL" && x.Operator != "IS NOT NULL" {
+			return nil, "", false
+		}
+		operand, name, ok := stripLeadingIn(x.Operand, start)
+		if !ok {
+			return nil, "", false
+		}
+		cp := *x
+		cp.Operand = operand
+		return &cp, name, true
+	}
+	return nil, "", false
 }
 
 // VisitMapLit handles {key: expr, …}.

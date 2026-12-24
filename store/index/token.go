@@ -16,9 +16,11 @@ import (
 // node labels (LABEL_INDEX, tree 6) or the relationship types
 // (RELTYPE_INDEX, tree 7). Entry (token, id>>6) holds a 64-bit bitset whose
 // bit id&63 marks id as a candidate carrier of token (D9a): set by the writing
-// transaction ([TokenIndex.Add]), cleared only by purge ([Purger]) or by the
-// rollback of the set ([Indexes.UndoBit]); every scan rechecks each candidate
-// against the version its reader's snapshot sees.
+// transaction ([TokenIndex.Add]), cleared only by purge ([Purger]: of the
+// version that carried the token, or of a rolled-back transaction that added
+// it over a set bit) or by the rollback of the set ([Indexes.UndoBit]); every
+// scan rechecks each candidate against the version its reader's snapshot
+// sees.
 //
 // TokenIndex is safe for concurrent use by any number of goroutines. Changes
 // of one bitset serialise on the stripe of its id range; scans take no lock.
@@ -33,9 +35,13 @@ type TokenIndex struct {
 func (t *TokenIndex) Entity() Entity { return t.entity }
 
 // Add marks entity id as a candidate carrier of token, as part of w's
-// transaction. When the bit is already set nothing is written; otherwise the
-// bit is set in one WRITE record with its IDXBIT undo record, prepared under
-// the leaf's exclusive latch (FINDING 4274: undo only on a 0 → 1 flip).
+// transaction. When the bit is clear it is set in one WRITE record with its
+// IDXBIT undo record, prepared under the leaf's exclusive latch; rollback
+// clears it. When the bit is already set the leaf is not changed (FINDING
+// 4274: rollback must not clear what another version may need), and an
+// undo-only WRITE record logs the no-flip IDXBIT record, whose rollback
+// changes nothing and which purge of the transaction, if it rolls back,
+// re-checks (rmp #3739).
 //
 // The caller has already written the record version that carries token (the
 // write-before-index protocol, doc.go) and holds no page latch. Add waits for
@@ -58,7 +64,7 @@ func (t *TokenIndex) Add(ctx context.Context, w *Writer, token uint32, id uint64
 	}
 	bit := uint8(id & 63)
 	if cur&(1<<bit) != 0 {
-		return nil
+		return w.logNoFlipBit(ctx, t.treeID, bit, tokenWord(token), id>>6)
 	}
 	binary.LittleEndian.PutUint64(w.val[:], cur|1<<bit)
 	w.log = writeLog{
@@ -463,7 +469,9 @@ func (c *TokenCursor) Close() {
 // rollback, whose WAL credits are taken after the stripe and before any
 // latch ([undo.CreditTaker]) — and
 // reports whether the bit was set. A bit already clear changes nothing (a
-// repeated rollback after a crash). It takes the stripe of the record's id
+// repeated rollback after a crash), and so does a no-flip record (an add
+// over a set bit), which purge of the rolled-back transaction re-checks
+// instead ([Purger], rmp #3739). It takes the stripe of the record's id
 // range.
 func (x *Indexes) UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger) (bool, error) {
 	if rec == nil || rec.Kind != undo.KindIndexBit {
@@ -479,8 +487,9 @@ func (x *Indexes) UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger
 		return false, corrupt("IDXBIT undo record names a tree that is not a token index")
 	}
 	w0, w1 := rec.KeyWords[0], rec.KeyWords[1]
-	if w0&math.MaxUint32 != 0 || rec.Bit > 63 || w1 > math.MaxUint64>>6 {
-		return false, corrupt("IDXBIT undo record key out of the token-index layout")
+	noFlip, err := checkBitKey(w0, w1, rec.Bit)
+	if err != nil || noFlip {
+		return false, err
 	}
 	id := w1<<6 | uint64(rec.Bit)
 	mu := x.lockEntity(t.entity, id)
@@ -495,13 +504,34 @@ func (x *Indexes) UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger
 	return t.clearBit(ctx, uint32(w0>>32), id, lg)
 }
 
+// checkBitKey checks the key words and bit of an IDXBIT undo record against
+// the token-index layout and reports whether it is a no-flip record.
+func checkBitKey(w0, w1 uint64, bit uint8) (noFlip bool, err error) {
+	switch {
+	case bit > 63 || w1 > math.MaxUint64>>6:
+	case w0&math.MaxUint32 == 0:
+		return false, nil
+	case w0&math.MaxUint32 == noFlipBitMark:
+		return true, nil
+	}
+	return false, corrupt("IDXBIT undo record key out of the token-index layout")
+}
+
+// treeGone reports whether err says that the tree of an index was dropped, and
+// possibly released since: its entries are gone with it.
+func treeGone(err error) bool {
+	return errors.Is(err, btree.ErrTreeDropped) || errors.Is(err, btree.ErrTreeNotFound)
+}
+
 // UndoInsert applies the rollback of an IDXINS undo record (format §13.3,
 // §15.5): it deletes the entry the record names from its property-index tree,
 // logging the leaf change through lg — the CLR logger of the rollback, whose
 // WAL credits are taken after the stripe and before any latch
 // ([undo.CreditTaker]) — and reports whether
 // the entry was present. An absent entry, or a tree dropped since, changes
-// nothing. It takes the stripe of the entry's entity when the index is
+// nothing, and so does a no-flip record (an insert over an existing entry),
+// which purge of the rolled-back transaction re-checks instead ([Purger],
+// rmp #3739). It takes the stripe of the entry's entity when the index is
 // registered.
 func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Logger) (bool, error) {
 	if rec == nil || rec.Kind != undo.KindIndexInsert {
@@ -509,6 +539,9 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 	}
 	if len(rec.Key) < idBytes {
 		return false, corrupt("IDXINS undo record key shorter than an entity id")
+	}
+	if isNoFlipKey(rec.Key) {
+		return false, nil
 	}
 	id := binary.BigEndian.Uint64(rec.Key[len(rec.Key)-idBytes:])
 	var tree *btree.Tree
@@ -525,7 +558,7 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 	} else {
 		// Unregistered: no writer or purger of this package reaches the tree.
 		t, err := x.dir.Open(ctx, rec.TreeID)
-		if errors.Is(err, btree.ErrTreeNotFound) || errors.Is(err, btree.ErrTreeDropped) {
+		if treeGone(err) {
 			return false, nil
 		}
 		if err != nil {
@@ -541,7 +574,7 @@ func (x *Indexes) UndoInsert(ctx context.Context, rec *undo.Record, lg btree.Log
 		}
 	}
 	found, err := tree.Delete(ctx, rec.Key, lg)
-	if errors.Is(err, btree.ErrTreeDropped) {
+	if treeGone(err) {
 		return false, nil
 	}
 	return found, err

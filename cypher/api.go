@@ -208,15 +208,15 @@ type edgeVarInfo struct {
 type pathVarInfo struct {
 	edgeType string           // first segment's edgeType (legacy shape)
 	segments []pathVarSegment // chained-VLE segments in plan-build order
-	// leadingSteps captures fixed-length Expand hops that precede the
-	// VLE within the same named path (Match6 [14]'s `MATCH p =
-	// (:Start)<-[:CONNECTED_TO]-()-[:CONNECTED_TO*3..3]-(:End)` has
-	// one leading Expand and one VLE — the path reconstruction must
-	// prepend the leading hop's (src, edge, dst) triplet before
-	// iterating the VLE list). Recorded in plan-build order with the
-	// leading-most hop at index 0.
+	// leadingSteps are the fixed-length hops of the same named path, wherever they
+	// stand in it (`MATCH p = (:Start)<-[:C]-()-[:C*3..3]-(:End)-->()` has two), in
+	// plan-build order.
 	leadingSteps []pathChainStep
-	listCol      int // first segment's listCol (legacy shape)
+	// fixed tells, for each part of the path in pattern order, whether it is the
+	// next of leadingSteps or the next of segments (rmp #3841). Nil means every
+	// fixed hop first.
+	fixed   []bool
+	listCol int // first segment's listCol (legacy shape)
 }
 
 // pathVarSegment captures one VarLengthExpand's contribution to a
@@ -283,13 +283,6 @@ type buildOpts struct {
 	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
 	lazyRoot     *ir.Projection
 	lazyEntities bool
-	// rootProjItems is &Items[0] of the Projection that is the direct child of the
-	// plan's ProduceResults, nil when the root is anything else (rmp #3355). Only
-	// the final column passthrough reads the schema after that projection, and it
-	// reads aliases only, so the projection's reset writes no expression keys
-	// ([resetProjectionSchema]). Set and restored by [buildPlanEngine] per plan,
-	// so a UNION branch has its own; [buildOpts.forSubquery] does not carry it.
-	rootProjItems *ir.ProjectionItem
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -349,6 +342,16 @@ type buildOpts struct {
 	// call. It is threaded into [expr.EvalWith] so subquery drives observe
 	// cancellation and deadlines from the outer query.
 	queryCtx context.Context //nolint:containedctx // per-query state owned by the buildOpts holder, not a long-lived field
+	// built counts the plan nodes the build has entered; see [buildOpts.stopped].
+	built uint32
+	// width is the row width of the column map as last known, widthOf the node that
+	// left it, and widthHanded that the next node may start from it; see
+	// build_columns.go.
+	widthHanded bool
+	// planIndex is the index [buildOpts.joinKey] made last; see build_columns.go.
+	planIndex *planIndex
+	width     knownWidth
+	widthOf   ir.LogicalPlan
 	// writeFallback, when non-nil, is invoked by [buildOperator]'s default
 	// branch on encountering a write IR node ([ir.CreateNode],
 	// [ir.SetProperty], …). [buildPlanWithMutatorFull] sets it so that a
@@ -358,14 +361,20 @@ type buildOpts struct {
 	// "unsupported IR node *ir.CreateNode". Leaving the field nil
 	// preserves the original error for read-only call sites.
 	writeFallback func(ir.LogicalPlan) (exec.Operator, error)
+	// writeSchema is the column map of the innermost body being built
+	// ([buildOpts.beginBody]), or nil outside one: the map writeFallback builds a
+	// write node of the body with. It is not a parameter of writeFallback because a
+	// call through a func value would move the map of every read to the heap (see
+	// [callSubqueryChildBuilder]).
+	writeSchema map[string]int
 	// writeDeferred is the plan node [buildOperatorWriteRec]'s default branch
 	// is currently handing to [buildOperator]. writeFallback refuses to take
 	// that same node back: a node neither builder handles used to bounce
 	// between the two until the goroutine stack overflowed (rmp #3207).
 	writeDeferred ir.LogicalPlan
-	// fresh serves reads of node values nested in lists and maps after this
-	// statement has written them (rmp #3222); nil on the read path.
-	fresh *freshNodeReader
+	// fresh reads the entities values hold again once this statement has changed
+	// them (rmp #3222, #3878); nil on the read path.
+	fresh *freshReader
 	// edgeVarMeta maps a relationship variable name (e.g. "r" from
 	// `MATCH (a)-[r:R]->(b)`) to the triplet of schema columns that the Expand
 	// operator places in each output row. Used by buildIRProjection to
@@ -394,6 +403,11 @@ type buildOpts struct {
 	// mis-upgrading a count result into a graph node. buildEagerAggregation
 	// populates this set for every aggregate output name it registers in the schema.
 	scalarCols map[string]struct{}
+	// deleteNodeVars holds, in a statement that deletes, the variables that can
+	// bind a node; nil in every other statement. A row cell of one that does in
+	// its scope ([buildOpts.bindsNodeOfDelete]) and no longer resolves is a deleted
+	// node, not a number (rmp #3782); see [nodeVarsOfDelete]. Set once per build and read-only afterwards.
+	deleteNodeVars map[string]struct{}
 	// pendingBindPlans logs every [rowBindPlan] made since the last scope
 	// boundary, so [buildOpts.flushBindPlans] can resolve them before the
 	// boundary rewrites the maps they resolve from (see rowbind.go). It is the
@@ -414,12 +428,9 @@ type buildOpts struct {
 	// one goroutine; forWorker clears it and forSubquery does not carry it.
 	seekProbe seekProbeVerdict
 	// projAliasScalarCols mirrors scalarCols for the BUILDROWCTX / Variable
-	// fast-path upgrade-bypass only. Distinct from scalarCols so the
-	// colliding-alias guard in buildIRProjection still routes a
-	// re-aliasing projection (`WITH a.num%3 AS x WITH a.num+a.num2 AS x`)
-	// through general eval — the prior alias is here, not in scalarCols,
-	// and the guard reads only scalarCols. Closes WithSkipLimit3 [3]
-	// without re-breaking WithOrderBy4 [7]/[9]/[10].
+	// fast-path upgrade-bypass only: scalarCols names the scalar outputs of an
+	// UNWIND or an aggregation, this set those of a projection. Closes
+	// WithSkipLimit3 [3].
 	projAliasScalarCols map[string]struct{}
 	// aggKeyScalarCols tracks EagerAggregation grouping-key alias names
 	// whose value at the post-aggregation row slot is a scalar (the
@@ -452,17 +463,6 @@ type buildOpts struct {
 	// had. [procs.Registry] is internally RWMutex-guarded, so sharing the
 	// Engine's instance across concurrent builds needs no per-query snapshot.
 	procReg *procs.Registry
-	// preprojectedCols is the set of schema variable names whose row column
-	// already holds the projection-equivalent value (e.g. an EagerAggregation
-	// grouping-key column carries the pre-evaluated grouping expression, not
-	// the original variable). The colliding-alias guard in buildIRProjection
-	// skips when a name is in this set because the fast path is sound — the
-	// slot value is already the result the projection expression would
-	// compute. Without this Return6 [1] returns NULL for the first column of
-	// `RETURN n.num AS n, count(n) AS count` because the guard routes through
-	// general eval which interprets `n` as the original NodeValue rather
-	// than the pre-projected n.num.
-	preprojectedCols map[string]struct{}
 	// parallelGov is the engine-shared adaptive worker-budget governor (#1705),
 	// set from the Engine field on the read-path build and handed to every
 	// morsel-parallel leaf constructed for this query. nil on every other build
@@ -772,7 +772,7 @@ func evalRow(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map
 // detached lazy node.
 func evalRowExpr(bopts *buildOpts, e ast.Expression, row expr.RowContext, params map[string]expr.Value, reg expr.FunctionRegistry) (expr.Value, error) {
 	if bopts != nil && bopts.fresh != nil {
-		e, reg = bopts.fresh.prepare(e, reg)
+		e, row, reg = bopts.fresh.prepare(e, row, reg)
 	}
 	if bopts == nil || (bopts.subEval == nil && bopts.patEval == nil) {
 		return expr.Eval(e, row, params, reg)
@@ -1748,33 +1748,35 @@ func (e *Engine) statsCollectorOrInit() *statsCollector {
 	return e.statsCollector.Load()
 }
 
-// Close releases the background resources the engine's graph owns — currently the
-// MVCC vacuum goroutine — and waits for them to terminate. It is the [io.Closer]
-// the engine's owner calls at shutdown.
+// Close releases what the engine's graph holds for the engine, by the graph's
+// mode ([lpg.Graph.InMemory]). It is the [io.Closer] the engine's owner calls
+// at shutdown.
 //
-// # Why the engine has this at all (rmp #2308)
+//   - In-memory graph ([lpg.New], or paged.OpenInMemory): nothing outside the
+//     graph holds its store, so Close closes the graph — it stops the paged
+//     engine's goroutines and deletes the temporary store — and waits for
+//     that to finish. Every later statement on this engine, or on any other
+//     engine over the same graph, fails with [lpg.ErrClosed].
+//   - Store-owned graph (store.Open): Close does nothing and returns nil. The
+//     store's goroutines and files belong to [store.DB.Close], which the
+//     embedder owns; this engine and every other engine over the graph stay
+//     usable until the store is closed (rmp #3753).
 //
-// The graph owns a goroutine now: reclamation moved off the commit path onto a
-// demand-started background vacuum. That vacuum exits on its own once there is
-// nothing left to reclaim, so an owner that never closes leaks nothing — but an
-// owner that wants the goroutine gone at a KNOWN instant had no way to say so,
-// because the engine holds the only reference to its graph. `internal/sim`'s
-// metrics oracle found the gap immediately: it certifies that a workload returns
-// to its exact goroutine baseline with zero slack, and it had no teardown to call.
+// The engine's own state — the plan cache, the registries, the statistics
+// collector — spawns no goroutine and needs no teardown in either mode.
 //
-// It closes the GRAPH and nothing else. The engine's own state — the plan cache,
-// the registries, the statistics collector — spawns no goroutine and needs no
-// teardown, and the durable store's pieces belong to [store.DB.Close], which the
-// embedder owns separately.
-//
-// Idempotent and safe to call concurrently with any other operation. The engine
-// stays usable afterwards; what stops is reclamation, so an owner that closes and
-// then keeps writing accumulates versions with nothing to release them.
-func (e *Engine) Close() error { return e.g.Close() }
+// Idempotent and safe to call concurrently with any other operation.
+func (e *Engine) Close() error { return e.CloseCtx(context.Background()) }
 
-// CloseCtx is [Engine.Close] with a deadline on the join; see [lpg.Graph.CloseCtx]
-// for what the context does and does not bound.
-func (e *Engine) CloseCtx(ctx context.Context) error { return e.g.CloseCtx(ctx) }
+// CloseCtx is [Engine.Close] with ctx bounding the wait of an in-memory
+// graph's close; see [lpg.Graph.CloseCtx] for what the context does and does
+// not bound. On a store-owned graph it returns nil without waiting.
+func (e *Engine) CloseCtx(ctx context.Context) error {
+	if !e.g.InMemory() {
+		return nil
+	}
+	return e.g.CloseCtx(ctx)
+}
 
 // NewEngine creates an Engine backed by g. The default built-in function
 // registry ([funcs.DefaultRegistry]) and the default plan cache capacity
@@ -1963,6 +1965,9 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		// Graph.View, and neither refresh entry point takes a barrier now.
 		RefreshStatistics: func(ctx context.Context) error { return e.RefreshStatisticsLocked(ctx) },
 	})
+	// A statement compiled before a procedure existed does not know the types of its
+	// columns (rmp #3848).
+	e.procReg.OnRegister(e.cache.clear)
 	if pg != nil {
 		// Store-backed engine (task 3458): construction reads no graph data.
 		// The planner catalogue is loaded from the store's schema definitions
@@ -2086,21 +2091,32 @@ func newGraphAwareRegistry(delegate expr.FunctionRegistry, g *lpg.ReadView[strin
 	return &graphAwareRegistry{delegate: delegate, g: g}
 }
 
+// ResolveBuiltin implements the evaluator's capability to call a built-in function the
+// host replaces.
+func (r *graphAwareRegistry) ResolveBuiltin(name string) (expr.BuiltinFn, bool) {
+	return funcs.DefaultRegistry.Resolve(name)
+}
+
 // Resolve implements [expr.FunctionRegistry].
 func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
+	if (name == "startnode" || name == "endnode") && !foldsBuiltins(r.delegate) {
+		if fn, ok := r.delegate.Resolve(name); ok && replacesBuiltin(name, fn) {
+			return fn, true // the host's own (rmp #3883)
+		}
+	}
 	switch name {
 	case "startnode":
 		fn := r.g
 		return func(args []expr.Value) (expr.Value, error) {
 			if len(args) != 1 {
-				return nil, fmt.Errorf("funcs: startNode() takes exactly 1 argument(s), got %d", len(args))
+				return nil, &funcs.ArityError{Function: "startNode", Want: "exactly 1", Got: len(args)}
 			}
 			if expr.IsNull(args[0]) {
 				return expr.Null, nil
 			}
 			rv, ok := args[0].(expr.RelationshipValue)
 			if !ok {
-				return nil, fmt.Errorf("funcs: startNode() argument 0: got %s, want Relationship", args[0].Kind())
+				return nil, &funcs.TypeError{Function: "startNode", Got: args[0].Kind(), Want: "Relationship"}
 			}
 			return buildNodeValueFromID(graph.NodeID(rv.StartID), fn), nil
 		}, true
@@ -2108,14 +2124,14 @@ func (r *graphAwareRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 		fn := r.g
 		return func(args []expr.Value) (expr.Value, error) {
 			if len(args) != 1 {
-				return nil, fmt.Errorf("funcs: endNode() takes exactly 1 argument(s), got %d", len(args))
+				return nil, &funcs.ArityError{Function: "endNode", Want: "exactly 1", Got: len(args)}
 			}
 			if expr.IsNull(args[0]) {
 				return expr.Null, nil
 			}
 			rv, ok := args[0].(expr.RelationshipValue)
 			if !ok {
-				return nil, fmt.Errorf("funcs: endNode() argument 0: got %s, want Relationship", args[0].Kind())
+				return nil, &funcs.TypeError{Function: "endNode", Got: args[0].Kind(), Want: "Relationship"}
 			}
 			return buildNodeValueFromID(graph.NodeID(rv.EndID), fn), nil
 		}, true
@@ -2864,6 +2880,11 @@ func (e *Engine) buildReadPhysicalNotes(
 	case entry != nil:
 		bopts.hints = newHintState(entry.hints, entry.hintJoins)
 	}
+	if entry != nil {
+		// Set for the outer and the final build of a `CALL { … } IN TRANSACTIONS`
+		// that deletes; nil for a statement that only reads.
+		bopts.deleteNodeVars = entry.deleteNodeVars
+	}
 	if inTx != nil && inTx.outerPhase {
 		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.idxMgr, e.procReg, bopts)
 		return op, nil, err
@@ -2947,7 +2968,7 @@ func (e *Engine) ExplainCtx(ctx context.Context, query string, params map[string
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, err := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if err != nil {
 		return "", err
@@ -3246,7 +3267,7 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 	if ir.IsDDL(query) {
 		return "(DDL — no query plan)", nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, perr := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr
@@ -3275,7 +3296,7 @@ func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Va
 }
 
 // render renders the logical plan the inputs describe as a tree.
-func (in explainInputs) render(params map[string]expr.Value) string {
+func (in *explainInputs) render(params map[string]expr.Value) string {
 	return explainWithIndexes(in.plan, in.idxMgr, params, in.graph, in.labelSrc,
 		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek)
 }
@@ -3362,7 +3383,7 @@ func (e *Engine) liveEstimateView() (*lpg.ReadView[string, float64], func()) {
 // AllNodesScan component: the in-memory engine's stored live order, or on the
 // paged engine the durable node counter at v's snapshot. A paged counter that
 // declines (D24) yields -1, which the reorder gate reads as an unknown count and
-// keeps the written order ([reorderComponentCardinality]).
+// keeps the written order ([reorderCosts.of]).
 func liveNodeTotal(ctx context.Context, v *lpg.ReadView[string, float64]) int64 {
 	ps := pagedOf(v)
 	if n, ok := pagedNodeCount(ctx, ps, ""); ok {
@@ -3519,7 +3540,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, make(map[string]int), idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
+		} else if _, fired := tryBuildRangeSeekChild(sel, idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -3738,14 +3759,14 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 // openCypher's side-effect vocabulary does not name schema effects at all, so unlike
 // the data counters these have no TCK table to match — they exist because Bolt reports
 // them.
-func (e *Engine) runDDLOpCounted(ctx context.Context, op exec.Operator, record func(*exec.QueryCounters)) (*Result, error) {
+func (e *Engine) runDDLOpCounted(ctx context.Context, op exec.Operator, count func(*exec.QueryCounters)) (*Result, error) {
 	if err := applyDDLOp(ctx, op); err != nil {
 		return nil, err
 	}
 	r := emptyDDLResult()
-	if record != nil {
+	if count != nil {
 		r.counters = &exec.QueryCounters{}
-		record(r.counters)
+		count(r.counters)
 	}
 	return r, nil
 }
@@ -3782,7 +3803,7 @@ func applyDDLOp(ctx context.Context, op exec.Operator) error {
 // (#2212), so Bolt reports indexes-added / indexes-removed / constraints-added /
 // constraints-removed and a driver's ContainsUpdates is true for a schema write.
 //
-// It records UNCONDITIONALLY: record is invoked on every call. That is correct only
+// It records UNCONDITIONALLY: count is invoked on every call. That is correct only
 // where the caller has ALREADY established that the schema changed, so — exactly as for
 // [Engine.runDDLOpCounted] — the applied-not-attempted rule is a property of the CALL
 // SITES, not of this helper (rmp #2824). Every site was re-read when this was written,
@@ -3799,10 +3820,10 @@ func applyDDLOp(ctx context.Context, op exec.Operator) error {
 // absorbs IF EXISTS internally, so the statement cannot be diverted before the operator
 // runs. It takes the [Engine.runDDLOpCounted] route with [dropIndexCounter] instead,
 // which suppresses the counter for the same outcome (rmp #2818).
-func countedDDLResult(record func(*exec.QueryCounters)) *Result {
+func countedDDLResult(count func(*exec.QueryCounters)) *Result {
 	r := emptyDDLResult()
 	r.counters = &exec.QueryCounters{}
-	record(r.counters)
+	count(r.counters)
 	return r
 }
 
@@ -4611,9 +4632,8 @@ func bindNumeric(v any) (expr.Value, bool) {
 //
 // The semaErr field is non-nil when [sema.Analyse] reported violations;
 // callers consult it before plan execution to short-circuit with a typed
-// [*sema.SemanticError]. The logical plan is still cached even when semaErr
-// is non-nil so that [Engine.Explain] can render the plan tree for
-// diagnostic purposes without re-parsing.
+// [*sema.SemanticError]. Such an entry has no plan; [Engine.Explain], which renders
+// the plan tree of a refused statement too, builds it ([Engine.entryToExplain]).
 type planCacheEntry struct {
 	plan    ir.LogicalPlan
 	semaErr *sema.SemanticError
@@ -4705,6 +4725,10 @@ type planCacheEntry struct {
 	// A bool needs no lazy filling and no concurrency argument beyond the entry's
 	// own: it is written before loadOrStore publishes the entry, and never again.
 	containsWrite bool
+	// deleteNodeVars is [nodeVarsOfDelete] of this plan (rmp #3782), nil for a
+	// statement that deletes nothing. Computed once at entry creation, like
+	// containsWrite, and read-only afterwards.
+	deleteNodeVars map[string]struct{}
 	// inTx is the statement's `CALL { … } IN TRANSACTIONS` node (rmp #3201), or
 	// nil when it has none. Computed once at entry creation, like containsWrite;
 	// every entry point but the autocommit write path refuses a non-nil one.
@@ -4999,8 +5023,32 @@ func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoPa
 	return e.parseAndAnalyseContext(context.Background(), query)
 }
 
-// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse stops when ctx
-// is done (rmp #3205): a cache miss is parsed with [parser.ParseStatementContext],
+// entryToExplain is [Engine.parseAndAnalyseContext] for the callers that render the
+// plan of a statement semantic analysis refused: the entry they get has its plan,
+// built for them alone.
+func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
+	if err != nil || entry.semaErr == nil {
+		return entry, autoParams, err
+	}
+	tree, _, err := e.parse(ctx, query)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cypher: parse: %w", err)
+	}
+	e.markHostCalls(tree)
+	plan, err := ir.FromASTContext(ctx, tree)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cypher: translate: %w", err)
+	}
+	return &planCacheEntry{
+		plan: plan, semaErr: entry.semaErr, paramRefs: sema.CollectParamNames(tree), planMode: entry.planMode,
+		containsWrite: ir.ContainsWrite(plan), deleteNodeVars: nodeVarsOfDelete(plan),
+		inTx: ir.FindInTransactions(plan), memRetains: planRetainsMemory(plan),
+	}, nil, nil
+}
+
+// parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse and translation
+// stop when ctx is done (rmp #3205, #3800): a cache miss is compiled under ctx,
 // and the error then wraps ctx.Err(). A cache hit does not parse and ignores
 // ctx. The callers that hold a statement context use this form, [Engine.ExplainCtx]
 // included; the EXPLAIN siblings that take none ([Engine.ExplainLogical],
@@ -5126,17 +5174,24 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// Read before anything below reads the index catalog: the entry is
 	// published only if no DDL has cleared the cache since (rmp #2854).
 	gen := e.cache.generation()
-	astNode, planMode, err := parser.ParseStatementContext(ctx, query)
+	astNode, planMode, err := e.parse(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
-	semaErr := sema.MapToBolt(sema.Analyse(astNode))
+	semaErr := sema.MapToBolt(e.analyse(astNode))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
 	// (rmp #2399). A text with no placeholder is admitted trivially.
 	literalSensitive := parser.HasAutoParams(query) && !parser.AutoParamsAdmitted(astNode, query)
 	paramRefs := sema.CollectParamNames(astNode)
-	plan, err := ir.FromAST(astNode)
+	if semaErr != nil {
+		// The statement is refused whatever its plan would be, so it gets none;
+		// EXPLAIN, which renders one all the same, builds it ([Engine.entryToExplain]).
+		entry := &planCacheEntry{semaErr: semaErr, paramRefs: paramRefs, planMode: planMode, literalSensitive: literalSensitive}
+		actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
+		return actual, nil //nolint:nilerr // the entry carries the refusal to every execution of the text
+	}
+	plan, err := ir.FromASTContext(ctx, astNode)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: translate: %w", err)
 	}
@@ -5148,7 +5203,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	var hintErr error
 	if hs, herr := analyseHints(astNode); herr != nil {
 		hintErr = herr
-	} else if len(hs) > 0 && semaErr == nil {
+	} else if len(hs) > 0 {
 		hp := prepareHints(plan, hs)
 		plan, hints, hintJoins = hp.plan, hs, hp.joinSels
 	}
@@ -5172,53 +5227,58 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// InferParamTypes. All are pure functions of the plan (paramTypes additionally
 	// of the index schema). The entry is immutable after loadOrStore, so this is
 	// safe for concurrent cache readers; paramTypes is invalidated with the entry
-	// by ClearPlanCache on any schema-changing DDL. Skipped for
-	// semantically-invalid entries, which never reach execution.
+	// by ClearPlanCache on any schema-changing DDL.
 	//
 	// The hash join's order-safety walk used to be memoised here too. It is gone
 	// rather than cached: rmp #2234 proved the substitution order-preserving, so
 	// there was nothing left for the walk to decide (#1719 had made it cheap; #2234
 	// made it unnecessary).
-	var reorderCandidates []*ir.Apply
-	var anchorSwapCandidates []anchorSite
-	var pruneVLE map[*ir.VarLengthExpand]bool
+
+	// Disjoint-component reorder candidates (#2091): the structurally-qualifying,
+	// order-safe reorder points. The live cardinality gate runs per query at build
+	// time.
+	reorderCandidates := collectReorderCandidates(plan)
+	// Single-edge anchor-swap candidates (#2090): the structurally-qualifying,
+	// order-safe single-edge sites. The live count-store cost gate runs per query
+	// at build time.
+	anchorSwapCandidates := collectAnchorSwapCandidates(plan)
+	// Endpoint-pruning variable-length expands (#2164): structural and order-safe,
+	// with no per-query gate, so the memo is the decision.
+	pruneVLE := collectPruneVLE(plan)
 	var paramTypes map[string]expr.Kind
-	if semaErr == nil {
-		// Disjoint-component reorder candidates (#2091): the structurally-
-		// qualifying, order-safe reorder points. Pure function of the plan, so
-		// memoised here; the live cardinality gate runs per query at build time.
-		reorderCandidates = collectReorderCandidates(plan)
-		// Single-edge anchor-swap candidates (#2090): the structurally-qualifying,
-		// order-safe single-edge sites. Pure function of the plan, so memoised
-		// here; the live count-store cost gate runs per query at build time.
-		anchorSwapCandidates = collectAnchorSwapCandidates(plan)
-		// Endpoint-pruning variable-length expands (#2164): structural and
-		// order-safe, with no per-query gate, so the memo is the decision.
-		pruneVLE = collectPruneVLE(plan)
-		if len(paramRefs) > 0 {
-			reg, hook := e.constraintReg, e.paramTypeResolveHookForTest
-			resolve := func(label, property string) (expr.Kind, bool) {
-				if hook != nil {
-					hook()
-				}
-				return constrainedPropKind(reg, label, property)
+	if len(paramRefs) > 0 {
+		reg, hook := e.constraintReg, e.paramTypeResolveHookForTest
+		resolve := func(label, property string) (expr.Kind, bool) {
+			if hook != nil {
+				hook()
 			}
-			paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
+			return constrainedPropKind(reg, label, property)
+		}
+		paramTypes = sema.InferParamTypesWithResolver(plan, resolve)
+	}
+	// Filters below a Cartesian product (rmp #3825), after the inference above; see
+	// product_filter_plan.go. A hinted plan keeps the shape its hints prepared.
+	if hints == nil {
+		var pushed bool
+		if plan, pushed = pushProductFilters(plan); pushed {
+			reorderCandidates = collectReorderCandidates(plan)
 		}
 	}
+	// The passes above are linear in the plan; a context done during them refuses
+	// the statement before its entry is published.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("cypher: plan: %w", err)
+	}
 	entry := &planCacheEntry{
-		plan: plan, semaErr: semaErr, paramRefs: paramRefs, notifications: notifications,
+		plan: plan, paramRefs: paramRefs, notifications: notifications,
 		hints: hints, hintJoins: hintJoins, hintErr: hintErr,
 		planMode:             planMode,
 		reorderCandidates:    reorderCandidates,
 		anchorSwapCandidates: anchorSwapCandidates, paramTypes: paramTypes,
-		pruneVLE:        pruneVLE,
-		pushedSeekHints: pushedSeekHints,
-		// Computed OUTSIDE the semaErr == nil guard above, unlike its neighbours: a
-		// semantically-invalid entry never reaches execution today, but a memo whose
-		// validity depends on a caller's check order is a trap, and this one costs a
-		// single plan walk on a cache miss. See [planCacheEntry.containsWrite].
+		pruneVLE:         pruneVLE,
+		pushedSeekHints:  pushedSeekHints,
 		containsWrite:    ir.ContainsWrite(plan),
+		deleteNodeVars:   nodeVarsOfDelete(plan),
 		inTx:             ir.FindInTransactions(plan),
 		memRetains:       planRetainsMemory(plan),
 		literalSensitive: literalSensitive,
@@ -5611,7 +5671,12 @@ func (r *Result) rowSlice(i int) []expr.Value {
 // returns, the Result holds no lock; iteration is served from matRows. Errors
 // encountered during the drain are recorded on the ResultSet and surfaced via
 // Result.Err(); Close still commits/rolls back.
-func (r *Result) materialize() {
+func (r *Result) materialize() { r.materializeFresh(nil) }
+
+// materializeFresh is [Result.materialize] for a writing statement: the entities a row
+// holds are read again as the row is collected, once the statement has changed them
+// (rmp #3878). A nil fresh reads none again.
+func (r *Result) materializeFresh(fresh *freshReader) {
 	r.matRowLen = len(r.cols)
 
 	// Columnar late-materialisation fast path (#1704 P2): when the plan produces
@@ -5680,7 +5745,11 @@ func (r *Result) materialize() {
 		row := r.rs.Row()
 		for i := 0; i < r.matRowLen; i++ {
 			if i < len(row) {
-				r.matRows = append(r.matRows, expr.ResolveLazyNodes(row[i]))
+				v := expr.ResolveLazyNodes(row[i])
+				if fresh != nil {
+					v = fresh.value(v)
+				}
+				r.matRows = append(r.matRows, v)
 			} else {
 				r.matRows = append(r.matRows, nil)
 			}
@@ -6910,7 +6979,7 @@ func BuildPlanWithMutator(
 	// indexSeek is set TRUE because the equality hash seek was never gated by
 	// planGates: its only condition was `idxMgr != nil`.
 	return buildPlanWithMutatorFull(plan, walker, labelSrc, reg, params, mutator, nil, nil, 0, nil,
-		planGates{indexSeek: true}, nil, nil)
+		planGates{indexSeek: true, deleteNodeVars: nodeVarsOfDelete(plan)}, nil, nil)
 }
 
 // planGates carries the ORDER-NEUTRAL planner substitutions the write-path build
@@ -6968,6 +7037,9 @@ type planGates struct {
 	trustIndexSnapshot bool
 	// hints is the statement's planner-hint state (rmp #2165); nil when none.
 	hints *hintState
+	// deleteNodeVars is [nodeVarsOfDelete] of the plan (rmp #3782); nil when the
+	// statement deletes nothing.
+	deleteNodeVars map[string]struct{}
 	// memStmt is the statement's memory account (rmp #3378), copied onto the
 	// build options; nil when the statement is not accounted.
 	memStmt *memtrack.Stmt
@@ -7051,6 +7123,7 @@ func buildPlanWithMutatorFull(
 	// property indexes it reads still described the graph as it was before the
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
+	bopts.deleteNodeVars = gates.deleteNodeVars
 	bopts.hints = gates.hints
 	if gates.inTx != nil {
 		// One hint state spans the statement's builds; its outcome is judged once,
@@ -7076,9 +7149,19 @@ func buildPlanWithMutatorFull(
 		if child == bopts.writeDeferred {
 			return nil, fmt.Errorf("cypher: unsupported IR node %T", child)
 		}
-		return buildOperatorWrite(child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+		columns := schema
+		if bopts.writeSchema != nil {
+			columns = bopts.writeSchema
+		}
+		return buildOperatorWrite(child, walker, labelSrc, reg, params, columns, mutator, constraintReg, idxMgr, argByTag, bopts)
 	}
-	bopts.fresh = newFreshNodeReader(mutator)
+	bopts.fresh = newFreshReader(mutator)
+	if r, ok := labelSrc.(*lpgLabelResolver); ok && bopts.fresh != nil {
+		bopts.fresh.view = r.g
+	}
+	if pe, ok := bopts.patEval.(*patternEvaluator); ok {
+		pe.fresh = bopts.fresh
+	}
 
 	// buildWriteRoot builds a plan root that produces result columns: a
 	// ProduceResults, or a UNION / UNION ALL of such roots. Each UNION branch
@@ -7150,6 +7233,11 @@ func buildPlanWithMutatorFull(
 	child, buildErr := buildOperatorWrite(plan, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 	if buildErr != nil {
 		return nil, nil, buildErr
+	}
+	if p, ok := plan.(*ir.ProcedureCall); ok {
+		// A standalone CALL returns the rows of its procedure in a write
+		// transaction as it does outside one (rmp #3857).
+		return child, standaloneCallColumns(p, procReg), nil
 	}
 	// Emit a single synthetic "__write__" column so the result set is non-empty
 	// and can be drained. Callers that only care about side effects can ignore
@@ -7291,7 +7379,12 @@ func buildOperatorWrite(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, error) {
+	if err := bopts.stopped(); err != nil {
+		return nil, err
+	}
+	bopts.enterNode()
 	op, err := buildOperatorWriteRec(plan, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+	bopts.leaveNode(plan)
 	// The write-path counterpart of [buildOperator]'s single wrap point (rmp
 	// #2790): every node buildOperatorWriteRec produces passes through here on the
 	// way out of the recursion, because the recursion calls this function, not
@@ -7339,10 +7432,17 @@ func buildOperatorWriteRec(
 		}
 		// Snapshot schema before adding NodeVar: the propsExprFn must see the
 		// input row layout (which does not include the newly created node).
-		propsSchema := copySchema(schema)
-		if p.NodeVar != "" {
-			schema[p.NodeVar] = schemaWidth(schema)
+		propsMap, _ := p.PropertiesExpr.(*ast.MapLiteral)
+		var propsSchema map[string]int
+		if propsMap != nil {
+			propsSchema = columnsFor(schema, propsMap)
 		}
+		width := bopts.columns(schema)
+		if p.NodeVar != "" {
+			schema[p.NodeVar] = width
+			width++
+		}
+		bopts.noteWidth(p, schema, width)
 		cn, buildErr := exec.NewCreateNode(p.NodeVar, p.Labels, p.Properties, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7352,11 +7452,9 @@ func buildOperatorWriteRec(
 				return nil, buildErr
 			}
 		}
-		if p.PropertiesExpr != nil {
-			if ml, ok := p.PropertiesExpr.(*ast.MapLiteral); ok {
-				if fn := buildPropsEvalFn(ml, propsSchema, params, reg, mutator, bopts, false); fn != nil {
-					cn.WithPropsEvalFn(fn)
-				}
+		if propsMap != nil {
+			if fn := buildPropsEvalFn(propsMap, propsSchema, params, reg, mutator, bopts, false); fn != nil {
+				cn.WithPropsEvalFn(fn)
 			}
 		}
 		if constraintReg != nil {
@@ -7369,14 +7467,14 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
+		width := bopts.columns(schema)
 		if p.RelVar != "" {
-			schema[p.RelVar] = schemaWidth(schema)
+			schema[p.RelVar] = width
+			width++
 		}
-		// Pass a copy of schema so the operator captures the current state.
-		schemaCopy := make(map[string]int, len(schema))
-		for k, v := range schema {
-			schemaCopy[k] = v
-		}
+		bopts.noteWidth(p, schema, width)
+		// The operator keeps the columns it reads, in a map of its own.
+		schemaCopy := columnsFor(schema, nil, p.StartVar, p.EndVar, p.RelVar)
 		cr, buildErr := exec.NewCreateRelationship(p.StartVar, p.EndVar, p.RelVar, p.RelType, p.Properties, schemaCopy, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7388,9 +7486,7 @@ func buildOperatorWriteRec(
 		}
 		if p.PropertiesExpr != nil {
 			if ml, ok := p.PropertiesExpr.(*ast.MapLiteral); ok {
-				// Use schemaCopy (which captures relationship endpoints) for
-				// property expression evaluation.
-				relPropsSchema := copySchema(schemaCopy)
+				relPropsSchema := columnsFor(schema, ml)
 				if p.RelVar != "" {
 					delete(relPropsSchema, p.RelVar)
 				}
@@ -7407,7 +7503,13 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		var schemaCopy map[string]int
+		if p.ValueExpr != nil {
+			schemaCopy = columnsFor(schema, p.ValueExpr, p.EntityVar)
+		} else {
+			schemaCopy = copySchema(schema)
+		}
 		sp, buildErr := exec.NewSetProperty(p.EntityVar, p.PropertyKey, p.Value, schemaCopy, child, mutator)
 		if buildErr != nil {
 			return nil, buildErr
@@ -7435,7 +7537,7 @@ func buildOperatorWriteRec(
 			capturedParams := params
 			capturedReg := reg
 			capturedBopts := bopts
-			capturedScalarSnap := scalarColSnapshot(bopts)
+			capturedScalarSnap := scalarColSnapshot(bopts, schemaCopy)
 			var capturedG *lpg.ReadView[string, float64]
 			if lw, ok := walker.(*lpgNodeWalker); ok {
 				capturedG = lw.g
@@ -7502,9 +7604,16 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.EntityVar, p.SourceVar)
 		var sap *exec.SetAllProperties
 		switch {
+		case p.SourceVar != "" && bopts.aliasHasScalarFact(p.SourceVar):
+			// The variable holds a value an expression computed, and an integer in
+			// its column is a number, not the id of a node (rmp #3908).
+			src := &ast.Variable{Name: p.SourceVar}
+			sap = exec.NewSetAllPropertiesFromExpr(p.EntityVar, p.IsReplace, schemaCopy, child, mutator)
+			sap = sap.WithExprEvalFn(buildExprMapEvalFn(src, columnsFor(schema, src), params, reg, mutator, bopts))
 		case p.SourceVar != "":
 			sap = exec.NewSetAllPropertiesFromEntity(p.EntityVar, p.SourceVar, p.IsReplace, schemaCopy, child, mutator)
 		case p.ParamName != "":
@@ -7514,7 +7623,7 @@ func buildOperatorWriteRec(
 			// projection, coalesce, a subscript, …). Evaluated per row; the
 			// operator dispatches on the value's runtime kind. #2027.
 			sap = exec.NewSetAllPropertiesFromExpr(p.EntityVar, p.IsReplace, schemaCopy, child, mutator)
-			sap = sap.WithExprEvalFn(buildExprMapEvalFn(p.ExprAST, schemaCopy, params, reg, mutator, bopts))
+			sap = sap.WithExprEvalFn(buildExprMapEvalFn(p.ExprAST, columnsFor(schema, p.ExprAST), params, reg, mutator, bopts))
 		default:
 			var bErr error
 			sap, bErr = exec.NewSetAllPropertiesFromMap(p.EntityVar, p.MapLiteral, p.IsReplace, schemaCopy, child, mutator)
@@ -7528,7 +7637,7 @@ func buildOperatorWriteRec(
 			// dropped by the literal-only parser — a fail-silent Consistency
 			// defect. The schema includes the entity var, so a self-reference
 			// like `SET n += {x: n.id + 1}` resolves against the pre-SET state.
-			if fn := maybeMapEvalFn(p.MapAST, schemaCopy, params, reg, mutator, bopts); fn != nil {
+			if fn := maybeMapEvalFn(p.MapAST, schema, params, reg, mutator, bopts); fn != nil {
 				sap = sap.WithMapEvalFn(fn)
 			}
 		}
@@ -7560,7 +7669,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		sl := exec.NewSetLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			// Attaching a label puts the node under that label's UNIQUE
@@ -7576,7 +7686,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.EntityVar)
 		rp := exec.NewRemoveProperty(p.EntityVar, p.PropertyKey, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			rp.WithConstraintRegistry(constraintReg)
@@ -7594,7 +7705,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		rl := exec.NewRemoveLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			// Detaching a label frees that label's UNIQUE reservations; without
@@ -7609,7 +7721,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, p.TargetExpr, p.NodeVar)
 		// Redirect: if the bare-variable target names a relationship variable
 		// emitted by an upstream Expand, install an edge-ID → endpoint
 		// lookup so DeleteNode's schema-direct path dispatches to the
@@ -7681,7 +7794,8 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, nil, p.RelVar)
 		dr := exec.NewDeleteRelationship(p.RelVar, schemaCopy, child, mutator)
 		// Wire the bound relationship's endpoint/edge-position columns so DELETE
 		// removes the EXACT bound parallel-edge instance by handle in a
@@ -7701,7 +7815,8 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		child = guardEntityTarget(child, p.NodeVar, schema, bopts, true)
-		schemaCopy := copySchema(schema)
+		bopts.keepWidth(p)
+		schemaCopy := columnsFor(schema, p.TargetExpr, p.NodeVar)
 		dd := exec.NewDetachDelete(p.NodeVar, schemaCopy, child, mutator)
 		if constraintReg != nil {
 			dd.WithConstraintRegistry(constraintReg)
@@ -7720,6 +7835,11 @@ func buildOperatorWriteRec(
 				if _, isChainPath := bopts.pathVarChain[p.NodeVar]; isChainPath {
 					needTargetEval = true
 				} else if _, isVLEPath := bopts.pathVarMeta[p.NodeVar]; isVLEPath {
+					needTargetEval = true
+				} else if _, isRel := bopts.edgeVarMeta[p.NodeVar]; isRel {
+					// The slot carries a relationship's raw id, which the
+					// schema-direct branch would read as a node id and delete the
+					// node of that number (rmp #3782).
 					needTargetEval = true
 				}
 			}
@@ -7764,12 +7884,6 @@ func buildOperatorWriteRec(
 		if exec.PropMapHasNullLiteral(p.RelProps) {
 			return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 		}
-		// Snapshot the driving-row schema BEFORE this operator's own relationship
-		// column is added: an inline relationship property map (`{kind: r.pk}`)
-		// references outer/driving variables (the endpoints, an UNWIND element),
-		// never the relationship being created, and the operator evaluates it
-		// against the child row (which has no relationship column yet).
-		relPropsSchema := copySchema(schema)
 		op := exec.NewMergeRelationship(child, srcCol, dstCol, p.RelType, mutator)
 		if p.RelProps != nil {
 			op = op.WithRelProperties(p.RelProps)
@@ -7792,7 +7906,12 @@ func buildOperatorWriteRec(
 		// edge's properties. Without it the literal-only parser drops the entry
 		// and the edge is created with a null property — a fail-silent
 		// Consistency defect on this both-endpoints-bound MERGE fast path.
-		if fn := maybePropsEvalFn(p.RelPropsAST, relPropsSchema, params, reg, mutator, bopts); fn != nil {
+		//
+		// The evaluator is built BEFORE this operator's own relationship column is
+		// added: the map references outer/driving variables (the endpoints, an
+		// UNWIND element), never the relationship being created, and the operator
+		// evaluates it against the child row (which has no relationship column yet).
+		if fn := maybePropsEvalFn(p.RelPropsAST, schema, params, reg, mutator, bopts); fn != nil {
 			op = op.WithRelPropsEvalFn(fn)
 		}
 		if p.Undirected {
@@ -7807,22 +7926,15 @@ func buildOperatorWriteRec(
 		// regression: a CREATE following an anonymous-rel MERGE picked
 		// the same column for its new node and read the
 		// RelationshipValue back as the bound node).
-		relCol := schemaWidth(schema)
+		relCol := bopts.columns(schema)
 		relKey := p.RelVar
 		if relKey == "" {
 			relKey = fmt.Sprintf("__anon_merge_rel_%d", relCol)
 		}
 		schema[relKey] = relCol
-		op = op.WithRelColumn(relCol).WithSchema(copySchema(schema))
-		// Register the (srcCol, edgeCol, dstCol) triplet so a NamedPath
-		// wrapper above the MergeRelationship can reconstruct a PathValue
-		// for `MERGE p = (a)-[:R]->(b) RETURN p`. Without this hook the
-		// projection fast-path only sees the leading-node column and emits
-		// a single-node path (Merge5 [10]).
-		if bopts != nil {
-			step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: p.RelType}
-			bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
-		}
+		bopts.noteWidth(p, schema, relCol+1)
+		relSchema := mergeColumns(schema, []string{p.RelVar}, [][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, nil)
+		op = op.WithRelColumn(relCol).WithSchema(relSchema)
 		if len(p.OnCreate) > 0 {
 			actions := make([]exec.MergeRelAction, 0, len(p.OnCreate))
 			for _, kv := range p.OnCreate {
@@ -7840,10 +7952,9 @@ func buildOperatorWriteRec(
 		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS on
 		// the relationship variable (e.g. `ON MATCH SET r.n = r.n + 1`).
 		// Without these this fast path surfaced a literal-parse error instead
-		// of evaluating the expression (#1965). The schema (copied for
-		// WithSchema above) includes the relationship column so the evaluator
-		// row binds `r` as a RelationshipValue carrying its current properties.
-		relSchema := copySchema(schema)
+		// of evaluating the expression (#1965). relSchema includes the
+		// relationship column so the evaluator row binds `r` as a
+		// RelationshipValue carrying its current properties.
 		op = op.WithActionEvals(
 			buildMergeActionEvals(p.OnCreateExprs, relSchema, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, relSchema, params, reg, mutator, bopts),
@@ -7856,15 +7967,15 @@ func buildOperatorWriteRec(
 			return nil, err
 		}
 		// Each fresh node's / hop's inline-property evaluator is built against a
-		// schema snapshot taken at its own point in the loops below, so it
-		// includes the pattern node columns assigned to its left and can
-		// reference a fresh same-pattern node (#2024). The operator widens the
-		// row with those bindings at runtime (bindingEvalRow).
+		// schema that includes every node column of the pattern, so it can
+		// reference a fresh same-pattern node (#2024) on either side (#3865). The
+		// operator widens the row with those bindings at runtime (bindingEvalRow).
 		// p.Child == nil is the LEADING-clause plan shape: the MERGE has no
 		// driving clause, so buildOperatorWrite gave it a SingleRow leaf above
 		// and it owns the query's one initial empty row. Any other shape is
 		// driven by a real subplan and must fire once per row that subplan
 		// delivers — zero rows, zero firings (rmp #2512).
+		childWidth := bopts.columns(schema)
 		mp := exec.NewMergePattern(child, mutator).
 			WithLabelSource(mergeLabelSource(labelSrc)).
 			WithLeadingClause(p.Child == nil)
@@ -7892,7 +8003,7 @@ func buildOperatorWriteRec(
 			// A fresh variable repeated later in the same pattern (a cyclic
 			// MERGE, rmp #3209) names one node, so the repeat shares the first
 			// occurrence's column; the operator recognises the repeat by name.
-			outCol := schemaWidth(schema)
+			outCol := bopts.columns(schema)
 			if prev, repeated := patternCols[n.Var]; repeated && n.Var != "" {
 				outCol = prev
 			} else {
@@ -7903,30 +8014,32 @@ func buildOperatorWriteRec(
 					patternCols[n.Var] = outCol
 				}
 				schema[nodeKey] = outCol
+				bopts.noteWidth(p, schema, outCol+1)
 			}
 			nodeCols[i] = outCol
 			mp.AddFreshNode(n.Var, n.Labels, n.Props, outCol)
-			// Evaluate against a schema that includes the pattern's own node
-			// columns assigned so far (this position and every earlier one), so
-			// an inline property can reference a fresh same-pattern node to its
-			// left — e.g. `(a {id:1})-[:R]->(b {k: a.id})`. The operator widens
-			// the row with those bindings at runtime (bindingEvalRow, #2024). A
-			// driving-row reference still resolves: the driving columns are a
-			// subset of this schema.
-			if fn := maybePropsEvalFn(n.PropsAST, copySchema(schema), params, reg, mutator, bopts); fn != nil {
-				mp.WithNodePropsEvalFn(fn)
+		}
+		// A driving-row reference still resolves: the driving columns are a subset
+		// of the schema.
+		for i, n := range p.Nodes {
+			if n.Bound {
+				continue
+			}
+			if fn := maybePropsEvalFn(n.PropsAST, schema, params, reg, mutator, bopts); fn != nil {
+				mp.WithNodePropsReading(i, fn, p.NodesRead(n.PropsAST))
 			}
 		}
 		for i, h := range p.Hops {
 			if exec.PropMapHasNullLiteral(h.RelProps) {
 				return nil, fmt.Errorf("cypher: SemanticError.MergeReadOwnWrites: MERGE pattern contains a null property literal")
 			}
-			relCol := schemaWidth(schema)
+			relCol := bopts.columns(schema)
 			relKey := h.RelVar
 			if relKey == "" {
 				relKey = fmt.Sprintf("__anon_merge_pattern_rel_%d_%d", i, relCol)
 			}
 			schema[relKey] = relCol
+			bopts.noteWidth(p, schema, relCol+1)
 			mp.AddHop(h.RelVar, relCol, h.RelType, h.RelProps, h.Undirected, h.Reversed)
 			// Row-aware inline relationship property map on this hop: when it
 			// carries a non-literal value (a variable reference, property access,
@@ -7943,26 +8056,8 @@ func buildOperatorWriteRec(
 			// above) plus earlier hop columns, so a hop's inline property can
 			// reference a fresh same-pattern node — e.g. `(a)-[:R {k: a.id}]->(b)`
 			// (#2024). Driving-row references still resolve (subset).
-			if fn := maybePropsEvalFn(h.RelPropsAST, copySchema(schema), params, reg, mutator, bopts); fn != nil {
-				mp.WithHopPropsEvalFn(fn)
-				// A hop whose inline property map references a fresh same-pattern
-				// node must be evaluated per binding, not via the once-per-row
-				// precompute that runs before any position is bound (#2024).
-				if exprRefsAnyVar(h.RelPropsAST, mergePatternNodeVars(p)) {
-					mp.MarkHopRefsPatternNode()
-				}
-			}
-			if bopts != nil {
-				// A path step runs in pattern order, from position i to position
-				// i+1, whatever the stored direction of the hop: the path's next
-				// node is position i+1, and the reconstruction resolves the stored
-				// orientation from the edge itself (pathHopStoredInverted). The
-				// step used to be swapped for an incoming hop, which made
-				// `MERGE p = (a)<-[:R]-(b) …` repeat a and drop b from nodes(p)
-				// (rmp #3217).
-				srcCol, dstCol := nodeCols[i], nodeCols[i+1]
-				step := pathChainStep{srcCol: srcCol, edgeCol: relCol, dstCol: dstCol, edgeType: h.RelType}
-				bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
+			if fn := maybePropsEvalFn(h.RelPropsAST, schema, params, reg, mutator, bopts); fn != nil {
+				mp.WithHopPropsReading(fn, p.NodesRead(h.RelPropsAST))
 			}
 		}
 		if len(params) > 0 {
@@ -7970,20 +8065,20 @@ func buildOperatorWriteRec(
 				return nil, err
 			}
 		}
-		if mp, err = mp.WithActions(p.OnCreate, p.OnMatch); err != nil {
-			return nil, err
-		}
+		mp.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
 		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS on
 		// any chain node or relationship variable (#1965). The schema is
 		// captured AFTER every pattern column was assigned above, so it
 		// matches the emitted row the operator hands the evaluator (nodes at
 		// their output columns, relationships at theirs).
-		actionSchema := copySchema(schema)
-		// The same snapshot is the operator's full row scope, so an ON CREATE /
+		actionSchema := mergeColumns(schema, mergeActionNames(p.OnCreateItems, p.OnMatchItems),
+			[][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, [][]ir.MergeSetAll{p.OnCreateSetAll, p.OnMatchSetAll})
+		// The same map is where the operator finds an action's target, so an ON CREATE /
 		// ON MATCH action may name a variable a PRECEDING clause bound and not
 		// only one this pattern introduces (rmp #2511). Without it such a target
 		// resolved to nothing and its write was dropped silently.
-		mp.WithSchema(actionSchema).WithOuterRelCols(mergeOuterRelCols(actionSchema, bopts))
+		mp.WithSchema(actionSchema).WithOuterRelCols(mergeOuterRelCols(actionSchema, bopts)).
+			WithTargetCheck(mergeTargetCheck(actionSchema, childWidth, bopts))
 		mp.WithActionEvals(
 			buildMergeActionEvals(p.OnCreateExprs, actionSchema, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, actionSchema, params, reg, mutator, bopts),
@@ -8002,17 +8097,20 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		// Extract the labels from the pattern string; the property map is the
-		// parsed head-node map (p.NodePropsAST), whose keys are never re-read
-		// from text (rmp #3180). The bound vars become the output schema
-		// columns.
+		// The labels and the property map come from the parsed pattern, never
+		// from its printed text (rmp #3180, #3780). The bound vars become the
+		// output schema columns.
+		childWidth := bopts.columns(schema)
 		for _, v := range p.BoundVars {
 			if v != "" {
-				schema[v] = schemaWidth(schema)
+				col := bopts.columns(schema)
+				schema[v] = col
+				bopts.noteWidth(p, schema, col+1)
 			}
 		}
-		schemaCopy := copySchema(schema)
-		labels := parseNodePatternLabels(p.Pattern)
+		schemaCopy := mergeColumns(schema, append(mergeActionNames(p.OnCreateItems, p.OnMatchItems), p.BoundVars...),
+			[][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, [][]ir.MergeSetAll{p.OnCreateSetAll, p.OnMatchSetAll})
+		labels := p.Labels
 		props := p.NodePropsAST
 		// MERGE with a null property literal can never match its own write —
 		// null property comparisons are tri-valued false — so the spec
@@ -8048,7 +8146,7 @@ func buildOperatorWriteRec(
 			firstVar(p.BoundVars),
 			labels,
 			props,
-			p.OnCreate, p.OnMatch,
+			nil, nil,
 			searchFn,
 			schemaCopy,
 			child,
@@ -8057,6 +8155,7 @@ func buildOperatorWriteRec(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		m.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
 		if len(params) > 0 {
 			if m, buildErr = m.WithParams(params); buildErr != nil {
 				return nil, buildErr
@@ -8080,15 +8179,16 @@ func buildOperatorWriteRec(
 		// preceding clause. The operator resolves a node target through
 		// schemaCopy already; a relationship needs its endpoint/handle triplet
 		// too, and without it the write was dropped silently (rmp #2511).
-		m.WithOuterRelCols(mergeOuterRelCols(schemaCopy, bopts))
+		m.WithOuterRelCols(mergeOuterRelCols(schemaCopy, bopts)).
+			WithTargetCheck(mergeTargetCheck(schemaCopy, childWidth, bopts))
 		// Row-aware property map: when the IR carried a *ast.MapLiteral whose
 		// values include non-literal expressions (variable references,
 		// property accesses, parameter forms outside `$name`), install a
 		// PropsEvalFn that resolves them per row. The closure draws its
-		// schema from the snapshot taken right after the boundvars were
-		// added (schemaCopy), which mirrors the row layout the Merge
+		// schema from the columns as they are right after the boundvars were
+		// added, which mirror the row layout the Merge
 		// operator sees at runtime.
-		if fn := maybePropsEvalFn(p.NodePropsAST, schemaCopy, params, reg, mutator, bopts); fn != nil {
+		if fn := maybePropsEvalFn(p.NodePropsAST, schema, params, reg, mutator, bopts); fn != nil {
 			m.WithPropsEvalFn(fn)
 		}
 		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS
@@ -8125,35 +8225,25 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		// Snapshot the outer schema keys: the loop variable and any variable the
-		// body introduces are scoped to the FOREACH body and must NOT remain
-		// visible after it. The body sub-plan is correlated (it reads the outer
-		// row via the Argument leaf), so it is built against the SAME schema; the
-		// keys it adds are removed again below.
-		preKeys := make(map[string]struct{}, len(schema))
-		for k := range schema {
-			preKeys[k] = struct{}{}
-		}
-		outerFacts := bopts.snapshotScopeFacts()
+		// The loop variable and any variable the body introduces are scoped to the
+		// FOREACH body, so it is built with columns and facts of its own. It is
+		// correlated: it reads the outer row via the Argument leaf.
+		outerWidth := bopts.columns(schema)
+		body, outerFacts := bopts.beginBody(p.Inner, schema, outerWidth)
 		arg := exec.NewArgument()
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
-		inner, err := buildOperatorWrite(p.Inner, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+		inner, err := buildOperatorWrite(p.Inner, walker, labelSrc, reg, params, body, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
-		// Restore the schema to the outer-only set: the FOREACH operator emits
-		// the outer row unchanged, so downstream must not see the body's columns.
-		for k := range schema {
-			if _, was := preKeys[k]; !was {
-				delete(schema, k)
-			}
-		}
-		bopts.restoreScopeFacts(outerFacts)
+		// The FOREACH operator emits the outer row unchanged.
+		bopts.endBody(outerFacts)
+		bopts.noteWidth(p, schema, outerWidth)
 		return exec.NewForeach(outer, inner, arg), nil
 
 	default:
@@ -8370,9 +8460,9 @@ type rowSchema struct {
 	walk schemaWalk
 	// width sizes the RowContext slots and selects pooled-vs-fresh in
 	// [acquireRowCtx]. It is len(cols), deliberately NOT [schemaWidth]: the two
-	// differ whenever buildIRProjection has registered secondary
-	// expression-string keys, and swapping one for the other would change which
-	// rows take the pooled path. That is a behaviour change, not a tidy-up.
+	// differ whenever two names share a column or a column has no name, and
+	// swapping one for the other would change which rows take the pooled path.
+	// That is a behaviour change, not a tidy-up.
 	width int
 }
 
@@ -8409,9 +8499,8 @@ func copySchema(schema map[string]int) map[string]int {
 // mutated rather than replaced because callers up the recursion hold the same
 // reference.
 //
-// Used by the SemiApply and AntiSemiApply builders (rmp #2779). The
-// *ir.RollUpApply case performs the same restore inline and then registers the
-// one extra column that operator adds.
+// The batches of a CALL { … } IN TRANSACTIONS use it; the other bodies are built
+// with a map of their own ([buildOpts.beginBody]).
 func restoreSchema(schema, snap map[string]int) {
 	for k := range schema {
 		if _, keep := snap[k]; !keep {
@@ -8427,10 +8516,9 @@ func restoreSchema(schema, snap map[string]int) {
 // column index present plus one. This is the correct "next available column
 // index" to use when appending a new column to the row.
 //
-// Using len(schema) directly is incorrect when buildIRProjection has registered
-// secondary expression-string keys (e.g. schema["[1,2,3]"] == schema["lst"] ==
-// 0 for "WITH [1,2,3] AS lst"), because those secondary entries inflate
-// len(schema) without adding real row columns.
+// Using len(schema) directly is incorrect when two names share a column, as a
+// named path and its first node do: the second name inflates len(schema) without
+// adding a real row column.
 func schemaWidth(schema map[string]int) int {
 	maxIdx := -1
 	for _, idx := range schema {
@@ -8513,33 +8601,18 @@ func buildPropsEvalFn(
 	// as a property value (e.g. `UNWIND range(0, 15) AS i CREATE ({count:
 	// i})`) intermittently stores a NodeValue (which reads back as null) for
 	// whichever element happens to match a freshly-allocated node id.
-	var scalarSnap map[string]struct{}
-	if bopts != nil {
-		nScalar := len(bopts.scalarCols)
-		nAlias := len(bopts.projAliasScalarCols)
-		if nScalar+nAlias > 0 {
-			scalarSnap = make(map[string]struct{}, nScalar+nAlias)
-			for k := range bopts.scalarCols {
-				scalarSnap[k] = struct{}{}
-			}
-			// projAliasScalarCols also covers integer-typed projection
-			// aliases (e.g. `WITH foo.x AS x`) whose integer value can
-			// numerically coincide with a real NodeID. Without folding
-			// it into scalarSnap, the closure's buildRowCtxFromMutator
-			// upgrades `x` to a NodeValue and the downstream property
-			// evaluation (`{x: x}` in a MERGE pattern) drops the entry
-			// because exprValueToLPGProp rejects NodeValue — leaving
-			// the MERGE search predicate under-filtered and matching
-			// every :N node regardless of `x`. Closes Merge1 [9] flake.
-			for k := range bopts.projAliasScalarCols {
-				scalarSnap[k] = struct{}{}
-			}
-		}
-	}
-
+	//
+	// The set also covers integer-typed projection aliases (e.g. `WITH foo.x AS
+	// x`) whose value can numerically coincide with a real NodeID. Without them the
+	// closure's buildRowCtxFromMutator upgrades `x` to a NodeValue and the
+	// downstream property evaluation (`{x: x}` in a MERGE pattern) drops the entry
+	// because exprValueToLPGProp rejects NodeValue — leaving the MERGE search
+	// predicate under-filtered and matching every :N node regardless of `x`. Closes
+	// Merge1 [9] flake.
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
+	scalarSnap := scalarColSnapshot(bopts, schemaCopy)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 	return func(row exec.Row) ([]exec.PropEntry, error) {
 		// Build a RowContext that can resolve variable bindings and node
 		// property accesses from the current row.
@@ -8644,9 +8717,9 @@ func valueExprIsScalarCol(e ast.Expression, scalarSnap map[string]struct{}) bool
 // sequence shared by every MERGE property-map call site — the relationship fast
 // path, the compound pattern's fresh nodes and hops, and the lone-node path — so
 // the non-literal detection and evaluator construction stay in one place and
-// cannot drift apart across sites. schema is the row layout the evaluator
-// resolves against (the caller snapshots it for the row the operator will hand
-// the evaluator).
+// cannot drift apart across sites. schema is the layout of the row the operator will
+// hand the evaluator, as the build has it now: the evaluator keeps a map of its own
+// ([columnsFor]).
 // maybePropsEvalFn is the MERGE property-map entry point, so it builds the
 // evaluator in merge context: a value that evaluates to null at runtime raises
 // SemanticError.MergeReadOwnWrites rather than being omitted (#2023).
@@ -8662,7 +8735,7 @@ func maybePropsEvalFn(
 	if !ok || ml == nil || !mapLiteralHasNonLiteralValue(ml) {
 		return nil
 	}
-	return buildPropsEvalFn(ml, schema, params, reg, mutator, bopts, true)
+	return buildPropsEvalFn(ml, columnsFor(schema, ml), params, reg, mutator, bopts, true)
 }
 
 // maybeMapEvalFn returns a per-row [exec.MapEvalFn] for the SET-map source map
@@ -8684,7 +8757,7 @@ func maybeMapEvalFn(
 	if !ok || ml == nil || !mapLiteralHasNonLiteralValue(ml) {
 		return nil
 	}
-	return buildMapEvalFn(ml, schema, params, reg, mutator, bopts)
+	return buildMapEvalFn(ml, columnsFor(schema, ml), params, reg, mutator, bopts)
 }
 
 // buildMapEvalFn constructs an [exec.MapEvalFn] closure that evaluates the
@@ -8710,10 +8783,10 @@ func buildMapEvalFn(
 	copy(keys, ml.Keys)
 	vals := make([]ast.Expression, len(ml.Values))
 	copy(vals, ml.Values)
-	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, vals...)
+	scalarSnap := scalarColSnapshot(bopts, schemaCopy)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 
 	return func(row exec.Row) ([]exec.PropEntry, []string, error) {
 		rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
@@ -8777,10 +8850,10 @@ func buildExprMapEvalFn(
 	mutator exec.GraphMutator,
 	bopts *buildOpts,
 ) exec.ExprValueEvalFn {
-	scalarSnap := scalarColSnapshot(bopts)
 	schemaCopy = writeEvalRowSchema(schemaCopy, exprAST)
+	scalarSnap := scalarColSnapshot(bopts, schemaCopy)
 	relSnap := edgeVarSnapshot(bopts, schemaCopy)
-	mrs := newMutatorRowSchema(schemaCopy)
+	mrs := newMutatorRowSchema(schemaCopy).withLists(bopts)
 	if key, value, ok := dynamicPropertyEntryArgs(exprAST); ok {
 		return func(row exec.Row) (expr.Value, error) {
 			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
@@ -8876,6 +8949,30 @@ func buildMergeSetAllActions(
 	return out
 }
 
+// mergeTargetCheck returns the check a MERGE makes of an ON CREATE / ON MATCH target that
+// a preceding clause computed, as [guardWriteTarget] does for SET, or nil when schema has
+// none. The columns from width up are those of the pattern itself.
+func mergeTargetCheck(schema map[string]int, width int, bopts *buildOpts) exec.MergeTargetCheck {
+	var cols map[string]int
+	for name, col := range schema {
+		if col < width && bopts.aliasHasScalarFact(name) {
+			if cols == nil {
+				cols = make(map[string]int)
+			}
+			cols[name] = col
+		}
+	}
+	if cols == nil {
+		return nil
+	}
+	return func(varName string, row exec.Row) error {
+		if col, ok := cols[varName]; ok && col < len(row) {
+			return checkEntityTarget(row[col], false)
+		}
+		return nil
+	}
+}
+
 // mergeOuterRelCols returns, for every relationship variable that is visible in
 // schema and was bound by an [exec.Expand] in the child plan, the (src, edge,
 // dst) column triplet that Expand writes into each row.
@@ -8890,12 +8987,11 @@ func mergeOuterRelCols(schema map[string]int, bopts *buildOpts) map[string]exec.
 	if bopts == nil || len(bopts.edgeVarMeta) == 0 {
 		return nil
 	}
-	out := make(map[string]exec.RelCols, len(bopts.edgeVarMeta))
-	for name, info := range bopts.edgeVarMeta {
-		if _, visible := schema[name]; !visible {
-			continue
+	out := make(map[string]exec.RelCols)
+	for name := range schema {
+		if info, isRel := bopts.edgeVarMeta[name]; isRel {
+			out[name] = exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol}
 		}
-		out[name] = exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol}
 	}
 	if len(out) == 0 {
 		return nil
@@ -8903,114 +8999,57 @@ func mergeOuterRelCols(schema map[string]int, bopts *buildOpts) map[string]exec.
 	return out
 }
 
-// mergePatternNodeVars returns the set of FRESH node variable names in a
-// MergePattern (those the pattern itself introduces). Only fresh nodes need the
-// per-binding property evaluation of #2024: a bound node's value already rides
-// along in the driving row, so an inline property referencing it resolves under
-// the once-per-row precomputation. Anonymous (unnamed) positions are excluded.
-func mergePatternNodeVars(p *ir.MergePattern) map[string]struct{} {
-	out := make(map[string]struct{}, len(p.Nodes))
-	for _, n := range p.Nodes {
-		if !n.Bound && n.Var != "" {
-			out[n.Var] = struct{}{}
-		}
-	}
-	return out
-}
-
-// exprRefsAnyVar reports whether e references any variable named in vars. It
-// walks the expression tree over the node kinds that can carry a variable
-// reference (mirroring the semantic analyser's variable collector). Used to
-// detect an inline property map that references a fresh same-pattern node
-// (#2024). An empty vars set short-circuits to false.
-func exprRefsAnyVar(e ast.Expression, vars map[string]struct{}) bool {
-	if e == nil || len(vars) == 0 {
-		return false
-	}
-	found := false
-	var walk func(x ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || found {
-			return
-		}
-		switch v := x.(type) {
-		case *ast.Variable:
-			if _, ok := vars[v.Name]; ok {
-				found = true
-			}
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
-		case *ast.ListComprehension:
-			walk(v.Source)
-			walk(v.Predicate)
-			walk(v.Projection)
-		case *ast.PatternComprehension:
-			walk(v.Predicate)
-			walk(v.Projection)
-		}
-	}
-	walk(e)
-	return found
-}
-
-// scalarColSnapshot copies the scalar-column set (UNWIND element variables,
-// aggregate outputs, and integer-typed projection aliases) from bopts so a
+// scalarColSnapshot returns the names of schema that are scalar columns (UNWIND element
+// variables, aggregate outputs, and integer-typed projection aliases), so a
 // per-row RowContext builder does not upgrade a scalar integer that happens to
-// coincide with an internal node id to a NodeValue. Returns nil when there are
-// no scalar columns. Shared by the CREATE/MERGE property evaluators.
-func scalarColSnapshot(bopts *buildOpts) map[string]struct{} {
-	if bopts == nil {
+// coincide with an internal node id to a NodeValue. schema is the evaluator's layout:
+// no name outside it is ever asked for. Returns nil when it has no scalar column.
+// Shared by the CREATE, SET and MERGE evaluators.
+func scalarColSnapshot(bopts *buildOpts, schema map[string]int) map[string]struct{} {
+	if bopts == nil || len(bopts.scalarCols)+len(bopts.projAliasScalarCols) == 0 {
 		return nil
 	}
-	n := len(bopts.scalarCols) + len(bopts.projAliasScalarCols)
-	if n == 0 {
-		return nil
-	}
-	out := make(map[string]struct{}, n)
-	for k := range bopts.scalarCols {
-		out[k] = struct{}{}
-	}
-	for k := range bopts.projAliasScalarCols {
-		out[k] = struct{}{}
+	var out map[string]struct{}
+	for name := range schema {
+		_, scalar := bopts.scalarCols[name]
+		if !scalar {
+			_, scalar = bopts.projAliasScalarCols[name]
+		}
+		if scalar {
+			out = addFact(out, name)
+		}
 	}
 	return out
+}
+
+// mergeActionNames returns the variables the property and label items of a MERGE's ON
+// CREATE and ON MATCH lists write.
+func mergeActionNames(lists ...[]ir.MergeSetItem) []string {
+	var names []string
+	for _, items := range lists {
+		for i := range items {
+			names = append(names, items[i].TargetVar)
+		}
+	}
+	return names
+}
+
+// mergeColumns returns the columns of schema a merge operator and the evaluators of
+// its ON CREATE and ON MATCH items read: names, the targets of the items, and what
+// their right-hand sides read ([columnsForAll]).
+func mergeColumns(schema map[string]int, names []string, sets [][]ir.MergeSetExpr, setAlls [][]ir.MergeSetAll) map[string]int {
+	var exprs []ast.Expression
+	for _, items := range sets {
+		for i := range items {
+			names, exprs = append(names, items[i].TargetVar), append(exprs, items[i].Value)
+		}
+	}
+	for _, items := range setAlls {
+		for i := range items {
+			names, exprs = append(names, items[i].TargetVar), append(exprs, items[i].Value)
+		}
+	}
+	return columnsForAll(schema, exprs, names)
 }
 
 // edgeVarSnapshot copies, from bopts, the column triplets of the relationship
@@ -9025,12 +9064,13 @@ func edgeVarSnapshot(bopts *buildOpts, schema map[string]int) map[string]edgeVar
 		return nil
 	}
 	var out map[string]edgeVarInfo
-	for k, v := range bopts.edgeVarMeta {
-		if _, inSchema := schema[k]; !inSchema {
+	for k := range schema {
+		v, isRel := bopts.edgeVarMeta[k]
+		if !isRel {
 			continue
 		}
 		if out == nil {
-			out = make(map[string]edgeVarInfo, len(schema))
+			out = make(map[string]edgeVarInfo)
 		}
 		out[k] = v
 	}
@@ -9139,8 +9179,14 @@ func exprVarRefsAll(es []ast.Expression, refs map[string]struct{}) bool {
 // accepted, as on the read path ([pickEdgeType]). When the triplet does not
 // resolve, the value still carries the handle and the declared type, so it
 // stays a relationship: refused as a property value, never stored as an
-// integer.
+// integer. A relationship the statement deleted keeps its type and stored
+// endpoints (rmp #3793).
 func relValueFromMutator(row exec.Row, info *edgeVarInfo, mutator exec.GraphMutator, handle expr.IntegerValue) expr.Value {
+	if d, isReader := mutator.(exec.DeletedRelReader); isReader && handle >= 0 {
+		if rv, gone := d.DeletedRel(uint64(handle)); gone {
+			return rv
+		}
+	}
 	rv, types, ok := exec.RelationshipValueFromCols(mutator, exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol}, row)
 	if !ok {
 		return expr.RelationshipValue{ID: uint64(handle), Type: info.edgeType}
@@ -9176,14 +9222,14 @@ func buildMergeActionEvals(
 	if len(exprs) == 0 {
 		return nil
 	}
-	scalarSnap := scalarColSnapshot(bopts)
 	out := make(map[string]exec.ValueEvalFn, len(exprs))
 	for _, e := range exprs {
 		valAST := e.Value
 		propKey := e.Key
 		itemSchema := writeEvalRowSchema(schemaCopy, valAST)
+		scalarSnap := scalarColSnapshot(bopts, itemSchema)
 		relSnap := edgeVarSnapshot(bopts, itemSchema)
-		mrs := newMutatorRowSchema(itemSchema)
+		mrs := newMutatorRowSchema(itemSchema).withLists(bopts)
 		out[exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)] = func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
 			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
 			// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]: a
@@ -9254,7 +9300,7 @@ func buildMergeActionEvals(
 // are scalar by construction and may numerically coincide with internal node
 // ids — upgrading them would silently corrupt downstream CREATE/SET property
 // writes.
-func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
+func buildRowCtxFromMutator(row exec.Row, ms *mutatorRowSchema, mutator exec.GraphMutator, scalarCols map[string]struct{}, rels map[string]edgeVarInfo) expr.RowContext {
 	slots := make([]expr.Value, len(ms.rs.walk))
 	// A bound node's labels and properties are read through the writing
 	// transaction's view when the mutator carries one, exactly as a RETURN or a
@@ -9280,6 +9326,10 @@ func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.Grap
 			continue
 		}
 		v := row[colIdx]
+		if i < len(ms.lists) && ms.lists[i].kind&bindListKinds != 0 {
+			slots[i] = ms.listValue(i, row)
+			continue
+		}
 		if scalarCols != nil {
 			if _, isScalar := scalarCols[varName]; isScalar {
 				slots[i] = v
@@ -9333,13 +9383,74 @@ func buildRowCtxFromMutator(row exec.Row, ms mutatorRowSchema, mutator exec.Grap
 type mutatorRowSchema struct {
 	rs     rowSchema
 	layout *expr.RowLayout
+	// lists holds, per variable of the walk, how a path or a variable-length
+	// relationship list is rebuilt from the row; nil when there is none.
+	lists []boundVar
+	bopts *buildOpts
 }
 
 // newMutatorRowSchema freezes schema, which the caller must not mutate
 // afterwards, into a [mutatorRowSchema].
-func newMutatorRowSchema(schema map[string]int) mutatorRowSchema {
+func newMutatorRowSchema(schema map[string]int) *mutatorRowSchema {
 	rs := newRowSchema(schema)
-	return mutatorRowSchema{rs: rs, layout: newWalkLayout(rs.walk)}
+	return &mutatorRowSchema{rs: rs, layout: newWalkLayout(rs.walk)}
+}
+
+// bindListKinds are the bindings whose column holds the first node of a path or an
+// encoded list of hops, not the value of the variable.
+const bindListKinds = bindPathChain | bindPathVLE | bindVLERel
+
+// withLists makes ms rebuild the paths and variable-length relationship
+// lists bopts knows of, as a read clause does ([populateRowCtx]); without it a write
+// expression reads the raw column (rmp #3833). It returns ms.
+func (ms *mutatorRowSchema) withLists(bopts *buildOpts) *mutatorRowSchema {
+	for i, w := range ms.rs.walk {
+		v, meta := resolveBoundVar(w, bopts, nil)
+		if v.kind&bindListKinds == 0 {
+			continue
+		}
+		if ms.lists == nil {
+			ms.lists, ms.bopts = make([]boundVar, len(ms.rs.walk)), bopts
+		}
+		m := meta.owned()
+		v.meta = &m
+		ms.lists[i] = v
+	}
+	return ms
+}
+
+// listValue returns the value of variable i of the walk, a path or a list of
+// relationships, read through the statement's view. A value a projection already
+// built is kept.
+func (ms *mutatorRowSchema) listValue(i int, row exec.Row) expr.Value {
+	var g *lpg.ReadView[string, float64]
+	if ms.bopts.fresh != nil {
+		g = ms.bopts.fresh.view
+	}
+	b := &ms.lists[i]
+	v := row[b.col]
+	if _, built := v.(expr.PathValue); built {
+		return v
+	}
+	if b.kind&bindPathChain != 0 {
+		if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g); ok {
+			return pv
+		}
+		if chainHopNullPadded(row, b.meta.chain) {
+			return expr.Null
+		}
+	}
+	if b.kind&bindPathVLE != 0 {
+		if pv, ok := buildPathValueFromVLEMeta(row, &b.meta.path, g); ok {
+			return pv
+		}
+	}
+	if b.kind&bindVLERel != 0 {
+		if l, ok := buildVLERelListFromRow(row, b.meta.vleRel, g); ok {
+			return l
+		}
+	}
+	return v
 }
 
 // txReadViewer is the optional mutator capability [buildRowCtxFromMutator] uses
@@ -9374,8 +9485,8 @@ func (m txViewRelMutator) EdgeLabelsByHandle(src, dst string, handle uint64) []s
 
 // EdgeSlotTypesByHandle returns, in the transaction's view, the types of a
 // relationship without a by-handle record read from its own slot (rmp #3356).
-func (m txViewRelMutator) EdgeSlotTypesByHandle(src, dst string, handle uint64) ([]string, bool) {
-	return edgeSlotTypesByHandle(m.view.Raw(), m.view, src, dst, handle)
+func (m txViewRelMutator) EdgeSlotTypesByHandle(_, _ string, handle uint64) ([]string, bool) {
+	return edgeSlotTypesByHandle(m.view, handle)
 }
 
 // EdgeProperties returns the pair's properties in the transaction's view.
@@ -9547,91 +9658,17 @@ func firstVar(vars []string) string {
 	return ""
 }
 
-// parseNodePatternLabels extracts the labels from an opaque IR node-pattern
-// string of the form "(var:Label1:Label2 {key:'val',...})". The output is
-// empty when the pattern is absent or unparseable. The property map is not
-// read from this text: the caller takes the parsed map from the IR (rmp #3180).
-//
-// When the source pattern is a relationship MERGE such as
-// "(a)-[r:T {k:'v'}]->(b)", the head-node prefix has no labels or
-// properties, the leading "(...)" closes before the relationship body,
-// and the embedded "{...}" belongs to the relationship — not to the
-// head node. Both cases are handled defensively: only the head "(...)"
-// segment is scanned, and the property map is cut off by a
-// brace-balanced cursor so trailing pattern syntax never bleeds into
-// the labels.
-func parseNodePatternLabels(pattern string) (labels []string) {
-	s := strings.TrimSpace(pattern)
-	s = leadingParenSegment(s)
-	if len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
-		s = s[1 : len(s)-1]
+// mergeItems converts the ON CREATE / ON MATCH items of a MERGE plan node to the
+// operators' form.
+func mergeItems(items []ir.MergeSetItem) []exec.MergeItem {
+	if len(items) == 0 {
+		return nil
 	}
-	s, _ = extractBracedSuffix(s)
-
-	// Remaining: "var:Label1:Label2" — split on ':' and discard first token (var).
-	parts := strings.Split(s, ":")
-	for _, p := range parts[1:] {
-		lbl := strings.TrimSpace(p)
-		if lbl != "" {
-			labels = append(labels, lbl)
-		}
+	out := make([]exec.MergeItem, len(items))
+	for i := range items {
+		out[i] = exec.MergeItem(items[i])
 	}
-	return
-}
-
-// leadingParenSegment returns the leading "(...)" segment of s using
-// paren-depth tracking so a relationship pattern "(a)-[...]->(b)"
-// resolves to "(a)" instead of consuming the entire string. Strings
-// that do not start with '(' or have unbalanced parens are returned
-// unchanged.
-func leadingParenSegment(s string) string {
-	if s == "" || s[0] != '(' {
-		return s
-	}
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return s[:i+1]
-			}
-		}
-	}
-	return s
-}
-
-// extractBracedSuffix splits the first balanced "{...}" suffix out of
-// s. Returns the head (everything before the opening brace) and the
-// balanced "{...}" substring. When s contains no '{', or the braces
-// are unbalanced, the head is s unchanged and props is empty.
-func extractBracedSuffix(s string) (head, props string) {
-	braceIdx := strings.IndexByte(s, '{')
-	if braceIdx < 0 {
-		return s, ""
-	}
-	depth := 0
-	end := -1
-	for i := braceIdx; i < len(s); i++ {
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				end = i
-			}
-		}
-		if end >= 0 {
-			break
-		}
-	}
-	if end > braceIdx {
-		props = strings.TrimSpace(s[braceIdx : end+1])
-	}
-	return s[:braceIdx], props
+	return out
 }
 
 // BuildPlan converts an IR [ir.LogicalPlan] tree into a physical [exec.Operator]
@@ -9738,16 +9775,7 @@ func buildPlanEngine(
 		if buildErr != nil {
 			return nil, nil, buildErr
 		}
-		outCols := p.YieldVars
-		if len(outCols) == 0 && procReg != nil {
-			if entry, lookupErr := procReg.Lookup(p.Namespace, p.Name); lookupErr == nil {
-				outCols = make([]string, len(entry.Sig.Outputs))
-				for i, out := range entry.Sig.Outputs {
-					outCols[i] = out.Name
-				}
-			}
-		}
-		return child, outCols, nil
+		return child, standaloneCallColumns(p, procReg), nil
 	}
 
 	// UNION / UNION ALL: each branch is itself a top-level plan (typically
@@ -9820,16 +9848,6 @@ func buildPlanEngine(
 		if p, ok := pr.Child.(*ir.Projection); ok {
 			bopts.lazyRoot = p
 		}
-	}
-	// The RETURN projection directly under the result root (rmp #3355): see
-	// [buildOpts.rootProjItems]. Restored on return, like the carriers above.
-	if bopts != nil {
-		prevRoot := bopts.rootProjItems
-		bopts.rootProjItems = nil
-		if p, ok := pr.Child.(*ir.Projection); ok && len(p.Items) > 0 {
-			bopts.rootProjItems = &p.Items[0]
-		}
-		defer func() { bopts.rootProjItems = prevRoot }()
 	}
 	child, err := buildOperator(pr.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 	if err != nil {
@@ -9951,7 +9969,12 @@ func buildOperator(
 	argByTag map[uint32]*exec.Argument,
 	bopts *buildOpts,
 ) (exec.Operator, error) {
+	if err := bopts.stopped(); err != nil {
+		return nil, err
+	}
+	bopts.enterNode()
 	op, err := buildOperatorRec(plan, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+	bopts.leaveNode(plan)
 	if err == nil && bopts != nil {
 		endScopeAt(plan, bopts)
 	}
@@ -9978,6 +10001,42 @@ func buildOperator(
 		return op, err
 	}
 	return bopts.profiler.Wrap(op), nil
+}
+
+// stopped returns the error of the statement's context once it is done. It is called
+// for every plan node and reads the context at every 64th, so the build of a plan of
+// thousands of operators can be interrupted and that of an ordinary one pays a
+// counter.
+func (b *buildOpts) stopped() error {
+	if b == nil {
+		return nil
+	}
+	b.built++
+	if b.built%64 != 0 || b.queryCtx == nil {
+		return nil
+	}
+	return b.queryCtx.Err()
+}
+
+// buildEntityCheck returns the operator that checks the variables of p over child, or
+// child when there is nothing to check: a column without the scalar fact holds the
+// ids of nodes the engine itself put there.
+func buildEntityCheck(p *ir.EntityCheck, child exec.Operator, schema map[string]int, bopts *buildOpts) exec.Operator {
+	var cols []exec.EntityColumn
+	add := func(names []string, kind exec.EntityKind) {
+		for _, name := range names {
+			if col, ok := schema[name]; ok && bopts.aliasHasScalarFact(name) {
+				cols = append(cols, exec.EntityColumn{Name: name, Col: col, Kind: kind})
+			}
+		}
+	}
+	add(p.Nodes, exec.EntityNode)
+	add(p.Rels, exec.EntityRelationship)
+	add(p.RelLists, exec.EntityRelationshipList)
+	if len(cols) == 0 {
+		return child
+	}
+	return exec.NewEntityCheck(child, cols)
 }
 
 // endScopeAt closes the variable scope plan ends, when it ends one: a Projection
@@ -10134,7 +10193,9 @@ func buildOperatorRec(
 	switch p := plan.(type) {
 
 	case *ir.AllNodesScan:
-		schema[p.NodeVar] = schemaWidth(schema)
+		col := bopts.columns(schema)
+		schema[p.NodeVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// A full-node scan always lowers to the serial AllNodesScan. The
 		// morsel-parallel full-scan funnel (exec.ParallelScan) is deliberately not
 		// wired here: it funnels every row through a single channel and runs the
@@ -10152,7 +10213,9 @@ func buildOperatorRec(
 		return exec.NewAllNodesScan(walker), nil
 
 	case *ir.NodeByLabelScan:
-		schema[p.NodeVar] = schemaWidth(schema)
+		col := bopts.columns(schema)
+		schema[p.NodeVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// The paged engine scans the token index (task 3451, D9a recheck).
 		if ps := pagedOfLabelSrc(labelSrc); ps != nil && p.Label != "" {
 			return exec.NewPagedLabelScan(ps, []string{p.Label}), nil
@@ -10343,11 +10406,12 @@ func buildOperatorRec(
 			if err != nil {
 				return nil, err
 			}
+			bopts.keepWidth(p) // a Filter adds no column
 			// Far-endpoint label push, row mode (rmp #3333): a Selection that is
 			// exactly a bare label test on the ToVar of the Expand below it
 			// becomes that Expand's destination gate and is not built. See
 			// expand_dst_label_plan.go.
-			if pushDstLabelIntoExpand(p, child, walker, labelSrc, bopts) {
+			if pushDstLabelIntoExpand(p, child, walker, bopts) {
 				return child, nil
 			}
 		}
@@ -10420,7 +10484,8 @@ func buildOperatorRec(
 		if lw, ok := walker.(*lpgNodeWalker); ok {
 			projG = lw.g
 		}
-		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197).
+		// Projection-position COUNT { } / EXISTS { } lift (rmp #3197). Above an
+		// aggregation such an item is a reference to its grouping key.
 		child, lifted := liftProjectionSubqueries(p.Items, child, schema, projG, bopts)
 		if bopts != nil && bopts.lazyRoot == p {
 			bopts.lazyEntities = true
@@ -10459,7 +10524,7 @@ func buildOperatorRec(
 		// matches the actual row width — critical for downstream operators (e.g.
 		// a sibling AllNodesScan inside an Apply) that allocate schema slots
 		// based on the row width.
-		schemaBase := schemaWidth(schema)
+		schemaBase := bopts.columns(schema)
 		// srcID dup — anonymous internal slot. Its key is the same string on every
 		// execution, so a cached plan takes it from the entry's memo (rmp #3345).
 		var dupMemo *layoutMemo
@@ -10491,6 +10556,7 @@ func buildOperatorRec(
 			dirCol = schemaBase + 3
 			schema[fmt.Sprintf("__anon_reldir_%d", dirCol)] = dirCol
 		}
+		bopts.noteWidth(p, schema, max(dirCol, schemaBase+2)+1)
 
 		// Record the triplet in chain order so a *ir.NamedPath wrapper above
 		// this subtree can map its IR chain elements to the slots emitted by
@@ -10508,15 +10574,17 @@ func buildOperatorRec(
 			bopts.expandTripletSeq = append(bopts.expandTripletSeq, step)
 			// When this Expand participates in a named path that also
 			// has a VLE (set by the IR's setPathVarOnVLE tagging),
-			// record the triplet as a leading hop in pathVarMeta so
-			// buildPathValueFromVLEMeta can prepend it to the
-			// VLE-emitted node list (Match6 [14]).
+			// record the triplet as a fixed hop in pathVarMeta, where
+			// buildPathValueFromVLEMeta finds it in pattern order: the
+			// plan stacks the hops of a path from left to right
+			// (Match6 [14], rmp #3841).
 			if p.PathVar != "" {
 				if bopts.pathVarMeta == nil {
 					bopts.pathVarMeta = make(map[string]pathVarInfo)
 				}
 				info := bopts.pathVarMeta[p.PathVar]
 				info.leadingSteps = append(info.leadingSteps, step)
+				info.fixed = append(slices.Clip(info.fixed), true)
 				bopts.pathVarMeta[p.PathVar] = info
 			}
 		}
@@ -10644,41 +10712,29 @@ func buildOperatorRec(
 		// schema back into the shared schema with each column offset by the
 		// outer's width so the post-Apply combined row layout (outer||inner)
 		// stays addressable downstream.
-		outerWidth := schemaWidth(schema)
+		outerWidth := bopts.columns(schema)
 		innerSchema := map[string]int{}
-		// Snapshot bopts state that records inner-relative column positions
-		// (edgeVarMeta / pathVarMeta / vleRelMeta / pathVarChain /
-		// expandTripletSeq). The inner build adds new entries indexed
-		// against innerSchema's 0-based positions; once the inner schema
-		// is merged with the outer offset those entries become stale, so
-		// we shift every metadata column by outerWidth post-merge. Closes
-		// Match8 [3] (`MATCH ()-->() WITH 1 AS x MATCH ()-[r1]->()<--()
-		// RETURN sum(r1.times)` returned NULL because edgeVarMeta[r1]
-		// still pointed at the inner-only triplet positions, which after
-		// the outer-side offset belonged to outer-or-other columns).
-		var preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys map[string]struct{}
-		var preTripletLen int
-		if bopts != nil {
-			preEdgeKeys = setSnap(bopts.edgeVarMeta)
-			prePathChainKeys = setSnap(bopts.pathVarChain)
-			prePathMetaKeys = setSnap(bopts.pathVarMeta)
-			preVLEKeys = setSnap(bopts.vleRelMeta)
-			preTripletLen = len(bopts.expandTripletSeq)
-		}
+		// The inner build records column positions of its own rows in bopts
+		// (edgeVarMeta, pathVarMeta, vleRelMeta, pathVarChain, expandTripletSeq).
+		// Once the inner schema is merged with the outer offset they are stale,
+		// so endArm shifts them by outerWidth. Closes Match8 [3] (`MATCH ()-->()
+		// WITH 1 AS x MATCH ()-[r1]->()<--() RETURN sum(r1.times)` returned NULL
+		// because edgeVarMeta[r1] still pointed at the inner-only triplet
+		// positions, which after the outer-side offset belonged to other columns).
+		outerFacts := bopts.beginArm()
 		arg := exec.NewArgument()
 		inner, err := buildOperator(innerNode, walker, labelSrc, reg, params, innerSchema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		// Resolve the arm's plans before the rebase below (see rowbind.go).
-		bopts.flushBindPlans()
+		innerWidth := bopts.columns(innerSchema)
+		// Resolves the arm's plans before it moves the facts (see rowbind.go).
+		bopts.endArm(outerFacts, outerWidth)
 		for k, v := range innerSchema {
 			schema[k] = v + outerWidth
 		}
-		// The helper shifts every inner-relative metadata column, including the
-		// named-path segments and leading hops (rmp #3311). It is nil-safe.
-		shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
-		return exec.NewApply(outer, inner, arg), nil
+		bopts.noteWidth(p, schema, outerWidth+innerWidth)
+		return applyRelDisjoint(exec.NewApply(outer, inner, arg), p, schema, bopts)
 
 	case *ir.CorrelatedApply:
 		// Build outer first; its vars enter the schema and define the outer width.
@@ -10693,6 +10749,7 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -10700,6 +10757,7 @@ func buildOperatorRec(
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
+		bopts.keepWidth(p)
 		return exec.NewCorrelatedApply(outer, inner, arg), nil
 
 	case *ir.OptionalApply:
@@ -10709,11 +10767,12 @@ func buildOperatorRec(
 		if err != nil {
 			return nil, err
 		}
-		outerWidth := schemaWidth(schema)
+		outerWidth := bopts.columns(schema)
 		arg := exec.NewArgument()
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
+		bopts.handWidth()
 		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -10722,10 +10781,10 @@ func buildOperatorRec(
 			delete(argByTag, p.ArgTag)
 		}
 		// paddedWidth = outerWidth + (inner-added columns). schemaWidth captures
-		// the real row width (max index + 1) so secondary expression-string keys
-		// (e.g. schema["date({…})"] sharing schema["x"]'s slot) do not inflate
-		// the count.
-		paddedWidth := schemaWidth(schema)
+		// the real row width (max index + 1), so two names that share a column do
+		// not inflate the count.
+		paddedWidth := bopts.columns(schema)
+		bopts.keepWidth(p)
 		if paddedWidth < outerWidth {
 			paddedWidth = outerWidth
 		}
@@ -10742,9 +10801,9 @@ func buildOperatorRec(
 		// may observe it, and the schema this build leaves behind must be exactly
 		// the outer one.
 		//
-		// The shared `schema` map does not give that by itself. It is threaded
-		// through the whole build, and two inner-side operators write to it in
-		// ways that corrupt the outer layout:
+		// The shared `schema` map would not give that. It is threaded through the
+		// whole build, and two inner-side operators write to the map they are built
+		// with in ways that would corrupt the outer layout:
 		//
 		//  1. A Projection is DESTRUCTIVE. buildIRProjection's post-projection
 		//     reset deletes every key it does not keep and rebases the survivors
@@ -10767,17 +10826,16 @@ func buildOperatorRec(
 		//     MATCH (a)-[:K]->(y) RETURN a.id, y.ord` read y.ord as null on every
 		//     row, while the same query without the EXISTS answered correctly.
 		//
-		// Snapshotting the outer schema and restoring it verbatim closes both. It
-		// is the same remedy the *ir.RollUpApply case below already applies, for
-		// defect (1) and in the same words — SemiApply is the simpler of the two,
-		// because it adds no column of its own to register after the restore.
+		// Building the inner side with a column map of its own closes both
+		// ([buildOpts.beginBody]). It is the same remedy the *ir.RollUpApply case
+		// below applies.
 		//
 		// Inner-only bindings are DROPPED rather than kept, which is what
 		// openCypher requires: CIP2015-05-13-EXISTS states that "any variables
 		// introduced in an <ExistentialSubquery> are not available outside the
 		// subquery context".
-		outerSchemaSnap := copySchema(schema)
-		outerFacts := bopts.snapshotScopeFacts()
+		outerWidth := bopts.columns(schema)
+		body, outerFacts := bopts.beginBody(p.Inner, schema, outerWidth)
 		// Pre-allocate the exec.Argument and register it under the IR
 		// SemiApply's ArgTag so the inner subtree's matching Argument leaf
 		// resolves to this instance and receives the outer row per iteration.
@@ -10785,15 +10843,15 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
-		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, body, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
-		restoreSchema(schema, outerSchemaSnap)
-		bopts.restoreScopeFacts(outerFacts)
+		bopts.endBody(outerFacts)
+		bopts.noteWidth(p, schema, outerWidth)
 		return exec.NewSemiApply(outer, inner, arg), nil
 
 	case *ir.AntiSemiApply:
@@ -10804,21 +10862,21 @@ func buildOperatorRec(
 		// Schema isolation on the inner side, identically to *ir.SemiApply above
 		// and for the same two reasons — [exec.AntiSemiApply] likewise forwards the
 		// outer row unchanged and discards the inner one. See that case's comment.
-		outerSchemaSnap := copySchema(schema)
-		outerFacts := bopts.snapshotScopeFacts()
+		outerWidth := bopts.columns(schema)
+		body, outerFacts := bopts.beginBody(p.Inner, schema, outerWidth)
 		arg := exec.NewArgument()
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
-		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, body, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
-		restoreSchema(schema, outerSchemaSnap)
-		bopts.restoreScopeFacts(outerFacts)
+		bopts.endBody(outerFacts)
+		bopts.noteWidth(p, schema, outerWidth)
 		return exec.NewAntiSemiApply(outer, inner, arg), nil
 
 	case *ir.CallSubquery:
@@ -10842,16 +10900,13 @@ func buildOperatorRec(
 		if err != nil {
 			return nil, err
 		}
-		// Snapshot the outer schema verbatim so we can restore it after
-		// the inner build. The inner subplan ends with a Projection that
-		// wipes-and-rewrites the shared schema map (buildIRProjection's
-		// post-projection schema reset) — any outer entry at idx < outerWidth
-		// would otherwise be lost or overwritten by an inner-only column
-		// name. Without this snapshot, downstream lookups for outer
-		// variables (n, b, …) miss the schema and return NULL.
-		outerSchemaSnap := copySchema(schema)
-		outerFacts := bopts.snapshotScopeFacts()
-		outerWidth := schemaWidth(schema)
+		// The inner subplan ends with a Projection that wipes and rewrites its
+		// column map (buildIRProjection's post-projection reset), so it is built
+		// with a map of its own ([buildOpts.beginBody]): any outer entry it lost or
+		// overwrote would leave a downstream lookup of an outer variable (n, b, …)
+		// without its column, and return NULL.
+		outerWidth := bopts.columns(schema)
+		body, outerFacts := bopts.beginBody(p.Inner, schema, outerWidth)
 		// Pre-allocate the exec.Argument and register it under the IR
 		// RollUpApply's ArgTag so the inner subtree's matching
 		// Argument leaf resolves to this instance and receives the
@@ -10860,27 +10915,20 @@ func buildOperatorRec(
 		if argByTag != nil {
 			argByTag[p.ArgTag] = arg
 		}
-		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		inner, err := buildOperator(p.Inner, walker, labelSrc, reg, params, body, idxMgr, procReg, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
 		if argByTag != nil {
 			delete(argByTag, p.ArgTag)
 		}
-		// The RollUpApply output is (outer columns…, collected list).
-		// Restore the outer schema verbatim, then register CollectVar at
-		// outerWidth so the final-projection lookup resolves to the list
-		// column. Inner-built variables (and any names the inner Projection
-		// rebound to outer slots) are dropped — only outer columns and the
-		// collected list survive downstream.
-		for k := range schema {
-			delete(schema, k)
-		}
-		for k, v := range outerSchemaSnap {
-			schema[k] = v
-		}
-		bopts.restoreScopeFacts(outerFacts)
+		// The RollUpApply output is (outer columns…, collected list): CollectVar is
+		// registered at outerWidth so the final-projection lookup resolves to the
+		// list column. Inner-built variables stay in the body's map; only the outer
+		// columns and the collected list survive downstream.
+		bopts.endBody(outerFacts)
 		schema[p.CollectVar] = outerWidth
+		bopts.noteWidth(p, schema, outerWidth+1)
 		// listEval is left nil — the inner subplan ends with a
 		// Projection that puts the comprehension's projected value at
 		// the row's first column, which is the default collection
@@ -10900,6 +10948,7 @@ func buildOperatorRec(
 		// or OptionalApply), reuse the same exec.Argument instance so the Apply
 		// driver and the leaf share state. Otherwise allocate a fresh, unbound
 		// Argument for standalone use.
+		bopts.keepWidth(p)
 		if argByTag != nil {
 			if a, ok := argByTag[p.Tag]; ok {
 				return a, nil
@@ -11181,11 +11230,20 @@ func buildOperatorRec(
 			return nil, err
 		}
 		// Use schemaWidth (max column index + 1) rather than len(schema) to
-		// determine the element column index.  buildIRProjection registers
-		// secondary expression-string keys that share an existing column index
-		// (e.g. schema["[1,2,3]"] == schema["lst"] == 0), which inflates
-		// len(schema) without widening the actual row.
-		schema[p.ElementVar] = schemaWidth(schema)
+		// determine the element column index: two names can share a column.
+		col := bopts.columns(schema)
+		// The list is an expression over the row below: it is bound to the columns
+		// before the element is one, as the loop variable of a FOREACH may have the
+		// name of a variable the list reads (rmp #3876).
+		op, err := buildUnwindOperator(p, child, schema, walker, params, reg, bopts)
+		if err != nil {
+			return nil, err
+		}
+		if _, shadows := schema[p.ElementVar]; shadows {
+			bopts.dropVariable(p.ElementVar)
+		}
+		schema[p.ElementVar] = col
+		bopts.noteWidth(p, schema, col+1)
 		// Tag the UNWIND element as a scalar column so buildIRProjection's
 		// Variable fast path does NOT upgrade an IntegerValue element into
 		// a NodeValue when the integer numerically equals a real NodeID.
@@ -11206,7 +11264,14 @@ func buildOperatorRec(
 			}
 			bopts.scalarCols[p.ElementVar] = struct{}{}
 		}
-		return buildUnwindOperator(p, child, schema, walker, params, reg, bopts)
+		return op, nil
+
+	case *ir.EntityCheck:
+		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		if err != nil {
+			return nil, err
+		}
+		return buildEntityCheck(p, child, schema, bopts), nil
 
 	case *ir.Distinct:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
@@ -11231,7 +11296,7 @@ func buildOperatorRec(
 		// Always advance the schema by 3 (including anonymous slots) so that
 		// schemaWidth(schema) tracks the actual row width — see the Expand case
 		// for rationale.
-		schemaBase := schemaWidth(schema)
+		schemaBase := bopts.columns(schema)
 		schema[p.FromVar+"__opt_dup"] = schemaBase
 		relKey := p.RelVar
 		if relKey == "" {
@@ -11293,13 +11358,30 @@ func buildOperatorRec(
 			fromCol = col
 		}
 
+		// The list a bound relationship variable holds is walked (rmp #3904). It is
+		// read as the row holds it, before the hop's own columns are added.
+		listCol, flatList := -1, false
+		if p.ListVar != "" {
+			col, ok := schema[p.ListVar]
+			if !ok {
+				return nil, fmt.Errorf("cypher: no column holds the relationship list %q", p.ListVar)
+			}
+			_, flatList = bopts.vleRelMeta[p.ListVar]
+			listCol = col
+		}
+		if p.BindsFrom {
+			// The walk emits its start node before the columns below.
+			fromCol = -1
+			schema[p.FromVar] = bopts.columns(schema)
+		}
+
 		// VarLengthExpand emits: inputRow... || pathList || dstNodeID.
 		// pathList is a flat alternating ListValue
 		// [srcID, fwdPos0, dst0, dir0, ...] (stride [exec.VLEHopStride]).
 		// Always advance schema by 2 — the two emitted COLUMNS (pathList and
 		// dstNodeID), independent of the per-hop list stride; anonymous slots
 		// receive synthetic keys so schemaWidth(schema) matches the row width.
-		schemaBaseVLE := schemaWidth(schema)
+		schemaBaseVLE := bopts.columns(schema)
 		relKey := p.RelVar
 		if relKey == "" {
 			relKey = fmt.Sprintf("__anon_vlrel_%d", schemaBaseVLE)
@@ -11326,14 +11408,16 @@ func buildOperatorRec(
 				seg.edgeType = p.RelTypes[0]
 				seg.acceptedTypes = append([]string(nil), p.RelTypes...)
 			}
-			info, exists := bopts.pathVarMeta[p.PathVar]
-			if !exists {
-				info = pathVarInfo{listCol: seg.listCol, edgeType: seg.edgeType}
+			info := bopts.pathVarMeta[p.PathVar]
+			firstVLE := len(info.segments) == 0
+			if firstVLE {
+				info.listCol, info.edgeType = seg.listCol, seg.edgeType
 			}
 			info.segments = append(info.segments, seg)
+			info.fixed = append(slices.Clip(info.fixed), false)
 			bopts.pathVarMeta[p.PathVar] = info
 			// Also register in schema so variable is accessible.
-			if !exists {
+			if firstVLE {
 				schema[p.PathVar] = schemaBaseVLE
 			}
 		}
@@ -11384,6 +11468,18 @@ func buildOperatorRec(
 		// cursors over the whole type set, with its state charged to the
 		// statement's memory account; no CSR pair or position table is built.
 		ps := pagedOf(g)
+		if p.ListVar != "" {
+			return exec.NewPagedRelListWalk(child, ps, &exec.PagedRelListConfig{
+				Types:           p.RelTypes,
+				ExcludedRelCols: excludedCols,
+				InputCol:        fromCol,
+				ListCol:         listCol,
+				FlatList:        flatList,
+				MinHops:         minHops,
+				MaxHops:         maxHops,
+				Direction:       dir,
+			}), nil
+		}
 		return exec.NewPagedVarLengthExpand(child, ps, &exec.PagedVarLengthConfig{
 			Types:            p.RelTypes,
 			ExcludedRelCols:  excludedCols,
@@ -11427,12 +11523,12 @@ func buildOperatorRec(
 				info.leadingCol = col
 			}
 		}
-		// A path bound by CREATE (`CREATE p = (a)-[:T]->(b)`, rmp #3212) has
-		// no Expand triplets: every element of its chain is a variable the
-		// CREATE operators wrote into the schema (the IR names anonymous
-		// elements of a named CREATE path), so the steps are read from the
-		// chain directly, in document order.
-		if steps, ok := createPathChainSteps(p, schema); ok {
+		// A path bound by CREATE (rmp #3212) or MERGE has no Expand triplets:
+		// every element of its chain is a variable the write put in a column (the
+		// IR names the anonymous ones), so the steps are read from the chain
+		// directly, in document order. The triplets the child build registered are
+		// those of the clauses before the write (rmp #3901).
+		if steps, ok := writtenPathSteps(p, schema); ok {
 			info.steps = steps
 			if bopts.pathVarChain == nil {
 				bopts.pathVarChain = make(map[string]pathChainInfo)
@@ -11457,24 +11553,12 @@ func buildOperatorRec(
 		}
 		info.steps = make([]pathChainStep, 0, nSteps)
 		chainIdx := 0
-		prevCol := info.leadingCol
 		for i := 0; i < nSteps && chainIdx < len(p.Chain); {
 			if p.Chain[chainIdx].IsLeading {
 				chainIdx++
 				continue
 			}
 			step := added[i]
-			// A step must run from the node the path has reached to the next
-			// one. A write operator may register its hop in stored order — a
-			// MergeRelationship over two bound endpoints of an incoming
-			// pattern `(a)<-[:R]-(b)` registers (b, r, a) — which made the
-			// path repeat a and drop b (rmp #3217). Orient it from the
-			// previous node; the stored direction of the relationship itself
-			// is resolved from the edge (pathHopStoredInverted).
-			if step.srcCol != prevCol && step.dstCol == prevCol {
-				step.srcCol, step.dstCol = step.dstCol, step.srcCol
-			}
-			prevCol = step.dstCol
 			// Prefer the AST-declared rel type when present; the live-graph
 			// lookup in buildIRProjection takes precedence at row time.
 			if len(p.Chain[chainIdx].RelTypes) > 0 && step.edgeType == "" {
@@ -11548,12 +11632,8 @@ func guardEntityTarget(child exec.Operator, varName string, schema map[string]in
 	if bopts == nil {
 		return child
 	}
-	_, scalar := bopts.scalarCols[varName]
-	if !scalar {
-		_, scalar = bopts.projAliasScalarCols[varName]
-	}
 	col, inSchema := schema[varName]
-	if !scalar || !inSchema {
+	if !inSchema || !bopts.aliasHasScalarFact(varName) {
 		return child
 	}
 	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {
@@ -11606,15 +11686,16 @@ func checkedDeleteTarget(eval func(exec.Row) (expr.Value, error)) func(exec.Row)
 	}
 }
 
-// createPathChainSteps returns the steps of a named path whose pattern was
-// created by the CREATE directly beneath it, read from the chain's variables in
-// document order: each step runs from the preceding node's column, through the
-// relationship's column, to the next node's column. ok is false when p does not
-// sit directly on a CREATE operator or when any chain variable has no column,
-// so the caller falls back to the Expand-triplet mapping.
-func createPathChainSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
+// writtenPathSteps returns the steps of a named path whose pattern was written by the
+// CREATE or MERGE directly beneath it, read from the chain's variables in document
+// order: each step runs from the preceding node's column, through the relationship's
+// column, to the next node's column, whatever the stored direction of the relationship,
+// which is resolved from the edge ([resolveHopRel]; rmp #3217). ok is false when p does
+// not sit directly on such an operator or when any chain variable has no column, so the
+// caller falls back to the Expand-triplet mapping.
+func writtenPathSteps(p *ir.NamedPath, schema map[string]int) (steps []pathChainStep, ok bool) {
 	switch p.Child.(type) {
-	case *ir.CreateRelationship, *ir.CreateNode:
+	case *ir.CreateRelationship, *ir.CreateNode, *ir.Merge, *ir.MergeRelationship, *ir.MergePattern:
 	default:
 		return nil, false
 	}
@@ -12000,7 +12081,7 @@ func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidd
 		*ast.ListComprehension, *ast.ReduceExpr:
 		return true
 	case *ast.FunctionInvocation:
-		if ir.IsAggregateFunc(n.Name) || n.CountStar {
+		if ir.IsAggregateFunc(n.Builtin()) || n.CountStar {
 			return true
 		}
 		if ir.IsNonDeterministicCall(n) {
@@ -12105,7 +12186,6 @@ func (b *buildOpts) forWorker() *buildOpts {
 	cp.scalarCols = nil
 	cp.projAliasScalarCols = nil
 	cp.aggKeyScalarCols = nil
-	cp.preprojectedCols = nil
 	cp.edgeVarMeta = nil
 	cp.pathVarMeta = nil
 	cp.pathVarChain = nil
@@ -12114,6 +12194,7 @@ func (b *buildOpts) forWorker() *buildOpts {
 	// Bind-plan log: a worker builds its subtree at execution time and must not
 	// append to the shared log's backing array; it keeps a log of its own.
 	cp.pendingBindPlans = nil
+	cp.width, cp.widthOf, cp.widthHanded, cp.planIndex, cp.writeSchema = knownWidth{}, nil, false, nil, nil
 	// Bind-plan slab: a copied slice header would hand the worker the SAME unused
 	// slots the parent build still carves from. A worker allocates its plans one
 	// by one (rmp #3345).
@@ -12223,8 +12304,8 @@ func (b *buildOpts) forWorker() *buildOpts {
 //
 // # What it carries, and what it deliberately does not
 //
-// Only the five scope-independent services above. Everything else is left at its
-// zero value, which is exactly the state the inner build saw before this existed —
+// Only the scope-independent services listed in the body. Everything else is left
+// at its zero value, which is exactly the state the inner build saw before this existed —
 // so this fix cannot change the shape of any inner plan, only what its predicates
 // can see. Four omissions are load-bearing rather than incidental:
 //
@@ -12251,12 +12332,18 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		return &buildOpts{}
 	}
 	return &buildOpts{
-		subEval:  b.subEval,
-		patEval:  b.patEval,
+		subEval: b.subEval,
+		patEval: b.patEval,
+		// A subquery of a writing statement reads the entities its seed holds as the
+		// statement now sees them (rmp #3878). Scope-independent: it is keyed by entity.
+		fresh:    b.fresh,
 		queryCtx: b.queryCtx,
 		// The statement's memory account (rmp #3378). Scope-independent: an inner
 		// scope's breakers retain memory of the same statement.
 		memStmt: b.memStmt,
+		// The procedures a CALL of the inner scope may name (rmp #3857): one
+		// registry per engine.
+		procReg: b.procReg,
 		// The labelled-count differential-test seam (rmp #2654). Carried because a
 		// control arm that stops being a control inside a subquery is not a control:
 		// the field's whole purpose is to hold for the WHOLE build, and it is
@@ -13049,15 +13136,11 @@ func buildEagerAggregation(
 	for _, aggExpr := range p.Aggregates {
 		// Two-arg aggregates (percentileCont, percentileDisc) carry the
 		// percentile parameter in SecondArgExpr. Evaluate it once at
-		// build time so the factory bakes the value in. Single-arg
-		// aggregates pass expr.Null which is ignored downstream. The
-		// openCypher TCK (Aggregation6 [5]) treats a row-dependent
-		// percentile (e.g. a bare Variable that resolves only at row
-		// time) as ArgumentError: NumberOutOfRange — propagate that
-		// distinction by leaving secondArg as Null when the
-		// build-time eval cannot bind every leaf to a constant, then
-		// rely on aggregateFactory's strict numeric check below to
-		// surface the typed error.
+		// build time so the factory bakes the value in, and raise its
+		// error (rmp #3916). Single-arg aggregates pass expr.Null,
+		// which they ignore. The openCypher TCK (Aggregation6 [5])
+		// treats a row-dependent percentile (e.g. a bare Variable that
+		// resolves only at row time) as ArgumentError: NumberOutOfRange.
 		var secondArg = expr.Null
 		var secondArgIsRowDependent bool
 		if aggExpr.SecondArgExpr != nil {
@@ -13065,9 +13148,10 @@ func buildEagerAggregation(
 				secondArgIsRowDependent = true
 			} else {
 				v, evErr := expr.Eval(aggExpr.SecondArgExpr, expr.RowContext{}, params, reg)
-				if evErr == nil {
-					secondArg = v
+				if evErr != nil {
+					return nil, evErr
 				}
+				secondArg = v
 			}
 		}
 		_ = secondArgIsRowDependent
@@ -13460,10 +13544,6 @@ func installAggOutputSchema(p *ir.EagerAggregation, schemaSnap, schema map[strin
 	// Mark every aggregate output column as scalar so that buildIRProjection's
 	// Variable fast-path does not mis-upgrade an integer count/sum/avg result into
 	// a NodeValue when the integer coincides with a real NodeID.
-	// Mark every grouping-key column as preprojected so the colliding-alias
-	// guard in buildIRProjection's schema-name fast path keeps the fast path
-	// instead of routing through general eval (which would re-interpret the
-	// variable as the original pre-aggregation value).
 	if bopts != nil {
 		if bopts.scalarCols == nil {
 			bopts.scalarCols = make(map[string]struct{})
@@ -13487,12 +13567,6 @@ func installAggOutputSchema(p *ir.EagerAggregation, schemaSnap, schema map[strin
 				continue
 			}
 			bopts.scalarCols[aggExpr.OutputName] = struct{}{}
-		}
-		if bopts.preprojectedCols == nil {
-			bopts.preprojectedCols = make(map[string]struct{})
-		}
-		for _, varName := range p.GroupBy {
-			bopts.preprojectedCols[varName] = struct{}{}
 		}
 		// Computed (non-Variable) grouping keys evaluate to a scalar at
 		// the EagerAggregation's pre-projection — e.g. `WITH a.num2 % 3
@@ -13890,9 +13964,8 @@ func validPercentileParam(v expr.Value) (float64, error) {
 		}
 		return f, nil
 	}
-	// Unset or non-numeric: default to median (0.5) for the non-failing
-	// happy paths.
-	return 0.5, nil
+	// A missing argument is a null here.
+	return 0, fmt.Errorf("ArgumentError.InvalidArgumentType: percentile must be a number in [0.0, 1.0], got %s", v.Kind())
 }
 
 // sortKeyEvalCount counts how many times a compiled ORDER BY key evaluator
@@ -13913,8 +13986,8 @@ var sortKeyEvalCount atomic.Uint64
 // irSortKeys converts a slice of ir.SortItem to exec.SortKey values.
 //
 // Resolution strategy (per item):
-//  1. Direct schema lookup by expression string — covers the common case where
-//     the sort key is a projected column (name or alias matches).
+//  1. A key that is a lone variable, or that has no expression, names a column of the
+//     row. The text of any other key names nothing: `n.k` may be an alias.
 //  2. If (1) fails and the item carries an AST expression (si.Expr != nil),
 //     compile an expression evaluator that derives the sort value from the row
 //     context at runtime. This handles ORDER BY on expressions that are not
@@ -13935,8 +14008,14 @@ func irSortKeys(
 ) []exec.SortKey {
 	keys := make([]exec.SortKey, 0, len(items))
 	for _, si := range items {
-		// Case 1: direct lookup by expression string.
-		if col, ok := schema[si.Expression]; ok {
+		// Case 1: the key is a column.
+		name := si.Expression
+		if v, isVar := si.Expr.(*ast.Variable); isVar {
+			name = v.Name
+		} else if si.Expr != nil {
+			name = ""
+		}
+		if col, ok := schema[name]; ok && name != "" {
 			keys = append(keys, exec.SortKey{
 				ColIdx:    col,
 				Ascending: !si.Descending,
@@ -13986,6 +14065,24 @@ func irSortKeys(
 	return keys
 }
 
+// standaloneCallColumns returns the result columns of a CALL that is a whole
+// statement: the names it yields or, without a YIELD, the output columns the
+// procedure declares.
+func standaloneCallColumns(p *ir.ProcedureCall, procReg *procs.Registry) []string {
+	if len(p.YieldVars) != 0 || procReg == nil {
+		return p.YieldVars
+	}
+	entry, err := procReg.Lookup(p.Namespace, p.Name)
+	if err != nil {
+		return nil
+	}
+	cols := make([]string, len(entry.Sig.Outputs))
+	for i, out := range entry.Sig.Outputs {
+		cols[i] = out.Name
+	}
+	return cols
+}
+
 // buildProcedureCallOperator builds a ProcedureCallOp from an *ir.ProcedureCall node.
 // When procReg is nil, it falls back to an empty registry which will return
 // ErrProcNotFound at runtime.
@@ -14023,11 +14120,9 @@ func buildProcedureCallOperator(
 		return nil, fmt.Errorf("cypher: ProcedureCall %q: %w", p.Name, err)
 	}
 
-	// Build argument evaluators. Each argument string is either a
-	// variable reference resolved via the current schema, or a literal
-	// (quoted string, integer, float, boolean, null) materialised once
-	// at plan-build time. The latter is the common case for TCK
-	// fixtures and any hand-written CALL with explicit constants.
+	// Build argument evaluators. An argument is an expression like any other and is
+	// evaluated as one ([buildProcArgExpr]); a plan node without the expressions
+	// falls back to their text ([buildProcArgEvaluator]).
 	//
 	// When the declared input kind is FLOAT and the evaluator yields an
 	// IntegerValue, the value is widened to FloatValue at runtime so the
@@ -14065,10 +14160,9 @@ func buildProcedureCallOperator(
 					p.Name, paramName, paramName,
 				)
 			}
-			if entry.Sig.Inputs[i] == expr.KindFloat {
-				if iv, isInt := v.(expr.IntegerValue); isInt {
-					v = expr.FloatValue(float64(iv))
-				}
+			v, err := procArgOfKind(p.Name, i, entry.Sig.Inputs[i], v)
+			if err != nil {
+				return nil, err
 			}
 			captured := v
 			argEvals[i] = func(_ exec.Row) (expr.Value, error) { return captured, nil }
@@ -14076,21 +14170,23 @@ func buildProcedureCallOperator(
 	} else {
 		argEvals = make([]func(exec.Row) (expr.Value, error), len(p.Arguments))
 		for i, argStr := range p.Arguments {
-			baseEval := buildProcArgEvaluator(argStr, schema)
-			if i < len(entry.Sig.Inputs) && entry.Sig.Inputs[i] == expr.KindFloat {
-				inner := baseEval
-				argEvals[i] = func(row exec.Row) (expr.Value, error) {
-					v, err := inner(row)
-					if err != nil {
-						return v, err
-					}
-					if iv, ok := v.(expr.IntegerValue); ok {
-						return expr.FloatValue(float64(iv)), nil
-					}
-					return v, nil
-				}
+			var baseEval func(exec.Row) (expr.Value, error)
+			if i < len(p.ArgExprs) {
+				baseEval = buildProcArgExpr(p.ArgExprs[i], schema, walker, params, reg, bopts)
 			} else {
-				argEvals[i] = baseEval
+				baseEval = buildProcArgEvaluator(argStr, schema)
+			}
+			want := expr.KindNull
+			if i < len(entry.Sig.Inputs) {
+				want = entry.Sig.Inputs[i]
+			}
+			argEvals[i] = func(row exec.Row) (expr.Value, error) {
+				v, err := baseEval(row)
+				if err != nil {
+					return nil, err
+				}
+				// A procedure observes its arguments whole (rmp #3339).
+				return procArgOfKind(p.Name, i, want, expr.ResolveLazyNodes(v))
 			}
 		}
 	}
@@ -14188,13 +14284,50 @@ func buildProcedureCallOperator(
 			schema[v] = schemaWidth(schema)
 		}
 	}
+	// A yielded number is a number: without the fact a reader takes it for the id of
+	// a node (rmp #3843).
+	if bopts != nil {
+		for i, v := range yieldVars {
+			if di, ok := declaredIdx[sourceNames[i]]; ok && entry.Sig.Outputs[di].Kind != expr.KindNode {
+				bopts.scalarCols = addFact(bopts.scalarCols, v)
+			}
+		}
+	}
 	_ = emitSlots // reserved for future column subsetting; today ProcedureCallOp emits all declared columns
 
-	if bopts != nil && bopts.pinnedRead {
-		// A procedure observes its arguments whole (rmp #3339).
-		resolveProcArgs(argEvals)
-	}
 	return exec.NewProcedureCallOp(p.Namespace, p.Name, argEvals, yieldVars, child, effectiveProcReg), nil
+}
+
+// buildProcArgExpr returns the evaluator of the CALL argument e over the row schema
+// describes. The procedure is host code and may keep what it receives, so a node, a
+// relationship or a path reaches it whole, at any depth, and never as the id the row
+// carries (rmp #3857).
+func buildProcArgExpr(e ast.Expression, schema map[string]int, walker nodeWalkerIface, params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts) func(exec.Row) (expr.Value, error) {
+	var g *lpg.ReadView[string, float64]
+	if lw, ok := walker.(*lpgNodeWalker); ok {
+		g = lw.g
+	}
+	plan := newOwnedExprPlan(newRowSchema(columnsFor(schema, e)), bopts, g, e)
+	return func(row exec.Row) (expr.Value, error) {
+		return evalRowPooledOwned(e, row, plan, params, reg)
+	}
+}
+
+// procArgOfKind returns v as argument i of the procedure name, whose signature
+// declares the kind want there: an INTEGER is widened to a declared FLOAT, and any
+// other mismatch is an error. [expr.KindNull] declares any kind, and null is a value
+// of every kind.
+func procArgOfKind(name string, i int, want expr.Kind, v expr.Value) (expr.Value, error) {
+	if want == expr.KindNull || v == nil || v.Kind() == want || v.Kind() == expr.KindNull {
+		return v, nil
+	}
+	if iv, ok := v.(expr.IntegerValue); ok && want == expr.KindFloat {
+		return expr.FloatValue(float64(iv)), nil
+	}
+	return nil, &expr.EvalError{Msg: fmt.Sprintf(
+		"InvalidArgumentType: procedure %q argument %d expects %s, got %s",
+		name, i, want, v.Kind(),
+	)}
 }
 
 // buildProcArgEvaluator returns a row-evaluator for a single CALL
@@ -14373,11 +14506,13 @@ func tryBuildIndexSeekFromSelection(
 		// per catalog epoch per cached plan (rmp #3329); see
 		// [buildOpts.coveringHashIndexes].
 		for _, sub := range bopts.coveringHashIndexes(idxMgr, label, propKey) {
-			if op, ok := tryNewHashSeekGuarded(sub, seekVal, &guard); ok {
-				schema[nodeVar] = schemaWidth(schema)
-				bopts.hints.claimIndex(nodeVar, label, propKey)
-				return op, true, nil
+			op, ok := tryNewHashSeekGuarded(sub, seekVal, &guard)
+			if !ok {
+				continue
 			}
+			bopts.bindLeaf(sel, schema, nodeVar)
+			bopts.hints.claimIndex(nodeVar, label, propKey)
+			return op, true, nil
 		}
 	}
 	return nil, false, nil
@@ -14574,7 +14709,7 @@ func resolveCountExpr(e ast.Expression, params map[string]expr.Value, reg expr.F
 //
 // Neo4j spells this Math.addExact and throws on overflow. This engine must not:
 // its pinned pagination contract says a SKIP past the end of the input returns
-// zero rows rather than erroring (internal/sim/surface_order.go). The planner
+// zero rows rather than erroring. The planner
 // separately refuses to fuse when BOTH bounds are literals and their sum
 // overflows (ir.fusibleTopBound), which is the case it can decide before the
 // parameters are known.
@@ -14846,7 +14981,7 @@ func buildUnwindOperator(
 		g = lw.g
 	}
 
-	schemaSnap := newRowSchema(copySchema(schema))
+	schemaSnap := newRowSchema(columnsFor(schema, p.ListExpr))
 	listExpr := p.ListExpr
 	capturedParams := params
 	capturedReg := reg
@@ -14944,8 +15079,8 @@ type nodeScalarUse struct {
 	// that ALSO appears as a value use (comparison, function arg, arithmetic,
 	// bare `v.k`, …) is value-needed and is dropped from presenceKeys after the
 	// walk (the C1 invariant in [analyseNodeScalarUse]), so the two sets are
-	// always disjoint. presenceKeys is consulted only for relationship variables
-	// today; for node variables it is harmless (the node path ignores it).
+	// always disjoint. Every entity value built from a use must cover these keys
+	// as well as keys: a key left out would read as null (rmp #3831).
 	presenceKeys map[string]struct{}
 	// presenceKeyOrder and presenceMaps intern the presence path's answer (rmp
 	// #2386). The map that path returns holds one constant placeholder per
@@ -15023,12 +15158,18 @@ type nodeScalarUse struct {
 	pathLengthOnly bool
 	// keyReads counts the property reads of the variable the expression spells
 	// (n.k, n["k"], n.k IS NULL), and prefetchKeys — set by
-	// [nodeScalarUse.finishPrefetch] when there are at least two — is the sorted
+	// [nodeScalarUse.finishPrefetch] when there is at least one — is the sorted
 	// set of keys they read (rmp #3336). A lazy node drawn from a pooled arena
-	// then reads all of them in one snapshot call ([nodePropPrefetch]). Read-only
+	// then reads all of them in one snapshot call ([nodePropPrefetch]), and a
+	// concrete partial node holds exactly them ([pagedPartialNode]). Read-only
 	// once the analysis returns.
 	keyReads     int
 	prefetchKeys []string
+	// absentProps holds null under every one of prefetchKeys: the properties of a
+	// concrete partial node that has none of them (rmp #3831). Built once per
+	// analysis, so that such a row allocates no map, and read-only afterwards. nil
+	// for a variable that is never bound to a concrete partial value.
+	absentProps expr.MapValue
 	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
 	// its identity by a subquery body (rmp #3198), whose seed row carries the id,
 	// or as a node element of a pattern predicate (rmp #3319), which reads only
@@ -15374,9 +15515,10 @@ func (u *nodeScalarUse) otherwiseUnused() bool {
 // properties at all, nil otherwise (rmp #3336). Two or more reads are served by
 // one batch read. A single read is served by a batch of one key, read on first
 // use through the slot's position memo (rmp #3346): the shared resolver would
-// resolve the key's interned id and binary-search a wide bag on every row.
+// resolve the key's interned id and binary-search a wide bag on every row. It
+// also sets absentProps, so it must run after the walk set the need flags.
 func (u *nodeScalarUse) finishPrefetch() {
-	u.prefetchKeys = nil
+	u.prefetchKeys, u.absentProps = nil, nil
 	if u.keyReads < 1 || len(u.keys)+len(u.presenceKeys) == 0 {
 		return
 	}
@@ -15391,6 +15533,13 @@ func (u *nodeScalarUse) finishPrefetch() {
 	}
 	slices.Sort(ks)
 	u.prefetchKeys = ks
+	if !u.hasScalarFnNeed() {
+		return
+	}
+	u.absentProps = make(expr.MapValue, len(ks))
+	for _, k := range ks {
+		u.absentProps[k] = expr.Null
+	}
 }
 
 // presenceInternMaxKeys bounds the interned presence table at 2^4 = 16 maps per
@@ -15438,7 +15587,7 @@ func (u *nodeScalarUse) internPresenceMaps() {
 // lengthArgVariable reports the variable of a call length(<bare variable>): a
 // single-argument, non-DISTINCT, non-namespaced call of length.
 func lengthArgVariable(v *ast.FunctionInvocation) (string, bool) {
-	if len(v.Namespace) != 0 || v.Distinct || v.CountStar || len(v.Args) != 1 || !strings.EqualFold(v.Name, "length") {
+	if v.Distinct || v.CountStar || len(v.Args) != 1 || v.Builtin() != "length" {
 		return "", false
 	}
 	rv, ok := v.Args[0].(*ast.Variable)
@@ -15477,14 +15626,14 @@ func classifyFieldExtractor(v *ast.FunctionInvocation, get func(string) *nodeSca
 	// Only a bare, single-argument, non-DISTINCT, non-namespaced call matches:
 	// a namespaced call (apoc.id, …) is a different function, and DISTINCT /
 	// COUNT(*) are not field extractors.
-	if len(v.Namespace) != 0 || v.Distinct || v.CountStar || len(v.Args) != 1 {
+	if v.Distinct || v.CountStar || len(v.Args) != 1 {
 		return false
 	}
 	rv, ok := v.Args[0].(*ast.Variable)
 	if !ok {
 		return false
 	}
-	switch strings.ToLower(v.Name) {
+	switch v.Builtin() {
 	case "id", "elementid":
 		u := get(rv.Name)
 		u.needsIDOnly, u.idExtract = true, true
@@ -15719,8 +15868,12 @@ var nodeKeyNamesPlaceholder = expr.BoolValue(true)
 //   - keys(n) AND a real value read (n.k) co-occur — full real map (keys(n)
 //     sees every key, n.k reads its true value);
 //   - keys(n) only — a KEY-NAMES placeholder map (no value boxing);
-//   - only value reads (n.k) — just those touched keys with real values;
+//   - only named reads (n.k, n.k IS NULL) — just those touched keys with real
+//     values, or null for a property the node does not have;
 //   - neither — nil.
+//
+// In the last two cases the node is marked partial: reading any other property
+// is an error and not null (rmp #3831).
 //
 // Returns (zero, false) when v is not a resolved NodeID (a plain integer, a
 // Deleted NodeValue stamped by DELETE, etc.), so the caller falls back to the
@@ -15756,7 +15909,7 @@ func buildNodeValueFromID(id graph.NodeID, g *lpg.ReadView[string, float64]) exp
 // bound in the preceding MATCH pattern. Returns (zero, false) when the row
 // does not contain the expected columns or when the leading column does
 // not carry a recognisable node value.
-func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadView[string, float64], bopts *buildOpts) (expr.PathValue, bool) {
+func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadView[string, float64]) (expr.PathValue, bool) {
 	if cinfo.leadingCol >= len(row) {
 		return expr.PathValue{}, false
 	}
@@ -15806,10 +15959,7 @@ func buildPathValueFromChainInfo(row exec.Row, cinfo pathChainInfo, g *lpg.ReadV
 			return expr.PathValue{}, false
 		}
 		dstNode := buildNodeValueFromID(dstID, g)
-		pathStart := nodes[len(nodes)-1].ID
-		pathEnd := dstNode.ID
-		reversed := pathHopStoredInverted(g, pathStart, pathEnd, uint64(edgeIDVal))
-		rels = append(rels, resolveHopRel(bopts, g, pathStart, pathEnd, uint64(edgeIDVal), reversed, step.edgeType, nil))
+		rels = append(rels, resolveHopRel(g, nodes[len(nodes)-1].ID, dstNode.ID, uint64(edgeIDVal), step.edgeType))
 		nodes = append(nodes, dstNode)
 	}
 	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
@@ -15844,7 +15994,8 @@ func chainHopNullPadded(row exec.Row, cinfo pathChainInfo) bool {
 	return false
 }
 
-// buildPathValueFromVLEMeta reconstructs an [expr.PathValue] from the flat
+// buildPathValueFromVLEMeta reconstructs an [expr.PathValue] of a named path with a
+// variable-length part, from the columns of its fixed hops and the flat
 // alternating ListValue [srcID, fwdPos0, dst0, dir0, fwdPos1, dst1, dir1, …]
 // (stride [exec.VLEHopStride]) that the
 // VarLengthExpand operator deposits into the named-path column described by
@@ -15852,81 +16003,106 @@ func chainHopNullPadded(row exec.Row, cinfo pathChainInfo) bool {
 // factored out so that buildRowCtx can produce a real PathValue for
 // expression evaluation (e.g. `relationships(p)`, `nodes(p)`,
 // `length(p)` over var-length paths). Returns (zero, false) when the
-// column is missing, not a ListValue, empty, or carries non-integer entries.
-func buildPathValueFromVLEMeta(row exec.Row, pmeta pathVarInfo, g *lpg.ReadView[string, float64], bopts *buildOpts) (expr.PathValue, bool) {
-	segments := pmeta.segments
-	if len(segments) == 0 {
-		segments = []pathVarSegment{{listCol: pmeta.listCol, edgeType: pmeta.edgeType}}
-	}
+// column is missing or does not hold what the plan put there; see
+// [pathVarInfo.walk].
+func buildPathValueFromVLEMeta(row exec.Row, pmeta *pathVarInfo, g *lpg.ReadView[string, float64]) (expr.PathValue, bool) {
 	var nodes []expr.NodeValue
 	var rels []expr.RelationshipValue
-	// Prepend any leading fixed-length Expand hops captured during
-	// plan build. Each leading step contributes a (rel, dst) pair;
-	// the first step also seeds the path's lead node from its srcCol
-	// (Match6 [14] `(:Start)<-[:CONNECTED_TO]-()-[...VLE...]-` puts
-	// :Start at position 0 of the path before the VLE list takes over).
-	for i, step := range pmeta.leadingSteps {
-		if step.edgeCol >= len(row) || step.dstCol >= len(row) || step.srcCol >= len(row) {
-			break
+	start := func(id uint64) {
+		if len(nodes) == 0 {
+			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(id), g))
 		}
-		edgeIDVal, eOK := row[step.edgeCol].(expr.IntegerValue)
-		dstIDVal, dOK := row[step.dstCol].(expr.IntegerValue)
-		srcIDVal, sOK := row[step.srcCol].(expr.IntegerValue)
-		if !eOK || !dOK || !sOK {
-			break
-		}
-		if i == 0 {
-			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(srcIDVal), g))
-		}
-		dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
-		prevID := nodes[len(nodes)-1].ID
-		reversed := pathHopStoredInverted(g, prevID, dstNode.ID, uint64(edgeIDVal))
-		rels = append(rels, resolveHopRel(bopts, g, prevID, dstNode.ID, uint64(edgeIDVal), reversed, step.edgeType, nil))
-		nodes = append(nodes, dstNode)
 	}
-	leadingNodeCount := len(nodes)
-	for segIdx, seg := range segments {
+	ok := pmeta.walk(row, func(step *pathChainStep, src, edge, dst uint64) {
+		start(src)
+		rels = append(rels, resolveHopRel(g, nodes[len(nodes)-1].ID, dst, edge, step.edgeType))
+		nodes = append(nodes, buildNodeValueFromID(graph.NodeID(dst), g))
+	}, start, func(seg *pathVarSegment, edge, dst uint64) {
+		rels = append(rels, resolveHopRel(g, nodes[len(nodes)-1].ID, dst, edge, seg.edgeType))
+		nodes = append(nodes, buildNodeValueFromID(graph.NodeID(dst), g))
+	})
+	if !ok || len(nodes) == 0 {
+		return expr.PathValue{}, false
+	}
+	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
+}
+
+// walk visits the hops of the path in row, in pattern order: hop for each hop of a
+// fixed part, and for each variable-length part, which may have no hop, start with
+// its first node and then listed for each of its hops. It returns false when a
+// column does not hold what the plan put there, as in a row an OPTIONAL MATCH padded
+// with nulls.
+func (p *pathVarInfo) walk(row exec.Row, hop func(step *pathChainStep, src, edge, dst uint64), start func(id uint64), listed func(seg *pathVarSegment, edge, dst uint64)) bool {
+	steps, segments := p.leadingSteps, p.segments
+	if len(segments) == 0 {
+		segments = []pathVarSegment{{listCol: p.listCol, edgeType: p.edgeType}}
+	}
+	for part := 0; len(steps)+len(segments) > 0; part++ {
+		fixed := len(steps) > 0
+		if part < len(p.fixed) {
+			fixed = p.fixed[part]
+		}
+		if fixed {
+			step := &steps[0]
+			steps = steps[1:]
+			src, ok1 := entityCellID(row, step.srcCol)
+			edge, ok2 := entityCellID(row, step.edgeCol)
+			dst, ok3 := entityCellID(row, step.dstCol)
+			if !ok1 || !ok2 || !ok3 {
+				return false
+			}
+			hop(step, src, edge, dst)
+			continue
+		}
+		seg := &segments[0]
+		segments = segments[1:]
 		if seg.listCol >= len(row) {
-			return expr.PathValue{}, false
+			return false
 		}
 		lv, ok := row[seg.listCol].(expr.ListValue)
 		if !ok {
-			return expr.PathValue{}, false
+			return false
 		}
 		if len(lv) == 0 {
 			continue
 		}
-		nHops := (len(lv) - 1) / exec.VLEHopStride
-		if segIdx == 0 && leadingNodeCount == 0 {
-			leadID, ok2 := lv[0].(expr.IntegerValue)
-			if !ok2 {
-				return expr.PathValue{}, false
-			}
-			nodes = append(nodes, buildNodeValueFromID(graph.NodeID(leadID), g))
+		first, ok := lv[0].(expr.IntegerValue)
+		if !ok {
+			return false
 		}
-		for h := 0; h < nHops; h++ {
-			fwdPos, ok1 := lv[1+exec.VLEHopStride*h].(expr.IntegerValue)
-			dstIDVal, ok2 := lv[2+exec.VLEHopStride*h].(expr.IntegerValue)
-			dirVal, ok3 := lv[3+exec.VLEHopStride*h].(expr.IntegerValue)
+		start(uint64(first))
+		for at := 1; at+exec.VLEHopStride <= len(lv); at += exec.VLEHopStride {
+			edge, ok1 := lv[at].(expr.IntegerValue)
+			dst, ok2 := lv[at+1].(expr.IntegerValue)
+			_, ok3 := lv[at+2].(expr.IntegerValue)
 			if !ok1 || !ok2 || !ok3 {
-				return expr.PathValue{}, false
+				return false
 			}
-			dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), g)
-			if len(nodes) == 0 {
-				if iv, ok4 := lv[0].(expr.IntegerValue); ok4 {
-					nodes = append(nodes, buildNodeValueFromID(graph.NodeID(iv), g))
-				}
-			}
-			prev := nodes[len(nodes)-1]
-			nodes = append(nodes, dstNode)
-			reversed := int(dirVal) == exec.VLEDirReverse
-			rels = append(rels, resolveHopRel(bopts, g, prev.ID, dstNode.ID, uint64(fwdPos), reversed, seg.edgeType, seg.acceptedTypes))
+			listed(seg, uint64(edge), uint64(dst))
 		}
 	}
-	if len(nodes) == 0 {
-		return expr.PathValue{}, false
+	return true
+}
+
+// entityCellID returns the id of the node or relationship in column col of row: the
+// raw id an expand emits, or the value a projection or a write operator put there.
+func entityCellID(row exec.Row, col int) (uint64, bool) {
+	if col >= len(row) {
+		return 0, false
 	}
-	return expr.PathValue{Nodes: nodes, Relationships: rels}, true
+	switch v := row[col].(type) {
+	case expr.IntegerValue:
+		return uint64(v), true
+	case expr.NodeValue:
+		return v.ID, true
+	case expr.RelationshipValue:
+		return v.ID, true
+	case *expr.LazyNodeValue:
+		return v.ID(), true
+	case *expr.LazyRelationshipValue:
+		return v.ID(), true
+	}
+	return 0, false
 }
 
 // buildRowCtx converts a row plus a schema snapshot into an expr.RowContext,
@@ -16238,7 +16414,7 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 			// to the kinds below exactly as it did before, which is why these
 			// are a mask and not a single kind.
 			if k&bindPathChain != 0 {
-				if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g, bopts); ok {
+				if pv, ok := buildPathValueFromChainInfo(row, b.meta.chain, g); ok {
 					slots[i] = pv
 					continue
 				}
@@ -16253,13 +16429,13 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 				}
 			}
 			if k&bindPathVLE != 0 {
-				if pv, ok := buildPathValueFromVLEMeta(row, b.meta.path, g, bopts); ok {
+				if pv, ok := buildPathValueFromVLEMeta(row, &b.meta.path, g); ok {
 					slots[i] = pv
 					continue
 				}
 			}
 			if k&bindVLERel != 0 {
-				if rl, ok := buildVLERelListFromRow(row, b.meta.vleRel, g, bopts); ok {
+				if rl, ok := buildVLERelListFromRow(row, b.meta.vleRel, g); ok {
 					slots[i] = rl
 					continue
 				}
@@ -16295,7 +16471,7 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 				// fetch be replaced by a kind-gated EdgeHasProperty presence
 				// check. It is nil on every ungated plan, which keeps that build
 				// byte-identical (C5).
-				if rv, ok := buildRelationshipValueFromRow(row, &b.meta.edge, g, bopts, b.use, arena); ok {
+				if rv, ok := buildRelationshipValueFromRow(row, &b.meta.edge, g, b.use); ok {
 					slots[i] = rv
 					continue
 				}
@@ -16347,9 +16523,15 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 				}
 			}
 			slots[i] = upgradeNodeIDToValuePartial(row[colIdx], g, use, bopts, arena)
+			if b.kind&bindNodeOfDelete != 0 {
+				slots[i] = deletedNodeValue(slots[i])
+			}
 			continue
 		}
 		slots[i] = upgradeNodeIDToValue(row[colIdx], g)
+		if b.kind&bindNodeOfDelete != 0 {
+			slots[i] = deletedNodeValue(slots[i])
+		}
 	}
 }
 
@@ -16359,7 +16541,7 @@ func populateRowCtx(slots []expr.Value, row exec.Row, bp *rowBindPlan, arena *po
 // by VarLengthExpand into the rel-variable column. Returns an empty list
 // for a zero-hop result (the variable evaluates to []) and (nil, false)
 // when the column is absent or not a ListValue.
-func buildVLERelListFromRow(row exec.Row, rmeta vleRelInfo, g *lpg.ReadView[string, float64], bopts *buildOpts) (expr.ListValue, bool) {
+func buildVLERelListFromRow(row exec.Row, rmeta vleRelInfo, g *lpg.ReadView[string, float64]) (expr.ListValue, bool) {
 	if rmeta.listCol >= len(row) {
 		return nil, false
 	}
@@ -16370,23 +16552,20 @@ func buildVLERelListFromRow(row exec.Row, rmeta vleRelInfo, g *lpg.ReadView[stri
 	if len(lv) == 0 {
 		return expr.ListValue{}, true
 	}
-	rels := decodeVLEHops(lv, g, bopts, rmeta.edgeType, rmeta.acceptedTypes)
+	rels := decodeVLEHops(lv, g, rmeta.edgeType)
 	return rels, true
 }
 
 // decodeVLEHops walks the flat alternating VLE path list lv (stride
 // [exec.VLEHopStride], leading source node then one
-// (forward edge position, dst, direction) triple per hop) and reconstructs one
+// (relationship-record id, dst, direction) triple per hop) and reconstructs one
 // [expr.RelationshipValue] per hop, each carrying its OWN per-instance type and
 // properties via [resolveHopRel] (rmp #1685). It is the shared decode used by
 // both the `RETURN r` list form ([buildVLERelListFromRow]) and the inline
-// projection rel-list fast path, so the two stay congruent. declaredType /
-// accepted are the segment's relationship-type fallback and accepted-type
-// filter. A hop whose triple is not all integers is skipped, matching the prior
-// per-pair behaviour. On the paged engine (sprint 382 task 3452) the hop's edge
-// cell is a relationship-record id, which [resolveHopRel] decodes from the
-// record; no slot position is read.
-func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], bopts *buildOpts, declaredType string, accepted []string) expr.ListValue {
+// projection rel-list fast path, so the two stay congruent. declaredType is the
+// segment's relationship-type fallback. A hop whose triple is not all integers is
+// skipped.
+func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], declaredType string) expr.ListValue {
 	nHops := (len(lv) - 1) / exec.VLEHopStride
 	rels := make(expr.ListValue, 0, nHops)
 	prevID := uint64(0)
@@ -16394,66 +16573,31 @@ func decodeVLEHops(lv expr.ListValue, g *lpg.ReadView[string, float64], bopts *b
 		prevID = uint64(iv)
 	}
 	for h := 0; h < nHops; h++ {
-		fwdPos, ok1 := lv[1+exec.VLEHopStride*h].(expr.IntegerValue)
+		edge, ok1 := lv[1+exec.VLEHopStride*h].(expr.IntegerValue)
 		dstIDVal, ok2 := lv[2+exec.VLEHopStride*h].(expr.IntegerValue)
-		dirVal, ok3 := lv[3+exec.VLEHopStride*h].(expr.IntegerValue)
+		_, ok3 := lv[3+exec.VLEHopStride*h].(expr.IntegerValue)
 		if !ok1 || !ok2 || !ok3 {
 			continue
 		}
 		dstID := uint64(dstIDVal)
-		reversed := int(dirVal) == exec.VLEDirReverse
-		rels = append(rels, resolveHopRel(bopts, g, prevID, dstID, uint64(fwdPos), reversed, declaredType, accepted))
+		rels = append(rels, resolveHopRel(g, prevID, dstID, uint64(edge), declaredType))
 		prevID = dstID
 	}
 	return rels
 }
 
-// buildRelationshipValueFromRow reconstructs a [expr.RelationshipValue] from
-// the (srcCol, edgeCol, dstCol) triplet emitted by the [exec.Expand]
-// operator. The edge type and Properties are looked up on the live graph
-// when both endpoints resolve. Returns (zero, false) when the row does not
-// contain the expected columns or when the column types are not
-// IntegerValue.
+// buildRelationshipValueFromRow returns the relationship of the (srcCol, edgeCol,
+// dstCol) triplet emitted by the [exec.Expand] operator, and false when the row
+// does not hold the triplet's edge column as an id. Type, stored endpoints and
+// properties come from the relationship record ([pagedRelValue]).
 //
-// relUse is the per-variable [nodeScalarUse] for this relationship variable in
-// the gated (non-escaping) scalarUse path, or nil for every other caller. When
-// relUse marks the edge's property reads as PRESENCE-ONLY (#1638) — at least one
-// presenceKey and NO value key — the full EdgeProperties materialisation is
-// skipped: each presence key is resolved by a kind-gated
-// [lpg.Graph.EdgeHasProperty] check and, when present, stamped into the property
-// map with a non-null PLACEHOLDER value. The placeholder only ever feeds an
-// IS NULL / IS NOT NULL evaluation (the sole reader, by the presence-eligibility
-// invariant), which collapses it to a boolean, so it never escapes into a result
-// row. With relUse nil — or carrying any value key — the property map is built
-// in full from EdgeProperties exactly as before, so non-gated callers are
-// byte-identical (C5).
-//
-// LAZY RETURN (rmp #2388). When relUse marks the edge's reads as VALUE-KEY-ONLY
-// scalar accesses — and only then, and only on a storage route [relLazyRoute]
-// can decide without materialising the by-handle map — the return is an
-// [*expr.LazyRelationshipValue] instead: the identity fields the eager build
-// already computed (id, storage endpoints, type), plus a resolver that reads
-// each touched property from the SAME store on demand. That removes the per-row
-// property map entirely. The gate is [relLazyRoute]'s, which is the scalarUse
-// gate: a lazy value is admissible only where a partially materialised value is,
-// so it can never reach a result row. Every other shape returns the eager
-// [expr.RelationshipValue] exactly as before, which is why the return type is
-// expr.Value rather than expr.RelationshipValue.
-//
-// ARENA (rmp #3104). When arena is non-nil — the pooled non-escaping path
-// ([evalRowPooled] on a gated plan), and only there — the lazy value is drawn
-// from the pooled RowContext's relationship arena ([pooledRowCtx.borrowLazyRel])
-// instead of being allocated per row, the way the lazy NODE value is (#1697). It
-// carries the same ownership contract as a borrowed lazy node: valid only until
-// the unit is released, never escaping the row. Every other caller (the
-// aggregation pre-projection, the eager builders, tests) passes nil and gets a
-// freshly allocated value exactly as before. The #2388 arena variant was
-// rejected because it grew [pooledRowCtx] past one cache line; this one keeps the
-// unit at 64 bytes by narrowing the cursors to int32.
-func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadView[string, float64], bopts *buildOpts, relUse *nodeScalarUse, arena *pooledRowCtx) (expr.Value, bool) {
+// relUse is the per-variable [nodeScalarUse] of the gated (non-escaping) path, or
+// nil for every other caller. It decides which properties are read; the value a
+// partial read gives never reaches a result row.
+func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadView[string, float64], relUse *nodeScalarUse) (expr.Value, bool) {
 	// The oracle for "the relationship is resolved once per row" (#2658): one count
-	// per mapper-resolution + [relStoredInverted] + by-handle-routing pass. Gated,
-	// so it costs a predicted branch when off — see [projFusionCountersOn].
+	// per record read. Gated, so it costs a predicted branch when off — see
+	// [projFusionCountersOn].
 	countRelRowBind()
 	if meta.edgeCol >= len(row) {
 		return nil, false
@@ -16484,62 +16628,22 @@ func buildRelationshipValueFromRow(row exec.Row, meta *edgeVarInfo, g *lpg.ReadV
 	return pagedRelValue(ps, uint64(edgeIDVal), srcID, dstID, edgeType, relUse), true
 }
 
-// resolveHopRel hydrates one variable-length / path hop into a
-// [expr.RelationshipValue] carrying that hop's OWN per-instance relationship
-// type and properties, disambiguating multigraph parallel edges by their stable
-// per-edge handle (rmp #1685). It is the multi-hop analogue of
-// [buildRelationshipValueFromRow] and the single resolver every VLE / chained
-// path materialiser routes through, so the per-instance granularity stays
-// identical across the `RETURN r` list form, the `MATCH p=…` named-path form,
-// and both inline projection fast paths.
+// resolveHopRel returns the relationship one hop of a path or of a variable-length
+// relationship list crossed, with its own type and properties. It is the multi-hop
+// analogue of [buildRelationshipValueFromRow] and the single resolver of every
+// such materialiser, so the `RETURN r` list, the named path and the inline
+// projections agree.
 //
-// The hop is described in TRAVERSAL terms: prevID is the preceding node, dstID
-// the hop's destination, fwdPos the FORWARD-CSR position of the physical edge
-// (handle-disambiguated by the operator), and reversed marks whether the hop
-// was taken against storage direction. From these:
+// relID is the relationship-record id (D6b). The record gives the stored
+// endpoints, not the traversal order: from them [expr.PathValue.String] infers the
+// arrow of a hop taken against its direction, and the relationship compares equal
+// whichever way it was crossed.
 //
-//   - Storage endpoints. A forward hop stores the edge as prevID -> dstID, so
-//     the storage pair is (prevKey, dstKey) and the value is emitted with
-//     StartID=prevID / EndID=dstID. A reversed hop stores it as dstID -> prevID,
-//     so the storage pair is SWAPPED to (dstKey, prevKey) and the value is
-//     emitted with StartID=dstID / EndID=prevID. fwdPos always indexes the FIRST
-//     storage endpoint's forward adjacency (the operator's revToFwd resolved the
-//     reverse slot to exactly that forward position), so it pairs with the
-//     swapped storage order on a reversed hop.
-//
-//   - Direction rendering. Emitting the STORAGE StartID/EndID (not the traversal
-//     order) lets [expr.PathValue.String] infer the arrow: it compares the rel's
-//     StartID against the preceding path node, so a reversed hop (StartID=dstID,
-//     which differs from the preceding node prevID) renders `<-[…]-` with zero
-//     value-type change. The same physical edge traversed both ways therefore
-//     also compares EQUAL by relationship identity, because the ID below is the
-//     forward position in both directions.
-//
-//   - Type and properties. fwdPos IS the edge's stable handle since rmp #2317,
-//     so no position is translated; when the by-handle MEMBERSHIP signal holds
-//     (a non-empty by-handle label set — Cypher CREATE/MERGE always records the
-//     mandatory type by-handle, so this also covers a zero-property parallel
-//     edge) resolve the type from [lpg.Graph.EdgeLabelsByHandle] and the
-//     properties from that ONE edge's by-handle store via [buildEdgeProps]. This
-//     is the same membership predicate and the same fallback ladder the
-//     single-hop path uses: a legacy / 0-handle edge, and a
-//     Go-API edge that stamped a handle but wrote only the per-pair store, both
-//     fall back to the coalesced per-pair surfaces, byte-identical to the
-//     pre-#1685 build.
-//
-// declaredType is the pattern's relationship-type fallback (the segment's
-// edgeType) used only when the live graph resolves no label; accepted is the
-// pattern's accepted-type filter passed to [pickEdgeType]. g must be non-nil and
-// both endpoints must resolve through the mapper, else the hop is returned with
-// the declared type and no properties (the same degenerate behaviour the prior
-// per-pair materialisers had when resolution failed).
-// bopts is unused since rmp #2317: the hop's identity IS the handle, so nothing
-// here consults the per-query forward-CSR snapshot bopts carried for the retired
-// position→handle resolution. It is kept in the signature because every hop
-// materialiser shares it.
-func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID, fwdPos uint64, reversed bool, declaredType string, accepted []string) expr.RelationshipValue {
+// The value is the hop as traversed, from prevID to dstID with declaredType and no
+// properties, when g is nil or the snapshot does not hold the relationship.
+func resolveHopRel(g *lpg.ReadView[string, float64], prevID, dstID, relID uint64, declaredType string) expr.RelationshipValue {
 	rel := expr.RelationshipValue{
-		ID:      fwdPos,
+		ID:      relID,
 		StartID: prevID,
 		EndID:   dstID,
 		Type:    declaredType,
@@ -16548,53 +16652,23 @@ func resolveHopRel(_ *buildOpts, g *lpg.ReadView[string, float64], prevID, dstID
 		return rel
 	}
 	ps := pagedOf(g)
-	// Paged engine (task 3452): the hop carries the relationship-record id
-	// (D6b); its record gives the stored endpoints, type and properties, so
-	// reversed and the by-handle probes are not needed. A relationship absent
-	// at the snapshot keeps the traversal-order value above.
+	// A relationship absent at the snapshot keeps the traversal-order value
+	// above, unless the statement deleted it (rmp #3793).
 	r := pagedReader(ps)
-	pv, ok, err := r.rel(fwdPos, propsAll, nil)
+	pv, ok, err := r.rel(relID, propsAll, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return rel
 	}
 	if !ok {
-		return rel
+		if pv, ok = r.deletedRel(relID); !ok {
+			return rel
+		}
 	}
 	if pv.Type == "" {
 		pv.Type = declaredType
 	}
 	return pv
-}
-
-// pathHopStoredInverted reports whether the edge a named-path hop bound, identified
-// by its handle, is stored as dstID -> prevID rather than in the hop's path order
-// prevID -> dstID. It feeds the reversed flag of [resolveHopRel] on the three
-// named-path routes: [buildPathValueFromChainInfo], the leading fixed-length hops of
-// [buildPathValueFromVLEMeta], and the projection's fixed-length chain fast path.
-//
-// It is an adapter, not a recovery mechanism of its own: the question is exactly
-// the one [relStoredInverted] answers for a bound relationship variable, and it is
-// answered by the same ladder (by-handle type record, then topology, then the
-// adjacency's handle column), so a named path and a relationship variable over the
-// same edge cannot render different endpoints.
-//
-// It replaces two weaker mechanisms (rmp #2874, #2875). The first asked the
-// topology alone, which cannot tell the two edges of a RECIPROCAL pair apart and
-// answered "stored forward" for both — the defect rmp #2504 fixed for relationship
-// variables. The second read the handle as a forward-CSR position, which it
-// stopped being in rmp #2317, and derived the orientation from whichever edge
-// occupied that position. With a handle of 0 the ladder reduces to the topology
-// answer the first mechanism gave.
-//
-// Returns false when g is nil or an endpoint does not resolve, the value
-// [resolveHopRel] needs to keep its own degenerate behaviour for that case.
-func pathHopStoredInverted(g *lpg.ReadView[string, float64], prevID, dstID, handle uint64) bool {
-	if g == nil {
-		return false
-	}
-	ps := pagedOf(g)
-	return pagedRelInverted(ps, graph.NodeID(prevID), graph.NodeID(dstID), handle) // task 3452
 }
 
 // relPresencePlaceholder is the non-null sentinel stamped under a presence-only
@@ -16643,139 +16717,8 @@ func pickEdgeType(stored, accepted []string) string {
 	return best
 }
 
-// buildIRProjection converts IR ProjectionItems to a physical Project operator.
-// When an item carries a parsed AST expression (item.Expr != nil), the
-// executor evaluates it via expr.Eval against a full RowContext — enabling
-// property access (n.prop), function calls, and other non-trivial expressions.
-// For simple variable references and string-only items the fast schema-lookup
-// path is used. The variable fast-path handles plain nodes, relationship
-// variables (RelationshipValue reconstruction from edge metadata), and named
-// path variables (PathValue reconstruction from flat alternating encoding).
-//
-// exprContainsAggregate reports whether e or any of its sub-expressions
-// invokes one of the openCypher aggregation functions (count/sum/avg/min/
-// max/collect/stdev/stdevp/percentileCont/percentileDisc). Used by the
-// projection builder to keep the schema-name fast path active for aggregate
-// columns even when the projection alias collides with an input variable —
-// EagerAggregation upstream has already evaluated the aggregate and stored
-// it under the alias name in the schema, so the fast path returns the
-// correct value while general eval would re-call the function as a scalar.
-func exprContainsAggregate(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.FunctionInvocation:
-		if len(n.Namespace) == 0 {
-			switch strings.ToLower(n.Name) {
-			case "count", "sum", "avg", "min", "max", "collect",
-				"stdev", "stdevp", "percentilecont", "percentiledisc":
-				return true
-			}
-		}
-		for _, a := range n.Args {
-			if exprContainsAggregate(a) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return exprContainsAggregate(n.Left) || exprContainsAggregate(n.Right)
-	case *ast.UnaryOp:
-		return exprContainsAggregate(n.Operand)
-	case *ast.Property:
-		return exprContainsAggregate(n.Receiver)
-	case *ast.SubscriptExpr:
-		return exprContainsAggregate(n.Expr) || exprContainsAggregate(n.Index)
-	case *ast.SliceExpr:
-		return exprContainsAggregate(n.Expr) || exprContainsAggregate(n.From) || exprContainsAggregate(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if exprContainsAggregate(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range n.Values {
-			if exprContainsAggregate(val) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if exprContainsAggregate(n.Subject) || exprContainsAggregate(n.ElseExpr) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprContainsAggregate(alt.Condition) || exprContainsAggregate(alt.Consequent) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// exprHasVarMissingFromSchema reports whether e references at least one
-// *ast.Variable whose name is NOT present in schema. The projection builder
-// uses it to detect a post-aggregation grouping-key expression whose source
-// variable was dropped by the aggregation (e.g. `n.a + 1` after grouping by it):
-// re-evaluating the AST would resolve the missing variable to null, so the
-// precomputed grouping column should be read instead (#1803). Returning false
-// is always safe (the builder falls back to normal evaluation), so an
-// unrecognised node type simply yields no fast-path rather than a wrong result.
-func exprHasVarMissingFromSchema(e ast.Expression, schema map[string]int) bool {
-	missing := false
-	var walk func(ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || missing {
-			return
-		}
-		switch n := x.(type) {
-		case *ast.Variable:
-			if _, ok := schema[n.Name]; !ok {
-				missing = true
-			}
-		case *ast.Property:
-			walk(n.Receiver)
-		case *ast.LabelPredicate:
-			walk(n.Receiver)
-		case *ast.BinaryOp:
-			walk(n.Left)
-			walk(n.Right)
-		case *ast.UnaryOp:
-			walk(n.Operand)
-		case *ast.FunctionInvocation:
-			for _, a := range n.Args {
-				walk(a)
-			}
-		case *ast.SubscriptExpr:
-			walk(n.Expr)
-			walk(n.Index)
-		case *ast.SliceExpr:
-			walk(n.Expr)
-			walk(n.From)
-			walk(n.To)
-		case *ast.CaseExpression:
-			walk(n.Subject)
-			for _, alt := range n.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(n.ElseExpr)
-		case *ast.ListLiteral:
-			for _, el := range n.Elements {
-				walk(el)
-			}
-		}
-	}
-	walk(e)
-	return missing
-}
-
 // exprReferencesVarName reports whether e directly or transitively references
-// a *ast.Variable whose Name equals target. Used by the projection builder to
-// detect colliding-alias situations where a projection expression references
-// the very alias it produces (`RETURN a.id IS NOT NULL AS a`) and the schema
-// slot for that alias still holds the upstream variable's value rather than
-// the freshly evaluated projection.
+// a *ast.Variable whose Name equals target.
 func exprReferencesVarName(e ast.Expression, target string) bool {
 	if e == nil || target == "" {
 		return false
@@ -16840,6 +16783,15 @@ func exprReferencesVarName(e ast.Expression, target string) bool {
 	return false
 }
 
+// buildIRProjection converts IR ProjectionItems to a physical Project operator.
+// When an item carries a parsed AST expression (item.Expr != nil), the
+// executor evaluates it via expr.Eval against a full RowContext — enabling
+// property access (n.prop), function calls, and other non-trivial expressions.
+// For simple variable references and string-only items the fast schema-lookup
+// path is used. The variable fast-path handles plain nodes, relationship
+// variables (RelationshipValue reconstruction from edge metadata), and named
+// path variables (PathValue reconstruction from flat alternating encoding).
+//
 //nolint:gocyclo // dispatches over every projection kind and variable type; splitting would obscure the data-flow
 func buildIRProjection(
 	items []ir.ProjectionItem,
@@ -16852,15 +16804,9 @@ func buildIRProjection(
 	lifted map[ast.Expression]int,
 ) (exec.Operator, error) {
 	projItems := make([]exec.ProjectionItem, len(items))
-	// Snapshot the INPUT schema before the loop mutates it. Each projection
-	// item's evalFn runs against the INPUT row from the child operator, so
-	// fast-path lookups must consult the input schema rather than the
-	// progressively-updated live schema. Without this snapshot, an item N
-	// taking the fast path on `schema[exprStr]` would resolve to a column
-	// index that a PRIOR item set as its OUTPUT position; that index does
-	// not address the same value in the INPUT row, so `RETURN a.id AS a,
-	// a.id` returned the bound node for the second column instead of the
-	// integer property (Return4 [3]).
+	// Snapshot the INPUT schema. Each projection item's evalFn runs against the
+	// INPUT row from the child operator, also after [resetProjectionSchema] has
+	// given schema the output layout, so the closures consult the snapshot.
 	//
 	// Both snapshots of this function come from the plan-cache entry's layout
 	// memo when the build carries one (rmp #3097, [layoutMemo]), keyed on the
@@ -16909,7 +16855,6 @@ func buildIRProjection(
 					if rmeta, isVLERel := bopts.vleRelMeta[v.Name]; isVLERel {
 						capturedMeta := rmeta
 						capturedG := g
-						capturedBopts := bopts
 						evalFn = func(row exec.Row) (expr.Value, error) {
 							if capturedMeta.listCol >= len(row) {
 								return expr.Null, nil
@@ -16922,7 +16867,7 @@ func buildIRProjection(
 								// Empty path (0 hops, possible with *0..0 patterns).
 								return expr.ListValue{}, nil
 							}
-							return decodeVLEHops(lv, capturedG, capturedBopts, capturedMeta.edgeType, capturedMeta.acceptedTypes), nil
+							return decodeVLEHops(lv, capturedG, capturedMeta.edgeType), nil
 						}
 					}
 				}
@@ -16943,7 +16888,6 @@ func buildIRProjection(
 						capturedG := g
 						capturedName := v.Name
 						capturedSchema := inputSchema
-						capturedBopts := bopts
 						evalFn = func(row exec.Row) (expr.Value, error) {
 							if capturedMeta.listCol >= len(row) {
 								return expr.Null, nil
@@ -16961,7 +16905,7 @@ func buildIRProjection(
 									}
 								}
 							}
-							if pv, ok := buildPathValueFromVLEMeta(row, capturedMeta, capturedG, capturedBopts); ok {
+							if pv, ok := buildPathValueFromVLEMeta(row, &capturedMeta, capturedG); ok {
 								return pv, nil
 							}
 							// buildPathValueFromVLEMeta returns false when a
@@ -17001,7 +16945,6 @@ func buildIRProjection(
 						capturedG := g
 						capturedName := v.Name
 						capturedSchema := inputSchema
-						capturedBopts := bopts
 						evalFn = func(row exec.Row) (expr.Value, error) {
 							// Post-projection forward: if the schema slot for
 							// this path variable already carries a PathValue
@@ -17024,73 +16967,12 @@ func buildIRProjection(
 									}
 								}
 							}
-							if capturedInfo.leadingCol >= len(row) {
-								return expr.Null, nil
+							// A missing or null column, as an OPTIONAL MATCH that
+							// matched nothing leaves, makes the path null.
+							if pv, ok := buildPathValueFromChainInfo(row, capturedInfo, capturedG); ok {
+								return pv, nil
 							}
-							leadVal := row[capturedInfo.leadingCol]
-							if leadVal == nil || expr.IsNull(leadVal) {
-								return expr.Null, nil
-							}
-							// The leading slot may already carry an upgraded
-							// NodeValue (when an earlier projection ran) or a
-							// raw IntegerValue (from a scan). Both shapes are
-							// accepted.
-							var leadNode expr.NodeValue
-							switch lv := leadVal.(type) {
-							case expr.NodeValue:
-								leadNode = lv
-							case expr.IntegerValue:
-								leadNode = buildNodeValueFromID(graph.NodeID(lv), capturedG)
-							default:
-								return expr.Null, nil
-							}
-							nodes := make([]expr.NodeValue, 0, len(capturedInfo.steps)+1)
-							rels := make([]expr.RelationshipValue, 0, len(capturedInfo.steps))
-							nodes = append(nodes, leadNode)
-							for _, step := range capturedInfo.steps {
-								if step.edgeCol >= len(row) || step.dstCol >= len(row) {
-									return expr.Null, nil
-								}
-								// Accept both IntegerValue (Expand emits raw edge
-								// ids) and RelationshipValue (MergeRelationship
-								// emits a fully-populated rel into the column).
-								var edgeIDVal expr.IntegerValue
-								var ok1 bool
-								switch ev := row[step.edgeCol].(type) {
-								case expr.IntegerValue:
-									edgeIDVal, ok1 = ev, true
-								case expr.RelationshipValue:
-									edgeIDVal, ok1 = expr.IntegerValue(ev.ID), true
-								}
-								dstIDVal, ok2 := row[step.dstCol].(expr.IntegerValue)
-								if !ok1 || !ok2 {
-									// OPTIONAL hops or otherwise-missing
-									// columns collapse the path to NULL,
-									// matching openCypher semantics.
-									return expr.Null, nil
-								}
-								dstNode := buildNodeValueFromID(graph.NodeID(dstIDVal), capturedG)
-								// pathStart/pathEnd track the path's traversal
-								// order (preceding node → current dst). The
-								// edge's storage direction may run either way;
-								// when the graph carries edges in BOTH
-								// directions between the endpoint pair (Match6
-								// [12]'s `a:A -[:T1]-> b:B` + `b:B -[:T2]->
-								// a:A`), the pair alone cannot say which of the
-								// two the row bound. The row's edge id is the
-								// bound edge's HANDLE (rmp #2317), and
-								// pathHopStoredInverted resolves the stored
-								// orientation from it (rmp #2874, #2875); the
-								// hop's per-instance type/properties are then
-								// hydrated through the shared resolver (rmp
-								// #1685).
-								pathStart := nodes[len(nodes)-1].ID
-								pathEnd := dstNode.ID
-								reversed := pathHopStoredInverted(capturedG, pathStart, pathEnd, uint64(edgeIDVal))
-								rels = append(rels, resolveHopRel(capturedBopts, capturedG, pathStart, pathEnd, uint64(edgeIDVal), reversed, step.edgeType, nil))
-								nodes = append(nodes, dstNode)
-							}
-							return expr.PathValue{Nodes: nodes, Relationships: rels}, nil
+							return expr.Null, nil
 						}
 						// Subsequent projections over the same name read the
 						// freshly-projected PathValue column directly via the
@@ -17115,7 +16997,6 @@ func buildIRProjection(
 						capturedMeta := meta
 						capturedG := g
 						capturedName := v.Name
-						capturedAlias := name
 						capturedSchema := inputSchema
 						var capturedCell *entityCell
 						if bopts.lazyEntities {
@@ -17140,24 +17021,6 @@ func buildIRProjection(
 								if col, ok := capturedSchema[capturedName]; ok && col < len(row) {
 									if rv, isRel := row[col].(expr.RelationshipValue); isRel {
 										return rv, nil
-									}
-								}
-								// Alias-rename forward: when the projection
-								// renames the rel variable (`r1 AS r2`),
-								// the input schema carries the renamed
-								// column under the ALIAS name. An upstream
-								// EagerAggregation that emitted the rel
-								// at its grouping-key column also stores
-								// the renamed value under the alias. Probe
-								// that slot before the triplet
-								// reconstruction (whose coordinates are
-								// pre-rename and would address other
-								// columns in the post-aggregation row).
-								if capturedAlias != "" && capturedAlias != capturedName {
-									if col, ok := capturedSchema[capturedAlias]; ok && col < len(row) {
-										if rv, isRel := row[col].(expr.RelationshipValue); isRel {
-											return rv, nil
-										}
 									}
 								}
 							}
@@ -17276,6 +17139,13 @@ func buildIRProjection(
 								}
 								return expr.Null, nil
 							}
+						} else if bopts.bindsNodeOfDelete(v.Name) {
+							evalFn = func(row exec.Row) (expr.Value, error) {
+								if idx < len(row) {
+									return deletedNodeValue(upgradeNodeIDToValue(row[idx], capturedG)), nil
+								}
+								return expr.Null, nil
+							}
 						} else {
 							evalFn = func(row exec.Row) (expr.Value, error) {
 								if idx < len(row) {
@@ -17284,105 +17154,6 @@ func buildIRProjection(
 								return expr.Null, nil
 							}
 						}
-					}
-				}
-			}
-			if evalFn == nil {
-				// Schema-name fast path: when an upstream operator (e.g.
-				// EagerAggregation) has pre-computed and named the output
-				// column, prefer a direct index lookup over expression
-				// re-evaluation. This avoids calling aggregate functions as
-				// scalar functions. The IntegerValue(NodeID) → NodeValue
-				// upgrade is deliberately NOT applied here: aggregate
-				// results (count(*), sum(...), etc.) are scalar integers
-				// that can numerically collide with a real NodeID and would
-				// be mis-upgraded into a node row.
-				//
-				// Soundness guard: the fast path is only safe when the
-				// schema slot already carries the projection's output
-				// value. That holds in three cases:
-				//   (a) name is registered as a scalar aggregate output
-				//       column (bopts.scalarCols) — EagerAggregation
-				//       pre-computed the column under this name.
-				//   (b) the expression string equals the alias text —
-				//       no transformation is required.
-				//   (c) exprStr is empty — no AST expression was
-				//       carried, so direct lookup is the only option.
-				// When none of those hold the alias may be shadowing a
-				// pre-projection variable whose slot still holds the
-				// source value (e.g. RETURN n.name AS n, where schema[n]
-				// is the bound node); the fast path would return that
-				// stale value instead of the projected one, so the
-				// general eval path runs instead.
-				//
-				// Edge-variable carve-out: when the alias name maps to a
-				// bound relationship variable (i.e. the schema slot carries
-				// an Expand-emitted edge id rather than the projection's
-				// evaluated value), the fast path is unsound. Without this
-				// carve-out, `RETURN type(r) AS r` would bypass evaluation
-				// of `type(r)` and return the raw IntegerValue edge id
-				// instead of the relationship type label.
-				aliasIsBoundRel := false
-				if bopts != nil && bopts.edgeVarMeta != nil {
-					_, aliasIsBoundRel = bopts.edgeVarMeta[name]
-				}
-				// Colliding-alias guard: an item `<expr> AS name` whose
-				// name is already bound in the INPUT schema must read the
-				// slot only when that slot already holds THIS item's value.
-				// That is the case when an earlier projection projected the
-				// same item — it registered the expression string as a
-				// secondary key on the alias's column, so both keys name one
-				// column — or when the slot is precomputed for it: a grouping
-				// key of an EagerAggregation (preprojectedCols) or an
-				// aggregate output (the expression contains an aggregate,
-				// which general eval would re-run as a scalar function).
-				// Otherwise the slot holds the value of a DIFFERENT variable
-				// of that name, and reading it returned that variable: `RETURN
-				// a.id AS a` returned the node, and `MATCH (x) RETURN 1 AS x`
-				// returned x instead of 1 (rmp #2914) — the literal and
-				// parameter shapes were once exempted here on the claim that
-				// their value matches the slot, which holds only for the
-				// re-projection of the same item.
-				skipForCollidingAlias := false
-				isPreprojSlot := false
-				if bopts != nil && bopts.preprojectedCols != nil {
-					_, isPreprojSlot = bopts.preprojectedCols[name]
-				}
-				if exprStr != name && !isPreprojSlot && !exprContainsAggregate(item.Expr) {
-					if col, exists := schema[name]; exists {
-						if exprCol, same := schema[exprStr]; !same || exprCol != col {
-							skipForCollidingAlias = true
-						}
-					}
-				}
-				if !aliasIsBoundRel && !skipForCollidingAlias {
-					if colIdx, ok2 := schema[name]; ok2 {
-						idx := colIdx
-						evalFn = func(row exec.Row) (expr.Value, error) {
-							if idx < len(row) {
-								return row[idx], nil
-							}
-							return expr.Null, nil
-						}
-					}
-				}
-			}
-			if evalFn == nil {
-				// Post-aggregation grouping-key fast path (#1803): when the item's
-				// expression names an existing input-schema column (the grouping
-				// column EagerAggregation emitted under the expression's string
-				// form) AND the expression references a variable the aggregation
-				// dropped, read that precomputed column instead of re-evaluating
-				// the AST — which would resolve the missing variable to null
-				// (e.g. `RETURN n.a + 1, count(*)`). Aliased keys are untouched:
-				// their column is named by the alias, not by exprStr.
-				if colIdx, ok := schema[exprStr]; ok && exprHasVarMissingFromSchema(item.Expr, schema) {
-					idx := colIdx
-					evalFn = func(row exec.Row) (expr.Value, error) {
-						if idx < len(row) {
-							return row[idx], nil
-						}
-						return expr.Null, nil
 					}
 				}
 			}
@@ -17496,15 +17267,9 @@ func buildIRProjection(
 			evalFn = func(_ exec.Row) (expr.Value, error) { return expr.Null, nil }
 		}
 
-		// The per-item schema update is deferred to the post-projection
-		// reset below. Updating schema in-place during the loop would leak
-		// item i's OUTPUT column index into item i+1's fast-path lookups,
-		// which run against the INPUT row (e.g. `RETURN a.id AS a, a.id`:
-		// item 0 sets schema[a.id]=0 as a secondary key for ORDER BY, then
-		// item 1 falls through to schema[a.id]=0 and returns INPUT row[0] =
-		// bound NodeValue instead of evaluating a.id against it). The
-		// inputSchema snapshot taken before the loop still informs the
-		// fast-path branches that need to see the input layout.
+		// The schema update is deferred to the post-projection reset below:
+		// updating schema during the loop would leak item i's OUTPUT column into
+		// item i+1's lookups, which run against the INPUT row (`RETURN b AS a, a`).
 		projItems[i] = exec.ProjectionItem{Alias: name, Eval: evalFn}
 	}
 	// Tag every computed (non-Variable) projection alias in scalarCols so
@@ -17556,23 +17321,7 @@ func buildIRProjection(
 	// schemaWidth(schema) returns a wider value than the actual row, and
 	// downstream operators that allocate fresh columns via that helper
 	// (Apply, Expand, AllNodesScan, …) mis-offset their bindings.
-	//
-	// The reset preserves only the alias→index mapping and the secondary
-	// expression-string keys registered above; everything else is dropped.
-	// Two passes so alias keys are not overwritten by another item's
-	// secondary expression key when their names collide. For example
-	// `WITH a AS b, b AS tmp` would otherwise let item 1's expression
-	// key `b` overwrite item 0's alias key `b` and put the post-
-	// projection slot for `b` at item 1's index — which then surfaces
-	// item 1's value (`b`'s pre-projection value) instead of item 0's
-	// (`a`'s pre-projection value). Closes With7 [1]'s rename-swap
-	// chain.
-	//
-	// The RETURN projection under the result root writes its aliases only: the
-	// final column passthrough is the one reader of the schema after it, and it
-	// looks up aliases (rmp #3355, [buildOpts.rootProjItems]).
-	atRoot := bopts != nil && len(items) > 0 && bopts.rootProjItems == &items[0]
-	resetProjectionSchema(schema, items, atRoot)
+	resetProjectionSchema(schema, items)
 	// Projection fusion (rmp #2658): give every general-path item ONE shared
 	// per-row [expr.RowContext] instead of one each, so a body that reads two
 	// properties off the same bound entity resolves that entity once per ROW rather
@@ -17591,40 +17340,6 @@ func buildIRProjection(
 	} else {
 		for k := range fusable {
 			projItems[fusable[k].idx].Eval = unfusedProjEval(&fusable[k], params, reg)
-		}
-	}
-	// ERROR-TO-NULL FOR HIDDEN ITEMS (rmp #2662). A Hidden item exists only so a
-	// downstream Sort can read an ORDER BY key it does not output (#1805), and
-	// since #2662 it may carry the KEY EXPRESSION rather than the entity. Reading
-	// the key through a projection column instead of through the sort operator
-	// must not change what a failing key does: [exec.sortKeyValue] maps an
-	// evaluator error to NULL, so `UNWIND ['a'] AS s RETURN 1 AS x ORDER BY s.foo`
-	// orders on NULL and returns its rows. A projection error, by contrast, fails
-	// the query. Give the hidden column sortKeyValue's contract so the two are the
-	// same program.
-	//
-	// It is installed AFTER the fusion above (which replaces Eval) and BEFORE the
-	// columnar builders below (which capture Eval by value as their per-row
-	// fallback), so every route to the value carries it. It cannot affect a
-	// VISIBLE column: only Hidden items are wrapped, and a Hidden item never
-	// reaches a result set.
-	for i, item := range items {
-		if !item.Hidden || projItems[i].Eval == nil {
-			continue
-		}
-		inner := projItems[i].Eval
-		projItems[i].Eval = func(row exec.Row) (expr.Value, error) {
-			v, err := inner(row)
-			if err != nil {
-				//nolint:nilerr // deliberate: this IS the error-to-NULL contract of
-				// exec.sortKeyValue (cypher/exec/sort.go), reproduced here so that
-				// reading an ORDER BY key through a hidden projection column is the
-				// same program as reading it through the sort operator. Propagating
-				// the error would fail queries that #1805 requires to return rows
-				// ordered on NULL.
-				return expr.Null, nil
-			}
-			return v, nil
 		}
 	}
 	// Late-materialisation columnar projection (#1704 P2, #1823): when EVERY item
@@ -17704,64 +17419,13 @@ func unfusedProjEval(it *fusableProjItem, params map[string]expr.Value, reg expr
 	}
 }
 
-// projResetLinearMax is the largest projection whose post-projection schema
-// reset decides alias collisions by a linear scan of the items rather than a map.
-const projResetLinearMax = 16
-
-// resetProjectionSchema rewrites schema to the layout a projection of items
-// emits: each item's alias at its own column, plus each item's expression string
-// as a secondary key on that column, unless the expression is empty, equals the
-// alias, or names another item's alias. Every other entry is dropped.
-//
-// A later item wins a duplicated key, and an expression key never overwrites an
-// alias key (they are disjoint by the rule above), so writing the aliases in item
-// order and then the expression keys in item order yields exactly the layout the
-// previous two-map construction produced — without building either map: the
-// reset cost three allocations and two map walks per projection per execution
-// (rmp #3338). Over [projResetLinearMax] items the alias test uses a set.
-//
-// aliasesOnly drops the expression keys: the layout then holds each alias at its
-// column and nothing else. It is for the projection whose output only the final
-// column passthrough reads (rmp #3355): once aliases and expression keys together
-// pass eight, the expression keys grow the map from its small form to a table on
-// every execution, for keys no reader looks up.
-func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem, aliasesOnly bool) {
-	if aliasesOnly {
-		clear(schema)
-		for i := range items {
-			schema[items[i].Name] = i
-		}
-		return
-	}
-	var aliases map[string]struct{}
-	if len(items) > projResetLinearMax {
-		aliases = make(map[string]struct{}, len(items))
-		for i := range items {
-			aliases[items[i].Name] = struct{}{}
-		}
-	}
-	isAlias := func(name string) bool {
-		if aliases != nil {
-			_, ok := aliases[name]
-			return ok
-		}
-		for i := range items {
-			if items[i].Name == name {
-				return true
-			}
-		}
-		return false
-	}
+// resetProjectionSchema rewrites schema to the layout a projection of items emits: each
+// alias at its own column and nothing else. The text of an expression is no name: as a
+// key it would be read as a variable of that name (rmp #3868).
+func resetProjectionSchema(schema map[string]int, items []ir.ProjectionItem) {
 	clear(schema)
 	for i := range items {
 		schema[items[i].Name] = i
-	}
-	for i := range items {
-		x := items[i].Expression
-		if x == "" || x == items[i].Name || isAlias(x) {
-			continue
-		}
-		schema[x] = i
 	}
 }
 
@@ -17968,8 +17632,8 @@ func tryBuildColumnarFilterChain(
 	// leaves this recogniser the shape — which is why this yield cannot cost the
 	// caller column-major execution for nothing.
 	if bopts.bitmapIntersectEnabled {
-		if counter, canCount := labelSrc.(labelCardinalitySource); canCount {
-			if _, _, wouldIntersect := pickLabelIntersection(sel, labelSrc, counter); wouldIntersect {
+		if _, canCount := labelSrc.(labelCardinalitySource); canCount {
+			if _, _, wouldIntersect := pickLabelIntersection(sel, labelSrc); wouldIntersect {
 				return nil, false, nil
 			}
 		}
@@ -18191,7 +17855,7 @@ func tryBuildColumnarExpandFilterChain(
 	// exactly as [tryBuildColumnarAggSource] does for a count (#2629).
 	if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 		if labels, pushable := expandDstLabels(predsInner[0], exp); pushable {
-			if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
+			if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
 				setDstAdmit(admit)
 				expandDstLabelPushCount.Add(1)
 				projOp, perr := buildIRProjection(proj.Items, profileIntermediate(bopts, colExp), schema, g, params, reg, bopts, nil)
@@ -18377,8 +18041,8 @@ func tryBuildColumnarAggSource(
 			}
 		}
 		if bopts.bitmapIntersectEnabled {
-			if counter, canCount := labelSrc.(labelCardinalitySource); canCount {
-				if _, _, wouldIntersect := pickLabelIntersection(innermost, labelSrc, counter); wouldIntersect {
+			if _, canCount := labelSrc.(labelCardinalitySource); canCount {
+				if _, _, wouldIntersect := pickLabelIntersection(innermost, labelSrc); wouldIntersect {
 					return nil, false, nil
 				}
 			}
@@ -18418,7 +18082,7 @@ func tryBuildColumnarAggSource(
 		// expand_dst_label_plan.go.
 		if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 			if labels, pushable := expandDstLabels(predsInner[0], expandArm); pushable {
-				if admit := makeExpandDstLabelAdmit(labels, g, labelSrc); admit != nil {
+				if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
 					setDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
 					// The expansion now applies the Selection's whole predicate, so it
@@ -18914,9 +18578,7 @@ func scalarPassthroughItem(item ir.ProjectionItem, inputSchema map[string]int, b
 	if !isScalarColumn(v.Name, bopts) {
 		return 0, false
 	}
-	// The alias may name the same variable (an identity `RETURN v`), but must not
-	// shadow a DIFFERENT input column — that would be a colliding-alias fast path
-	// the row build resolves differently.
+	// Conservative: an alias or a text that names a DIFFERENT input column declines.
 	if idx, aliasShadows := inputSchema[item.Name]; aliasShadows && idx != col {
 		return 0, false
 	}
@@ -19134,7 +18796,7 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// row layout is a pure function of the schema.
 	// From the plan-cache entry's layout memo when the build carries one (rmp
 	// #3097, [layoutMemo]).
-	rs := bopts.filterRowSchema(predExpr, schema)
+	rs := bopts.filterRowSchema(predExpr, columnsRead(schema, predExpr))
 	scalarUse, bail := analyseNodeScalarUseFor(bopts, predExpr)
 	// Keyed on the predicate, like the layout above, so an execution of a cached
 	// plan reuses the binding program an earlier one resolved (rmp #3098). A
@@ -20380,8 +20042,7 @@ func flipComparisonOp(op string) string {
 //     relationship (edgeVarMeta/vleRelMeta), a path (pathVarMeta/pathVarChain),
 //     or a non-node scalar (scalarCols/projAliasScalarCols/aggKeyScalarCols).
 //   - Neither the alias (item.Name) nor the expression string (item.Expression)
-//     names an existing input-schema column, so no colliding-alias or
-//     precomputed-column fast path shadows the property evaluation.
+//     names an existing input-schema column.
 func columnarPropertyItem(item ir.ProjectionItem, inputSchema map[string]int, bopts *buildOpts) (nodeCol int, propName string, ok bool) {
 	prop, isProp := item.Expr.(*ast.Property)
 	if !isProp || prop.Key == "" {

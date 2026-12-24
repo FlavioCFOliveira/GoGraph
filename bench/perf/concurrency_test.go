@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -179,32 +180,68 @@ func TestParallelWorkerErrorNamesTheWorker(t *testing.T) {
 	}
 }
 
+// TestTimedParallelBlockStartsNothingAfterItsDeadline runs on the clock of a synctest
+// bubble, which moves only while every worker sleeps, so each start is exact on any
+// host. On the real clock the records do not hold the time the deadline counts from: it
+// is the admission of the block, and StartNs is the first Do, later by the time a worker
+// takes to wake. The test once took StartNs for both and saw a window 1.2 ms short
+// (rmp #3898).
 func TestTimedParallelBlockStartsNothingAfterItsDeadline(t *testing.T) {
 	t.Parallel()
-	const d = 200 * time.Millisecond
-	sink := newConcFixture(t).mustRun(t, "[ Nap Nap Nap Nap ] : 200ms\n")
-	block := one(t, recsNamed(sink.recs, "Par_200ms"), "Par_200ms")
-	naps := recsNamed(sink.recs, "Nap")
-	if len(naps) < 4 || block.Count != int64(len(naps)) {
-		t.Fatalf("%d Nap records, block count %d", len(naps), block.Count)
-	}
-	deadline := block.StartNs + d.Nanoseconds()
-	for _, r := range naps {
-		if r.StartNs >= deadline {
-			t.Fatalf("Nap on worker %d started %v after the block, at or past its 200ms deadline", r.Worker, time.Duration(r.StartNs-block.StartNs))
+	synctest.Test(t, func(t *testing.T) {
+		const d = 200 * time.Millisecond
+		sink := newConcFixture(t).mustRun(t, "[ Nap Nap Nap Nap ] : 200ms\n")
+		block := one(t, recsNamed(sink.recs, "Par_200ms"), "Par_200ms")
+		naps := recsNamed(sink.recs, "Nap")
+		if len(naps) != 4*200 || block.Count != int64(len(naps)) {
+			t.Errorf("%d Nap records, block count %d; want 800 naps of 1ms, 200 on each of 4 workers", len(naps), block.Count)
 		}
-	}
-	if block.WindowNs < d.Nanoseconds() {
-		t.Fatalf("block window %v, want at least %v", time.Duration(block.WindowNs), d)
-	}
+		for _, r := range naps {
+			if at := time.Duration(r.StartNs - block.StartNs); at >= d {
+				t.Fatalf("Nap on worker %d started %v after the block, at or past its deadline of %v", r.Worker, at, d)
+			}
+		}
+		if block.WindowNs != d.Nanoseconds() || block.ElapsedNs != d.Nanoseconds() {
+			t.Errorf("block window %v, elapsed %v; want exactly %v", time.Duration(block.WindowNs), time.Duration(block.ElapsedNs), d)
+		}
 
-	sink = newConcFixture(t).mustRun(t, "{ \"T\" Nap } : 50ms\n")
-	seq := one(t, recsNamed(sink.recs, "T"), "T")
-	for _, r := range recsNamed(sink.recs, "Nap") {
-		if r.StartNs >= seq.StartNs+(50*time.Millisecond).Nanoseconds() {
-			t.Fatalf("serial Nap started past the 50ms deadline")
+		sink = newConcFixture(t).mustRun(t, "{ \"T\" Nap } : 50ms\n")
+		seq := one(t, recsNamed(sink.recs, "T"), "T")
+		if seq.Count != 50 || seq.WindowNs != (50*time.Millisecond).Nanoseconds() {
+			t.Errorf("serial: %d naps in a window of %v, want 50 in 50ms", seq.Count, time.Duration(seq.WindowNs))
 		}
-	}
+	})
+}
+
+// TestTimedBlockWindowIsItsMeasuredWork: the duration of a timed block bounds the starts
+// of its operations, counted from the admission of the block, and not its window. With
+// 3 ms of Setup and 1 ms of Do, the Dos of a block of 10 ms start at 3 and 7 ms; the
+// third would start at 11 ms. The window runs from the first Do to the end of the last,
+// 3 to 8 ms, and the rate is over the 2 ms measured.
+func TestTimedBlockWindowIsItsMeasuredWork(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newConcFixture(t)
+		if err := f.reg.Register(&TaskType{Name: "Late", Unit: "op", New: func(Params) (Task, error) {
+			return &funcTask{
+				setup: func(context.Context, *RunContext) error { time.Sleep(3 * time.Millisecond); return nil },
+				do: func(context.Context, *RunContext, Worker) (Result, error) {
+					time.Sleep(time.Millisecond)
+					return Result{Count: 1}, nil
+				},
+			}, nil
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, src := range []string{"[ Late ] : 10ms\n", "{ Late } : 10ms\n"} {
+			sink := f.mustRun(t, src)
+			block := sink.recs[len(sink.recs)-1]
+			if block.Count != 2 || block.WindowNs != (5*time.Millisecond).Nanoseconds() || block.ElapsedNs != (2*time.Millisecond).Nanoseconds() {
+				t.Errorf("%s: %s: count %d, window %v, elapsed %v; want 2, 5ms, 2ms", src, block.Path, block.Count,
+					time.Duration(block.WindowNs), time.Duration(block.ElapsedNs))
+			}
+		}
+	})
 }
 
 func TestPacedSequenceHoldsItsRate(t *testing.T) {

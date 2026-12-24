@@ -93,16 +93,19 @@ func TestReauth_FailedLogonTerminatesTheConnection(t *testing.T) {
 	if f := failureOf(logonAs(t, s, "nobody", "wrong-password")); f == nil {
 		t.Fatal("LOGON in READY was not refused")
 	}
-	if s.state != StateFailed || !s.authenticated || s.identity != before {
-		t.Fatalf("after LOGON in READY: state=%v authenticated=%v identity=%+v, want FAILED and unchanged",
+	// The refusal is a protocol error: DEFUNCT, the connection closes (rmp #3717).
+	if s.state != StateDefunct || !s.authenticated || s.identity != before {
+		t.Fatalf("after LOGON in READY: state=%v authenticated=%v identity=%+v, want DEFUNCT and unchanged",
 			s.state, s.authenticated, s.identity)
 	}
-	if _, err := s.HandleMessage(context.Background(), &proto.Reset{}); err != nil || s.state != StateReady {
-		t.Fatalf("RESET after the refused LOGON: state=%v err=%v, want READY", s.state, err)
+	if _, err := s.HandleMessage(context.Background(), &proto.Reset{}); err != nil || s.state != StateDefunct {
+		t.Fatalf("RESET after the refused LOGON: state=%v err=%v, want DEFUNCT (no recovery)", s.state, err)
 	}
 
-	// A REFUSED re-authentication through the legal route: LOGOFF, then LOGON
-	// with wrong credentials.
+	// A REFUSED re-authentication through the legal route, on a fresh connection:
+	// LOGOFF, then LOGON with wrong credentials.
+	s = newAuthenticatedSession(t)
+	before = s.identity
 	logoff(t, s)
 	msgs := logonAs(t, s, "nobody", "wrong-password")
 	if f := failureOf(msgs); f == nil {

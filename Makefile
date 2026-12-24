@@ -37,7 +37,7 @@ GOLANGCI_LINT_VERSION ?= v2.15.0
 
 .PHONY: help
 help: ## Show this help
-	@awk 'BEGIN { FS = ":.*##"; printf "Available targets:\n" } /^[a-zA-Z_-]+:.*##/ { printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+	@awk 'BEGIN { FS = ":.*##"; printf "Available targets:\n" } /^[a-zA-Z0-9_-]+:.*##/ { printf "  \033[1m%-16s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
 # shell-guard turns the assumption above into an assertion. It is a prerequisite
 # of `ci` and of `test-short`, so the gate cannot run in a regime where a test
@@ -114,7 +114,8 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 #
 #   * commit 147e28e4, in an isolated git worktree so contention could not be
 #     the explanation, `go test -race -count=1 ./...`: the whole suite passes
-#     (exit 0), but `ok internal/sim 545.794s` — only ~9% headroom under the
+#     (exit 0), but `ok internal/sim 545.794s` (the deterministic simulator,
+#     removed in rmp #3723) — only ~9% headroom under the
 #     600 s default — and `ok cypher 433.236s`.
 #   * with the rmp #2488 work in the tree, two consecutive `make ci` runs gave
 #     `FAIL internal/sim 600.705s` and `FAIL internal/sim 601.675s`, both
@@ -140,7 +141,7 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 #
 # This is not a relaxation of the per-package COST budget. That budget is a
 # separate concern with its own instrument — `make test-short-timings`, 60 s
-# soft / 240 s hard, plus the documented internal/sim override in
+# soft / 240 s hard, plus the documented per-package overrides in
 # docs/test-layers.md — and is deliberately untouched here.
 #
 # 75m since 2026-12-17 (rmp #3597). On the paged engine cypher no longer fits
@@ -150,21 +151,23 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 # passed; 95.7 s without -race. 30m left that 1.21x of headroom, and a
 # standalone figure is a lower bound on the in-suite one. 75m is 3.03x it, the
 # same ratio as before, and 2.4x cypher's 1860 s cost ceiling below, so the
-# cost gate, not the timeout, fires first on a package that merely grew.
+# cost report, not the timeout, is the first signal of a package that merely grew.
 #
 # Overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the same measurements.
 SHORT_TIMEOUT ?= 75m
 
-# Per-package short-layer COST budget, enforced on the routine gate by
+# Per-package short-layer COST budget, reported on the routine gate by
 # scripts/pkg_time_budget.sh, which `test-short` pipes its output through
-# (rmp #2577, #2599). Before this it was enforced by nothing: HARD_BUDGET
+# (rmp #2577, #2599). Before this it was read by nothing: HARD_BUDGET
 # defaulted to 0 (disabled), and the only target that ran the script at all was
 # absent from `ci`. A ceiling nothing reads is decoration.
 #
-# SOFT_BUDGET warns; HARD_BUDGET fails the gate. The global ceiling stays at the
-# documented 240 s: it is NOT relaxed to accommodate the three packages above it.
-# Those three get a NAMED, measured override instead, so the accommodation is
+# Both budgets are REPORTED and fail nothing: time budgets never block a merge
+# (CLAUDE.md, Testing; rmp #3935). A package above HARD_BUDGET is listed with its
+# ceiling, and a regression becomes an rmp task. The global ceiling stays at the
+# documented 240 s: it is NOT relaxed to accommodate the two packages above it.
+# Those two get a NAMED, measured override instead, so the accommodation is
 # visible per package and cannot silently cover a fourth.
 SOFT_BUDGET ?= 60
 HARD_BUDGET ?= 240
@@ -173,16 +176,11 @@ HARD_BUDGET ?= 240
 # number fitted per package: the WORST in-suite figure ever recorded for that
 # package in docs/test-layers.md, times 1.25, rounded up to the whole minute.
 #
-#   internal/sim    602.9s x 1.25 = 753.6 -> 780
 #   cypher         1486.9s x 1.25 = 1858.6 -> 1860  (standalone, see below)
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
-# Worst-observed, not last-measured: internal/sim has been recorded in-suite at
-# 545.8s, 557.4s, 564.0s and 602.9s on this hardware — a 10.5% spread — so a
-# ceiling fitted to the run that happened to be measured would false-red on a
-# busier day. 780s leaves 29% headroom over the worst of them while still
-# tripping on a genuine 25% cost regression, and stays far clear of
-# SHORT_TIMEOUT (75m).
+# Worst-observed, not last-measured: a ceiling fitted to the run that happened
+# to be measured would report a false breach on a busier day.
 #
 # The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
 # #3597): no in-suite figure exists for the package on the paged engine, and
@@ -195,9 +193,10 @@ HARD_BUDGET ?= 240
 # Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was
 # re-derived when its second observation arrived, exactly as
 # the single-observation caveat required: two in-suite runs the same day, both
-# with load recorded, gave 276.4s and 321.7s — a 16% swing, against internal/sim
-# 0.3% across the same pair. Mid-sized packages vary far more run to run than the
-# big one does, because their co-tenancy changes with scheduling order.
+# with load recorded, gave 276.4s and 321.7s — a 16% swing, against 0.3% for the
+# largest package of that run across the same pair. Mid-sized packages vary far
+# more run to run than the biggest do, because their co-tenancy changes with
+# scheduling order.
 #
 # bench/audit352 is NOT a regression: it is a ceiling that had never been
 # exercised. The package carried no entry here, so its cost was only ever inferred
@@ -206,8 +205,8 @@ HARD_BUDGET ?= 240
 # adds. The first three in-suite measurements ever taken — 2026-08-29, all three
 # with load recorded in docs/test-layers.md — gave 321.5s, 328.7s and 318.1s, a
 # 3.3% spread and 1.76x the standalone lower bound. The rule then reads the worst
-# of them, 328.7s, exactly as it reads the worst for the two packages above.
-PKG_HARD_BUDGET_OVERRIDES ?= /internal/sim=780 /cypher=1860 /bench/audit352=420
+# of them, 328.7s, exactly as it reads the worst for cypher above.
+PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1860 /bench/audit352=420
 export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 
 # GOGRAPH_PARALLEL_SUITE declares to the test binaries that packages are being
@@ -229,7 +228,13 @@ export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 # the 3.81 macOS ships it was inert, this pipeline reported the budget script's
 # status alone, and a real `FAIL` read as exit 0 (rmp #2672). `shell-guard` is a
 # prerequisite of this target so that regime cannot return unnoticed.
+#
+# Every test binary of the run gets one GOGRAPH_TEST_SEED: the caller's, or a
+# random one, printed first. The other GOGRAPH_TEST_* knobs of internal/testfw,
+# GOGRAPH_TEST_MAXFAILURES included, pass through the environment.
 test-short: shell-guard ## [layer: short]   local default — every package, race detector, no build tags, per-package cost budget (SHORT_TIMEOUT/SOFT_BUDGET/HARD_BUDGET overridable)
+	@source scripts/testfw-common.sh; testfw_seed; \
+	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
 	GOGRAPH_PARALLEL_SUITE=1 $(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) $(shell $(GO) list $(PACKAGES)) | bash scripts/pkg_time_budget.sh
 
 # TIMING_PKGS are the packages holding short-layer assertions whose subject is a
@@ -262,12 +267,17 @@ TIMING_RUN ?= TestE2E_ConcurrentAutocommitReadsRunInParallel|TestCyclicJoin_Fitt
 
 TIMING_TIMEOUT ?= 20m
 
+# TIMING_TMPDIR, when set, holds the files of test-timing instead of TMPDIR. Name a
+# directory on a real disk when TMPDIR is a RAM drive: TestWALWriteScalingGate measures
+# what group commit saves on fsync, which costs nothing there (rmp #3900).
+TIMING_TMPDIR ?=
+
 # test-timing deliberately does NOT set GOGRAPH_PARALLEL_SUITE, and runs with
 # -p 1 so the packages do not compete with each other. This is the phase in which
 # every guarded wall-clock assertion actually asserts.
 .PHONY: test-timing
 test-timing: ## [layer: short] Serially re-run the wall-clock/throughput gates on a quiet machine, where their measurement is valid (rmp #2517)
-	$(GO) test $(RACE_FLAGS) -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)
+	$(if $(TIMING_TMPDIR),TMPDIR='$(TIMING_TMPDIR)') $(GO) test $(RACE_FLAGS) -count=1 -p 1 -timeout=$(TIMING_TIMEOUT) -run '$(TIMING_RUN)' $(TIMING_PKGS)
 
 # test-short-timings DELEGATES to test-short rather than restating its command.
 # It used to carry its own copy, and the two drifted: the copy omitted
@@ -357,9 +367,14 @@ test-short-timings: ## [layer: short] Alias for test-short, kept as the named en
 # 11.1 s, graph/lpg 6.2 s, store/wal 1.1 s, bolt/packstream 0.37 s, bolt/proto
 # 0.36 s, cypher/explain 0.36 s. That is what preserving the assurance of a
 # ~20-minute second full-suite run costs.
-UNINSTR_PKGS = ./bolt/packstream ./bolt/proto ./cypher ./cypher/explain ./graph/lpg ./store/snapshot ./store/wal
+#
+# bench/cyclicjoin is here since rmp #3900: TestCyclicJoin_FittedExponents and
+# TestCyclicJoin_FusedArmAllocatesLess skip under -race, and only -race stages ran
+# their package, so they checked nothing from 13a95857 on.
+UNINSTR_PKGS = ./bench/cyclicjoin ./bolt/packstream ./bolt/proto ./cypher ./cypher/explain ./graph/lpg ./store/snapshot ./store/wal
 
-UNINSTR_TIMEOUT ?= 5m
+# ./cypher takes 3 minutes on a quiet Apple M4 and has taken 7 on a busy one.
+UNINSTR_TIMEOUT ?= 15m
 
 .PHONY: test-uninstrumented
 test-uninstrumented: ## [layer: short] Run the allocation-measuring packages with NEITHER the race detector NOR coverage instrumentation — the only phase in which they assert (rmp #2709)
@@ -371,21 +386,20 @@ test-uninstrumented: ## [layer: short] Run the allocation-measuring packages wit
 # Without one, Go applies its default of 10 minutes per package, which the soak
 # layer cannot satisfy: measured on an Apple M4 under -race, graph/io/csv alone
 # takes 800.8 s (13.3 min) and passes, so that package could never finish inside
-# the default however quiet the machine. Three further packages — cypher,
-# internal/shapegen and internal/sim — did not complete even at 45 min under
-# -race. They are SLOW, not hung: cypher/TestDetachDelete_Hub1M_Soak builds
+# the default however quiet the machine. Two further packages — cypher and
+# internal/shapegen — did not complete even at 45 min under -race. They are SLOW, not hung: cypher/TestDetachDelete_Hub1M_Soak builds
 # 1 000 000 nodes and 1 000 000 edges and completes in 724.2 s with the race
 # detector OFF, against >44 min with it on.
 #
 # The values below are therefore chosen so the timeout is NOT the binding
-# constraint, rather than to encode a known total runtime — the three long
-# packages have not been measured to completion under -race. Both are
+# constraint, rather than to encode a known total runtime — the long packages
+# have not been measured to completion under -race. Both are
 # overridable, so a slower or faster host needs no edit here.
 # See docs/test-layers.md for the measurements.
 SOAK_TIMEOUT    ?= 4h
 NIGHTLY_TIMEOUT ?= 12h
 # The CI-safe nightly subset still excludes only ./search/extern/..., so it
-# retains the three long packages above and needs the same headroom; its former
+# retains the long packages above and needs the same headroom; its former
 # 50m was below what the evidence requires.
 NIGHTLY_CI_TIMEOUT ?= 4h
 
@@ -405,17 +419,11 @@ test-nightly: ## [layer: nightly] short + soak + nightly — race detector, -tag
 # the race detector. All other nightly-layer packages — including the
 # shapegen SNAP test (which self-skips when offline) — are included.
 #
-# Also excluded — by build tag rather than by package, because the package holds
-# many fast and valuable nightly tests that must keep running on CI: the two
-# multi-hour endurance scenarios in internal/sim/phase4_long_running_soak_test.go
-# (2,000,000 / 1,000,000 ticks). They are gated behind the `soakfull` tag, which
-# test-nightly passes but this CI subset does not, so they compile out here.
-# Under the race detector they alone exceed the 600 s go-test default timeout on
-# a fast workstation. Their scenario run-path is still covered by the short layer
-# (part of `make ci`: TestCatalogue_SmokeSubsetRunsClean) and at a small budget by
-# the soak-layer TestCatalogue_EachScenarioRunsClean; the endurance budget is
-# a periodic stability watch, not a release gate (see the soak-gate policy in the
-# project instructions).
+# Also excluded — by build tag rather than by package: the multi-hour Bolt soak
+# in bench/soak/bolt_4h_test.go, gated behind the `soakfull` tag, which
+# test-nightly passes but this CI subset does not, so it compiles out here. The
+# endurance budget is a periodic stability watch, not a release gate (see the
+# soak-gate policy in the project instructions).
 #
 # The "-ci" name is now historical (rmp #2259). All correctness gating is LOCAL:
 # .github/workflows/ contains only release.yml, nothing invokes this target, and
@@ -432,7 +440,7 @@ NIGHTLY_CI_PKGS := $(filter-out \
 	$(shell $(GO) list -tags=soak,nightly ./...))
 
 .PHONY: test-nightly-ci
-test-nightly-ci: ## [layer: nightly-ci] CI-safe nightly subset — excludes search/extern (pkg, >7 GB under race) and the soakfull multi-hour sim endurance tests (tag); NIGHTLY_CI_TIMEOUT overridable
+test-nightly-ci: ## [layer: nightly-ci] CI-safe nightly subset — excludes search/extern (pkg, >7 GB under race) and the soakfull multi-hour endurance tests (tag); NIGHTLY_CI_TIMEOUT overridable
 	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(NIGHTLY_CI_TIMEOUT) -tags=soak,nightly $(NIGHTLY_CI_PKGS)
 
 .PHONY: test-crashinject
@@ -441,6 +449,91 @@ test-crashinject: ## Run crash-injection battery (requires gograph_crashinject b
 		./internal/crashinject/... \
 		./internal/crashpoint/... \
 		./store/recovery/...
+
+# ── Test framework (internal/testfw, docs/test-framework.md) ───────
+# test-fw and its layers run the framework's own packages, batteries and algorithm
+# oracles, plus the conformance tests of the packages that call its suites. All of
+# them print one master seed first and need TESTFW_RAM, a directory on a mounted
+# RAM volume, for graph data; scripts/testfw-run.sh holds the mechanics.
+TESTFW_RAM     ?=
+TESTFW_LOG_DIR ?= /Volumes/DataAUX/cache/gograph-campaign
+TESTFW_P       ?= 4
+export TESTFW_RAM TESTFW_LOG_DIR TESTFW_P
+
+# The packages outside internal/testfw whose conform_test.go applies a base suite.
+# internal/scriptgate requires this list to equal the tree.
+TESTFW_CONFORM_PKGS = \
+	./graph/adjlist ./graph/index/bsi ./graph/index/btree ./graph/index/count \
+	./graph/index/hash ./graph/index/label ./graph/index/relprop ./graph/index/stats \
+	./graph/io/csv ./graph/io/graphml ./graph/io/jsonl ./graph/lpg ./graph/lpg/paged \
+	./internal/lpgtest ./internal/testfs ./search ./store/btree ./store/kernel \
+	./store/pagecache ./store/pagefile ./store/wal
+
+# The packages of the two diagnostic builds. Add a package here and nowhere else.
+# internal/scriptgate requires every package with a file that needs the tag.
+# graph/lpg/paged and store/txn/pagedcommit hold regression tests of cursor misuse
+# (rmp #3764) that can fail only under the tag.
+TESTFW_INVARIANTS_PKGS = \
+	./store/kernel/ ./internal/testfw/conform/kernelconf/ ./graph/lpg/paged/ \
+	./store/txn/pagedcommit/
+TESTFW_TESTPOINT_PKGS = \
+	./internal/crashpoint/ ./internal/testfw/tpoint/ ./internal/testfw/battery/crash/ \
+	./internal/testfw/battery/lifecycle/ ./internal/testfw/faultfs/ \
+	./internal/testfw/storecheck/ ./store/bulk/
+
+.PHONY: test-fw
+test-fw: ## [layer: short]   Test framework: ./internal/testfw/... and every conformance suite, one printed seed, graph data under TESTFW_RAM=<RAM volume dir>
+	@TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw $(SHORT_TIMEOUT) ./internal/testfw/...
+
+.PHONY: test-fw-soak
+test-fw-soak: ## [layer: soak]    test-fw with -tags=soak: dataset runs, larger workloads (TESTFW_RAM required; SOAK_TIMEOUT overridable)
+	@TESTFW_TAGS=soak TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw-soak $(SOAK_TIMEOUT) ./internal/testfw/...
+
+.PHONY: test-fw-nightly
+test-fw-nightly: ## [layer: nightly] test-fw with -tags=soak,nightly (TESTFW_RAM required; NIGHTLY_TIMEOUT overridable)
+	@TESTFW_TAGS=soak,nightly TESTFW_CONFORM_PKGS='$(TESTFW_CONFORM_PKGS)' scripts/testfw-run.sh test-fw-nightly $(NIGHTLY_TIMEOUT) ./internal/testfw/...
+
+# A stage of `ci`, so it does not require a RAM volume. It is the only run of the
+# gograph_invariants build.
+.PHONY: test-fw-invariants
+test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
+	@source scripts/testfw-common.sh; testfw_seed; \
+	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
+	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)
+
+.PHONY: test-fw-testpoint
+test-fw-testpoint: ## [layer: short]   Named test points: TESTFW_TESTPOINT_PKGS built with -tags=gograph_testpoint (TESTFW_RAM required; part of ci-soak and ci-nightly)
+	@TESTFW_TAGS=gograph_testpoint scripts/testfw-run.sh test-fw-testpoint $(SHORT_TIMEOUT) $(TESTFW_TESTPOINT_PKGS)
+
+# PKG, RUN, N, TESTFW_TAGS and GOGRAPH_TEST_SEED reach the script through the
+# environment, where make puts command-line variables, so a pattern needs no
+# second level of quoting. A `$` in RUN is written `$$` on the command line.
+.PHONY: testfw-beast
+testfw-beast: ## [layer: any]     Repeat tests in N processes with fresh seeds, or with GOGRAPH_TEST_SEED: make testfw-beast PKG=<pkg> RUN=<regexp> N=<n> [TESTFW_TAGS=<tags>]
+	@GO='$(GO)' scripts/testfw-beast.sh
+
+.PHONY: testfw-reproduce
+testfw-reproduce: ## [layer: any]     Run every REPRODUCE line of a log again: make testfw-reproduce LOG=<file>
+	@GO='$(GO)' scripts/testfw-reproduce.sh "$${LOG:-}"
+
+# TESTFW_PYTHON must import networkx 3.2.1, scipy 1.13.1 and numpy 2.0.2 under -I,
+# which hides the per-user site directory: use a virtual environment. The script
+# exits 2 naming the version it needs.
+TESTFW_PYTHON ?= /usr/bin/python3
+
+.PHONY: testfw-goldens
+testfw-goldens: ## [layer: none]    Regenerate the algorithm goldens: make testfw-goldens TESTFW_PYTHON=<venv>/bin/python
+	$(GO) run ./internal/testfw/golden/emitcorpus
+	$(TESTFW_PYTHON) -I internal/testfw/golden/gen/nx_goldens.py --corpus internal/testfw/golden/testdata/corpus --out internal/testfw/golden/testdata
+
+.PHONY: testfw-neo4jdiff
+testfw-neo4jdiff: ## [layer: nightly] Differential campaign against a running Neo4j; skips without one (scripts/testfw-neo4jdiff.sh)
+	@scripts/testfw-neo4jdiff.sh
+
+# 24 h is the age from which internal/tmphygiene counts a directory as stranded.
+.PHONY: testfw-clean-kept
+testfw-clean-kept: ## [layer: none]    Remove the directories failed tests kept under TMPDIR more than 24 h ago
+	@find "$${TMPDIR:-/tmp}/" -mindepth 1 -maxdepth 1 -type d -name 'gograph-testfw-*' -mmin +1440 -print -exec rm -rf {} +
 
 .PHONY: check-soak-build
 check-soak-build: ## Verify soak- AND nightly-tagged files compile and vet clean (pre-push guard for the deferred test layers)
@@ -586,6 +679,9 @@ lint: ## Run golangci-lint (auto-install if missing)
 # reasons, not for coverage of extra code. Cheapest first, inside the test block
 # exactly as inside the static block.
 #
+# WHY test-fw-invariants IS LAST. It is the only run of the gograph_invariants
+# build, so its failures mean nothing until the default build has passed.
+#
 # WHY cover-gate IS NOT HERE. It ran `go test -coverpkg=./... -covermode=atomic
 # ./...` — the WHOLE module suite a SECOND time, differently instrumented — so a
 # green gate executed the entire corpus twice. Coverage is a quality metric, not
@@ -619,7 +715,7 @@ lint: ## Run golangci-lint (auto-install if missing)
 # those allocation assertions ran with coverage counters active, which allocate
 # on their own account; test-uninstrumented is the phase that applies neither
 # instrumentation.
-CI_STAGES ?= shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-short
+CI_STAGES ?= shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-short test-fw-invariants
 
 # Where per-stage logs and completion stamps live. Under build/, which .gitignore
 # already covers — that matters, because the stamp key is computed over exactly
@@ -637,14 +733,14 @@ CI_NEVER_STAMP ?= vulncheck
 # Environment overrides that change what a stage DOES without changing a file,
 # folded into the stamp key so an override invalidates the stamps. Changes to the
 # defaults live in this Makefile, which the key already covers by content.
-CI_KEY_EXTRA ?= SHORT_TIMEOUT=$(SHORT_TIMEOUT) SOFT_BUDGET=$(SOFT_BUDGET) HARD_BUDGET=$(HARD_BUDGET) OVERRIDES=$(PKG_HARD_BUDGET_OVERRIDES) TIMING_RUN=$(TIMING_RUN) TIMING_PKGS=$(TIMING_PKGS) UNINSTR_PKGS=$(UNINSTR_PKGS) GOFLAGS=$(GOFLAGS) GO=$(GO)
+CI_KEY_EXTRA ?= SHORT_TIMEOUT=$(SHORT_TIMEOUT) SOFT_BUDGET=$(SOFT_BUDGET) HARD_BUDGET=$(HARD_BUDGET) OVERRIDES=$(PKG_HARD_BUDGET_OVERRIDES) TIMING_RUN=$(TIMING_RUN) TIMING_PKGS=$(TIMING_PKGS) UNINSTR_PKGS=$(UNINSTR_PKGS) INVARIANTS_PKGS=$(TESTFW_INVARIANTS_PKGS) GOFLAGS=$(GOFLAGS) GO=$(GO)
 
 CI_DRIVER = CI_STAGES='$(CI_STAGES)' CI_STAMP_DIR='$(CI_STAMP_DIR)' \
             CI_NEVER_STAMP='$(CI_NEVER_STAMP)' CI_KEY_EXTRA='$(CI_KEY_EXTRA)' \
             MAKE='$(MAKE)' bash scripts/ci_stages.sh
 
 .PHONY: ci
-ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, vulncheck, lint, test-uninstrumented, test-timing, test-short
+ci: ## Full CI gate, fail-cheap order, module suite ONCE: shell-guard, tidy, fmt, vet, build, vulncheck, lint, test-uninstrumented, test-timing, test-short, test-fw-invariants
 	@CI_MODE=fresh $(CI_DRIVER)
 
 .PHONY: ci-resume
@@ -668,10 +764,10 @@ ci-stages: ## Print the ordered `ci` stage list (the names `ci-from STAGE=` acce
 # help text no longer says "like ci", which stopped being true when `ci` dropped
 # cover-gate.
 .PHONY: ci-soak
-ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-soak + cover-gate
+ci-soak: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-fw-testpoint test-soak cover-gate ## Deferred-layer gate (soak): the cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (TESTFW_RAM required) + test-soak + cover-gate
 
 .PHONY: ci-nightly
-ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-nightly + cover-gate
+ci-nightly: shell-guard tidy fmt vet build vulncheck lint test-uninstrumented test-timing test-fw-testpoint test-nightly cover-gate ## Deferred-layer gate (nightly): the cheap checks, then test-uninstrumented + test-timing + test-fw-testpoint (TESTFW_RAM required) + test-nightly + cover-gate
 
 .PHONY: smoke
 smoke: ## Quick PR pre-flight: tidy + fmt + vet + build + short unit tests (no race, no lint, no cover-gate)

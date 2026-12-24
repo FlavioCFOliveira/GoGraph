@@ -49,10 +49,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
@@ -438,21 +436,6 @@ func TestIndexSeekUncommittedWrite_OtherAccessPaths(t *testing.T) {
 // one: both give the right answer. Without the tests below, "fix the defect by
 // never seeking on a write path" would pass everything and silently retire the
 // access paths rmp #2225 measured at 178× on the bulk-load idiom.
-
-// idxUncommittedSelection builds the exact IR shape the equality rewrite claims:
-// Selection[n.<prop> = '<value>'] over NodeByLabelScan[label]. Built by hand
-// rather than translated, so the test pins the REWRITE and not the translator's
-// current lowering of a property-map pattern.
-func idxUncommittedSelection(label, nodeVar, prop, value string) *ir.Selection {
-	return &ir.Selection{
-		Child: &ir.NodeByLabelScan{NodeVar: nodeVar, Label: label},
-		PredicateExpr: &ast.BinaryOp{
-			Operator: "=",
-			Left:     &ast.Property{Receiver: &ast.Variable{Name: nodeVar}, Key: prop},
-			Right:    &ast.StringLiteral{Value: value},
-		},
-	}
-}
 
 // TestPendingIndexDelta_DisableIndexSeekOption pins the kill switch the equality
 // rewrite shipped without. Both arms must return the SAME rows: the option

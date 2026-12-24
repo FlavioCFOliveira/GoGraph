@@ -18,6 +18,13 @@ import (
 // follow raise the frame's usage to 1 at most, so a scan neither claims
 // frames of the shared CLOCK pool nor makes its pages look hot.
 //
+// The high-water never falls, so after a large delete, or the rollback of a large
+// create, most pages below it hold no record: a graph of 5 nodes read about 7800 pages
+// per scan after one failed statement that created 1 000 000 (rmp #3912). A scan of more
+// than one page therefore passes over the pages whose ids are all free
+// (record.FreeIDs.Words). It reads that tree after its snapshot was taken, so no record
+// the snapshot sees is passed over; a page freed since is only read in vain.
+//
 // An idScan is owned by its cursor's goroutine; it is not safe for concurrent
 // use. The zero value is an ended scan.
 type idScan struct {
@@ -28,6 +35,28 @@ type idScan struct {
 	prefetchAt uint64
 	kind       pagefile.FileKind
 	havePage   bool
+
+	// free, when non-nil, is consulted at every new page. nextLive is the first
+	// id after the current page that lies on a page not wholly free. words[wi:wn]
+	// are the entries read ahead and not yet passed; noMore says that the tree
+	// holds none after them.
+	free     *record.FreeIDs
+	nextLive uint64
+	wi, wn   int
+	noMore   bool
+	words    [freeWordBatch]record.FreeWord
+}
+
+// freeWordBatch is the number of free-id entries, of 64 ids each, a scan reads at once.
+// Between batches it holds nothing of the tree.
+const freeWordBatch = 32
+
+// idsPerPage returns the number of ids of one record page of kind.
+func idsPerPage(kind pagefile.FileKind) uint64 {
+	if kind == pagefile.FileKindNodes {
+		return record.NodeSlotsPerPage
+	}
+	return record.RelSlotsPerPage
 }
 
 // recordPage returns the record page of id in data file kind, or false for an
@@ -52,7 +81,9 @@ func (s *idScan) start(k *Kernel, kind pagefile.FileKind, from, to, hw uint64) e
 	if to != 0 && to < end {
 		end = to
 	}
-	*s = idScan{kind: kind, next: from, end: end}
+	s.kind, s.next, s.end = kind, from, end
+	s.page, s.lastPage, s.prefetchAt, s.havePage = 0, 0, 0, false
+	s.free, s.nextLive, s.wi, s.wn, s.noMore = nil, 0, 0, 0, false
 	if from >= end {
 		return nil
 	}
@@ -62,6 +93,9 @@ func (s *idScan) start(k *Kernel, kind pagefile.FileKind, from, to, hw uint64) e
 		last, _ = recordPage(kind, from)
 	}
 	s.lastPage = last
+	if first, ok := recordPage(kind, from); ok && first < last {
+		s.free = k.freeIDs
+	}
 	if k.pager == nil {
 		return nil
 	}
@@ -92,19 +126,31 @@ func (s *idScan) step(ctx context.Context) (uint64, bool, error) {
 		s.stop()
 		return 0, false, nil
 	}
-	s.next++
 	if s.havePage && page == s.page {
+		s.next++
 		return id, true, nil
 	}
-	s.page, s.havePage = page, true
 	if err := ctx.Err(); err != nil {
 		s.stop()
 		return 0, false, err
 	}
+	if s.free != nil {
+		var err error
+		if id, err = s.passFree(ctx, id); err != nil {
+			s.stop()
+			return 0, false, err
+		}
+		if id >= s.end {
+			s.stop()
+			return 0, false, nil
+		}
+		page, _ = recordPage(s.kind, id) // below end: in the id space
+	}
+	s.next, s.page, s.havePage = id+1, page, true
 	if s.ring == nil {
 		return id, true, nil
 	}
-	if page >= s.prefetchAt && page < s.lastPage {
+	if page >= s.prefetchAt && page < s.lastPage && (s.free == nil || s.nextLive == (id/idsPerPage(s.kind)+1)*idsPerPage(s.kind)) {
 		ahead := min(uint64(max(1, s.ring.Len()/2)), s.lastPage-page)
 		// A dropped hint only costs the read-ahead; the record read through
 		// the ring still makes the page resident.
@@ -112,6 +158,92 @@ func (s *idScan) step(ctx context.Context) (uint64, bool, error) {
 		s.prefetchAt = page + max(1, ahead/2)
 	}
 	return id, true, nil
+}
+
+// passFree returns the first id at or after id, the first one of a page the scan
+// comes to, that lies on a page not wholly free, or end. It then looks one page further
+// ([idScan.nextLive]), so that the read-ahead does not fetch a page the scan passes over.
+func (s *idScan) passFree(ctx context.Context, id uint64) (uint64, error) {
+	live := s.nextLive
+	if !s.havePage {
+		var err error
+		if live, err = s.liveFrom(ctx, id); err != nil {
+			return 0, err
+		}
+	}
+	if live >= s.end {
+		return s.end, nil
+	}
+	per := idsPerPage(s.kind)
+	next, err := s.liveFrom(ctx, (live/per+1)*per)
+	s.nextLive = next
+	return live, err
+}
+
+// liveFrom returns the first id at or after id that lies on a page of which some id of
+// the scan's range is not free, or end. Its calls must not go back.
+func (s *idScan) liveFrom(ctx context.Context, id uint64) (uint64, error) {
+	per := idsPerPage(s.kind)
+	for id < s.end {
+		hi := min((id/per+1)*per, s.end)
+		free, err := s.allFree(ctx, max(id, pagefile.FirstID), hi)
+		if err != nil {
+			return 0, err
+		}
+		if !free {
+			return id, nil
+		}
+		id = hi
+	}
+	return s.end, nil
+}
+
+// allFree reports whether every id of [lo, hi) is free. Id 0 is never in the tree.
+func (s *idScan) allFree(ctx context.Context, lo, hi uint64) (bool, error) {
+	for lo < hi {
+		entry := lo / pagefile.FreeIDBits
+		upTo := min((entry+1)*pagefile.FreeIDBits, hi)
+		bits, err := s.freeWord(ctx, entry)
+		if err != nil {
+			return false, err
+		}
+		n := upTo - lo // 1 to 64
+		if want := ^uint64(0) >> (pagefile.FreeIDBits - n) << (lo % pagefile.FreeIDBits); bits&want != want {
+			return false, nil
+		}
+		lo = upTo
+	}
+	return true, nil
+}
+
+// freeWord returns the bits of entry, 0 when the tree holds none.
+func (s *idScan) freeWord(ctx context.Context, entry uint64) (uint64, error) {
+	for {
+		for s.wi < s.wn && s.words[s.wi].Entry < entry {
+			s.wi++
+		}
+		if s.wi < s.wn {
+			if w := s.words[s.wi]; w.Entry == entry {
+				return w.Bits, nil
+			}
+			return 0, nil
+		}
+		if s.noMore {
+			return 0, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		kind := pagefile.IDNode
+		if s.kind == pagefile.FileKindRels {
+			kind = pagefile.IDRel
+		}
+		n, err := s.free.Words(ctx, kind, entry, s.words[:])
+		if err != nil {
+			return 0, err
+		}
+		s.wi, s.wn, s.noMore = 0, n, n < len(s.words)
+	}
 }
 
 // stop ends the scan and closes its ring; the ring's frames stay in the

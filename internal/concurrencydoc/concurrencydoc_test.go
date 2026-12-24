@@ -40,21 +40,16 @@ var concurrencyAllowlist = map[string]struct{}{
 	// (intentionally empty — see the doc comment above)
 }
 
-// targetTypes lists the 15 heavy-hitter types that task #1400 required to
-// carry an explicit concurrency clause. The gate sub-test below asserts each
+// targetTypes lists the heavy-hitter types that task #1400 required to
+// carry an explicit concurrency clause and that still exist (six were removed
+// from the list with their types by refactor 07efd3e5). The gate sub-test below asserts each
 // is classified as documented; before the clauses were added these failed,
 // which is what makes this a genuine fail-before / pass-after gate.
 var targetTypes = []string{
-	"graph/query.Engine",
-	"graph/query.Pattern",
 	"store/txn.Tx",
 	"graph/index.Subscriber",
-	"store/recovery.Result",
-	"store/recovery.Options",
 	"cypher.EngineOptions",
 	"bolt/server.Options",
-	"store/checkpoint.Config",
-	"store/checkpoint.Stats",
 	"cypher/exec.Eager",
 	"cypher/expr.NodeValue",
 	"cypher/expr.RelationshipValue",

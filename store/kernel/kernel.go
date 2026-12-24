@@ -32,7 +32,7 @@ const maxRetainedBytes = 64 << 10
 const typeScratch = 16
 
 // Config configures [New]. Every field is required except the scan-ring
-// trio (Pager, Evictor, Prefetcher).
+// trio (Pager, Evictor, Prefetcher) and FreeIDs.
 //
 // A Config is a plain value; New reads it once and keeps the pointers it
 // holds, not the Config.
@@ -54,6 +54,9 @@ type Config struct {
 	// RelIDs is the relationship id allocator; its high-water bounds
 	// relationship scans.
 	RelIDs *pagefile.IDAllocator
+	// FreeIDs, optional, lets scans pass over the record pages whose ids are all
+	// free; nil scans read every page below the high-water.
+	FreeIDs *record.FreeIDs
 	// Indexes is the token index and the property-index registry.
 	Indexes *index.Indexes
 	// Counts is the durable count store.
@@ -84,6 +87,7 @@ type Kernel struct {
 	chains  *record.ChainStore
 	nodeIDs *pagefile.IDAllocator
 	relIDs  *pagefile.IDAllocator
+	freeIDs *record.FreeIDs // nil: none
 	idx     *index.Indexes
 	counts  *count.Counts
 
@@ -131,6 +135,7 @@ func New(cfg *Config) (*Kernel, error) {
 		chains:     cfg.Chains,
 		nodeIDs:    cfg.NodeIDs,
 		relIDs:     cfg.RelIDs,
+		freeIDs:    cfg.FreeIDs,
 		idx:        cfg.Indexes,
 		counts:     cfg.Counts,
 		pager:      cfg.Pager,

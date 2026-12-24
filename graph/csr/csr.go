@@ -697,7 +697,7 @@ func (c *CSR[W]) buildReverse(r *Reservation) (*CSR[W], error) {
 	// sparse id space (33,536 ids for 80 nodes after crash restarts) those
 	// large allocations were the build's dominant cost, through the
 	// runtime's madvise on fresh spans (rmp #3151, CPU and heap profiles of
-	// internal/sim).
+	// the former deterministic simulator, removed in rmp #3723).
 	//
 	// Pass 1: count incoming edges per destination into revVerts[v].
 	if err := r.ReserveArray(maxID+1, sizeU64); err != nil {

@@ -16,10 +16,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
 
 // # Ceiling arms
@@ -84,8 +82,6 @@ func ceilingArms() []Workload {
 		indexManagerFanoutCeiling(),
 		generationCeiling(),
 		metricsCeiling(),
-		dstConcurrentCeiling(),
-		dstDiskCeiling(),
 	}
 }
 
@@ -485,40 +481,4 @@ func metricsCeiling() Workload {
 			return Fixture{Op: op, Check: check, Final: final, Teardown: teardown}, nil
 		},
 	}
-}
-
-func dstConcurrentCeiling() Workload {
-	return ceilingArm("dst-concurrent-bolt",
-		func(_ int, _ string) (*sim.SimServer, error) {
-			srv, err := sim.NewSimServer(nil, clock.Real(), sim.WithLogger(sim.DiscardLogger()))
-			if err != nil {
-				return nil, fmt.Errorf("new sim server: %w", err)
-			}
-			return srv, nil
-		},
-		func(srv *sim.SimServer) error { return srv.Close() },
-		dstConcurrentOp,
-		fixedCheck[*sim.SimServer](checkDstConcurrent))
-}
-
-func dstDiskCeiling() Workload {
-	type replica struct {
-		eng   *cypher.Engine
-		close func() error
-	}
-	ps := newIDParams()
-	return withPrepare(ceilingArm(dstDiskCleanName,
-		func(i int, _ string) (*replica, error) {
-			disk := sim.NewSimDisk(sim.NewSeed(dstDiskFaultSeed+uint64(i)), 0) //nolint:gosec // G115: i is a bounded loop index
-			eng, closeFn, err := openSimEngine(disk)
-			if err != nil {
-				return nil, err
-			}
-			return &replica{eng: eng, close: closeFn}, nil
-		},
-		func(r *replica) error { return r.close() },
-		func(ctx context.Context, r *replica, worker, iter int) (Out, error) {
-			return cypherCreate(ctx, r.eng, ps, worker, createID(worker, iter))
-		},
-		fixedCheck[*replica](checkCreate)), ps.prepareCreate)
 }

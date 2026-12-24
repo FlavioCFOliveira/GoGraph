@@ -326,15 +326,15 @@ func (p printer) qualifiedName(namespace []string, name string) string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (p printer) projection(proj *Projection) string {
-	if proj.All {
-		return "*"
-	}
 	out := ""
 	if proj.Distinct {
 		out += "DISTINCT "
 	}
+	if proj.All {
+		out += "*"
+	}
 	for i, item := range proj.Items {
-		if i > 0 {
+		if i > 0 || proj.All {
 			out += ", "
 		}
 		out += p.projectionItem(item)
@@ -388,6 +388,13 @@ func (p printer) pathPattern(pp *PathPattern) string {
 	if pp.Variable != nil {
 		out += quoteName(*pp.Variable) + " = "
 	}
+	end := ""
+	switch pp.Shortest {
+	case ShortestSingle:
+		out, end = out+"shortestPath(", ")"
+	case ShortestAll:
+		out, end = out+"allShortestPaths(", ")"
+	}
 	el := pp.Head
 	for el != nil {
 		if el.Relationship != nil {
@@ -398,7 +405,7 @@ func (p printer) pathPattern(pp *PathPattern) string {
 		}
 		el = el.Next
 	}
-	return out
+	return out + end
 }
 
 func (p printer) nodePattern(n *NodePattern) string {
@@ -523,13 +530,15 @@ func (p printer) expr(e Expression) string {
 	}
 }
 
+// stringEscaper is safe for concurrent use and never modified.
+var stringEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
+
 // stringLiteral emits the value enclosed in double-quotes with internal
-// double-quotes and backslashes escaped.  This produces a STRING_LITERAL token
+// double-quotes, backslashes and line breaks escaped: the token holds no raw line
+// break.  This produces a STRING_LITERAL token
 // (not a CHAR_LITERAL), which the grammar accepts for any length.
 func (p printer) stringLiteral(s *StringLiteral) string {
-	escaped := strings.ReplaceAll(s.Value, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	return `"` + escaped + `"`
+	return `"` + stringEscaper.Replace(s.Value) + `"`
 }
 
 // parameter writes $name. A name made only of decimal digits is the numLit form
@@ -650,16 +659,27 @@ func (p printer) mapProjection(mp *MapProjection) string {
 	return p.expr(mp.Subject) + " {" + strings.Join(parts, ", ") + "}"
 }
 
+// optionalWhere writes the WHERE of a pattern subquery, or nothing.
+func (p printer) optionalWhere(w *Where) string {
+	if w == nil {
+		return ""
+	}
+	return " " + p.whereClause(w)
+}
+
 func (p printer) existsSubquery(e *ExistsSubquery) string {
+	if e.Call {
+		return "exists(" + p.pattern(e.Pattern) + ")"
+	}
 	if e.Pattern != nil {
-		return "EXISTS { " + p.pattern(e.Pattern) + " }"
+		return "EXISTS { " + p.pattern(e.Pattern) + p.optionalWhere(e.Where) + " }"
 	}
 	return "EXISTS { " + p.query(e.Query) + " }"
 }
 
 func (p printer) countSubquery(c *CountSubquery) string {
 	if c.Pattern != nil {
-		return "COUNT { " + p.pattern(c.Pattern) + " }"
+		return "COUNT { " + p.pattern(c.Pattern) + p.optionalWhere(c.Where) + " }"
 	}
 	return "COUNT { " + p.query(c.Query) + " }"
 }

@@ -22,7 +22,8 @@ type YenPath[W Weight] struct {
 
 // YenKShortest computes up to k loopless shortest paths from src to
 // dst on c using Yen's algorithm (1971). Returns paths sorted by
-// total cost ascending; an empty slice when src cannot reach dst.
+// total cost ascending; an empty slice when src cannot reach dst, an
+// endpoint outside the id space of c included.
 //
 // # Multigraph semantics
 //
@@ -39,6 +40,10 @@ type YenPath[W Weight] struct {
 // is NaN or +/-Inf and returns nil through the simple entry (and
 // [ErrInvalidInput] through the Ctx variant) otherwise; integer
 // Weight types skip that pass.
+//
+// A negative edge weight met by the search makes the simple entry
+// return an empty result, indistinguishable from "dst unreachable";
+// [YenKShortestCtx] returns [ErrNegativeWeight] in that case.
 //
 // # K bounds and memory growth
 //
@@ -58,9 +63,6 @@ type YenPath[W Weight] struct {
 //     scheduled for a later task. Yen's spur-and-reroot pattern
 //     compounds the per-iteration cost too quickly past this
 //     point.
-//
-// Returned []YenPath retains pointers into the CSR vertex/edge
-// arrays — do NOT free the underlying CSR while iterating.
 func YenKShortest[W Weight](c *csr.CSR[W], src, dst graph.NodeID, k int) []YenPath[W] {
 	defer metrics.Time("search.YenKShortest").Stop()
 	out, _ := YenKShortestCtx(context.Background(), c, src, dst, k)
@@ -91,6 +93,9 @@ func YenKShortestCtx[W Weight](ctx context.Context, c *csr.CSR[W], src, dst grap
 	}
 
 	maxID := uint64(c.MaxNodeID())
+	if uint64(dst) >= maxID {
+		return nil, nil // no path leads to an id c does not have
+	}
 	scr := newYenScratch[W](maxID)
 
 	if err := DijkstraInto(ctx, c, src, scr.dist, scr.parent, scr.found); err != nil {

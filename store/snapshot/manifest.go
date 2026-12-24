@@ -701,9 +701,8 @@ func ReadManifestFile(path string) (Manifest, error) {
 }
 
 // ReadManifestFileFS is the filesystem-seam variant of [ReadManifestFile]:
-// it opens the manifest through fsys instead of the default OS backend. It
-// is the entry point the deterministic-simulation harness (internal/sim)
-// uses to read a manifest backed by an in-memory disk. Passing osBackend{}
+// it opens the manifest through fsys instead of the default OS backend, so a
+// manifest backed by an in-memory test disk can be read. Passing osBackend{}
 // reproduces [ReadManifestFile] exactly.
 func ReadManifestFileFS(fsys fileSystem, path string) (Manifest, error) {
 	return readManifestFileWith(fsys, path)

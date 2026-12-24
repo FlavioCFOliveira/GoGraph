@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -184,7 +183,7 @@ func (t *Tree) split(ctx context.Context, key []byte, lvl, need int) error {
 		case err == nil || errors.Is(err, errDone):
 			return nil
 		case errors.Is(err, errRestart):
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		case errors.As(err, &pf):
@@ -467,13 +466,16 @@ func (t *Tree) appendEntries(dst *pageEdit, src *[PageSize]byte, sn *node, from,
 // entered), so lockAt compares page LSNs that were read consistently.
 func (t *Tree) descendSMO(ctx context.Context, key []byte, lvl int, p *path) (int, error) {
 	e := t.env
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	err := t.descend(ctx, key, lvl, modeOptimistic, p, &failed)
 	depth := p.depth
 	if err == nil && !e.valid(&p.steps[depth-1].r) {
 		err = errRestart
 	}
 	e.releasePath(p)
+	if f := e.smoDescended.Load(); f != nil {
+		(*f)() // test seam (rmp #3952); nil in production
+	}
 	return depth, err
 }
 
@@ -634,7 +636,7 @@ func (t *Tree) merge(ctx context.Context, key []byte, lvl int) error {
 			if attempt+1 >= optimisticAttempts {
 				return nil
 			}
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		}
@@ -861,7 +863,15 @@ func (t *Tree) shrinkRoot(ctx context.Context, rs *step, holderLeaf uint64) erro
 		return err
 	}
 	if holder == nil {
-		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta()})
+		// The holder page and the retired root's space-map page are latched
+		// in one ascending pass (§15.1): latching the root-directory page
+		// first and the space-map page in addRetired inverted the order of
+		// root grow and split, which latch the space map first (rmp #3758).
+		_, mp, _, ok := pagefile.SpaceMapLocate(e.kind, rpe.r.page)
+		if !ok {
+			return corrupt(e.kind, rpe.r.page, "B+tree root outside the space map")
+		}
+		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta(), mp})
 		if err != nil {
 			return err
 		}

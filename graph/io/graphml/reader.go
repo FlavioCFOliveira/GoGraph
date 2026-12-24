@@ -117,7 +117,56 @@ const maxDataPerElement = 1 << 16
 // [maxDataPerElement] <data> children.
 var ErrTooManyData = errors.New("graphml: too many <data> children on a single element")
 
-// streamGraphMLFirstGraph tokenises dec and drives the callbacks as each
+// streamGraphMLFirstGraph reads r, of which it accepts at most maxBytes bytes when
+// maxBytes is positive, and drives the callbacks as [streamTokens] does. The decoder
+// takes a document cut inside a character for invalid UTF-8 and drops the cause of the
+// cut. So once the cap is crossed the error is [ErrInputTooLarge], and a syntax error
+// after a failure of r wraps that failure too (rmp #3974).
+func streamGraphMLFirstGraph(
+	ctx context.Context,
+	r io.Reader,
+	maxBytes int64,
+	onGraph func(keys []keyDecl) error,
+	onNode func(n *nodeElement) error,
+	onEdge func(e *edgeElement) error,
+) error {
+	src := &sourceReader{r: r}
+	var in io.Reader = src
+	var capped *limitReader
+	if maxBytes > 0 {
+		capped = newLimitReader(src, maxBytes)
+		in = capped
+	}
+	err := streamTokens(ctx, xml.NewDecoder(in), onGraph, onNode, onEdge)
+	if err == nil {
+		return nil
+	}
+	if capped != nil && capped.exceeded && !errors.Is(err, ErrInputTooLarge) {
+		return fmt.Errorf("graphml: parse: %w", ErrInputTooLarge)
+	}
+	var syntax *xml.SyntaxError
+	if src.err != nil && errors.As(err, &syntax) {
+		return fmt.Errorf("graphml: read: %w (%w)", src.err, err)
+	}
+	return err
+}
+
+// sourceReader keeps the first error of r other than [io.EOF].
+type sourceReader struct {
+	r   io.Reader
+	err error
+}
+
+// Read implements [io.Reader].
+func (s *sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && s.err == nil && !errors.Is(err, io.EOF) {
+		s.err = err
+	}
+	return n, err
+}
+
+// streamTokens tokenises dec and drives the callbacks as each
 // element is decoded, retaining at most one <node>/<edge> element at a time
 // plus the (capped) <key> declarations — never the whole document. Per the
 // GraphML content model graphml ::= (desc?, key*, (data|graph)*) (and this
@@ -131,7 +180,7 @@ var ErrTooManyData = errors.New("graphml: too many <data> children on a single e
 // not called when the document contains no <graph>. Decode/token (parse) errors
 // are wrapped as "graphml: parse: %w"; callback errors are returned verbatim so
 // callers can attach their own context. ctx is checked every 4096 edges.
-func streamGraphMLFirstGraph(
+func streamTokens(
 	ctx context.Context,
 	dec *xml.Decoder,
 	onGraph func(keys []keyDecl) error,
@@ -253,7 +302,7 @@ func expectGraphMLRoot(dec *xml.Decoder) error {
 
 // streamGraphChildren consumes the children of the current <graph> element,
 // decoding one <node>/<edge> at a time and folding it via the callbacks, until
-// the matching </graph> end tag. See [streamGraphMLFirstGraph].
+// the matching </graph> end tag. See [streamTokens].
 func streamGraphChildren(
 	ctx context.Context,
 	dec *xml.Decoder,
@@ -349,17 +398,12 @@ func ReadIntoCtx(ctx context.Context, r io.Reader) (*adjlist.AdjList[string, int
 // GraphML decode + key lookup + per-edge parse + ctx tick
 func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjlist.AdjList[string, int64], int, error) {
 	defer metrics.Time("graph.io.graphml.ReadInto").Stop()
-	if maxBytes > 0 {
-		r = newLimitReader(r, maxBytes)
-	}
-	dec := xml.NewDecoder(r)
-
 	var (
 		a         *adjlist.AdjList[string, int64]
 		weightKey string
 		added     int
 	)
-	err := streamGraphMLFirstGraph(ctx, dec,
+	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
 		func(keys []keyDecl) error {
 			weightKey = findWeightKey(keys)
 			a = adjlist.New[string, int64](adjlist.Config{})

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -22,6 +21,10 @@ type Directory struct {
 }
 
 // NewDirectory returns the directory of the index.bin trees served by cfg.
+// A process must build exactly one Directory per index.bin file: the
+// Directory owns the in-memory pool of the file's bulk-load anchor slots
+// (anchor.go), and two Directories over one file would hand out the same slot
+// to two loads.
 func NewDirectory(cfg Config) (*Directory, error) {
 	e, err := newEnv(cfg, pagefile.FileKindIndex)
 	if err != nil {
@@ -120,7 +123,7 @@ func (dir *Directory) Open(ctx context.Context, id uint32) (*Tree, error) {
 	}
 	e := dir.env
 	page, w := dirLocation(id)
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		r, err := e.open(ctx, page, modeFor(attempt), &failed)
 		if err == nil {
@@ -144,7 +147,7 @@ func (dir *Directory) Open(ctx context.Context, id uint32) (*Tree, error) {
 				}
 				return dir.treeFor(id, d), nil
 			}
-			failed, err = r.f, errRestart
+			failed, err = r.waitFrame(), errRestart
 		}
 		if !errors.Is(err, errRestart) {
 			return nil, err
@@ -187,7 +190,10 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 // Release frees a dropped tree: it clears the root-directory entry (the id
 // becomes reusable) and hands every page of the tree to the Reclaimer. The
 // caller runs it once no operation that opened the tree before Drop returned
-// can still be running (purge past the horizon, §12.1, §15.6).
+// can still be running (purge past the horizon, §12.1, §15.6), except a
+// [Tree.Delete], such as one of a background rollback, or an insert of a
+// transaction younger than the drop: Release waits for the delete step or split
+// in progress, honouring ctx, and later ones find the tree dropped (retire.go).
 //
 // The release is durable in three steps (retire.go): an SMO record marks the
 // entry RELEASING (it keeps its root page); SYS PAGE_RETIRE records mark every
@@ -200,7 +206,15 @@ func (dir *Directory) Release(ctx context.Context, id uint32) error {
 	if id == 0 || id >= MaxTrees {
 		return fmt.Errorf("%w: tree id %d", ErrTreeNotFound, id)
 	}
+	// The gate is open again before the walks, which take as long as the tree
+	// is large: other trees share it. A change that enters from here on reads
+	// the directory entry inside the gate and finds the tree dropped.
+	gate := dir.env.releaseGate(uint64(id))
+	if err := gate.lock(ctx); err != nil {
+		return err
+	}
 	root, d, err := dir.markReleasing(ctx, id)
+	gate.unlock()
 	if err != nil {
 		return err
 	}

@@ -152,6 +152,7 @@ type Store struct {
 	purger     atomic.Pointer[Purger]
 	admitWait  atomic.Uint64
 	admitFail  atomic.Uint64
+	paceWait   atomic.Uint64
 
 	txPool   sync.Pool // *Tx
 	pagePool sync.Pool // *[pagefile.PageSize / 8]uint64, stream loading

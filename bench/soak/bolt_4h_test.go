@@ -30,8 +30,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
 
-	"go.uber.org/goleak"
-
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
@@ -250,7 +248,7 @@ func TestBoltSoak_1024_4h(t *testing.T) {
 		t.Error("soak_1024_4h: Serve goroutine did not exit after shutdown")
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }
 
 // writeSoakArtefact writes a plain-text snapshot log to dir/bolt-soak-1024-4h.txt.

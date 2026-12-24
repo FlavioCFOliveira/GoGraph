@@ -28,6 +28,19 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
+// MergeTargetCheck refuses, for the row an ON CREATE / ON MATCH action is about to
+// write from, a target variable a preceding clause computed whose value is no entity:
+// its cell may hold an integer, which [resolveRowEntity] would read as the id of a node
+// (rmp #3908). A nil check refuses nothing.
+type MergeTargetCheck func(varName string, row Row) error
+
+func (c MergeTargetCheck) check(varName string, row Row) error {
+	if c == nil {
+		return nil
+	}
+	return c(varName, row)
+}
+
 // resolveRowEntity resolves the node or relationship bound to varName from row,
 // using schema for the column and relCols for the endpoint/handle triplet of a
 // relationship variable bound by a preceding clause.

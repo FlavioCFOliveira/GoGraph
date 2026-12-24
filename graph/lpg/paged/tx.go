@@ -69,6 +69,11 @@ type Tx[N comparable, W any] struct {
 	// readErr is the first read failure recorded by the transaction's views;
 	// the transaction cannot commit once it is set.
 	readErr atomic.Pointer[error]
+	// writeErr is the first write failure that left a part of its change in
+	// the transaction; settled is utx.Writes() at the end of the last write
+	// that left none ([Tx.endWrite]).
+	writeErr error
+	settled  uint64
 
 	// admitted reports that the transaction holds a slot of the write
 	// admission ([admission]), returned when it ends.
@@ -108,6 +113,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared = nil, nil, false
 	t.readErr.Store(nil)
+	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
 	t.creads.reset()
 	t.schema = t.schema[:0]
@@ -210,6 +216,54 @@ func (t *Tx[N, W]) ReadFailure() error {
 	return nil
 }
 
+// endWrite ends a write of the transaction: every exported write defers it,
+// directly, on its named error result. A write that fails, or panics, after it
+// logged a change leaves a part of its change behind, which must never commit
+// (rmp #3968): its error is kept, later writes are refused with it and
+// [Tx.CommitTS] rolls back. One that fails before it logged anything leaves the
+// transaction usable. A doomed transaction keeps its conflict instead. It also
+// stops the store on a store-level failure ([Graph.stopIfFatal], D606).
+//
+// Exported writes do not call each other: the inner one would settle a part of
+// the outer one.
+func (t *Tx[N, W]) endWrite(errp *error) { //nolint:gocritic // ptrToRefParam: a deferred call sets the named result
+	r := recover()
+	err := *errp
+	if r != nil {
+		err = fmt.Errorf("panic in a write: %v", r)
+	}
+	if t.utx != nil {
+		switch n := t.utx.Writes(); {
+		case err == nil:
+			t.settled = n
+		case n != t.settled:
+			t.failWrite(err)
+		}
+	}
+	if r != nil {
+		panic(r)
+	}
+	*errp = t.g.stopIfFatal(err)
+}
+
+// failWrite records err as the write failure of the transaction, unless it has
+// one or is doomed.
+func (t *Tx[N, W]) failWrite(err error) {
+	if t.writeErr == nil && t.claimant.Doomed() == nil {
+		t.writeErr = fmt.Errorf("%w: %w", ErrWriteFailed, err)
+	}
+}
+
+// writeFailure returns the error that refuses the commit of a transaction
+// holding a part of a write, or nil. A change logged since the last write that
+// ended belongs to one that did not end in [Tx.endWrite].
+func (t *Tx[N, W]) writeFailure() error {
+	if t.writeErr == nil && t.utx != nil && t.utx.Writes() != t.settled {
+		return fmt.Errorf("%w: a write did not end", ErrWriteFailed)
+	}
+	return t.writeErr
+}
+
 // AddDegree implements record.DegreeDeltas: the dense degree counters of
 // the transaction's adjacency writes.
 func (t *Tx[N, W]) AddDegree(node uint64, relType uint32, d record.Dir, delta int64) {
@@ -242,18 +296,28 @@ func (t *Tx[N, W]) checkUsable(ctx context.Context) error {
 	if err := t.ReadFailure(); err != nil {
 		return err
 	}
+	if t.writeErr != nil {
+		return t.writeErr
+	}
 	return t.g.usable()
 }
 
 // abortEmpty ends txid, whose undo begin failed so that nothing was stamped,
 // as an empty abort: the commit-status entry becomes ABORTED, which gives its
-// stream back, and the transaction leaves the wait table.
+// stream back, and is removed; then the transaction leaves the wait table.
+//
+// Purge removes the entry of every other transaction, which it finds through the
+// undo header (TXHDR). This one has none, so its entry would stay and block the
+// stream for good once the stream came round to it (rmp #3973). No reader can miss
+// the entry: no record and no index carries txid.
 func (t *Tx[N, W]) abortEmpty(txid uint64) error {
 	g := t.g
-	aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
-	g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
+	err := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
+	if err == nil {
+		err = g.c.Status.Forget(txid)
+	}
 	t.leaveRefused(txid)
-	return aerr
+	return err
 }
 
 // ensureWriter makes the transaction a writer at its first write: it mints
@@ -380,9 +444,13 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // the deltas, wait for it to be durable (group commit), then publish —
 // COMMITTED in the commit-status table, the deltas in the count store, the
 // frontier — and release the stream. A transaction that wrote nothing only
-// releases its snapshot. A durability failure fail-stops the store: the
-// commit is neither published nor rolled back, and every later operation is
-// refused with an error wrapping pagefile.ErrStoreUnavailable. A transaction
+// releases its snapshot. A store that has fail-stopped refuses the commit
+// with its fail-stop error and rolls the transaction back. A transaction with
+// a write that failed half-way is rolled back and refused with
+// [ErrWriteFailed]. A durability
+// failure fail-stops the store: the commit is neither published nor rolled
+// back, and every later operation is refused with an error wrapping
+// pagefile.ErrStoreUnavailable. A transaction
 // whose COMMIT record does not fit half of the WAL buffer is refused with
 // [ErrTxTooLarge] and rolled back; the store stays usable (D654).
 //
@@ -453,8 +521,16 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if d := t.claimant.Doomed(); d != nil {
 		return 0, errors.Join(d, t.rollback(context.WithoutCancel(ctx)))
 	}
+	if err := t.writeFailure(); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
 	if t.utx == nil {
 		return 0, nil
+	}
+	// A store that fail-stopped since the transaction began (a background
+	// page write-back failed, rmp #3742) acknowledges no further commit.
+	if err := t.g.failStopCause(); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	if err := t.MarkCommitting(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
@@ -503,6 +579,9 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	stage = commitPublished
+	if h := g.c.commitHooks; h != nil && h.AfterPublish != nil {
+		h.AfterPublish(txid, ts) // test seam (rmp #3962); nil in production
+	}
 	return ts, t.applySchema(ctx, ts)
 }
 
@@ -529,9 +608,12 @@ func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 // publishCommit publishes the durable commit of transaction txid at ts
 // (format §15.4): COMMITTED in the commit-status table, the count deltas in
 // the count store, the clock's frontier; then it releases the undo stream,
-// the waiters it blocked and the writer. A failure fail-stops the store.
+// the waiters it blocked and the writer. A failure fail-stops the store. The
+// indexes and constraints the transaction drops leave the registries first
+// ([Tx.unapplyDrops]).
 func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	g := t.g
+	t.unapplyDrops()
 	if err := g.c.Status.Commit(txid, ts); err != nil {
 		return g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
@@ -592,8 +674,17 @@ func (t *Tx[N, W]) settlePanickedCommit(ctx context.Context, stage int, ts uint6
 // duplicate committed or written by this transaction is an
 // index.ConstraintError (ReasonDuplicate); one held by a transaction still in
 // flight is a *mvcc.Conflict, which [Graph.Update] waits out and re-runs.
+//
+// A refused insert leaves the record the caller wrote before it without its
+// entry, so the transaction can no longer commit ([ErrWriteFailed]), whether or
+// not the insert logged anything.
 func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v value.PropertyValue, id uint64) (err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
+	defer func() {
+		if err != nil && !t.done {
+			t.failWrite(err)
+		}
+	}()
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
@@ -657,7 +748,7 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 // with, which wraps pagefile.ErrStoreUnavailable. Any other error (nil, a
 // context end, a conflict, a transient exhaustion, a full data device) is
 // returned unchanged: it does not stop the store. Every exported write
-// operation of a [Tx] defers it on its named error result (D606), so the
+// operation of a [Tx] ends in it ([Tx.endWrite], D606), so the
 // first store-level failure a write meets stops the store at that operation.
 func (g *Graph[N, W]) stopIfFatal(err error) error {
 	if err == nil {

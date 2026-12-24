@@ -95,24 +95,16 @@ func TestEquivalentHash_FloatNaNAndZero(t *testing.T) {
 	}
 }
 
-// TestEquivalentHash_NodeRelationshipIntegerInvariant is the regression gate
-// for rmp #1868 (F2 follow-up): NodeValue.Equal/RelationshipValue.Equal/
-// LazyNodeValue.Equal all treat an IntegerValue carrying the raw ID as equal
-// to the node/relationship (the in-pipeline encoding NodeScan/Expand emit —
-// see NodeValue.Equal's doc), so EquivalentHash must agree for every such
-// pair, exactly like the IntegerValue/FloatValue pairing F2 fixed. Repro:
-// `MATCH(n:P{k:'a'}) WITH n,id(n) AS nid UNWIND[n,nid] AS x RETURN
-// count(DISTINCT x)` returned 2 (should be 1) before this fix.
-func TestEquivalentHash_NodeRelationshipIntegerInvariant(t *testing.T) {
+// TestEquivalentHash_EntityFormsInvariant requires the eager and the lazy form of
+// one entity, which are equivalent, to hash alike (rmp #1868).
+func TestEquivalentHash_EntityFormsInvariant(t *testing.T) {
 	const id = uint64(42)
 	cases := []struct {
 		name string
 		a, b Value
 	}{
-		{"NodeValue vs IntegerValue", NodeValue{ID: id}, IntegerValue(id)},
-		{"IntegerValue vs NodeValue (reversed)", IntegerValue(id), NodeValue{ID: id}},
-		{"RelationshipValue vs IntegerValue", RelationshipValue{ID: id}, IntegerValue(id)},
-		{"LazyNodeValue vs IntegerValue", NewLazyNodeValue(id, nil), IntegerValue(id)},
+		{"LazyRelationshipValue vs RelationshipValue", NewLazyRelationshipValue(id, "T", RelSource{}, nil), RelationshipValue{ID: id}},
+		{"RelationshipValue vs LazyRelationshipValue (reversed)", RelationshipValue{ID: id}, NewLazyRelationshipValue(id, "T", RelSource{}, nil)},
 		{"LazyNodeValue vs NodeValue", NewLazyNodeValue(id, nil), NodeValue{ID: id}},
 		{"NodeValue vs LazyNodeValue (reversed)", NodeValue{ID: id}, NewLazyNodeValue(id, nil)},
 	}
@@ -130,8 +122,8 @@ func TestEquivalentHash_NodeRelationshipIntegerInvariant(t *testing.T) {
 }
 
 // TestEquivalentHash_NodeRelationship_NotCollapsedForDistinctValues is a
-// negative control: the fix must not make every node/relationship/integer
-// combination hash identically — only pairs referring to the same ID.
+// negative control: entities of different ids or kinds, and an entity and the
+// integer equal to its id (rmp #3783), are not equivalent.
 func TestEquivalentHash_NodeRelationship_NotCollapsedForDistinctValues(t *testing.T) {
 	cases := []struct {
 		name string
@@ -139,6 +131,12 @@ func TestEquivalentHash_NodeRelationship_NotCollapsedForDistinctValues(t *testin
 	}{
 		{"NodeValue(1) vs NodeValue(2)", NodeValue{ID: 1}, NodeValue{ID: 2}},
 		{"NodeValue(1) vs IntegerValue(2)", NodeValue{ID: 1}, IntegerValue(2)},
+		{"NodeValue(1) vs IntegerValue(1)", NodeValue{ID: 1}, IntegerValue(1)},
+		{"IntegerValue(1) vs NodeValue(1)", IntegerValue(1), NodeValue{ID: 1}},
+		{"LazyNodeValue(1) vs IntegerValue(1)", NewLazyNodeValue(1, nil), IntegerValue(1)},
+		{"IntegerValue(1) vs LazyNodeValue(1)", IntegerValue(1), NewLazyNodeValue(1, nil)},
+		{"RelationshipValue(1) vs IntegerValue(1)", RelationshipValue{ID: 1}, IntegerValue(1)},
+		{"IntegerValue(1) vs RelationshipValue(1)", IntegerValue(1), RelationshipValue{ID: 1}},
 		{"RelationshipValue(1) vs IntegerValue(2)", RelationshipValue{ID: 1}, IntegerValue(2)},
 		{"NodeValue(1) vs RelationshipValue(1)", NodeValue{ID: 1}, RelationshipValue{ID: 1}},
 	}

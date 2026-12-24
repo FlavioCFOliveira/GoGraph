@@ -91,6 +91,7 @@ func recordFidelity(category, expected string, err error) {
 // table is left unclassified rather than guessed.
 var scopeKindToTCKType = map[sema.ErrorKind]string{
 	sema.KindUndefinedVar:                   "UndefinedVariable",
+	sema.KindRedeclaration:                  "VariableTypeConflict",
 	sema.KindVariableAlreadyBound:           "VariableAlreadyBound",
 	sema.KindColumnNameConflict:             "ColumnNameConflict",
 	sema.KindUnknownFunction:                "UnknownFunction",
@@ -101,6 +102,7 @@ var scopeKindToTCKType = map[sema.ErrorKind]string{
 	sema.KindAmbiguousAggregationExpression: "AmbiguousAggregationExpression",
 	sema.KindNoVariablesInScope:             "NoVariablesInScope",
 	sema.KindNoExpressionAlias:              "NoExpressionAlias",
+	sema.KindTypeMismatch:                   "InvalidArgumentType",
 
 	// DELIBERATELY OMITTED — these engine kinds are ambiguous to map and are
 	// left for a later cycle that adds explicit, per-condition error tagging:
@@ -112,9 +114,6 @@ var scopeKindToTCKType = map[sema.ErrorKind]string{
 	//     RequiresDirectedRelationship, InvalidParameterUse). Mapping it to
 	//     "InvalidArgumentType" would over-count, so it stays out of the
 	//     ratcheted baseline (cypher-expert guidance, #1443).
-	//   - KindRedeclaration is used for BOTH VariableTypeConflict and
-	//     VariableAlreadyBound scenarios, so it cannot be mapped to a single
-	//     token without a discriminator.
 }
 
 // classifyTCKErrorType returns the openCypher TCK type token the engine error
@@ -221,18 +220,18 @@ func sortedFidelityKeys[V any](m map[string]V) []string {
 // fidelity. Lowering it is forbidden — a drop means a previously type-faithful
 // error scenario regressed to the wrong type.
 //
-// Measured 2026-06-13 against the deterministic sema.ScopeError.Kind classifier
-// over the full TCK error-scenario population (695 error-step assertions, of
-// which Scenario-Outline expansion accounts for the multiplicity). The 121
-// matches break down as: UndefinedVariable 69, InvalidAggregation 29,
-// VariableAlreadyBound 9, AmbiguousAggregationExpression 5, NegativeInteger-
-// Argument 4, and ColumnNameConflict / NoExpressionAlias / NoVariablesInScope /
-// RelationshipUniquenessViolation / UnknownFunction 1 each, plus NestedAggregation
-// 1 (#1804). The ambiguous InvalidArgumentType (158 same-token raises) and the
-// numeric/argument family are intentionally excluded (see classifyTCKErrorType)
-// and await explicit engine error tagging in a later cycle, which will ratchet
-// this upward.
-const tckErrorFidelityBaseline = 122
+// Measured 2026-12-22 (rmp #3807) against the deterministic sema.ScopeError.Kind
+// classifier over the full TCK error-scenario population (695 error-step
+// assertions, of which Scenario-Outline expansion accounts for the multiplicity).
+// The 376 matches break down as: VariableTypeConflict 159, VariableAlreadyBound 91,
+// UndefinedVariable 69, InvalidAggregation 29, InvalidArgumentType 12 (the
+// TypeErrors), AmbiguousAggregationExpression 5, NegativeIntegerArgument 4,
+// ColumnNameConflict 2, and NestedAggregation / NoExpressionAlias /
+// NoVariablesInScope / RelationshipUniquenessViolation / UnknownFunction 1 each.
+// The ambiguous KindInvalidArgumentType and the numeric/argument family are
+// intentionally excluded (see classifyTCKErrorType) and await explicit engine error
+// tagging in a later cycle, which will ratchet this upward.
+const tckErrorFidelityBaseline = 376
 
 // TestTCKFidelityGateCheck_DetectsRegression is the negative test for the
 // fidelity gate (mirrors TestTCKGateCheck_DetectsFailedScenarios): it proves
@@ -251,7 +250,7 @@ func TestTCKFidelityGateCheck_DetectsRegression(t *testing.T) {
 
 	// Meeting the baseline exactly must NOT trip the gate.
 	probe = &errProbe{}
-	tckFidelityGateCheck(probe, fidelitySummary{total: 695, classified: 302, matched: tckErrorFidelityBaseline})
+	tckFidelityGateCheck(probe, fidelitySummary{total: 695, classified: 378, matched: tckErrorFidelityBaseline})
 	if probe.errored {
 		t.Errorf("tckFidelityGateCheck fired Errorf for matched=%d == baseline=%d (must not)",
 			tckErrorFidelityBaseline, tckErrorFidelityBaseline)
@@ -272,9 +271,9 @@ func TestClassifyTCKErrorType_KnownKinds(t *testing.T) {
 			t.Errorf("classifier maps %s to %q which is not in the canonical TCK vocabulary", kind, want)
 		}
 	}
-	// KindRedeclaration is ambiguous and must stay unclassified.
-	if got, ok := classifyTCKErrorType(&sema.ScopeError{Kind: sema.KindRedeclaration}); ok {
-		t.Errorf("classifyTCKErrorType(REDECLARATION) = (%q,true), want unclassified", got)
+	// KindInvalidArgumentType is ambiguous and must stay unclassified.
+	if got, ok := classifyTCKErrorType(&sema.ScopeError{Kind: sema.KindInvalidArgumentType}); ok {
+		t.Errorf("classifyTCKErrorType(INVALID_ARGUMENT_TYPE) = (%q,true), want unclassified", got)
 	}
 	if _, ok := classifyTCKErrorType(nil); ok {
 		t.Error("classifyTCKErrorType(nil) reported classified; want false")

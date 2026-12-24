@@ -363,39 +363,33 @@ func collectAnchorSwapCandidates(root ir.LogicalPlan) []anchorSite {
 		return nil
 	}
 	var out []anchorSite
-	var stack []ir.LogicalPlan // ancestors, root-first (top-down)
-	var walk func(ir.LogicalPlan)
-	walk = func(p ir.LogicalPlan) {
+	var walk func(ir.LogicalPlan, *ancestry)
+	walk = func(p ir.LogicalPlan, above *ancestry) {
 		if p == nil {
 			return
 		}
 		if sel, ok := p.(*ir.Selection); ok {
 			if site, ok := matchAnchorSite(sel); ok {
-				// Spine nearest-first = the ancestor stack reversed. The site's
-				// reorder point is the Selection itself, so its spine is its
-				// ancestors (not including itself).
-				spine := make([]ir.LogicalPlan, len(stack))
-				for i := range stack {
-					spine[i] = stack[len(stack)-1-i]
-				}
+				// The site's reorder point is the Selection itself, so its spine is
+				// its ancestors (not including itself).
+				//
 				// A NamedPath ancestor reconstructs a path value from THIS
 				// pattern's traversal triplet, so reversing the edge would reverse
 				// the path's node order — not result-identical. SuppressReorder
 				// treats NamedPath as neutral (correct for the reorder peephole,
 				// which never reverses an edge), so the anchor swap needs its own
 				// veto here. Any NamedPath on the spine declines the site.
-				if !SuppressReorder(spine) && !spineHasNamedPath(spine) {
+				if (above == nil || !above.named) && !above.suppressesReorder() {
 					out = append(out, site)
 				}
 			}
 		}
-		stack = append(stack, p)
+		below := above.under(p)
 		for _, c := range p.Children() {
-			walk(c)
+			walk(c, below)
 		}
-		stack = stack[:len(stack)-1]
 	}
-	walk(root)
+	walk(root, nil)
 	// An anonymous head needs a name for its mirror (rmp #2604). Minted here, once
 	// per plan, because only here is the whole namespace visible.
 	var names map[string]struct{}
@@ -427,7 +421,7 @@ func mintAnchorMirrorName(names map[string]struct{}) string {
 }
 
 // planNamespace returns every name the plan can bind or read: the variables of
-// every operator ([ir.LogicalPlan.Vars]) and every name an expression held by an
+// every operator, which are strings in its fields, and every name an expression held by an
 // operator mentions, subquery bodies included. A minted name absent from it can
 // neither clobber a column another operator registers nor be read by an
 // expression as a different variable (rmp #2604). The walk is by reflection so
@@ -470,7 +464,6 @@ func planNamespace(root ir.LogicalPlan) map[string]struct{} {
 		}
 	}
 	astNode := reflect.TypeFor[ast.Node]()
-	plan := reflect.TypeFor[ir.LogicalPlan]()
 	var visit func(v reflect.Value)
 	visit = func(v reflect.Value) {
 		switch v.Kind() {
@@ -481,11 +474,6 @@ func planNamespace(root ir.LogicalPlan) map[string]struct{} {
 			if n, ok := v.Interface().(ast.Node); ok && v.Type().Implements(astNode) {
 				addAST(n)
 				return
-			}
-			if p, ok := v.Interface().(ir.LogicalPlan); ok && v.Kind() == reflect.Pointer && v.Type().Implements(plan) {
-				for _, name := range p.Vars() {
-					add(&name)
-				}
 			}
 			visit(v.Elem())
 		case reflect.Struct:
@@ -518,18 +506,6 @@ func addProjectionAliases(p *ast.Projection, add func(*string)) {
 			add(it.Alias)
 		}
 	}
-}
-
-// spineHasNamedPath reports whether any ancestor on the spine is a NamedPath, in
-// which case a reversal would change the reconstructed path value and the site
-// must be declined.
-func spineHasNamedPath(spine []ir.LogicalPlan) bool {
-	for _, p := range spine {
-		if _, ok := p.(*ir.NamedPath); ok {
-			return true
-		}
-	}
-	return false
 }
 
 // computeAnchorSwaps applies the live count-store cost gate to the memoised,

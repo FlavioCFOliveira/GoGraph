@@ -33,8 +33,11 @@ import (
 // Each step copies its undo record out ([Store.Read]) and holds no undo latch
 // while the restore latches data pages (3390 C5). The step's WAL credits are
 // taken holding no latch and no lock ([CreditTaker]) and returned after the
-// step, so nothing is held between steps. Rollback never allocates a page and
-// never writes undo, so it needs no undo space.
+// step, so nothing is held between steps. Rollback allocates no data
+// page. It writes undo only for index entries that purge must check again and
+// that the transaction left no record of (rmp #3972): those appends may link an
+// undo page, no undo limit refuses them, and on a full disk rollback goes on
+// without them.
 //
 // Cancellation (3390 C14): a runtime rollback runs synchronously on the
 // caller's context; when that context ends, or a step fails with an error that
@@ -84,7 +87,9 @@ var (
 // rollback's buffer and are valid only during the call.
 //
 // It returns ctx's error and transient page-cache errors with nothing
-// changed; any error after a page changed is fail-stop for its store.
+// changed; an error after a page changed and before the CLR is logged is
+// fail-stop for its store. An error after the CLR is logged is that of the leaf
+// merge that follows a delete: the step is complete and is not repeated.
 // store/record.RollbackRouter implements it. Implementations are safe for
 // concurrent use by any number of goroutines (rollbacks of distinct
 // transactions run concurrently).
@@ -202,7 +207,7 @@ func NewRollbackPool(cfg *RollbackConfig) (*RollbackPool, error) {
 // Start launches the background goroutines (labelled gograph=undo-rollback
 // and store=<Label>), which run queued rollbacks until [RollbackPool.Close] or
 // ctx's cancellation. Open calls it after recovery has queued its losers
-// ([RollbackPool.RecoverLoser]). It returns [ErrRollbackClosed] after Close and
+// ([RollbackPool.RecoverLoser]) and [Purger.Start] has returned. It returns [ErrRollbackClosed] after Close and
 // does nothing when already started.
 func (p *RollbackPool) Start(ctx context.Context) error {
 	p.lifeMu.Lock()
@@ -616,21 +621,42 @@ func (p *RollbackPool) walk(ctx context.Context, j *rollbackJob, b *rollbackBuff
 		if prev.IsNull() {
 			return s.fail(corruptPtr(j.next, "rollback walk passed the start of its stream"))
 		}
-		lg.begin(prev)
-		err = p.restorer.Restore(ctx, &rec, lg)
-		logged := lg.end()
+		err = p.step(ctx, j, lg, &rec, prev)
+		// Counted after the step is recorded in j, so a panic raised by the
+		// metrics backend leaves j resumable at the next record (D653).
+		if j.next == prev {
+			metrics.IncCounter("undo.rollback.steps", 1)
+		}
 		if err != nil {
 			return err
+		}
+	}
+}
+
+// step undoes rec, whose predecessor is prev, and advances j.next to prev when
+// rec is undone: when Restore succeeded, and also when it returned an error or
+// panicked after it logged the step's CLR. The change and its undo-next pointer
+// are then in the WAL, and what is left of a restore after its record, the
+// merge of a B+tree leaf, changes no entry. The step must not run again: its
+// target is no longer the version rec produced, which a restore reports as
+// corruption (rmp #3957).
+func (p *RollbackPool) step(ctx context.Context, j *rollbackJob, lg *CLRLogger, rec *Record, prev Ptr) error {
+	lg.begin(rec.Ptr, prev)
+	restored := false
+	defer func() {
+		logged := lg.end()
+		if !restored && !logged {
+			return
 		}
 		p.steps.Add(1)
 		if logged {
 			p.clrs.Add(1)
 		}
 		j.next = prev
-		// Counted after the step is recorded in j, so a panic raised by the
-		// metrics backend leaves j resumable at the next record (D653).
-		metrics.IncCounter("undo.rollback.steps", 1)
-	}
+	}()
+	err := p.restorer.Restore(ctx, rec, lg)
+	restored = err == nil
+	return err
 }
 
 // end logs END — the TXHDR set ROLLED_BACK, the active-transaction entry

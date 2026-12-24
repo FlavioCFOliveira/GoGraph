@@ -34,13 +34,13 @@ type File interface {
 
 // fs is the filesystem seam csrfile writes and reads through. The default
 // backend ([osFS]) calls today's os.* operations verbatim, so the production
-// path is byte-identical to the pre-seam code; the deterministic-simulation
-// harness (internal/sim) supplies an in-memory backend so it can crash mid
-// write and during the publish rename.
+// path is byte-identical to the pre-seam code; an in-memory test backend
+// (internal/testfw/simdisk) can be supplied so a test can crash mid write and
+// during the publish rename.
 //
 // The interface is intentionally unexported: production callers reach csrfile
-// through [WriteToFile] / [Open], which use [osFS]; only the simulator passes
-// an alternate backend via the *With constructors.
+// through [WriteToFile] / [Open], which use [osFS]; only test backends pass an
+// alternate backend via the *With constructors.
 type fs interface {
 	// Create opens path for writing, creating it 0o600 and truncating any
 	// existing content. It mirrors the historical

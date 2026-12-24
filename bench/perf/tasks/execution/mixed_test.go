@@ -32,7 +32,7 @@ func computeMixedGoldens(t *testing.T, scale string) map[string]golden {
 		t.Fatal(err)
 	}
 	e := cypher.NewEngine(f.Graph())
-	t.Cleanup(func() { _ = e.Close() })
+	closeAfter(t, f)
 	qs, err := loadQueries(DefaultReadQueryDir, DefaultMixedQueries)
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +156,7 @@ func TestLoadTestLedgerVerify(t *testing.T) {
 				t.Fatal(err)
 			}
 			e := cypher.NewEngine(f.Graph())
-			t.Cleanup(func() { _ = e.Close() })
+			closeAfter(t, f)
 			s := &mixedState{}
 			for k := range 2 {
 				s.acked.Add(1)

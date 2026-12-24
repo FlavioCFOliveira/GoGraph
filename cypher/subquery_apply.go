@@ -42,7 +42,8 @@ package cypher
 //     (rmp #2235) recognises for this scope: those answer from the adjacency
 //     without any inner plan, which no Apply can beat.
 //   - A UNION body, which the evaluator drives branch by branch.
-//   - A nested occurrence (`COUNT { … } + 1`), a grouping key, a WHERE predicate
+//   - A nested occurrence (`COUNT { … } + 1`), a grouping key (in the
+//     aggregation, and in the projection that reads its column), a WHERE predicate
 //     and every write build: only a [ir.Projection] item that IS the subquery is
 //     lifted, and only on a build that carries a [subqueryEvaluator].
 
@@ -286,7 +287,7 @@ func (op *subqueryApply) Next(out *exec.Row) (bool, error) {
 	}
 	seed := cs.seed[:n]
 	for i, s := range op.slotOf {
-		seed[i] = seedValue(slots[s], cs.keepValue[i])
+		seed[i] = seedValue(slots[s], cs.scalar[i])
 	}
 	cs.arg.SetOuterRow(seed)
 	if err := cs.op.Init(op.ctx); err != nil {
@@ -402,12 +403,11 @@ func (op *subqueryApply) Close() error {
 // the body binds afresh is indistinguishable here from an outer one.
 //
 // The classification follows what the subquery's seed row carries: the id of a
-// correlated node, and the id of a correlated relationship unless a body
-// expression reads it, in which case the relationship value itself
-// ([seedValue]):
+// correlated node, and a correlated relationship itself ([seedValue]):
 //
 //   - IDENTITY — a pattern element or path variable, the receiver of a property
-//     access or label test, or a name the body binds (alias, UNWIND, FOREACH,
+//     access or label test, a relationship pattern with a property map, or a name
+//     the body binds (alias, UNWIND, FOREACH,
 //     comprehension or reduce variable). The name goes into identity, marked
 //     true when a body expression reads it (a receiver); the caller makes it
 //     nodeRefOnly when nothing else in the expression needs it, and loads it in
@@ -473,6 +473,11 @@ func analyseSubqueryBodyUse(sub ast.Expression, identity map[string]bool, get fu
 			identPtr(x.Variable)
 		case *ast.RelationshipPattern:
 			identPtr(x.Variable)
+			if x.Variable != nil && x.Properties != nil {
+				// The map reads the properties of the relationship, which the seed
+				// row carries as a value (rmp #3930).
+				identity[*x.Variable] = true
+			}
 		case *ast.PathPattern:
 			identPtr(x.Variable)
 		case *ast.PatternComprehension:

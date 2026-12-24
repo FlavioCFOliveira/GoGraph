@@ -20,6 +20,15 @@ Results of the Portal BASE question benchmark (rmp #3300, sprint 380) on the
 Of the baseline problems P1–P10 (§ 5), P1–P5 and P8–P10 are fixed, and P6 and
 P7 are reduced (§ 10.7). P5, P9 and P10 were fixed after `0e594bfd`.
 
+**Correction, 2026-12-22 (rmp #3891).** The runs reported here contain a defect
+that makes Q005 return a wrong answer. The question counts six roles of an entity
+with six pattern comprehensions, and roles that the entity has were counted as 0.
+Commit `759aaa28` corrected it: on the synthetic sample the counts are right for
+80 of 80 entities, and were right for 2 of 80 before. The equal digests above do
+not show the error, because every commit they compare has it. The figures of Q005
+(§§ 3.2, 3.3 and 10.2) and its share of the totals and means are left as measured;
+do not compare them with a run at `759aaa28` or later.
+
 §§ 1–9 are the baseline at `3c062ad`, with corrections where later data
 supersedes them; § 10 holds the improvement rounds and the final results.
 

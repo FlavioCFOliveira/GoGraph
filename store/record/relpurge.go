@@ -51,7 +51,7 @@ func (*relTarget) PurgeSlot(id uint64) (uint64, int, int, bool) {
 }
 
 // PurgeHead implements [PurgeTarget].
-func (t *relTarget) PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) error {
+func (t *relTarget) PurgeHead(ctx context.Context, id uint64, own func(Header) (bool, error), v *PurgeVersion) error {
 	rec, err := t.s.Read(ctx, id, t.buf)
 	if err != nil {
 		return err
@@ -65,6 +65,9 @@ func (t *relTarget) PurgeHead(ctx context.Context, id uint64, v *PurgeVersion) e
 	}
 	if rec.Slot.Header.Flags&FlagHasDyn != 0 {
 		v.Run = rec.Slot.DynRef
+	}
+	if ok, err := owned(own, v.Header); err != nil || !ok {
+		return err
 	}
 	return t.chains(ctx, id, rec, v)
 }

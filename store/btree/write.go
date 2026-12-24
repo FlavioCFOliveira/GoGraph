@@ -112,13 +112,26 @@ func (t *Tree) retakeCredits(ctx context.Context, c *wal.Credits, n int64) error
 }
 
 // splitYielding runs t.split with lg's caller credits yielded (see
-// [CreditHolder]).
+// [CreditHolder]), excluding the release of the tree (retire.go).
 func (t *Tree) splitYielding(ctx context.Context, lg Logger, key []byte, need int) error {
 	c, n := t.yieldCredits(lg)
-	if err := t.split(ctx, key, 0, need); err != nil {
+	if err := t.splitExcluded(ctx, key, need); err != nil {
 		return err
 	}
 	return t.retakeCredits(ctx, c, n)
+}
+
+// splitExcluded is [Tree.split] from the leaf level, excluding the release of
+// the tree.
+func (t *Tree) splitExcluded(ctx context.Context, key []byte, need int) error {
+	gate, err := t.excludeRelease(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if gate != nil {
+		defer gate.leave()
+	}
+	return t.split(ctx, key, 0, need)
 }
 
 // fillValue calls lg's FillValue on the value of the encoded leaf entry ent
@@ -240,7 +253,7 @@ func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
 func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit, error) {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		err := t.descend(ctx, key, 0, modeFor(attempt), &p, &failed)
 		switch {
@@ -248,7 +261,7 @@ func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit
 			ok := e.valid(&p.holder)
 			e.releasePath(&p)
 			if !ok {
-				failed, err = p.holder.f, errRestart
+				failed, err = p.holder.waitFrame(), errRestart
 				break
 			}
 			if !grow {
@@ -273,7 +286,7 @@ func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit
 				}
 				return pe, nil
 			}
-			failed = r.f
+			failed = r.waitFrame()
 		default:
 			e.releasePath(&p)
 		}
@@ -488,23 +501,51 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 // merged with its right sibling when both fit one page (own SMO record); an
 // error of that merge is returned with found = true, the delete itself being
 // logged.
+//
+// The leaf change and the merge each exclude the release of the tree
+// ([Directory.Release], [Forest.Drop], [Forest.DropEmpty]), so a caller needs
+// no registration in the reader horizon: a rollback on the background pool has
+// none. A release may run between the two; the merge then finds no tree.
 func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) {
 	if err := t.checkKey(key); err != nil {
 		return false, err
 	}
+	found, under, err := t.deleteEntry(ctx, key, lg)
+	if err != nil || !under {
+		return found, err
+	}
+	c, cn := t.yieldCredits(lg)
+	if err := t.mergeExcluded(ctx, key); err != nil && !errors.Is(err, pagecache.ErrWouldBlock) {
+		return true, err
+	}
+	// A try-only caller (purge, format §15.1) that found a latch busy
+	// leaves the merge, an optimisation, to a later delete.
+	return true, t.retakeCredits(ctx, c, cn)
+}
+
+// deleteEntry is the leaf change of [Tree.Delete]. under reports a leaf left
+// underfull.
+func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, under bool, err error) {
+	gate, err := t.excludeRelease(ctx, lg)
+	if err != nil {
+		return false, false, err
+	}
+	if gate != nil {
+		defer gate.leave()
+	}
 	pe, err := t.lockLeaf(ctx, key)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	n := pe.node()
 	idx, found, ok := t.imgSearch(&pe.img, &n, key, false)
 	if !ok {
 		t.abandon(pe)
-		return false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+		return false, false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 	}
 	if !found {
 		t.abandon(pe)
-		return false, nil
+		return false, false, nil
 	}
 	if n.layout == LayoutFixed {
 		err = pe.fixedDelete(idx)
@@ -513,24 +554,28 @@ func (t *Tree) Delete(ctx context.Context, key []byte, lg Logger) (bool, error) 
 	}
 	if err != nil {
 		t.abandon(pe)
-		return false, err
+		return false, false, err
 	}
 	after := pe.node()
 	u, uerr := used(pe, &after)
 	root := after.isRoot()
 	if err := t.commitLeaf(pe, lg); err != nil {
-		return false, err
+		return false, false, err
 	}
-	if uerr == nil && !root && underfull(u) {
-		c, cn := t.yieldCredits(lg)
-		if err := t.merge(ctx, key, 0); err != nil && !errors.Is(err, pagecache.ErrWouldBlock) {
-			return true, err
-		}
-		// A try-only caller (purge, format §15.1) that found a latch busy
-		// leaves the merge, an optimisation, to a later delete.
-		return true, t.retakeCredits(ctx, c, cn)
+	return true, uerr == nil && !root && underfull(u), nil
+}
+
+// mergeExcluded is [Tree.merge] from the leaf level, excluding the release of
+// the tree.
+func (t *Tree) mergeExcluded(ctx context.Context, key []byte) error {
+	gate, err := t.excludeRelease(ctx, nil)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	if gate != nil {
+		defer gate.leave()
+	}
+	return t.merge(ctx, key, 0)
 }
 
 // InsertUnique adds e unless an existing entry whose key shares e's first
@@ -565,7 +610,7 @@ func (t *Tree) InsertUnique(ctx context.Context, e Entry, prefixLen int, check U
 		case err == nil:
 			return nil
 		case errors.Is(err, errRestart):
-			if err := t.env.backoff(ctx, attempt, pagecache.UnmappedFrame); err != nil {
+			if err := t.env.backoff(ctx, attempt, waitFrame{}); err != nil {
 				return err
 			}
 		case need > 0:
@@ -608,7 +653,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 	// its right (left-to-right latch order), reached optimistically.
 	target := first
 	p := path{own: &first.r}
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	if err := t.descend(ctx, e.Key, 0, modeOptimistic, &p, &failed); err != nil {
 		env.releasePath(&p)
 		if errors.Is(err, errEmpty) {
@@ -737,7 +782,7 @@ func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) e
 		return err
 	}
 	e := t.env
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		r, err := e.open(ctx, page, modeFor(attempt), &failed)
 		if err == nil {
@@ -747,7 +792,7 @@ func (t *Tree) copyPage(ctx context.Context, page uint64, img *[PageSize]byte) e
 			if ok {
 				return nil
 			}
-			failed, err = r.f, errRestart
+			failed, err = r.waitFrame(), errRestart
 		}
 		if !errors.Is(err, errRestart) {
 			return err

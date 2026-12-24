@@ -28,7 +28,8 @@ func FileKinds() [6]FileKind {
 
 // CreateOptions configures [Create].
 //
-// A CreateOptions is a plain value; [Create] does not retain it.
+// A CreateOptions is a plain value; [Create] does not retain it. It is safe
+// for concurrent reads when no goroutine modifies it.
 type CreateOptions struct {
 	// FS is the filesystem seam; nil selects NewOSFS(nil).
 	FS FS
@@ -200,7 +201,8 @@ func Discard(fsys FS, storeDir string) error {
 
 // OpenOptions configures [OpenAll].
 //
-// An OpenOptions is a plain value; [OpenAll] does not retain it.
+// An OpenOptions is a plain value; [OpenAll] does not retain it. It is safe
+// for concurrent reads when no goroutine modifies it.
 type OpenOptions struct {
 	// FS is the filesystem seam; nil selects NewOSFS(nil).
 	FS FS

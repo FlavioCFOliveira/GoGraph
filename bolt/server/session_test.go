@@ -234,7 +234,8 @@ func TestSession_AuthFailure(t *testing.T) {
 }
 
 // TestSession_IllegalTransition verifies that sending an illegal message in
-// the wrong state returns FAILURE and moves to FAILED.
+// the wrong state returns FAILURE and moves to DEFUNCT: a protocol error closes
+// the connection (bolt/message.adoc §"Protocol errors", rmp #3717).
 func TestSession_IllegalTransition(t *testing.T) {
 	t.Parallel()
 	eng := newTestEngine(t)
@@ -250,8 +251,8 @@ func TestSession_IllegalTransition(t *testing.T) {
 	if _, ok := msgs[0].(*proto.Failure); !ok {
 		t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 	}
-	if sess.state != StateFailed {
-		t.Fatalf("state after illegal message: got %v, want FAILED", sess.state)
+	if sess.state != StateDefunct {
+		t.Fatalf("state after illegal message: got %v, want DEFUNCT", sess.state)
 	}
 }
 
@@ -529,8 +530,9 @@ func TestSession_Logon_Success(t *testing.T) {
 }
 
 // TestSession_Logon_WrongState: LOGON outside AUTHENTICATION is an illegal
-// message: FAILURE and FAILED, with no authentication attempted, so the session's
-// identity is unchanged (rmp #3188).
+// message: FAILURE and DEFUNCT (a protocol error closes the connection, rmp
+// #3717), with no authentication attempted, so the session's identity is
+// unchanged (rmp #3188).
 func TestSession_Logon_WrongState(t *testing.T) {
 	t.Parallel()
 	logon := &proto.Logon{
@@ -558,8 +560,8 @@ func TestSession_Logon_WrongState(t *testing.T) {
 			if _, ok := msgs[0].(*proto.Failure); !ok {
 				t.Fatalf("expected FAILURE, got %T", msgs[0])
 			}
-			if sess.state != StateFailed {
-				t.Fatalf("state: got %v, want FAILED", sess.state)
+			if sess.state != StateDefunct {
+				t.Fatalf("state: got %v, want DEFUNCT", sess.state)
 			}
 			if sess.authenticated != wasAuth || sess.identity != wasID {
 				t.Fatalf("an illegal LOGON changed the identity: authenticated %v→%v, identity %+v→%+v",
@@ -629,8 +631,9 @@ func TestSession_Logoff_WrongState(t *testing.T) {
 		}},
 		{"FAILED", StateFailed, func(t *testing.T) *Session {
 			sess := newReadySession(t)
-			// PULL is illegal in READY: FAILURE, FAILED.
-			if _, err := sess.HandleMessage(context.Background(), &proto.Pull{N: -1, QID: -1}); err != nil {
+			// A query that fails to parse: FAILURE, FAILED. (An illegal message
+			// would close the connection instead, rmp #3717.)
+			if _, err := sess.HandleMessage(context.Background(), &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]any{}, Extra: map[string]any{}}); err != nil {
 				t.Fatal(err)
 			}
 			return sess
@@ -746,7 +749,7 @@ func TestSession_RunFromStreaming(t *testing.T) {
 		t.Fatalf("state after RUN: %v", sess.state)
 	}
 
-	// Second RUN from STREAMING — illegal.
+	// Second RUN from STREAMING — illegal: a protocol error (rmp #3717).
 	msgs, err := sess.HandleMessage(context.Background(), &proto.Run{
 		Query: "MATCH (n) RETURN n",
 		Extra: map[string]interface{}{},
@@ -757,8 +760,8 @@ func TestSession_RunFromStreaming(t *testing.T) {
 	if _, ok := msgs[0].(*proto.Failure); !ok {
 		t.Fatalf("expected FAILURE, got %T", msgs[0])
 	}
-	if sess.state != StateFailed {
-		t.Fatalf("state: got %v, want FAILED", sess.state)
+	if sess.state != StateDefunct || sess.result != nil {
+		t.Fatalf("state: got %v (cursor open %v), want DEFUNCT and the cursor drained", sess.state, sess.result != nil)
 	}
 }
 

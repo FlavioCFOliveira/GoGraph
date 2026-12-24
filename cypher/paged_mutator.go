@@ -76,6 +76,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -216,6 +217,10 @@ type pagedStmtSource struct {
 	tx    *paged.Tx[string, float64]
 	mu    sync.Mutex
 	dirty atomic.Bool
+	// startCID and ownRels serve the relationships the statement deleted
+	// ([pagedStmtSource.deletedRel]).
+	startCID uint32
+	ownRels  map[uint64]expr.RelationshipValue // guarded by mu
 }
 
 // exec.PagedSource contract.
@@ -225,6 +230,7 @@ var _ exec.PagedSource = (*pagedStmtSource)(nil)
 func (s *pagedStmtSource) init(tx *paged.Tx[string, float64]) {
 	s.v, s.tx = tx.View(), tx
 	s.dirty.Store(false)
+	s.startCID, s.ownRels = tx.CID(), nil
 }
 
 // wrote records that the statement wrote since the last snapshot it handed
@@ -344,7 +350,7 @@ type pagedMutatorAdapter struct {
 	// engine's other write adapters carry inline (rmp #2339, #3222).
 	nowReg       nowAwareRegistry
 	buildScratch buildScratch
-	written      writtenNodes
+	written      writtenEntities
 	// minted is allocated by the first synthetic key the statement mints.
 	minted *pagedMintRing
 	keys   pagedKeyCache
@@ -368,7 +374,7 @@ var (
 	_ exec.NodeCreator              = (*pagedMutatorAdapter)(nil)
 	_ exec.EffectCountingSuppressor = (*pagedMutatorAdapter)(nil)
 	_ exec.SynthKeyMinter           = (*pagedMutatorAdapter)(nil)
-	_ writtenNodeSource             = (*pagedMutatorAdapter)(nil)
+	_ writtenEntitySource           = (*pagedMutatorAdapter)(nil)
 )
 
 // newPagedMutator returns the adapter of one statement of tx under ctx. st is
@@ -453,12 +459,23 @@ func (a *pagedMutatorAdapter) readFail(err error) {
 	}
 }
 
-// touchNode records a write to node id: the statement's next snapshot sees
-// it, nested node values are re-read (rmp #3222), and the commit-time checks
-// consider the node.
+// changedNode records a write to a node that may already be held by a value: the
+// value is read again when it is observed (rmp #3222, #3878).
+func (a *pagedMutatorAdapter) changedNode(id uint64) {
+	a.written.addNode(id)
+	a.touchNode(id)
+}
+
+// changedRel is changedNode for a relationship.
+func (a *pagedMutatorAdapter) changedRel(id uint64) {
+	a.written.addRel(id)
+	a.touchRel(id)
+}
+
+// touchNode records a write to node id: the statement's next snapshot sees it, and
+// the commit-time checks consider the node.
 func (a *pagedMutatorAdapter) touchNode(id uint64) {
 	a.src.wrote()
-	a.written.mark()
 	if n := len(a.st.nodes); n == 0 || a.st.nodes[n-1] != id {
 		a.st.nodes = append(a.st.nodes, id)
 	}
@@ -502,8 +519,11 @@ func (a *pagedMutatorAdapter) countLabelRemoved() {
 	}
 }
 
-// writtenNodeSet implements [writtenNodeSource].
-func (a *pagedMutatorAdapter) writtenNodeSet() *writtenNodes { return &a.written }
+// writtenEntities implements [writtenEntitySource].
+func (a *pagedMutatorAdapter) writtenEntities() *writtenEntities { return &a.written }
+
+// readSource implements [writtenEntitySource].
+func (a *pagedMutatorAdapter) readSource() exec.PagedSource { return &a.src }
 
 // ─── node keys ──────────────────────────────────────────────────────────────
 
@@ -731,6 +751,11 @@ func (a *pagedMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 }
 
 // ─── node writes ────────────────────────────────────────────────────────────
+//
+// A property or label write to a node this transaction has deleted does nothing, as one
+// to a deleted relationship (cypher/exec/rel_instance.go; rmp #3913). The kernel rules on
+// the claim first, so a node that another transaction deleted is still a serialization
+// conflict. A relationship cannot be created at a deleted node: that stays an error.
 
 // AddNode implements [exec.GraphMutator]: a synthetic key creates the node
 // keyed by it, a user key interns (or revives) the keyed node, and a
@@ -876,6 +901,9 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 		return err
 	}
 	added, err := a.tx.AddLabel(a.ctx, id, label)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
@@ -884,7 +912,7 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	}
 	a.countLabelAdded()
 	a.st.ops++
-	a.touchNode(id)
+	a.changedNode(id)
 	return nil
 }
 
@@ -903,13 +931,16 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 		return err
 	}
 	removed, err := a.tx.RemoveLabel(a.ctx, id, label)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	if removed {
 		a.countLabelRemoved()
 		a.st.ops++
-		a.touchNode(id)
+		a.changedNode(id)
 	}
 	return nil
 }
@@ -941,7 +972,7 @@ func (a *pagedMutatorAdapter) RemoveNode(n string) {
 	a.counters.NodesDeleted++
 	a.st.ops++
 	a.src.wrote()
-	a.written.mark()
+	a.written.addNode(id)
 }
 
 // SetNodeProperty implements [exec.GraphMutator].
@@ -958,11 +989,14 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	st, tracked := a.statsTarget(key)
 	hadPrev := tracked && a.hadValue(st, id)
 	if err := a.tx.SetNodeProperty(a.ctx, id, key, value); err != nil {
+		if errors.Is(err, paged.ErrNodeDeleted) {
+			return nil
+		}
 		return exec.FromPagedConstraintError(err, a.names())
 	}
 	a.st.ops++
 	a.countPropertySet()
-	a.touchNode(id)
+	a.changedNode(id)
 	if tracked {
 		a.recordStatsWrite(st, id, hadPrev)
 	}
@@ -987,13 +1021,16 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 		return err
 	}
 	present, err := a.tx.RemoveNodeProperty(a.ctx, id, key)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	if present {
 		a.st.ops++
 		a.countPropertyRemoved()
-		a.touchNode(id)
+		a.changedNode(id)
 		if st, tracked := a.statsTarget(key); tracked {
 			a.recordStatsWrite(st, id, true) // a removed value (FINDING 5777)
 		}
@@ -1358,6 +1395,10 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	ps := a.storageProps(props)
 	id, err := a.tx.CreateRel(a.ctx, s, d, relType, w, ps)
 	clear(ps)
+	if errors.Is(err, paged.ErrNodeNotFound) {
+		// The row was bound to the node, so this statement deleted it (rmp #3926).
+		return 0, 0, 0, fmt.Errorf("%w: %w", &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot create a relationship at a deleted node"}, err)
+	}
 	if err != nil {
 		return 0, 0, 0, exec.FromPagedConstraintError(err, a.names())
 	}
@@ -1395,6 +1436,12 @@ func (a *pagedMutatorAdapter) AddEdgeH(src, dst string, w float64) (graph.NodeID
 
 // deleteRel deletes relationship id; one already gone is left alone.
 func (a *pagedMutatorAdapter) deleteRel(id uint64) {
+	if a.counters.RelationshipsCreated > 0 {
+		if err := a.src.keepOwnRel(a.ctx, id); err != nil {
+			a.fail(err)
+			return
+		}
+	}
 	if err := a.tx.DeleteRel(a.ctx, id); err != nil {
 		if errors.Is(err, paged.ErrRelNotFound) {
 			return
@@ -1403,6 +1450,7 @@ func (a *pagedMutatorAdapter) deleteRel(id uint64) {
 		return
 	}
 	a.counters.RelationshipsDeleted++
+	a.written.addRel(id)
 	a.st.ops++
 	a.src.wrote()
 }
@@ -1522,7 +1570,7 @@ func (a *pagedMutatorAdapter) setRelProp(id uint64, key string, value lpg.Proper
 	}
 	a.st.ops++
 	a.countPropertySet()
-	a.touchRel(id)
+	a.changedRel(id)
 	return nil
 }
 
@@ -1540,7 +1588,7 @@ func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 	if present {
 		a.st.ops++
 		a.countPropertyRemoved()
-		a.touchRel(id)
+		a.changedRel(id)
 	}
 	return nil
 }

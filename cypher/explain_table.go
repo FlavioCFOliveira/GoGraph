@@ -149,7 +149,7 @@ func (in *explainInputs) close() {
 }
 
 // walk drives the shared logical-plan walk into emit.
-func (in explainInputs) walk(emit planLineSink, params map[string]expr.Value) {
+func (in *explainInputs) walk(emit planLineSink, params map[string]expr.Value) {
 	explainWithIndexesNode(emit, in.plan, in.idxMgr, params, in.graph, in.labelSrc,
 		in.reorderSwaps, in.anchorSwaps, in.seekHints, in.prefixSeek, "", true, true)
 }
@@ -233,7 +233,7 @@ func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[s
 			{Operator: "(DDL — no query plan)", EstRows: "-"},
 		}), nil
 	}
-	entry, autoParams, perr := e.parseAndAnalyseContext(ctx, query)
+	entry, autoParams, perr := e.entryToExplain(ctx, query)
 	params = mergeAutoParams(params, autoParams)
 	if perr != nil {
 		return "", perr

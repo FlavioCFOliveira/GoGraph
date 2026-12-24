@@ -55,6 +55,21 @@ func rewriteShortestPath(q string) (string, []spMarker) {
 	for i < n {
 		ch := q[i]
 
+		// An escaped symbolic name inside a MATCH clause may be the path
+		// variable of a shortest-path binding (rmp #3734): openCypher 9
+		// Variable = SymbolicName, which admits EscapedSymbolicName.
+		if ch == '`' && inMatch {
+			if end, ok := escapedNameEnd(q, i); ok {
+				if rewritten, wEnd, m, ok := tryShortestBinding(q, end, q[i:end]); ok {
+					m.pathVar = unescapeSymbolicName(q[i:end])
+					buf = append(buf, rewritten...)
+					markers = append(markers, m)
+					i = wEnd
+					continue
+				}
+			}
+		}
+
 		// Skip lexical atoms that must never be rewritten or scanned for
 		// keywords, copying them verbatim.
 		if ch == '"' || ch == '\'' || ch == '`' ||
@@ -133,6 +148,23 @@ func tryShortestBinding(q string, idEnd int, word string) (string, int, spMarker
 	// its own node/relationship parentheses, e.g. "(a)-[*]-(b)".
 	inner := q[k2+1 : closeIdx]
 	return word + " = " + inner, closeIdx + 1, spMarker{pathVar: word, kind: kind}, true
+}
+
+// escapedNameEnd returns the index just past the escaped symbolic name that
+// starts with the backtick at q[start], where a doubled backtick stands for one
+// backtick, and true; or false when the name is unterminated.
+func escapedNameEnd(q string, start int) (int, bool) {
+	for j := start + 1; j < len(q); j++ {
+		if q[j] != '`' {
+			continue
+		}
+		if j+1 < len(q) && q[j+1] == '`' {
+			j++
+			continue
+		}
+		return j + 1, true
+	}
+	return 0, false
 }
 
 // matchShortestKeyword reports whether q[pos:] starts with a case-insensitive

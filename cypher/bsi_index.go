@@ -531,19 +531,12 @@ func (s *pagedBSIAggSource) Aggregate(ctx context.Context) (exec.Row, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
-	row := make(exec.Row, s.width)
 	if !ok {
-		// The label or the property key was never created: the aggregates of an
-		// empty set.
-		for i, k := range s.shape.kinds {
-			if k == bsiAggCount {
-				row[s.cols[i]] = expr.IntegerValue(0)
-			} else {
-				row[s.cols[i]] = expr.Null
-			}
-		}
-		return row, true, nil
+		// The label or the property key was never created: the fallback pipeline gives
+		// the aggregates of an empty set, so that one place defines them (rmp #3925).
+		return nil, false, nil
 	}
+	row := make(exec.Row, s.width)
 	snap := s.idx.Snapshot()
 	onlyCount := true
 	for _, k := range s.shape.kinds {

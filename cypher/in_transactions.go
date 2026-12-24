@@ -318,7 +318,9 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		}
 	}
 	outerClosed = true
-	_ = outer.Close()
+	if cerr := outer.Close(); cerr != nil {
+		return nil, fail(0, cerr)
+	}
 	outerLife.release()
 
 	if concludes {
@@ -334,10 +336,10 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 
 	// Step 3: the clauses after the CALL, over the batches' rows, at an instant
 	// that observes every batch.
-	st.rows = out
 	endLife := stmtLife{g: e.g}
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
+	st.rows = freshRows(out, pagedOf(e.g.ReadAt(endLife.snap)))
 	var hintNotes []Notification
 	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false, &endLife)
 	if berr != nil {

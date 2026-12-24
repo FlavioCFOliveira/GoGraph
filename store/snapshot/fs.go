@@ -41,7 +41,7 @@ type ReadFile interface {
 	// re-stat), so a size derived from it reflects exactly the bytes this
 	// handle reads — used by the CSR reader's allocation bound to avoid any
 	// stat/open TOCTOU (see safeCSRAllocBound). Both backends already provide
-	// it: osBackend's *os.File natively, and the simulator's *SimFileHandle.
+	// it: osBackend's *os.File natively, and in-memory test handles.
 	Stat() (fs.FileInfo, error)
 }
 
@@ -50,13 +50,13 @@ type ReadFile interface {
 // and the existing build-tagged helpers (createSnapshotFile,
 // openSnapshotComponent, dirFsync, parentDirFsync) verbatim, so the
 // published snapshot bytes and the durability ordering are byte-identical to
-// the pre-seam code. The deterministic-simulation harness (internal/sim)
-// supplies an in-memory backend so it can crash mid-snapshot publish and
-// during the WAL prefix-truncate that follows a checkpoint.
+// the pre-seam code. A test can supply an in-memory backend so it can crash
+// mid-snapshot publish and during the WAL prefix-truncate that follows a
+// checkpoint.
 //
 // The interface is intentionally unexported: production callers reach the
 // snapshot package through the existing exported functions, which use
-// [osBackend]; only the simulator passes an alternate backend via the *With
+// [osBackend]; only tests pass an alternate backend via the *With
 // constructors.
 type fileSystem interface {
 	// MkdirAll creates dir and any missing parents with perm.

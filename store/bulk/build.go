@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"iter"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -88,6 +87,11 @@ import (
 // on success and on failure. ctx is honoured between records, rounds and
 // steps.
 //
+// # Filesystem
+//
+// Every file and directory operation goes through [BuildOptions.FS] and
+// [BuildOptions.WALFS] (the operating system when nil); see build_fs.go.
+//
 // # Concurrency
 //
 // Build runs on the caller's goroutine. The page cache's evictor and
@@ -149,7 +153,12 @@ var (
 // A Property is a plain value; it is safe for concurrent reads under the
 // lpg.PropertyValue rules.
 type Property struct {
-	// Value is the property value; it must be a valid, non-null value.
+	// Value is the property value; it must be a valid, non-null value. A
+	// Date, LocalDateTime or DateTime, also inside a list, must lie in the
+	// openCypher year range -999999999..+999999999 ([lpg.Temporal.YearInRange]):
+	// Build refuses one outside it with an error wrapping both ErrInvalidInput
+	// and lpg.ErrInvalidTemporal, as the transactional write boundary does,
+	// except when it copies an existing store for a migration (rmp #3767).
 	Value lpg.PropertyValue
 	// Key is the property key name.
 	Key string
@@ -269,7 +278,8 @@ type ConstraintDef struct {
 // Input is the content of a build. Nodes and Rels are streams read once, in
 // that order; Rels may be nil for a store without relationships.
 //
-// An Input is a plain value; Build does not retain it.
+// An Input is a plain value; Build does not retain it. Its Nodes and Rels
+// streams are consumed by one build and are not safe for concurrent use.
 type Input struct {
 	// Nodes yields the nodes (required).
 	Nodes iter.Seq2[*Node, error]
@@ -302,7 +312,8 @@ type StatsBuilder interface {
 
 // BuildOptions configures [Build].
 //
-// A BuildOptions is a plain value; Build does not retain it.
+// A BuildOptions is a plain value; Build does not retain it. It is safe for
+// concurrent reads when no goroutine modifies it.
 type BuildOptions struct {
 	// Logger receives one line per completed step; nil discards.
 	Logger *slog.Logger
@@ -324,9 +335,22 @@ type BuildOptions struct {
 	// PreserveIDs keeps Node.ID and Rel.ID (migration, D5b, D6b) instead of
 	// assigning ids in stream order.
 	PreserveIDs bool
+	// FS is the filesystem of the target directory, the data files and the
+	// build's staging and scratch files; nil selects the operating system
+	// (pagefile.NewOSFS). A non-nil FS must implement pagefile.DirFS:
+	// Build refuses one that does not, with ErrInvalidInput, before any
+	// operation reaches it.
+	FS pagefile.FS
+	// WALFS is the filesystem of the build's WAL (control file and segments)
+	// and of its publication renames and directory fsync; nil selects the
+	// operating system, with the WAL's OS lock. A WAL opened through a WALFS
+	// takes no lock (wal.OpenFSWithOptions): the caller guarantees a single
+	// build per directory.
+	WALFS paged.WALFS
 }
 
-// BuildStats describes a completed build. It is a plain value.
+// BuildStats describes a completed build. It is a plain value, safe for
+// concurrent reads when no goroutine modifies it.
 type BuildStats struct {
 	// Nodes and Rels are the records written.
 	Nodes, Rels uint64
@@ -352,7 +376,7 @@ type BuildStats struct {
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.
-func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*BuildStats, error) {
+func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*BuildStats, error) { //nolint:gocritic // hugeParam: published signature, called once per build
 	start := time.Now()
 	if in == nil || in.Nodes == nil {
 		return nil, fmt.Errorf("%w: no node stream", ErrInvalidInput)
@@ -361,11 +385,11 @@ func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*Buil
 	if err != nil {
 		return nil, err
 	}
-	created, err := prepareTarget(dir)
+	created, err := cfg.fs.prepareTarget(dir)
 	if err != nil {
 		return nil, err
 	}
-	b := &builder{dir: dir, in: in, cfg: cfg, log: cfg.logger}
+	b := &builder{dir: dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
 	stats, err := b.run(ctx)
 	if err != nil {
 		if cerr := b.discard(created); cerr != nil {
@@ -379,6 +403,7 @@ func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*Buil
 
 // buildConfig is the resolved configuration of a build.
 type buildConfig struct {
+	fs          *buildFS
 	logger      *slog.Logger
 	statistics  StatsBuilder
 	weight      pagefile.WeightEncoding
@@ -401,6 +426,11 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	if c.logger == nil {
 		c.logger = slog.New(slog.DiscardHandler)
 	}
+	fsys, err := newBuildFS(opts)
+	if err != nil {
+		return nil, err
+	}
+	c.fs = fsys
 	if !c.weight.Valid() {
 		return nil, fmt.Errorf("%w: invalid weight encoding", ErrInvalidInput)
 	}
@@ -438,35 +468,6 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c.aggEntries = int(min(max(shared/16/aggEntryCharge, 1024), 1<<16))
 	c.adjEntries = int(min(max(shared/64/adjEntryCharge, 1024), 1<<16))
 	return c, nil
-}
-
-// prepareTarget checks that dir is absent or an empty directory, creating it
-// when absent; created reports whether it did.
-func prepareTarget(dir string) (created bool, err error) {
-	fi, err := os.Lstat(dir)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			return false, fmt.Errorf("bulk: create build target: %w", err)
-		}
-		if err := pagefile.NewOSFS(nil).SyncDir(filepath.Dir(filepath.Clean(dir))); err != nil {
-			_ = os.Remove(dir) // the sync error is the one reported
-			return false, fmt.Errorf("bulk: sync parent of build target: %w", err)
-		}
-		return true, nil
-	case err != nil:
-		return false, fmt.Errorf("bulk: build target: %w", err)
-	case !fi.IsDir():
-		return false, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false, fmt.Errorf("bulk: build target: %w", err)
-	}
-	if len(entries) != 0 {
-		return false, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
-	}
-	return false, nil
 }
 
 // StagingDirName is the directory inside a build target that holds the
@@ -551,24 +552,23 @@ func (b *builder) steps(ctx context.Context) error {
 // control file last (§3.2 step 3: its durable rename is the commit point),
 // then removes the staging directory.
 func (b *builder) publish() error {
-	osfs := pagefile.NewOSFS(nil)
 	walPath := filepath.Join(b.staging, walBaseName)
 	finalWAL := filepath.Join(b.dir, walBaseName)
-	if err := os.Rename(wal.SegmentDir(walPath), wal.SegmentDir(finalWAL)); err != nil {
+	if err := b.fs.renameWAL(wal.SegmentDir(walPath), wal.SegmentDir(finalWAL)); err != nil {
 		return fmt.Errorf("bulk: publish WAL segments: %w", err)
 	}
-	if err := osfs.SyncDir(b.dir); err != nil {
+	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
-	if err := os.Rename(wal.ControlPath(walPath), wal.ControlPath(finalWAL)); err != nil {
+	if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(finalWAL)); err != nil {
 		return fmt.Errorf("bulk: publish WAL control file: %w", err)
 	}
-	if err := osfs.SyncDir(b.dir); err != nil {
+	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
 	// Committed. The staging directory holds only the lock file and empty
 	// scratch space now; failing to remove it leaves a harmless leftover.
-	if err := os.RemoveAll(b.staging); err != nil {
+	if err := b.fs.dirs.RemoveAll(b.staging); err != nil {
 		b.log.Warn("bulk build: staging directory not removed", slog.String("dir", b.staging), slog.Any("error", err))
 	}
 	return nil
@@ -578,13 +578,13 @@ func (b *builder) publish() error {
 // itself when the build created it.
 func (b *builder) discard(created bool) error {
 	if created {
-		return os.RemoveAll(b.dir)
+		return b.fs.dirs.RemoveAll(b.dir)
 	}
 	walPath := filepath.Join(b.dir, walBaseName)
 	var errs []error
 	for _, path := range []string{filepath.Join(b.dir, stagingDirName), filepath.Join(b.dir, pagefile.PagesDir),
 		filepath.Join(b.dir, pagefile.PagesTmpDir), wal.SegmentDir(walPath), wal.ControlPath(walPath)} {
-		if err := os.RemoveAll(path); err != nil {
+		if err := b.fs.dirs.RemoveAll(path); err != nil {
 			errs = append(errs, err)
 		}
 	}

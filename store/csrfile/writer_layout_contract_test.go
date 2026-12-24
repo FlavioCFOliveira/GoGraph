@@ -31,7 +31,7 @@ var unrepresentableCounts = []struct {
 //
 // [Layout]'s godoc names TWO callers that must treat a zero totalBytes as a
 // rejection: "the writer and [Header.validate]". Only one of them did.
-// Header.validate rejected (format.go), internal/sim's access matrix rejected,
+// Header.validate rejected (format.go), the former deterministic simulator's access matrix rejected,
 // and writer.go read the zero totalBytes and carried on into the write path.
 //
 // The two sides answer with DIFFERENT errors, deliberately, because their

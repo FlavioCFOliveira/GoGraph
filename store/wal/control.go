@@ -446,8 +446,7 @@ func ReadControl(walPath string) (c Control, ok bool, err error) {
 }
 
 // ReadControlFS is [ReadControl] over a caller-supplied filesystem: the probe
-// a store opened over an injected backend (the deterministic simulator's
-// disk) runs instead of reading the operating-system filesystem. Safe for
+// a store opened over an injected backend (an in-memory test disk) runs instead of reading the operating-system filesystem. Safe for
 // concurrent use when fsys is.
 func ReadControlFS(fsys LogFS, walPath string) (c Control, ok bool, err error) {
 	if fsys == nil {

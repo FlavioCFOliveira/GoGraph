@@ -258,7 +258,7 @@ func (ff *FaultFile) Read(p []byte) (int, error) {
 // LIMITATION (#1809): the sync-fault discard model is suffix-only, so a
 // firing sync fault does not revert a WriteAt that overwrote bytes inside the
 // already-synced prefix. Tests of in-place page overwrites that need lost
-// dirty pages use the simulated disk (internal/sim) instead.
+// dirty pages use the simulated disk (internal/testfw/simdisk) instead.
 func (ff *FaultFile) WriteAt(p []byte, off int64) (int, error) {
 	ff.mu.Lock()
 	defer ff.mu.Unlock()

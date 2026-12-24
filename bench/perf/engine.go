@@ -60,6 +60,8 @@ import (
 // ElapsedNs ≤ WindowNs; an execution that measured nothing has its admission
 // reading as StartNs and a zero WindowNs. ElapsedNs = WindowNs exactly when
 // its measured work is contiguous (always for a task and a paced execution).
+// The deadline of a timed execution counts from its admission reading, before the
+// first measured interval, so WindowNs may be shorter than the time the script gives.
 // Every enclosing record sees a child as exactly the child's ElapsedNs. The
 // residue the engine cannot remove is the part of the two clock readings that
 // falls inside each interval (docs/benchmark-framework.md, "Framework

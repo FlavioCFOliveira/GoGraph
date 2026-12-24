@@ -2,6 +2,7 @@ package sema_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -162,5 +163,26 @@ func TestSemanticError_UnwrapEmpty(t *testing.T) {
 	// Error() should still produce a meaningful prefix.
 	if got := se.Error(); got == "" {
 		t.Error("Error() with no Errors: must not be empty")
+	}
+}
+
+// The message and the unwrapped error are those of the violation the label names, not of
+// the first one reported (TCK WithOrderBy4 [13] and [14]).
+func TestMapToBolt_NamedErrorIsUnwrapped_3851(t *testing.T) {
+	errs := []sema.ScopeError{{Kind: sema.KindInvalidAggregation, Message: "agg"}, {Kind: sema.KindUndefinedVar, Message: "undef"}}
+	se := sema.MapToBolt(errs)
+	var got *sema.ScopeError
+	if !errors.As(se, &got) || got.Kind != sema.KindUndefinedVar || se.SubType != sema.SubTypeUndefinedVariable {
+		t.Errorf("%v unwraps to %v, want the undefined variable", se, got)
+	}
+	if !strings.Contains(se.Error(), "undef") || len(se.Errors) != 2 {
+		t.Errorf("message %q of %d errors, want the one of the undefined variable of 2", se, len(se.Errors))
+	}
+}
+
+func TestMapToBolt_NestedAggregation_3851(t *testing.T) {
+	se := sema.MapToBolt([]sema.ScopeError{{Kind: sema.KindInvalidAggregation}, {Kind: sema.KindNestedAggregation}})
+	if se.Category != sema.CategorySyntaxError || se.SubType != sema.SubTypeNestedAggregation {
+		t.Errorf("got %s.%s, want SyntaxError.NestedAggregation (TCK Return6 [14])", se.Category, se.SubType)
 	}
 }

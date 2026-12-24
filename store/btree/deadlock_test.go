@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -98,7 +97,7 @@ func TestSharedDescentReleasesHolder(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				var p path
-				failed := pagecache.UnmappedFrame
+				var failed waitFrame
 				err := tr.descend(ctx, key, 0, modeShared, &p, &failed)
 				tr.env.releasePath(&p)
 				done <- err
@@ -155,7 +154,7 @@ func TestStaleRootRestarts(t *testing.T) {
 	}
 	probe := func(page uint64) error {
 		var p path
-		failed := pagecache.UnmappedFrame
+		var failed waitFrame
 		r, err := st.env.open(ctx, page, modeShared, &failed)
 		if err != nil {
 			t.Fatal(err)
@@ -355,7 +354,7 @@ func TestLockAtIgnoresLatchOnlyVersionChanges(t *testing.T) {
 	descendRoot := func() step {
 		t.Helper()
 		var p path
-		failed := pagecache.UnmappedFrame
+		var failed waitFrame
 		if err := tr.descend(ctx, []byte("a"), 0, modeOptimistic, &p, &failed); err != nil {
 			t.Fatal(err)
 		}

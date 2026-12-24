@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync/atomic"
@@ -76,25 +75,26 @@ type env struct {
 // assembles the components.
 func (b *builder) open(ctx context.Context) error {
 	b.staging = filepath.Join(b.dir, stagingDirName)
-	b.scratch = filepath.Join(b.staging, scratchDirName)
-	if err := os.Mkdir(b.staging, 0o700); err != nil {
+	b.scratch = newScratch(b.fs.data, filepath.Join(b.staging, scratchDirName))
+	// The target is empty (prepareTarget), so MkdirAll creates both.
+	if err := b.fs.data.MkdirAll(b.staging); err != nil {
 		return fmt.Errorf("bulk: create staging directory: %w", err)
 	}
-	if err := os.Mkdir(b.scratch, 0o700); err != nil {
+	if err := b.fs.data.MkdirAll(b.scratch.dir); err != nil {
 		return fmt.Errorf("bulk: create scratch directory: %w", err)
 	}
 	e := &env{weight: b.cfg.weight, horizon: &mvcc.Horizon{}, clock: &mvcc.Clock{}}
 	b.env = e
-	w, err := wal.OpenWithOptions(filepath.Join(b.staging, walBaseName), wal.Options{FrameVersion: wal.PagedVersion})
+	w, err := b.fs.openWAL(filepath.Join(b.staging, walBaseName), wal.Options{FrameVersion: wal.PagedVersion})
 	if err != nil {
 		return fmt.Errorf("bulk: open WAL: %w", err)
 	}
 	e.wal = w
-	if err := pagefile.Create(b.dir, pagefile.CreateOptions{StoreID: w.StoreID(), Weight: b.cfg.weight}); err != nil {
+	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: b.fs.data, StoreID: w.StoreID(), Weight: b.cfg.weight}); err != nil {
 		return fmt.Errorf("bulk: create data files: %w", err)
 	}
 	weight := b.cfg.weight
-	files, err := pagefile.OpenAll(b.dir, pagefile.OpenOptions{IOMode: pagefile.DefaultIOMode, StoreID: w.StoreID(), Weight: &weight})
+	files, err := pagefile.OpenAll(b.dir, pagefile.OpenOptions{FS: b.fs.data, IOMode: pagefile.DefaultIOMode, StoreID: w.StoreID(), Weight: &weight})
 	if err != nil {
 		return fmt.Errorf("bulk: open data files: %w", err)
 	}

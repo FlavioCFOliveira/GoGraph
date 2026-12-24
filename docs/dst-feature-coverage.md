@@ -1,5 +1,10 @@
 # DST Feature Coverage
 
+> **Historical record.** The deterministic simulator this document describes,
+> `internal/sim` (and its driver `cmd/sim`), was removed from the repository in
+> rmp #3723; its code is recoverable from git history (last present at commit
+> `29ec7c38`). Nothing below describes the current tree.
+
 This document records how the Deterministic Simulation Testing harness
 (`internal/sim/`) exercises the GoGraph feature surface, and the coverage work
 that makes the DST drive **every implemented feature**.

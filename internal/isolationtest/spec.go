@@ -5,8 +5,8 @@
 // # Why it exists
 //
 // GoGraph already has substantial isolation testing: ~199 test functions across
-// graph/lpg/mvcc_*_test.go and store/txn/, the randomised DST battery in
-// internal/sim, and the crash-injection battery in internal/crashinject. What
+// graph/lpg/mvcc_*_test.go and store/txn/, and the crash-injection battery in
+// internal/crashinject. What
 // none of them does is ENUMERATE the interleavings of a scripted scenario. Every
 // concurrent isolation test either fixes one interleaving by hand or samples the
 // space randomly.

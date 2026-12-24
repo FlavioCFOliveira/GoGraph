@@ -47,13 +47,30 @@ const (
 //   - the commit timestamp of a COMMITTED head,
 //   - freeTS+1 of a ROLLED_BACK head (its entry is ABORTED(freeTS)), so the
 //     test below is mvcc.AbortedEntryReclaimable's (3390 C10),
-//   - 0 for a head whose entry is absent from the commit-status table: a
+//   - for a head whose entry is absent from the commit-status table — a
 //     transaction of a previous incarnation (no snapshot survives a restart,
-//     undo design §6.4) or one this process already forgot.
+//     undo design §6.4) — the commit timestamp its TXHDR holds, 0 for a
+//     ROLLED_BACK one. That timestamp is at or below the clock floor restored
+//     at open, so such a head precedes every head of this incarnation. The
+//     refresh bounds it by the visible frontier at that moment
+//     (mvcc.Clock.ReadTS), which is never below that floor: a timestamp above
+//     it is corruption and fail-stops the store (rmp #3768). A
+//     head this process already forgot is done (already purged, awaiting its
+//     ADVANCE) and keyed 0.
 //
 // A pass samples the visible frontier, then the horizon
 // (mvcc.Horizon.Oldest(frontier): the fallback is sampled first, as the
-// horizon's contract requires), and purges heap tops while key ≤ horizon. An
+// horizon's contract requires), and purges heap tops while key ≤ horizon; a
+// head absent from the table is visible to every snapshot and is purged
+// whatever its key. So committed transactions are purged in commit order
+// across all streams, after a restart too: the data-side purgers rely on it
+// (store/index.Purger and the superseded walk of store/record.SlotPurger
+// reach an earlier transaction's version only through the newer versions of
+// the same chain, which a later transaction's purge cuts or clears). Keyed 0,
+// the heads of a previous incarnation were drained stream by stream; a delete
+// purged before an earlier label removal of the same node cleared its slot,
+// and the removal's purge then found nothing to reach and left the label's
+// token-index bit for ever (rmp #3755). An
 // undo record of T is needed only by snapshots that began before T committed,
 // so T is purged when T.commitTS ≤ horizon (format §15.6).
 //
@@ -69,7 +86,8 @@ const (
 //     record guarded by "the record still carries T's version", so a re-run
 //     after a crash is idempotent), or an UPDATE with FlagInserted on a node
 //     or relationship of a ROLLED_BACK T (the id returns to the free set,
-//     D5b). A committed T without TXHDR HAS_PURGE_WORK is skipped page by
+//     D5b), or an IDXINS or IDXBIT record of a ROLLED_BACK T (the index
+//     purger re-checks a no-flip record's entry, rmp #3739). A committed T without TXHDR HAS_PURGE_WORK is skipped page by
 //     page (firstTxHdrOff).
 //  3. Forget T in the commit-status table (mvcc.CommitStatus.Forget); its
 //     stamps then resolve as absent — committed and visible to every snapshot,
@@ -177,6 +195,11 @@ type PurgeTx struct {
 	CommitTS uint64
 	// State is TxCommitted or TxRolledBack.
 	State TxState
+	// Horizon is a lower bound of every snapshot a reader may still hold:
+	// the highest horizon any purge pass of this process has used, and at
+	// least the visible frontier at [Purger.Start]. No transaction with a
+	// commit timestamp above it has been purged (rmp #3739).
+	Horizon uint64
 }
 
 // ReleasedID names an id a [RecordPurger] returned to its free set (the free
@@ -200,7 +223,16 @@ type ReleasedID struct {
 //     deleted record to release;
 //   - every UPDATE record with [FlagInserted] on a [TargetNode] or
 //     [TargetRel] of a ROLLED_BACK transaction: the rollback cleared the
-//     slot, and the id returns to its free set.
+//     slot, and the id returns to its free set;
+//   - every UPDATE record with [FlagInserted] on a [TargetDense] of a
+//     ROLLED_BACK transaction: rollback removed the entry, and the sub-tree it
+//     was in may be left empty;
+//   - every UPDATE record with [FlagInserted] and an image on a
+//     [TargetSchema] of a ROLLED_BACK transaction: the backing tree the image
+//     names is released;
+//   - every IDXINS and IDXBIT record of a ROLLED_BACK transaction: the index
+//     purger re-checks the entry of a no-flip record, which rollback left
+//     (store/index, rmp #3739), and ignores the others.
 //
 // The implementation X-latches the target page and checks the guard — for a
 // committed transaction, the record's head still carries tx's version (stamp
@@ -349,6 +381,84 @@ func (ps *purgeStream) freeLimit() (page, seq uint64) {
 	return ps.head.Page(), ps.headSeq
 }
 
+// Purger is the undo purge of one store: one worker goroutine walking the
+// history lists in commit order up to the horizon (see purge.go).
+//
+// Purger is safe for concurrent use: [Purger.Notify], [Purger.Stats],
+// [Purger.Err] and [Purger.PurgedThrough] may be called from any goroutine;
+// [Purger.Start] and [Purger.Close] are serialised by an internal mutex. All
+// purge state is owned by the worker goroutine.
+type Purger struct {
+	label   string // pprof "store" label
+	s       *Store
+	status  *mvcc.CommitStatus
+	horizon *mvcc.Horizon
+	clock   *mvcc.Clock
+	ring    *pagecache.Ring
+	actions RecordPurger
+	hooks   []PurgeHook
+	ret     *Retention
+	acct    *memtrack.Account
+	acctB   int64
+	maxTxs  int
+	maxRecs int
+
+	streams []purgeStream
+	heap    []int32
+
+	// hw is the highest horizon a pass has used, at least the visible
+	// frontier at Start: no reader is below it and no transaction committed
+	// above it is purged (PurgeTx.Horizon). Purge goroutine only after Start.
+	hw uint64
+
+	// Worker scratch.
+	img      [pagefile.PageSize / 8]uint64
+	imgPage  uint64 // page held in img; 0 = none
+	imgInfo  PageInfo
+	recBytes [MaxRecordBytes]byte
+	hdr      [8]uint64
+	ops      [1 + advanceMaxMaps]wal.OpBuffer
+	main     []byte
+	changes  []pagecache.PageChange
+	prec     pagecache.PageRecord
+	log      pagecache.LogBuffer
+	credits  wal.Credits
+	frees    [advanceMaxPages]freePage
+
+	wake        chan struct{}
+	wakePending atomic.Bool
+
+	lifeMu  sync.Mutex
+	started bool
+	closed  bool
+	cancel  context.CancelFunc
+	done    chan struct{}
+
+	failed        atomic.Pointer[error]
+	running       atomic.Bool
+	purgedThrough atomic.Uint64
+	// reached counts the passes that ran to their end: neither a busy latch nor an
+	// error stopped them.
+	reached atomic.Uint64
+	history atomic.Int64
+	lag     atomic.Uint64
+
+	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
+
+	// loadFault is a test seam (export_test.go): when set, loadPage calls it
+	// before copying a page and returns its error. Nil outside tests.
+	loadFault atomic.Pointer[func(page uint64) error]
+	// readyFault is a test seam (export_test.go): when set and it returns
+	// true for a head transaction's txid, ready reports that head not yet
+	// released, as between a commit's publication and its stream release.
+	// Nil outside tests.
+	readyFault atomic.Pointer[func(txid uint64) bool]
+	// holdFrees is a test seam (export_test.go): when set and it returns true
+	// for a stream, the pass skips that stream's leftover frees, as a purge
+	// that lags behind its head advances. Nil outside tests.
+	holdFrees atomic.Pointer[func(stream int) bool]
+}
+
 // syncFloor counts stream i in the store's idle-stream pages exactly while
 // purge's view of it holds no unpurged transaction — no transaction at or
 // after the head, or the head transaction purged (an advance pending or
@@ -392,81 +502,12 @@ type PurgeStats struct {
 	// PurgedThrough is the purged-through commit timestamp.
 	PurgedThrough uint64
 	// History is the number of streams whose head transaction has ended and
-	// is not yet purged; LagTS is the visible frontier minus the oldest such
+	// is not yet purged — not a purged one whose head advance waits for the
+	// stream's next page (Deferred); LagTS is the visible frontier minus the oldest such
 	// commit timestamp at the end of the last pass (purge lag, undo design
 	// §7).
 	History int
 	LagTS   uint64
-}
-
-// Purger is the undo purge of one store: one worker goroutine walking the
-// history lists in commit order up to the horizon (see purge.go).
-//
-// Purger is safe for concurrent use: [Purger.Notify], [Purger.Stats],
-// [Purger.Err] and [Purger.PurgedThrough] may be called from any goroutine;
-// [Purger.Start] and [Purger.Close] are serialised by an internal mutex. All
-// purge state is owned by the worker goroutine.
-type Purger struct {
-	label   string // pprof "store" label
-	s       *Store
-	status  *mvcc.CommitStatus
-	horizon *mvcc.Horizon
-	clock   *mvcc.Clock
-	ring    *pagecache.Ring
-	actions RecordPurger
-	hooks   []PurgeHook
-	ret     *Retention
-	acct    *memtrack.Account
-	acctB   int64
-	maxTxs  int
-	maxRecs int
-
-	streams []purgeStream
-	heap    []int32
-
-	// Worker scratch.
-	img      [pagefile.PageSize / 8]uint64
-	imgPage  uint64 // page held in img; 0 = none
-	imgInfo  PageInfo
-	recBytes [MaxRecordBytes]byte
-	hdr      [8]uint64
-	ops      [1 + advanceMaxMaps]wal.OpBuffer
-	main     []byte
-	changes  []pagecache.PageChange
-	prec     pagecache.PageRecord
-	log      pagecache.LogBuffer
-	credits  wal.Credits
-	frees    [advanceMaxPages]freePage
-
-	wake        chan struct{}
-	wakePending atomic.Bool
-
-	lifeMu  sync.Mutex
-	started bool
-	closed  bool
-	cancel  context.CancelFunc
-	done    chan struct{}
-
-	failed        atomic.Pointer[error]
-	running       atomic.Bool
-	purgedThrough atomic.Uint64
-	history       atomic.Int64
-	lag           atomic.Uint64
-
-	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
-
-	// loadFault is a test seam (export_test.go): when set, loadPage calls it
-	// before copying a page and returns its error. Nil outside tests.
-	loadFault atomic.Pointer[func(page uint64) error]
-	// readyFault is a test seam (export_test.go): when set and it returns
-	// true for a head transaction's txid, ready reports that head not yet
-	// released, as between a commit's publication and its stream release.
-	// Nil outside tests.
-	readyFault atomic.Pointer[func(txid uint64) bool]
-	// holdFrees is a test seam (export_test.go): when set and it returns true
-	// for a stream, the pass skips that stream's leftover frees, as a purge
-	// that lags behind its head advances. Nil outside tests.
-	holdFrees atomic.Pointer[func(stream int) bool]
 }
 
 // freePage is one page an ADVANCE frees.
@@ -551,8 +592,10 @@ func NewPurger(cfg *PurgeConfig) (*Purger, error) {
 // [Purger.Close] or ctx's cancellation.
 //
 // Start must run at open, after recovery and before the first transaction
-// writes (format §15.7): the live page count it adds would otherwise double
-// count a page linked concurrently. It reads one directory entry per stream
+// writes and the rollback pool starts (format §15.7), since both link undo
+// pages: the live page count it adds would otherwise double count a page
+// linked concurrently, and a stream that grows while it is read looks corrupt.
+// Both are done when Start returns. It reads one directory entry per stream
 // and, for every non-empty stream, its head and tail page (not the head's
 // page when frees under a deferred advance passed it, D646) and, while purge
 // has pages left to free, its free-from page and that page's space-map page:
@@ -578,6 +621,9 @@ func (p *Purger) Start(ctx context.Context) error {
 		live += n
 	}
 	p.s.addLivePages(live)
+	// Recovery has restored the clock: every snapshot taken from now on
+	// starts at or above the frontier.
+	p.hw = p.clock.ReadTS()
 	lctx, cancel := context.WithCancel(ctx)
 	p.started, p.cancel, p.done = true, cancel, make(chan struct{})
 	done := p.done
@@ -770,6 +816,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 	frontier := p.clock.ReadTS()
 	horizon := p.horizon.Oldest(frontier)
+	p.hw = max(p.hw, horizon)
 	p.imgPage = 0 // pages may have been freed and reused since the last pass
 
 	for i := range p.streams {
@@ -784,10 +831,11 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 
 	budget := p.maxRecs
-	var txs, recs0, actions0, ids0 uint64 = 0, p.recs.Load(), p.actionsN.Load(), p.ids.Load()
+	txs := 0
+	recs0, actions0, ids0 := p.recs.Load(), p.actionsN.Load(), p.ids.Load()
 	defer func() {
 		if txs > 0 {
-			metrics.IncCounter("undo.purge.transactions", txs)
+			metrics.IncCounter("undo.purge.transactions", uint64(txs))
 		}
 		if d := p.recs.Load() - recs0; d > 0 {
 			metrics.IncCounter("undo.purge.records", d)
@@ -799,7 +847,8 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			metrics.IncCounter("undo.purge.ids_released", d)
 		}
 	}()
-	for int(txs) < p.maxTxs && budget > 0 {
+	blocked := false // a head that is due could not be purged yet
+	for txs < p.maxTxs && budget > 0 {
 		if err := ctx.Err(); err != nil {
 			return progress, false, err
 		}
@@ -808,7 +857,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 		i := int(p.heap[0])
 		ps := &p.streams[i]
-		if ps.key > horizon && !p.abortedReclaimable(ps, frontier) {
+		if ps.key > horizon && !ps.absent && !p.abortedReclaimable(ps, frontier) {
 			break
 		}
 		if !ps.done && !p.ready(i) {
@@ -820,6 +869,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 				// their undo pages while a newer version still links to
 				// them, and this head's superseded walk would follow that
 				// link into a freed page (task 3474 FINDING).
+				blocked = true
 				break
 			}
 			p.heapRemove(i)
@@ -850,7 +900,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			return progress, false, err
 		}
 	}
-	if int(txs) >= p.maxTxs {
+	if txs >= p.maxTxs {
 		more = true
 	}
 
@@ -875,18 +925,42 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	}
 
 	p.publish(horizon, frontier)
-	if p.ret != nil && p.ret.enforce() {
+	p.reached.Add(1)
+	// A reader is revoked for the history it holds, so only once the history
+	// it does not hold is gone: a pass that a bound or an unreleased head
+	// stopped has not purged all the horizon allows (rmp #3906).
+	if p.ret != nil && !more && !blocked && p.ret.enforce() {
 		more = true
 	}
 	return progress, more, nil
 }
 
+// behind reports whether history that no reader needs is still to be purged: some
+// transaction committed at or below the horizon may be unpurged. It is false while a
+// reader holds the horizon and purge has reached it. O(active readers).
+func (p *Purger) behind() bool {
+	if !p.running.Load() {
+		return false
+	}
+	frontier := p.clock.ReadTS() // before the horizon, as [mvcc.Horizon.Oldest] requires
+	return p.purgedThrough.Load() < p.horizon.Oldest(frontier)
+}
+
 // abortedReclaimable reports whether the rolled-back head of ps may be purged
 // although its key exceeds the horizon: no reader is registered at all (3390
 // C10's second branch).
+//
+// A rolled-back head reclaimed so is purged above the pass's horizon: the
+// horizon sampled again here, a valid bound of every reader too, raises the
+// high-water handed to the record purgers (PurgeTx.Horizon), so it is not
+// older than the decision it backs.
 func (p *Purger) abortedReclaimable(ps *purgeStream, frontier uint64) bool {
-	return ps.state == TxRolledBack && !ps.absent && ps.key > 0 &&
-		mvcc.AbortedEntryReclaimable(p.horizon, ps.key-1, frontier)
+	if ps.state != TxRolledBack || ps.absent || ps.key == 0 ||
+		!mvcc.AbortedEntryReclaimable(p.horizon, ps.key-1, frontier) {
+		return false
+	}
+	p.hw = max(p.hw, p.horizon.Oldest(frontier))
+	return true
 }
 
 // ready reports whether the ended head transaction of stream i has given up
@@ -933,7 +1007,11 @@ func (p *Purger) publish(horizon, frontier uint64) {
 		if ps.class == classIdle {
 			continue
 		}
-		history++
+		// A purged head stays filed while its advance is deferred, until the
+		// stream's next transaction: it is no history left to purge (rmp #3954).
+		if !ps.done {
+			history++
+		}
 		switch {
 		case ps.done && ps.state == TxCommitted:
 			through = min(through, ps.commitTS)
@@ -1383,8 +1461,25 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 	st, ts := p.status.Resolve(r.TxID)
 	ps.absent = st == mvcc.StatusAbsent
 	switch {
-	case ps.done || ps.absent:
+	case ps.done:
 		ps.key = 0
+	case ps.absent:
+		// Visible to every snapshot, but purged in commit order still (see
+		// the file comment, rmp #3755): the TXHDR's commit timestamp.
+		ps.key = 0
+		if r.State == TxCommitted {
+			// A head this process forgot is done (above), so an absent one
+			// committed in a previous incarnation, whose COMMIT recovery
+			// replayed: the clock floor restored at open is at or above it,
+			// and the visible frontier read now is never below that floor.
+			// One above the frontier would sort after every live head and
+			// starve its stream (rmp #3768). The clock, not p.hw: load
+			// refreshes before Start sets p.hw.
+			if r.CommitTS > p.clock.ReadTS() {
+				return p.s.fail(corruptPtr(ptr, "absent TXHDR committed above the clock floor"))
+			}
+			ps.key = r.CommitTS
+		}
 	case r.State == TxCommitted && st == mvcc.StatusCommitted:
 		if ts != r.CommitTS {
 			return p.s.fail(corruptPtr(ptr, "committed TXHDR disagrees with the commit-status table"))
@@ -1487,7 +1582,7 @@ func (p *Purger) purgeHead(ctx context.Context, i int, budget *int) (fin, worked
 // this routine).
 func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err error) {
 	ps := &p.streams[i]
-	tx := PurgeTx{TxID: ps.txid, State: ps.state}
+	tx := PurgeTx{TxID: ps.txid, State: ps.state, Horizon: p.hw}
 	if ps.state == TxCommitted {
 		tx.CommitTS = ps.commitTS
 	}
@@ -1542,7 +1637,7 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 				ps.end, ps.endSeq = MakePtr(page, uint16(off)), pi.Seq //nolint:gosec // G115: off < PageSize.
 				return true, nil
 			}
-			if needRecords && kind == KindUpdate {
+			if needRecords && (kind == KindUpdate || tx.State == TxRolledBack && (kind == KindIndexInsert || kind == KindIndexBit)) {
 				if err := p.visit(ctx, i, tx, page, off, n); err != nil {
 					return false, err
 				}
@@ -1583,10 +1678,32 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 	}
 }
 
-// visit decodes the UPDATE record at off of p.img and hands it to the
-// RecordPurger when it needs data-side work.
+// rolledBackInsertWork reports whether r, an INSERTED UPDATE record of a
+// rolled-back transaction, left work that rollback did not do.
+func rolledBackInsertWork(r *Record) bool {
+	switch r.TargetKind {
+	case TargetNode, TargetRel:
+		return true // the id returns to its free set
+	case TargetDense:
+		// The insert may have created the node's sub-tree, in a redo-only
+		// record: rollback removed the entry only (rmp #3965).
+		return true
+	case TargetSchema:
+		// A schema CREATE whose record carries the created value named a
+		// backing tree, which only purge frees (§12.3, §15.6; DECISION 548,
+		// task 3436).
+		return len(r.Image) != 0
+	}
+	return false
+}
+
+// visit decodes the UPDATE record at off of p.img — or the IDXINS or IDXBIT
+// record of a rolled-back transaction — and hands it to the RecordPurger when
+// it needs data-side work.
 func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off, n int) error {
-	// Flags byte without decoding: bits 8–15 of the frame word.
+	// Kind and flags bytes without decoding: bits 0–7 and 8–15 of the frame
+	// word.
+	kind := Kind(p.img[off/8])        //nolint:gosec // G115: field extraction by design.
 	flags := Flags(p.img[off/8] >> 8) //nolint:gosec // G115: field extraction by design.
 	switch tx.State {
 	case TxCommitted:
@@ -1594,7 +1711,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 			return nil
 		}
 	case TxRolledBack:
-		if flags&FlagInserted == 0 {
+		if kind == KindUpdate && flags&FlagInserted == 0 {
 			return nil
 		}
 	default:
@@ -1607,11 +1724,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	if r.TxID != tx.TxID {
 		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
 	}
-	if tx.State == TxRolledBack && r.TargetKind != TargetNode && r.TargetKind != TargetRel &&
-		(r.TargetKind != TargetSchema || len(r.Image) == 0) {
-		// Rollback restored everything else; a rolled-back schema CREATE
-		// whose record carries the created value named a backing tree, which
-		// only purge frees (§12.3, §15.6; DECISION 548, task 3436).
+	if tx.State == TxRolledBack && r.Kind == KindUpdate && !rolledBackInsertWork(&r) {
 		return nil
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)

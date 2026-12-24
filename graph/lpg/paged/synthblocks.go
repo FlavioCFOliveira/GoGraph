@@ -45,7 +45,7 @@ type synthBlock struct {
 // the value (Graph.SynthKeys().Reserve). It fails with the errors of the
 // transaction's first write.
 func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *value.KeySequence) (_ uint64, err error) {
-	defer func() { err = t.g.stopIfFatal(err) }() // D606: a fatal error stops the store at this operation
+	defer t.endWrite(&err)
 	if t.utx == nil {
 		if err := t.ensureWriter(ctx); err != nil {
 			return 0, err

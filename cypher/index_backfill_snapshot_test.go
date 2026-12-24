@@ -1,6 +1,6 @@
 package cypher
 
-// index_backfill_snapshot_test.go — the shared fixture and row helpers of the
+// index_backfill_snapshot_test.go — the seeding and row helpers of the
 // rmp #2778 backfill-snapshot tests.
 //
 // The rmp #2778 tests themselves ran CREATE INDEX while an explicit transaction
@@ -19,50 +19,8 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	indexhash "github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
-
-// backfillSnapshotSeedSize is large enough that the planner prefers an index for
-// every arm below. It is not a race window: at fifty nodes a label scan really is
-// cheaper than a range seek and the planner correctly says so, which would leave
-// the btree and numeric-companion arms measuring nothing.
-const backfillSnapshotSeedSize = 20_000
-
-// backfillSnapshotSeed builds the graph every arm starts from: Person nodes
-// carrying a distinct "name", a distinct EVEN "age", and a "tag" that is the
-// node's own key.
-//
-// tag is what every probe RETURNs. It exists so a row has an identity
-// independent of the predicate: returning n.name under a predicate on n.name
-// would make the comparison partly tautological.
-//
-// age is even so that an ODD value inside the index's key range is guaranteed
-// absent from the committed graph. The numeric arm needs a ghost value that is
-// in range yet absent — see this file's header for why an out-of-range ghost
-// cannot be used.
-func backfillSnapshotSeed(tb testing.TB) *lpg.Graph[string, float64] {
-	tb.Helper()
-	g := lpgtest.StringFloat64(tb)
-	backfillSeedBatched(tb, g, backfillSnapshotSeedSize, func(w lpg.WriteView[string, float64], i int) error {
-		key := fmt.Sprintf("k%d", i)
-		if err := w.SetNodeLabel(key, "Person"); err != nil {
-			return fmt.Errorf("label: %w", err)
-		}
-		if err := w.SetNodeProperty(key, "name", lpg.StringValue(fmt.Sprintf("seed-%d", i))); err != nil {
-			return fmt.Errorf("name: %w", err)
-		}
-		if err := w.SetNodeProperty(key, "tag", lpg.StringValue(key)); err != nil {
-			return fmt.Errorf("tag: %w", err)
-		}
-		if err := w.SetNodeProperty(key, "age", lpg.Int64Value(int64(i*2))); err != nil {
-			return fmt.Errorf("age: %w", err)
-		}
-		return nil
-	})
-	return g
-}
 
 // backfillSeedBatchSize is the number of seed nodes backfillSeedBatched writes
 // per storage transaction.
@@ -118,21 +76,6 @@ func backfillSnapshotRows(tb testing.TB, e *Engine, query string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// hashIndexCardinality reports how many nodes the registered hash index holds
-// under value.
-func hashIndexCardinality(tb testing.TB, e *Engine, name, value string) uint64 {
-	tb.Helper()
-	sub, err := e.idxMgr.GetIndex(name)
-	if err != nil {
-		tb.Fatalf("GetIndex %q: %v", name, err)
-	}
-	idx, ok := sub.(*indexhash.Index[string])
-	if !ok {
-		tb.Fatalf("index %q is %T, want *hash.Index[string]", name, sub)
-	}
-	return idx.Cardinality(value)
 }
 
 // sameStringSet reports whether two sorted row columns are identical.

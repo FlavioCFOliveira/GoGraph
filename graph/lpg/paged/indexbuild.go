@@ -62,8 +62,8 @@ import (
 //     it.
 //
 // The correctness of the result never depends on step 2: an index already
-// registered — a populating index registered again at open after a crash
-// (Components.Start), whose writers maintain it — skips steps 1a–3, because
+// registered — a populating index registered at open (Components.Start) or
+// by its caller, whose writers maintain it — skips steps 1a–3, because
 // BulkLoad must not run beside the tree's writers, and step 5 inserts
 // everything; a tree that is not empty makes BulkLoad refuse
 // (btree.ErrNotEmpty) and is likewise left to step 5.
@@ -174,9 +174,13 @@ type ConstraintSpec struct {
 //
 // On any failure — ctx, the budget, I/O, the store — the definition is
 // dropped (a failed CREATE leaves nothing) and the error returned, joined
-// with the drop's error when that fails too. It must not be called while the
-// caller holds a snapshot or a transaction of g.
-func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (uint32, error) {
+// with the drop's error when that fails too. A store-level failure — a
+// poisoned WAL, a stopped page cache or undo store — fail-stops the store and
+// is returned wrapping pagefile.ErrStoreUnavailable, as by a transaction
+// (rmp #3743). It must not be called while the caller holds a snapshot or a
+// transaction of g.
+func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32, err error) {
+	defer func() { err = g.stopIfFatal(err) }() // token creation, the bulk build and its registration run outside a Tx operation
 	def, err := g.indexDef(ctx, &spec)
 	if err != nil {
 		return 0, err
@@ -247,14 +251,17 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 }
 
 // PopulateIndex builds the POPULATING property index schema id and makes it
-// ONLINE (steps 1a–6 of the file comment). [Graph.CreateIndex] runs it; the
-// engine may also run it — never on the open path — for a POPULATING index a
-// crash interrupted. It fails with ErrNotPopulating for any other definition,
-// with ErrBuildInProgress while another PopulateIndex of the same index runs,
+// ONLINE (steps 1a–6 of the file comment). [Graph.CreateIndex] runs it, and
+// a caller may run it for a POPULATING index it created itself
+// ([Tx.CreateSchema]) in the same open; an open drops every POPULATING
+// definition it finds instead of rebuilding it (resume.go). It fails with
+// ErrNotPopulating for any other definition, with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
-// the caller to drop or populate again.
-func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
+// the caller to drop or populate again. A store-level failure fail-stops the
+// store, as in [Graph.CreateIndex].
+func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) {
+	defer func() { err = g.stopIfFatal(err) }() // the bulk build and its registration run outside a Tx operation
 	c := g.c
 	def, ok, err := c.Schema.Committed(ctx, id)
 	if err != nil {
@@ -280,7 +287,7 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
 		return err
 	}
 	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-		return tx.insertEntry(ctx, p, v, ent)
+		return tx.buildEntry(ctx, p, v, ent)
 	}); err != nil {
 		return err
 	}
@@ -366,11 +373,15 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 	if err != nil {
 		return err
 	}
-	var mem *memtrack.Local
+	var (
+		mem  *memtrack.Local
+		pool *memtrack.Pool
+	)
 	chunk := int64(sortChunkBytes)
 	if c.Budget != nil {
-		chunk = sortChunk(c.Budget.Pool())
-		bctx, stmt, berr := c.Budget.Pool().Begin(ctx, chunk, buildAdmissionWait, 0)
+		pool = c.Budget.Pool()
+		chunk = sortChunk(pool)
+		bctx, stmt, berr := pool.Begin(ctx, chunk, buildAdmissionWait, 0)
 		if berr != nil {
 			return fmt.Errorf("paged: index build memory: %w", berr)
 		}
@@ -380,7 +391,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		mem.Bind(stmt)
 		defer mem.Close()
 	}
-	s := newKeySorter(c.Files.Dir(), mem, int(chunk))
+	s := newKeySorter(c.runStore(), mem, pool, int(chunk))
 	defer func() {
 		if rerr := s.release(); err == nil {
 			err = rerr
@@ -565,9 +576,11 @@ func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
 // schema id once the pre-existing data is validated and the definition is
 // ONLINE (see the file comment). A violation by the pre-existing data is
 // returned as the *index.ConstraintError of the store (or the error of the
-// UNIQUE insert); the definition is then dropped, as on any failure. It must
+// UNIQUE insert); the definition is then dropped, as on any failure. A
+// store-level failure fail-stops the store, as in [Graph.CreateIndex]. It must
 // not be called while the caller holds a snapshot or a transaction of g.
-func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (uint32, error) {
+func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (_ uint32, err error) {
+	defer func() { err = g.stopIfFatal(err) }() // token creation runs outside a Tx operation
 	switch {
 	case spec.Entity != record.SchemaNodes && spec.Entity != record.SchemaRelationships:
 		return 0, fmt.Errorf("%w: entity %d", ErrInvalidSchemaSpec, spec.Entity)
@@ -630,7 +643,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	if k.Kind == index.ConstraintUnique {
 		pd.TreeID = k.Index.Def().TreeID
 		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-			return tx.insertEntry(ctx, k.Index, v, ent)
+			return tx.buildEntry(ctx, k.Index, v, ent)
 		}); err != nil {
 			return err
 		}

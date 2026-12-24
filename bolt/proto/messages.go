@@ -27,6 +27,10 @@ const (
 	TagCommit   byte = 0x12
 	TagRollback byte = 0x13
 	TagRoute    byte = 0x66
+	// TagTelemetry is the TELEMETRY signature, a Bolt 5.4+ message. The
+	// decoder accepts it at every version; the server treats it as an unknown
+	// message on a connection that negotiated an earlier version.
+	TagTelemetry byte = 0x54
 
 	// Server → Client.
 	TagSuccess byte = 0x70
@@ -110,6 +114,15 @@ type Route struct {
 	Bookmarks []packstream.Value
 }
 
+// Telemetry reports which driver API issued the work that follows (Bolt 5.4+).
+// Fields: [api Integer]. The specification defines 0 (managed transaction),
+// 1 (explicit transaction), 2 (implicit transaction) and 3 (driver-level
+// execute_query); the decoder accepts any Integer and leaves the value check
+// to the server.
+type Telemetry struct {
+	API int64
+}
+
 // ---------------------------------------------------------------------------
 // Server → Client message structs
 // ---------------------------------------------------------------------------
@@ -144,7 +157,7 @@ type Record struct {
 
 // EncodeRequest encodes a client→server message msg into enc.
 // msg must be one of: *Hello, *Logon, *Logoff, *Goodbye, *Reset, *Run,
-// *Pull, *Discard, *Begin, *Commit, *Rollback, *Route.
+// *Pull, *Discard, *Begin, *Commit, *Rollback, *Route, *Telemetry.
 func EncodeRequest(enc *packstream.Encoder, msg any) error {
 	switch m := msg.(type) {
 	case *Hello:
@@ -171,6 +184,8 @@ func EncodeRequest(enc *packstream.Encoder, msg any) error {
 		return encodeEmpty(enc, TagRollback)
 	case *Route:
 		return encodeRoute(enc, m)
+	case *Telemetry:
+		return encodeTelemetry(enc, m)
 	default:
 		return fmt.Errorf("proto: unknown request message type %T", msg)
 	}
@@ -208,6 +223,8 @@ func DecodeRequest(dec *packstream.Decoder) (any, error) {
 		return &Rollback{}, skipFields(dec, n)
 	case TagRoute:
 		return decodeRoute(dec, n)
+	case TagTelemetry:
+		return decodeTelemetry(dec, n)
 	default:
 		return nil, fmt.Errorf("proto: unknown request tag 0x%02X", tag)
 	}
@@ -319,6 +336,13 @@ func encodeRoute(enc *packstream.Encoder, m *Route) error {
 		return err
 	}
 	return enc.WriteValue(m.DB)
+}
+
+func encodeTelemetry(enc *packstream.Encoder, m *Telemetry) error {
+	if err := enc.WriteStructHeader(TagTelemetry, 1); err != nil {
+		return err
+	}
+	return enc.WriteInt(m.API)
 }
 
 func encodeSuccess(enc *packstream.Encoder, m *Success) error {
@@ -534,6 +558,21 @@ func decodeRoute(dec *packstream.Decoder, n int) (*Route, error) {
 		return nil, err
 	}
 	return &Route{Routing: routing, Bookmarks: bookmarks, DB: db}, nil
+}
+
+func decodeTelemetry(dec *packstream.Decoder, n int) (*Telemetry, error) {
+	if n != 1 {
+		return nil, fmt.Errorf("proto: Telemetry expects 1 field, got %d", n)
+	}
+	v, err := dec.ReadValue()
+	if err != nil {
+		return nil, err
+	}
+	api, ok := v.(int64)
+	if !ok {
+		return nil, fmt.Errorf("proto: Telemetry api: expected Integer, got %T", v)
+	}
+	return &Telemetry{API: api}, nil
 }
 
 func decodeSuccess(dec *packstream.Decoder, n int) (*Success, error) {

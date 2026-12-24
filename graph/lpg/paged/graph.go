@@ -32,6 +32,11 @@ var (
 	// ErrNodeNotFound reports a node id that does not exist at the
 	// transaction's snapshot.
 	ErrNodeNotFound = errors.New("paged: node not found")
+	// ErrNodeDeleted reports a write to a node whose deletion the transaction
+	// sees: its own, or one committed before its snapshot. It wraps
+	// [ErrNodeNotFound]. A deletion the snapshot does not see is a
+	// serialization conflict instead.
+	ErrNodeDeleted = fmt.Errorf("%w: deleted", ErrNodeNotFound)
 	// ErrRelNotFound reports a relationship id that does not exist at the
 	// transaction's snapshot.
 	ErrRelNotFound = errors.New("paged: relationship not found")
@@ -43,6 +48,12 @@ var (
 	// ErrReadFailed reports a commit refused because a read of the
 	// transaction failed (PagedReadFailed): the transaction fails closed.
 	ErrReadFailed = errors.New("paged: a read of the transaction failed; it cannot commit")
+	// ErrWriteFailed reports a write or a commit refused because an earlier
+	// write of the transaction failed after it had logged a part of its
+	// change. The transaction can only roll back; [Tx.CommitTS] does so. It
+	// wraps the error of the failed write. A write refused before it logged
+	// anything does not cause it.
+	ErrWriteFailed = errors.New("paged: a write of the transaction failed half-way; it cannot commit")
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
 	// ErrTxTooLarge reports a commit refused because the transaction's
@@ -101,8 +112,10 @@ type Graph[N comparable, W any] struct {
 	// conflict once (Claimant.Doomed). It is the components' Writes, which
 	// their metrics publisher exports (D575).
 	counters *mvcc.WriteCounters
-	// failed is the fail-stop cause once a commit's durability failed; every
-	// later write refuses with it.
+	// failed is the fail-stop cause once a store-level failure was met — a
+	// commit's durability, a write's stopped page cache or undo store, or the
+	// page cache's own fail-stop ([Graph.failStopCause]); every later operation
+	// refuses with it.
 	failed atomic.Pointer[error]
 
 	// building lists the property indexes whose build has begun and that
@@ -116,11 +129,10 @@ type Graph[N comparable, W any] struct {
 	// schemaGen counts the committed transactions that changed a schema
 	// definition ([Graph.SchemaGeneration]).
 	schemaGen atomic.Uint64
-	// resumeStop cancels the resumer of crash-interrupted schema work
-	// (resume.go) and resumeDone is closed when it has returned; both nil
-	// when nothing was POPULATING at open.
-	resumeStop context.CancelFunc
-	resumeDone chan struct{}
+	// unacked lists the unacknowledged POPULATING definitions the open found,
+	// until [Graph.DropUnacknowledgedSchema] drops them; guarded by unackedMu.
+	unackedMu sync.Mutex
+	unacked   []populatingDef
 	// statsAcct is the store's one planner-statistics memory account
 	// ([Graph.PlannerStatsAccount]), created once.
 	statsAcctOnce sync.Once
@@ -151,7 +163,11 @@ var (
 )
 
 // New builds the store-backed graph over the started components c. The
-// graph owns c from then on: [Graph.Close] closes it.
+// graph owns c from then on: [Graph.Close] closes it. New does not block: the
+// unacknowledged POPULATING definitions c's open found are dropped by
+// [Graph.DropUnacknowledgedSchema], which a caller that opened a committed
+// store calls before the graph serves any statement (rmp #3752). A store
+// created by the open (OpenInMemory) has none.
 func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], error) {
 	if c == nil || cfg.Codec == nil {
 		return nil, fmt.Errorf("%w: components and user-key codec are required", ErrInvalidConfig)
@@ -192,10 +208,10 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.admit = c.admit
 	if g.admit == nil {
 		// Components assembled outside Assemble carry no gate.
-		g.admit = newAdmission(admissionLimit(c.Status.Streams(), budgetShared(c.Budget)))
+		g.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	}
 	g.txPool.New = func() any { return newTx(g) }
-	g.startResume()
+	g.unacked, c.populating = c.populating, nil
 	return g, nil
 }
 
@@ -299,20 +315,38 @@ func (g *Graph[N, W]) SharedMemoryBudget() *memtrack.Budget { return g.c.Budget 
 // the same error.
 func (g *Graph[N, W]) Close(ctx context.Context) error {
 	g.closeOnce.Do(func() {
-		g.stopResume()
 		g.closeErr = g.c.Close(ctx)
 	})
 	return g.closeErr
 }
 
 // usable reports the error a new transaction or read is refused with: the
-// fail-stop cause, or [ErrClosed] once Close began.
+// fail-stop cause ([Graph.failStopCause]), or [ErrClosed] once Close began.
 func (g *Graph[N, W]) usable() error {
-	if p := g.failed.Load(); p != nil {
-		return *p
+	if err := g.failStopCause(); err != nil {
+		return err
 	}
 	if g.c.Closing() {
 		return ErrClosed
+	}
+	return nil
+}
+
+// failStopCause returns the store's fail-stop cause, or nil while it runs: the
+// graph's own cause ([Graph.failStop]), else the page cache's (rmp #3742). A
+// page write-back that fails in the background — eviction or a checkpoint —
+// fail-stops the Pager with no transaction involved; the first caller to see
+// it records it as the graph's cause, so every later operation is refused
+// with the same error, which wraps pagefile.ErrStoreUnavailable
+// (pagecache.ErrFailed wraps it). Two atomic loads on the healthy path.
+func (g *Graph[N, W]) failStopCause() error {
+	if p := g.failed.Load(); p != nil {
+		return *p
+	}
+	if err := g.c.Pager.Err(); err != nil {
+		cause := err // declared here, so only a stopped store moves it to the heap
+		g.failed.CompareAndSwap(nil, &cause)
+		return *g.failed.Load()
 	}
 	return nil
 }

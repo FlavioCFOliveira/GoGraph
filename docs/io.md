@@ -48,6 +48,10 @@ csv.Write(out, g, csv.DefaultOptions())
 
 A third optional column is parsed as an `int64` edge weight.
 
+The byte cap (`Options.MaxBytes`) draws at most cap+1 bytes from the source; once exceeded, every later read fails with `ErrInputTooLarge` without reading.
+
+A node key containing a carriage return followed by a line feed (CR LF) is refused: `Write`, `WriteCtx`, `WriteStore` and `WriteStoreCtx` fail with `csv.ErrCRLFInKey`. The reader parses with `encoding/csv`, which removes the CR of every CR LF, inside a quoted field too, and CSV has no escape that could carry it (rmp #3761). A lone CR or LF in a key round-trips. In a file written by another tool, a CR LF inside a quoted field is read as LF.
+
 ## GraphML
 
 The reader accepts the conventional shape:
@@ -104,6 +108,10 @@ The reader/writer accept the `Record` shape and the writer
 suppresses HTML escaping so the output matches conventional JSON
 tooling.
 
+JSON text is UTF-8. A node key or string property value (a list element included) that is not valid UTF-8 is refused: every JSON Lines writer fails with `jsonl.ErrInvalidUTF8` instead of writing U+FFFD (rmp #3763), as the GraphML writer refuses it with `graphml.ErrInvalidXMLChar`. Labels and property keys are always valid UTF-8, because the store refuses any other name. Arbitrary bytes belong in a `PropBytes` value, written as base64.
+
+Readers refuse an input line that is not valid UTF-8 with an error wrapping `jsonl.ErrInvalidUTF8` that names the row (rmp #3766), and stop there as for any malformed line. A lone surrogate written as a JSON escape (`\ud800`) is valid UTF-8 text and is still decoded as U+FFFD.
+
 ## Node labels
 
 The property-aware encoders (`WriteWithProps` / `ReadWithProps`) carry node
@@ -155,6 +163,10 @@ with a first byte that tagged its kind (`0x01` … `0x06`). The reader keeps tha
 meaning: a `string` value with such a first byte whose text parses as the tagged
 kind is imported as the temporal. The writer therefore exports a genuine string
 with such a first byte as kind `rawstring`, which is always imported as a string.
+
+A Date, LocalDateTime or DateTime property must lie within the openCypher year range −999999999 to +999999999 (the TCK's `Temporal10.feature`); a DateTime is judged on its wall clock at its offset. Every property write (`SetNodeProperty`, `SetEdgeProperty`, `CreateNode`, `CreateRel` and the other setters, and Cypher writes) refuses a value outside it, inside a list too, with an error wrapping `lpg.ErrInvalidTemporal`, and writes nothing (rmp #3767). `store/bulk.Build` applies the same rule: its error also wraps `bulk.ErrInvalidInput`, and nothing is created. Time, LocalTime and Duration carry no year and are unaffected.
+
+A value stored before this check still decodes and reads back exactly, and its `MarshalText` form is exact. Migrating such a store (`internal/migrate`) copies the value unchanged. The GraphML and JSON Lines writers refuse to export it, and both readers refuse it, with an error wrapping `lpg.ErrInvalidTemporal` (rmp #3762). A legacy tagged temporal string outside the range is not converted by `UpgradeLegacyTagged` and stays a string.
 
 ## Point property values
 

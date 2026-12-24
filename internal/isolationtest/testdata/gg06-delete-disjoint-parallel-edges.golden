@@ -17,7 +17,7 @@ step s1c: COMMIT
 step s2d: MATCH (:N {name:'a'})-[r:R {id:2}]->() DELETE r RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -46,7 +46,7 @@ step s2d: MATCH (:N {name:'a'})-[r:R {id:2}]->() DELETE r RETURN count(*) AS del
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -74,7 +74,7 @@ deleted
 step s2d: MATCH (:N {name:'a'})-[r:R {id:2}]->() DELETE r RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -103,7 +103,7 @@ deleted
 step s1d: MATCH (:N {name:'a'})-[r:R {id:1}]->() DELETE r RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
@@ -133,7 +133,7 @@ step s1d: MATCH (:N {name:'a'})-[r:R {id:1}]->() DELETE r RETURN count(*) AS del
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----
@@ -162,7 +162,7 @@ step s2c: COMMIT
 step s1d: MATCH (:N {name:'a'})-[r:R {id:1}]->() DELETE r RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n) RETURN n.name AS name ORDER BY name
 name
 ----

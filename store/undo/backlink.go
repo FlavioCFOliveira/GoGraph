@@ -137,6 +137,33 @@ func (s *Store) CutBackLink(ctx context.Context, p Ptr, txid uint64, targetKind 
 	return nil
 }
 
+// CurrentBackLink returns the back-link the undo page holds now for rec, the
+// UPDATE record of the open rollback step: rec.BackLink(), or 0 when purge has
+// cut it since rec was copied out. A restore calls it while it holds the
+// exclusive latch of the record page it restores; purge holds that latch when
+// it cuts a link of an uncommitted writer, so the answer stands until the
+// restore releases it, and the restored version never names a purged record
+// (rmp #3942). It reads the undo page after the record's data pages, the order
+// of format §15.1, and holds no latch when it returns. Any other value is a
+// *[CorruptError] (fail-stop); page-cache errors and ctx's are returned as they
+// are.
+func (l *CLRLogger) CurrentBackLink(ctx context.Context, rec *Record) (Ptr, error) {
+	want := rec.BackLink()
+	if want.IsNull() {
+		return 0, nil
+	}
+	var hdr [8]uint64
+	var w [1]uint64
+	if err := l.s.copyWords(ctx, rec.Ptr.Page(), (int(rec.Ptr.Offset())+backLinkOff)/8, w[:], &hdr); err != nil {
+		return 0, err
+	}
+	link := Ptr(w[0])
+	if link != want && !link.IsNull() {
+		return 0, l.s.fail(corruptPtr(rec.Ptr, "back-link changed to another record under rollback"))
+	}
+	return link, nil
+}
+
 // BackLink returns the prevHeader.undoPtr of an UPDATE record (the record
 // holding the predecessor of the version r replaced), or 0.
 func (r *Record) BackLink() Ptr {

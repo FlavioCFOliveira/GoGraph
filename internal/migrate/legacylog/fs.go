@@ -16,16 +16,15 @@ import (
 // may return a snapshot loaded by either snapshot.LoadSnapshotFull or that
 // streamed loader: the previous engine's recovery applied both through
 // snaprestore.RestoreProperties and snaprestore.RestoreEdgeHandles (both
-// deleted), which produced the same graph from each. The deterministic-simulation harness (internal/sim)
-// supplies an in-memory backend so it can recover a snapshot + WAL image
-// entirely from its in-memory disk and crash across the snapshot-promote
-// boundary.
+// deleted), which produced the same graph from each. A test may supply an
+// in-memory backend to recover a snapshot + WAL image entirely from an
+// in-memory disk and crash across the snapshot-promote boundary.
 //
 // LoadSnapshot is a method on the backend (rather than recovery forwarding a
 // snapshot filesystem itself) so the unexported-interface satisfaction check
 // for the snapshot package's own seam happens inside the package that owns the
-// concrete backend (internal/sim), exactly as wal.OpenWith resolves
-// *SimFileHandle at the sim call site.
+// concrete backend, exactly as wal.OpenWith resolves the backend's file type
+// at its call site.
 //
 // The interface is intentionally unexported, mirroring
 // [github.com/FlavioCFOliveira/GoGraph/store/wal.OpenWith]; production callers

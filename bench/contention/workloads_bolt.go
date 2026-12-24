@@ -6,10 +6,8 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
-	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics/prometheus"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
 )
 
 // Bolt workloads beyond the two the registry already carried.
@@ -17,8 +15,9 @@ import (
 // # The coverage gap these close
 //
 // Round 2 drove three Bolt-touching workloads: bolt-wire-read (autocommit read),
-// bolt-connect-churn (connect, one autocommit read, disconnect) and
-// dst-concurrent-bolt (the DST's own mixed driver). NONE of them holds an
+// bolt-connect-churn (connect, one autocommit read, disconnect) and the former
+// deterministic simulator's mixed driver (removed in rmp #3723). NONE of them
+// holds an
 // EXPLICIT transaction open across messages, and that is where bolt/server's own
 // shared state lives:
 //
@@ -64,12 +63,10 @@ import (
 // So bolt-tx-read-noquota is byte-identical to bolt-tx-read except that one
 // mutex is never taken. It prices THAT lock and nothing else.
 //
-// Both arms are built through [sim.NewSimServerTxRegistry] rather than
-// [sim.NewSimServer], because that constructor is the only one that takes
-// maxOpenTxPerPrincipal. It also installs a discarding logger, which
-// NewSimServer does not — so these two rows are NOT directly comparable with
-// bolt-wire-read's, whose server logs through slog.Default(). They are
-// comparable with EACH OTHER, which is what the A/B needs.
+// Both arms build their server with [newPipeServer], setting
+// maxOpenTxPerPrincipal and a discarding logger and leaving the connection cap
+// at the server default, so the two rows are comparable with EACH OTHER, which
+// is what the A/B needs.
 //
 // # bolt-wire-rows exists because every committed Bolt workload returns one row
 //
@@ -116,16 +113,16 @@ func boltWorkloads() []Workload {
 // the measured window (docs/contention-inventory-round2.md recorded 1691 /
 // 30000 rejections at level 1024).
 //
-// Its server is built by [newSharedSimServer], the helper every Bolt workload
+// Its server is built by [newSharedBoltServer], the helper every Bolt workload
 // whose subject is not the connection cap uses: a discarded log and a cap of
-// [maxWorkers]. It was built with [sim.NewSimServerTxRegistry], which offers
-// no connection cap and so kept the server default of 1024. At level 1024 a
+// [maxWorkers]. It was once built with a constructor that offered no
+// connection cap and so kept the server default of 1024. At level 1024 a
 // connection closed and redialled can arrive before the server releases the
 // previous slot, so the run failed every time on a refused handshake (6 of 6
 // five-round runs, at HEAD 7bea0d32 as well), and the workload measured the
 // cap instead of the accept loop.
 //
-// Since bolt-connect-churn also moved onto [newSharedSimServer] (its log is
+// Since bolt-connect-churn also moved onto [newSharedBoltServer] (its log is
 // discarded too), the two workloads now build identical servers and drive
 // identical operations: the log confound this arm priced no longer exists in
 // the committed row.
@@ -136,9 +133,9 @@ func boltConnectChurnQuietWorkload() Workload {
 		Ops:     30000,
 		// Output: [boltRead] of RETURN 1: one record holding 1.
 		Setup: func(_ string) (Fixture, error) {
-			srv, err := newSharedSimServer()
+			srv, err := newSharedBoltServer()
 			if err != nil {
-				return Fixture{}, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 			}
 			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
@@ -165,18 +162,11 @@ func boltTxReadWorkload(name string, quota int) Workload {
 		// BEGIN and COMMIT replies' flags added: every message must be
 		// answered with SUCCESS and the one record must hold 1.
 		Setup: func(_ string) (Fixture, error) {
-			srv, err := sim.NewSimServerTxRegistry(
-				nil,
-				clock.Real(), // listener clock
-				clock.Real(), // server clock
-				0,            // maxTxIdle: take the default
-				0,            // defaultTxTimeout: take the default
-				quota,
-			)
+			srv, err := newPipeServer(pipeServerOptions{log: discardLogger(), maxOpenTxPerPrincipal: quota})
 			if err != nil {
-				return Fixture{}, fmt.Errorf("new sim server (quota=%d): %w", quota, err)
+				return Fixture{}, fmt.Errorf("new bolt server (quota=%d): %w", quota, err)
 			}
-			clients := newPerWorker[*sim.WireClient]()
+			clients := newPerWorker[*wireClient]()
 			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
@@ -228,17 +218,17 @@ func boltWireRowsWorkload() Workload {
 		Ops:     20000,
 		// Output: [boltRead]: boltRowLimit records holding 1..boltRowLimit.
 		Setup: func(_ string) (Fixture, error) {
-			srv, err := newSharedSimServer()
+			srv, err := newSharedBoltServer()
 			if err != nil {
-				return Fixture{}, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 			}
-			// The engine behind a SimServer starts empty, so a MATCH would
+			// The engine behind a pipeServer starts empty, so a MATCH would
 			// return nothing and the workload would measure an empty stream.
 			// UNWIND generates the rows in the engine and needs no fixture,
 			// which also keeps this workload independent of any seeding that
 			// another workload's graph shape would impose.
 			query := fmt.Sprintf("UNWIND range(1, %d) AS i RETURN i", boltRowLimit)
-			clients := newPerWorker[*sim.WireClient]()
+			clients := newPerWorker[*wireClient]()
 			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
@@ -281,12 +271,12 @@ func boltWireReadMetricsWorkload() Workload {
 		// Output: [boltRead]; as for bolt-wire-read, count(n) is 0.
 		Setup: func(_ string) (Fixture, error) {
 			metrics.SetBackend(prometheus.New())
-			srv, err := newSharedSimServer()
+			srv, err := newSharedBoltServer()
 			if err != nil {
 				metrics.SetBackend(nil)
-				return Fixture{}, fmt.Errorf("new sim server: %w", err)
+				return Fixture{}, fmt.Errorf("new bolt server: %w", err)
 			}
-			clients := newPerWorker[*sim.WireClient]()
+			clients := newPerWorker[*wireClient]()
 			recs := newBoltRecs()
 			op := func(ctx context.Context, worker, _ int) (Out, error) {
 				c, err := boltClient(ctx, clients, srv, worker)
@@ -350,16 +340,16 @@ func boltWireRowsMetricsWorkload() Workload {
 	return w
 }
 
-// boltClient returns this worker's connected [sim.WireClient], dialling and
+// boltClient returns this worker's connected [wireClient], dialling and
 // completing the Bolt handshake on first use. Connections are per worker and
 // long-lived, so the ladder measures the message path rather than connection
 // setup — bolt-connect-churn is the workload that measures setup.
 func boltClient(
 	ctx context.Context,
-	clients *perWorker[*sim.WireClient],
-	srv *sim.SimServer,
+	clients *perWorker[*wireClient],
+	srv *pipeServer,
 	worker int,
-) (*sim.WireClient, error) {
+) (*wireClient, error) {
 	slot, err := clients.get(worker)
 	if err != nil {
 		return nil, err
@@ -385,9 +375,9 @@ func boltClient(
 // shared so the three workloads above cannot drift apart in how they tear down,
 // which would make their windows incomparable for a reason that has nothing to
 // do with the module.
-func boltTeardown(clients *perWorker[*sim.WireClient], srv *sim.SimServer) func() error {
+func boltTeardown(clients *perWorker[*wireClient], srv *pipeServer) func() error {
 	return func() error {
-		clients.each(func(c **sim.WireClient) {
+		clients.each(func(c **wireClient) {
 			if *c != nil {
 				_ = (*c).Close()
 			}

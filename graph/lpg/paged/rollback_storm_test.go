@@ -8,6 +8,13 @@ package paged_test
 // entry, so after Streams x CommitRingSlots rollbacks (1 024 here) every
 // stream's next slot was taken and the next writer waited out the acquisition
 // bound and failed with mvcc.ErrNoUndoStream.
+//
+// A snapshot older than Streams x CommitRingSlots ended transactions does refuse
+// the writers, by contract: it pins every slot. The writers of the storm hold
+// snapshots too, and a host may stop one of them for as long as the others need for
+// that many rollbacks (task 3954). So they run in rounds, each shorter than one ring.
+// That a waiter is not overtaken without a bound is tested in graph/mvcc
+// (TestCommitStatus_WaitersAreServedInOrder).
 
 import (
 	"context"
@@ -28,6 +35,9 @@ func TestRollbackStormDoesNotExhaustStreams(t *testing.T) {
 		serialRounds = 4 * 4 * mvcc.CommitRingSlots
 		writers      = 8
 		perWriter    = 2 * mvcc.CommitRingSlots
+		// perRound keeps the rollbacks that end while one snapshot is open,
+		// (writers-1) x perRound, below the slots of a single stream.
+		perRound = mvcc.CommitRingSlots / writers
 	)
 	ctx := t.Context()
 	o := openDurable(t, filepath.Join(t.TempDir(), "db"))
@@ -56,18 +66,20 @@ func TestRollbackStormDoesNotExhaustStreams(t *testing.T) {
 	})
 	t.Run("concurrent", func(t *testing.T) {
 		errs := make([]error, writers)
-		var wg sync.WaitGroup
-		for w := range writers {
-			wg.Go(func() {
-				for i := range perWriter {
-					if err := rollbackOne(w*perWriter + i); err != nil {
-						errs[w] = err
-						return
+		for from := 0; from < perWriter && errors.Join(errs...) == nil; from += perRound {
+			var wg sync.WaitGroup
+			for w := range writers {
+				wg.Go(func() {
+					for i := range perRound {
+						if err := rollbackOne(w*perWriter + from + i); err != nil {
+							errs[w] = err
+							return
+						}
 					}
-				}
-			})
+				})
+			}
+			wg.Wait()
 		}
-		wg.Wait()
 		if err := errors.Join(errs...); err != nil {
 			t.Fatalf("rollback storm: %v (commit-status %+v)", err, pg.Components().Status.Stats())
 		}

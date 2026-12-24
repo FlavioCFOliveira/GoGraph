@@ -71,6 +71,15 @@ func BuildDSG(h *History) (*DSG, []Anomaly) {
 	// writerOf maps each version of each key to the transaction that installed
 	// it, and finalOf records that transaction's LAST write of that key — which
 	// is the whole of the G1b definition.
+	//
+	// versions is the version order of each key, and it holds the versions of
+	// COMMITTED transactions only (Adya: the version order is over committed
+	// versions). An aborted transaction's version stays in writerOf, so a read
+	// of it is still named G1a, but it never sits between two committed
+	// versions: there it would split the ww edge joining them, and become the
+	// successor that a reader's rw edge points at, and both edges would then be
+	// dropped for touching a non-committed transaction — hiding every cycle
+	// through that key.
 	writerOf := make(map[verKey]*Txn, len(h.Txns)*2)
 	finalOf := make(map[verKey]bool, len(h.Txns)*2)
 	versions := make(map[string][]Version, 8)
@@ -82,7 +91,9 @@ func BuildDSG(h *History) (*DSG, []Anomaly) {
 				continue
 			}
 			writerOf[verKey{op.Key, op.Ver}] = t
-			versions[op.Key] = append(versions[op.Key], op.Ver)
+			if !t.Aborted {
+				versions[op.Key] = append(versions[op.Key], op.Ver)
+			}
 			lastWrite[op.Key] = op.Ver
 		}
 		for key, ver := range lastWrite {
@@ -178,7 +189,7 @@ func BuildDSG(h *History) (*DSG, []Anomaly) {
 			// read. Anti-dependency is what makes a reader ORDERED BEFORE a later
 			// writer, and it is the edge every G2 verdict turns on.
 			if next, ok := successor(versions[op.Key], op.Ver); ok {
-				if nw := writerOf[verKey{op.Key, next}]; nw != nil && !nw.Aborted {
+				if nw := writerOf[verKey{op.Key, next}]; nw != nil {
 					add(Edge{From: t.ID, To: nw.ID, Dep: RW, Key: op.Key})
 				}
 			}

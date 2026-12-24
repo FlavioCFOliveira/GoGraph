@@ -257,6 +257,39 @@ func (f *FreeIDs) firstEntry(ctx context.Context, ki int, from uint64) (uint64, 
 	return binary.LittleEndian.Uint64(c.Key()), true, nil
 }
 
+// FreeWord is one entry of a free-id tree: bit b of Bits is set when the id
+// Entry<<6 | b is free (§12.9). It is a plain value.
+type FreeWord struct {
+	Entry, Bits uint64
+}
+
+// Words reads the entries of kind at or above entry from, ascending, into dst and
+// returns how many there were; fewer than len(dst) means that there are no more.
+//
+// An id is free only when no snapshot can see a record under it: purge sets the bit
+// once the delete is at or below the oldest snapshot, or for a rolled-back create, and
+// an allocation clears it, durably, before the id is handed out. So a snapshot taken
+// before the call sees no record under an id that Words reports free, whatever other
+// transactions do meanwhile.
+func (f *FreeIDs) Words(ctx context.Context, kind pagefile.IDKind, from uint64, dst []FreeWord) (int, error) {
+	ki, err := kindIndex(kind)
+	if err != nil {
+		return 0, err
+	}
+	var kb [freeIDKeyBytes]byte
+	c := f.trees[ki].Seek(ctx, freeIDKey(&kb, from), nil)
+	defer c.Close()
+	n := 0
+	for n < len(dst) && c.Next() {
+		if len(c.Key()) != freeIDKeyBytes || len(c.Value()) != freeIDValueBytes {
+			return n, corrupt("free-id entry is not one key and one value word")
+		}
+		dst[n] = FreeWord{Entry: binary.LittleEndian.Uint64(c.Key()), Bits: binary.LittleEndian.Uint64(c.Value())}
+		n++
+	}
+	return n, c.Err()
+}
+
 // takeEntry clears up to maxIDs lowest set bits of entry in one SYS ID_TAKE
 // record and appends their ids to dst. took is false when the entry is empty
 // by now.

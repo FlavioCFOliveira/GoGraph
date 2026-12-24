@@ -42,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -206,8 +207,11 @@ func analyseSingleQueryHints(sq *ast.SingleQuery) ([]planHint, error) {
 			bound[m.Variable] = struct{}{}
 			continue
 		case *ast.With:
-			if m.Projection != nil && !m.Projection.All {
+			if m.Projection != nil {
 				next := map[string]struct{}{}
+				if m.Projection.All {
+					next = bound
+				}
 				for _, it := range m.Projection.Items {
 					if it.Alias != nil {
 						next[*it.Alias] = struct{}{}
@@ -866,8 +870,10 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	leftVars := map[string]struct{}{}
 	findPlanNode(left, func(p ir.LogicalPlan) bool {
-		for _, n := range p.Vars() {
-			leftVars[n] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, n := range p.Vars() {
+				leftVars[n] = struct{}{}
+			}
 		}
 		return false
 	})
@@ -978,8 +984,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 	}
 	// The join key and the relationship uniqueness between the arms.
 	key := &ast.BinaryOp{Operator: "=",
-		Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
-		Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
+		Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: v}}},
+		Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: vj}}}}
 	conj := []ast.Expression{key}
 	for _, l := range leftRels {
 		if !userOrSynthRel(l) {
@@ -987,13 +993,34 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 		}
 		for _, r := range builtRels {
 			conj = append(conj, &ast.BinaryOp{Operator: "<>",
-				Left:  &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
-				Right: &ast.FunctionInvocation{Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
+				Left:  &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: l}}},
+				Right: &ast.FunctionInvocation{Internal: true, Name: "id", Args: []ast.Expression{&ast.Variable{Name: r}}}})
 		}
 	}
 	conj = append(conj, topConj...)
-	join := newSel(conj, ir.NewApply(left, rp))
+	ap := ir.NewApply(left, rp)
+	ap.Disjoint = outerSiblings(hops, leftRels, builtRels)
+	join := newSel(conj, ap)
 	return replaceInPlan(root, top, join), join
+}
+
+// outerSiblings returns the uniqueness check between the right arm's
+// relationships and the siblings its hops excluded that neither arm binds: the
+// relationships an outer row carries into the left arm's Argument leaf, which the
+// rebuilt right arm does not see. nil when there is none.
+func outerSiblings(hops []*ir.Expand, leftRels, rightRels []string) *ir.RelDisjoint {
+	var outer []string
+	for _, ex := range hops {
+		for _, s := range ex.SiblingRelVars {
+			if !slices.Contains(leftRels, s) && !slices.Contains(rightRels, s) && !slices.Contains(outer, s) {
+				outer = append(outer, s)
+			}
+		}
+	}
+	if len(outer) == 0 {
+		return nil
+	}
+	return &ir.RelDisjoint{Outer: outer, Inner: slices.Clone(rightRels)}
 }
 
 // userOrSynthRel reports whether a relationship variable is named (a user or
@@ -1229,6 +1256,9 @@ func tryBuildNodeHashJoin(
 		op = exec.NewNodeHashJoin(outerOp, innerOp, outerFn, innerFn, true).WithByteBudget(mb, est)
 	} else {
 		op = exec.NewNodeHashJoin(innerOp, outerOp, innerFn, outerFn, false).WithByteBudget(mb, est)
+	}
+	if op, err = applyRelDisjoint(op, apply, schema, bopts); err != nil {
+		return nil, false, err
 	}
 	if len(conjuncts) > 1 {
 		// The join is built here, under the residual, so the single wrap point of

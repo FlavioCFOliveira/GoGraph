@@ -30,7 +30,7 @@ const layoutMemoMaxEntries = 256
 // [Engine.buildReadPhysical]); content equality is what makes it exact.
 //
 // The one observable difference is the ORDER of names that share a column in
-// the walk (secondary expression keys): [newSchemaWalk] sorts by column with an
+// the walk (a named path and its first node): [newSchemaWalk] sorts by column with an
 // unstable sort over map iteration order, so that order was already arbitrary
 // per build; a cached walk fixes one of the orders a fresh build could produce.
 //

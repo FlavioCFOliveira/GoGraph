@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
@@ -211,6 +212,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // transaction. g must have no other writer while the replay runs.
 func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], g *paged.Graph[N, W], gate *TailReport) (TailReport, error) {
 	defer metrics.Time("internal.migrate.ReplayTail").Stop()
+	ctx = temporalbound.KeepStored(ctx) // the tail's values were durable: keep them (rmp #3767)
 	if err := cfg.check(); err != nil {
 		return TailReport{}, err
 	}

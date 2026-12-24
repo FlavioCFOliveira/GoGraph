@@ -16,7 +16,7 @@ import (
 // exactly as [time.Ticker] does, so a single Advance crossing several periods
 // leaves at most one pending tick, not one per period.
 //
-// Fake is intended for tests and for the deterministic simulation harness.
+// Fake is intended for tests.
 //
 // # Concurrency contract
 //

@@ -22,6 +22,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/calendar"
 )
 
 // PackStream Struct tags of the temporal types, as written by
@@ -194,7 +195,7 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		if !ok || !isStr || zone == "" || !validNano(n[1]) {
 			return nil, false
 		}
-		loc, err := time.LoadLocation(zone)
+		loc, err := calendar.NamedZone(zone)
 		if err != nil {
 			return nil, false
 		}
@@ -203,7 +204,7 @@ func temporalFromStruct(s packstream.Struct) (expr.Value, bool) {
 		}
 		// Legacy: the seconds are the wall clock in loc, expressed as if UTC.
 		w := time.Unix(n[0], n[1]).UTC()
-		return expr.DateTimeValue{T: time.Date(w.Year(), w.Month(), w.Day(), w.Hour(), w.Minute(), w.Second(), w.Nanosecond(), loc)}, true
+		return expr.NewDateTime(w.Year(), int(w.Month()), w.Day(), w.Hour(), w.Minute(), w.Second(), w.Nanosecond(), loc), true
 	case tagDuration:
 		n, ok := int64Fields(f, 4)
 		if !ok || n[3] <= -1_000_000_000 || n[3] >= 1_000_000_000 {

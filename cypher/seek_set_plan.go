@@ -188,7 +188,8 @@ func tryBuildIndexSeekSetFromSelection(
 			return nil, false
 		}
 		guard.admit = admit
-		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, nodeVar, schema, &guard); ok {
+		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, &guard); ok {
+			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true
 		}
@@ -260,8 +261,6 @@ func buildSeekSetOperator(
 	label, propKey string,
 	keys []expr.Value,
 	budget uint64,
-	nodeVar string,
-	schema map[string]int,
 	guard *hashSeekGuard,
 ) (exec.Operator, bool) {
 	for _, name := range idxMgr.ListIndexes() {
@@ -282,7 +281,6 @@ func buildSeekSetOperator(
 			}
 			// The paged index rechecks the label and every leaf label per
 			// candidate (task 3455); no proof, no admit closure.
-			schema[nodeVar] = schemaWidth(schema)
 			return newPagedSeekSet(keys, budget, guard), true
 		}
 		card, hasCard := sub.(hashStringCardinality)
@@ -299,7 +297,6 @@ func buildSeekSetOperator(
 		}
 		op := exec.NewNodeByIndexSeekSet(exec.NewStringHashIndex(sl), keys, budget)
 		op.Admitting(guard.admit)
-		schema[nodeVar] = schemaWidth(schema)
 		return op, true
 	}
 	return nil, false

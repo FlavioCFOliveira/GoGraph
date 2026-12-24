@@ -1,0 +1,21 @@
+-- MATCH (p:Person) OPTIONAL MATCH (p)-[:KNOWS]->(q) RETURN p.id, q.id
+-- ExplainTable
++-------------------------------------+----------+----------------+
+| Operator                            | Est.Rows | Vars           |
++-------------------------------------+----------+----------------+
+| ProduceResults                      |        - | p.id, q.id     |
+| └─ Projection                       |        - | p.id, q.id     |
+|    └─ OptionalApply                 |        - | p, __anon_0, q |
+|       ├─ NodeByLabelScan [p:Person] |       12 | p              |
+|       └─ Expand (p)-[:KNOWS]->(q)   |        - | __anon_0, q    |
+|          └─ Argument                |        - | p              |
++-------------------------------------+----------+----------------+
+
+-- ExplainLogical
+ProduceResults
+└─ Projection
+   └─ OptionalApply
+      ├─ NodeByLabelScan [p:Person] (est. rows=12, exact)
+      └─ Expand (p)-[:KNOWS]->(q)
+         └─ Argument
+

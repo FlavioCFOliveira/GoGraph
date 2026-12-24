@@ -167,12 +167,11 @@ func (b *Budget) MetadataUsed() int64 {
 	return n
 }
 
-// QueryUsed returns the bytes query statements currently hold: the shared pool's
-// usage minus the metadata accounts'. Under concurrent change it is approximate
-// and never reported below zero.
-func (b *Budget) QueryUsed() int64 {
-	return max(b.pool.Used()-b.MetadataUsed(), 0)
-}
+// QueryUsed returns the bytes query statements currently hold. Statements count
+// them as they take and return them, so a metadata account that changes meanwhile
+// never shows in the result: with no statement open it is 0 (rmp #3953). One
+// atomic load.
+func (b *Budget) QueryUsed() int64 { return b.pool.query.Load() }
 
 // Publish emits the budget metrics through the current internal/metrics
 // backend: the memtrack.budget.total_bytes, memtrack.budget.shared_bytes and
@@ -194,17 +193,15 @@ func (b *Budget) Publish() {
 	metrics.SetGauge(metricBudgetShared, float64(b.pool.Limit()))
 	metrics.SetGaugeLabelled(metricBudgetReserved, labelsPageCache, float64(b.pageCache))
 
-	var meta int64
 	for _, a := range accounts {
 		used := a.used.Load()
-		meta += used
 		metrics.SetGaugeLabelled(metricBudgetReserved, a.labels, float64(used))
 		if r := a.refused.Load(); r > a.lastRefused {
 			metrics.IncCounterLabelled(metricBudgetRefused, a.labels, r-a.lastRefused)
 			a.lastRefused = r
 		}
 	}
-	metrics.SetGaugeLabelled(metricBudgetReserved, labelsQuery, float64(max(b.pool.Used()-meta, 0)))
+	metrics.SetGaugeLabelled(metricBudgetReserved, labelsQuery, float64(b.QueryUsed()))
 	if r := b.pool.Refused(); r > b.lastQueryRef {
 		metrics.IncCounterLabelled(metricBudgetRefused, labelsQuery, r-b.lastQueryRef)
 		b.lastQueryRef = r

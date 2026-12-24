@@ -95,21 +95,18 @@ func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
 		{`RETURN 't' + 1.0 AS r`, expr.StringValue("t1.0")},
 		{`RETURN 'd' + date('2024-01-02') AS r`, expr.StringValue("d2024-01-02")},
 		{`RETURN 'count: ' + toString(5) AS r`, expr.StringValue("count: 5")},
-		// null and the kinds toString() refuses stay null.
+		// null stays null.
 		{`RETURN 't' + null AS r`, nil},
 		{`RETURN null + 't' AS r`, nil},
-		{`RETURN 't' + {a: 1} AS r`, nil},
-		{`RETURN {a: 1} + 't' AS r`, nil},
-		{`RETURN 't' + point({x: 1, y: 2}) AS r`, nil},
 		// LIST cases are unchanged: STRING + LIST appends or prepends.
 		{`RETURN 'x' + [1] AS r`, expr.ListValue{expr.StringValue("x"), expr.IntegerValue(1)}},
 		{`RETURN [1] + 'x' AS r`, expr.ListValue{expr.IntegerValue(1), expr.StringValue("x")}},
 	})
 }
 
-// TestStringPlusEntity_ReturnsNull_3365 pins that node, relationship and path
-// operands keep null.
-func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
+// TestStringPlusUnprintable_3365 pins that an operand toString() refuses is an error; it
+// was null before rmp #3920.
+func TestStringPlusUnprintable_3365(t *testing.T) {
 	eng := concatEngine(t)
 	res, err := eng.RunInTxAny(context.Background(), `CREATE (:A)-[:R]->(:B)`, nil)
 	if err != nil {
@@ -117,16 +114,16 @@ func TestStringPlusEntity_ReturnsNull_3365(t *testing.T) {
 	}
 	_ = res.Close()
 	for _, q := range []string{
+		`RETURN 't' + {a: 1} AS r`,
+		`RETURN {a: 1} + 't' AS r`,
+		`RETURN 't' + point({x: 1, y: 2}) AS r`,
 		`MATCH (n:A) RETURN 't' + n AS r`,
 		`MATCH ()-[x:R]->() RETURN x + 't' AS r`,
 		`MATCH p = (:A)-[:R]->(:B) RETURN 't' + p AS r`,
 	} {
-		got, err := concatScalar(t, eng, q)
-		if err != nil {
-			t.Fatalf("%s: unexpected error: %v", q, err)
-		}
-		if !expr.IsNull(got) {
-			t.Errorf("%s: got %#v, want null", q, got)
+		var ee *expr.EvalError
+		if got, err := concatScalar(t, eng, q); !errors.As(err, &ee) || !strings.HasPrefix(ee.Msg, "InvalidArgumentType:") {
+			t.Errorf("%s: got %#v, error %v, want InvalidArgumentType", q, got, err)
 		}
 	}
 }

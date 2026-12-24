@@ -47,7 +47,7 @@ func (*Property) astNode()  {}
 func (*Property) exprNode() {}
 
 // String returns the Cypher property access.
-func (p *Property) String() string { return p.Receiver.String() + "." + p.Key }
+func (p *Property) String() string { return chainString(p) }
 
 // FunctionInvocation is a function call: func(args…) or func(DISTINCT args…).
 type FunctionInvocation struct {
@@ -61,10 +61,32 @@ type FunctionInvocation struct {
 	// "count(*)" and downstream aggregation detects it without needing
 	// a wildcard argument expression.
 	CountStar bool
+	// Volatile is true for a call whose function may give another value, or have
+	// an effect, each time: a function of the host that its registry does not
+	// declare pure. The engine sets it before the statement is planned; no pass
+	// may repeat such a call, or move it to where it runs another number of times.
+	Volatile bool
+	// Host is true for a call of a function the host's registry supplies, whatever
+	// its name: `size(x)` is not the openCypher function when the registry replaces
+	// size. The engine sets it with Volatile.
+	Host bool
+	// Internal is true for a call the planner itself writes: it calls the built-in
+	// function, whatever the host's registry gives for the name.
+	Internal bool
 }
 
 func (*FunctionInvocation) astNode()  {}
 func (*FunctionInvocation) exprNode() {}
+
+// Builtin returns the lower-cased name of the openCypher function f calls, or "" when f
+// calls a function of the host or one in a namespace. Whatever gives a call a meaning by
+// its name asks this, never Name (rmp #3883).
+func (f *FunctionInvocation) Builtin() string {
+	if f.Host || len(f.Namespace) != 0 {
+		return ""
+	}
+	return strings.ToLower(f.Name)
+}
 
 // String returns the Cypher function call.
 func (f *FunctionInvocation) String() string {
@@ -97,13 +119,16 @@ type BinaryOp struct {
 	Pos      Position
 	EndPos   Position
 	// Parenthesized records that this BinaryOp was explicitly parenthesized in
-	// the source. The precedence-rebalancing pass in cypher/parser uses this
-	// flag to suppress lifting list/string-predicate operators (IN, CONTAINS,
-	// STARTS WITH, ENDS WITH) out of arithmetic chains when the user wrote the
-	// parentheses explicitly: `[1] + (2 IN [3]) + 4` must remain `[1] +
-	// bool + 4`, but `[1] + 2 IN [3] + 4` must rebalance to `([1] + 2) IN
-	// ([3] + 4)`. The flag is cleared once the rebalance pass completes;
-	// downstream consumers ignore it.
+	// the source. The parser reads it while it builds an arithmetic chain: a
+	// list or string predicate (IN, CONTAINS, STARTS WITH, ENDS WITH) is lifted
+	// out of the chain unless the user wrote the parentheses: `[1] + (2 IN [3])
+	// + 4` stays `[1] + bool + 4`, but `[1] + 2 IN [3] + 4` becomes
+	// `([1] + 2) IN ([3] + 4)`.
+	//
+	// The parser sets it only on those predicates and leaves it set. It records
+	// how the source was written, like Pos, and has no meaning of its own: two
+	// trees that differ only in it are the same expression, and [Print], which
+	// writes every parenthesis, yields a text whose tree has it set.
 	Parenthesized bool
 }
 
@@ -111,9 +136,7 @@ func (*BinaryOp) astNode()  {}
 func (*BinaryOp) exprNode() {}
 
 // String returns the Cypher infix expression.
-func (b *BinaryOp) String() string {
-	return "(" + b.Left.String() + " " + b.Operator + " " + b.Right.String() + ")"
-}
+func (b *BinaryOp) String() string { return chainString(b) }
 
 // UnaryOp is a unary operator expression: OP expr.
 type UnaryOp struct {
@@ -127,14 +150,7 @@ func (*UnaryOp) astNode()  {}
 func (*UnaryOp) exprNode() {}
 
 // String returns the Cypher prefix expression.
-func (u *UnaryOp) String() string {
-	// IS NULL / IS NOT NULL are postfix in Cypher.
-	switch u.Operator {
-	case "IS NULL", "IS NOT NULL":
-		return "(" + u.Operand.String() + " " + u.Operator + ")"
-	}
-	return "(" + u.Operator + " " + u.Operand.String() + ")"
-}
+func (u *UnaryOp) String() string { return chainString(u) }
 
 // LabelPredicate is the conjunctive-label test on a node-valued
 // expression: `n:Foo:Bar` evaluates to true when n is a node carrying
@@ -196,18 +212,19 @@ func (*CaseExpression) exprNode() {}
 
 // String returns the Cypher CASE expression.
 func (c *CaseExpression) String() string {
-	out := "CASE"
+	var b strings.Builder
+	b.WriteString("CASE")
 	if c.Subject != nil {
-		out += " " + c.Subject.String()
+		b.WriteString(" " + c.Subject.String())
 	}
 	for _, alt := range c.Alternatives {
-		out += " " + alt.String()
+		b.WriteString(" " + alt.String())
 	}
 	if c.ElseExpr != nil {
-		out += " ELSE " + c.ElseExpr.String()
+		b.WriteString(" ELSE " + c.ElseExpr.String())
 	}
-	out += " END"
-	return out
+	b.WriteString(" END")
+	return b.String()
 }
 
 // ListComprehension is a list comprehension: [var IN list WHERE pred | expr].
@@ -329,6 +346,9 @@ type ExistsSubquery struct {
 	Query  Query
 	Pos    Position
 	EndPos Position
+	// Call records that the source is the function call exists(pattern): Pattern
+	// holds that one path, without Where, and it introduces no variable.
+	Call bool
 }
 
 func (*ExistsSubquery) astNode()  {}
@@ -336,6 +356,9 @@ func (*ExistsSubquery) exprNode() {}
 
 // String returns the Cypher EXISTS subquery.
 func (e *ExistsSubquery) String() string {
+	if e.Call {
+		return "exists(" + e.Pattern.String() + ")"
+	}
 	if e.Pattern != nil {
 		out := "EXISTS { " + e.Pattern.String()
 		if e.Where != nil {
@@ -410,9 +433,7 @@ func (*SubscriptExpr) astNode()  {}
 func (*SubscriptExpr) exprNode() {}
 
 // String returns the Cypher subscript expression.
-func (s *SubscriptExpr) String() string {
-	return s.Expr.String() + "[" + s.Index.String() + "]"
-}
+func (s *SubscriptExpr) String() string { return chainString(s) }
 
 // SliceExpr is a slice expression: expr[from..to].
 type SliceExpr struct {
@@ -427,18 +448,7 @@ func (*SliceExpr) astNode()  {}
 func (*SliceExpr) exprNode() {}
 
 // String returns the Cypher slice expression.
-func (s *SliceExpr) String() string {
-	out := s.Expr.String() + "["
-	if s.From != nil {
-		out += s.From.String()
-	}
-	out += ".."
-	if s.To != nil {
-		out += s.To.String()
-	}
-	out += "]"
-	return out
-}
+func (s *SliceExpr) String() string { return chainString(s) }
 
 // ReduceExpr is a reduce expression: reduce(acc = init, x IN list | expr).
 // AccVar is the accumulator variable name, Init is the initial value expression,
@@ -462,4 +472,61 @@ func (r *ReduceExpr) String() string {
 	return "reduce(" + r.AccVar + " = " + r.Init.String() +
 		", " + r.ElemVar + " IN " + r.Source.String() +
 		" | " + r.Projection.String() + ")"
+}
+
+// chainString renders the operators that nest to the left without a bracket in the
+// source, so a statement can chain hundreds of thousands of them: it writes into one
+// buffer, where concatenating the operands would copy the text once per level.
+func chainString(e Expression) string {
+	var b strings.Builder
+	writeChain(&b, e)
+	return b.String()
+}
+
+func writeChain(b *strings.Builder, e Expression) {
+	switch n := e.(type) {
+	case *Property:
+		writeChain(b, n.Receiver)
+		b.WriteByte('.')
+		b.WriteString(n.Key)
+	case *BinaryOp:
+		b.WriteByte('(')
+		writeChain(b, n.Left)
+		b.WriteByte(' ')
+		b.WriteString(n.Operator)
+		b.WriteByte(' ')
+		writeChain(b, n.Right)
+		b.WriteByte(')')
+	case *UnaryOp:
+		b.WriteByte('(')
+		switch n.Operator {
+		case "IS NULL", "IS NOT NULL": // postfix in Cypher
+			writeChain(b, n.Operand)
+			b.WriteByte(' ')
+			b.WriteString(n.Operator)
+		default:
+			b.WriteString(n.Operator)
+			b.WriteByte(' ')
+			writeChain(b, n.Operand)
+		}
+		b.WriteByte(')')
+	case *SubscriptExpr:
+		writeChain(b, n.Expr)
+		b.WriteByte('[')
+		writeChain(b, n.Index)
+		b.WriteByte(']')
+	case *SliceExpr:
+		writeChain(b, n.Expr)
+		b.WriteByte('[')
+		if n.From != nil {
+			writeChain(b, n.From)
+		}
+		b.WriteString("..")
+		if n.To != nil {
+			writeChain(b, n.To)
+		}
+		b.WriteByte(']')
+	default:
+		b.WriteString(e.String())
+	}
 }

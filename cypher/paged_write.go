@@ -92,6 +92,9 @@ type pagedExplicit struct {
 // closing it neither commits nor rolls back. A build error is returned as
 // buildErr with no Result; a pipeline error stays on the Result (its Err) and
 // is classified by [pagedMutatorAdapter.statementErr].
+//
+// The operators are closed here, before the caller decides between commit and
+// rollback, so that an error of a Close is an error of the statement (rmp #3927).
 func (e *Engine) execPagedStatement(
 	ctx context.Context,
 	a *pagedMutatorAdapter,
@@ -100,6 +103,7 @@ func (e *Engine) execPagedStatement(
 	params map[string]expr.Value,
 	prof *exec.Profiler,
 	hints *hintState,
+	deleteNodeVars map[string]struct{},
 	inTx *inTxBuild,
 	maxRows, maxBytes int64,
 ) (r *Result, notes []Notification, buildErr error) {
@@ -118,6 +122,10 @@ func (e *Engine) execPagedStatement(
 	// the in-memory engine's indexes. The index manager stays the planner's
 	// catalogue; no write enqueues into it (the commit fan-out maintains the
 	// paged indexes, task 3444).
+	if inTx != nil {
+		// The batch's rows were read before the batches that ran since (rmp #3878).
+		inTx.rows = freshRows(inTx.rows, &a.src)
+	}
 	op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, a, nil, e.idxMgr, e.maxCollectItems,
 		e.procReg,
 		planGates{rangeSeek: e.rangeSeekEnabled, prefixSeek: e.prefixSeekEnabled,
@@ -126,6 +134,7 @@ func (e *Engine) execPagedStatement(
 			trustIndexSnapshot: e.trustIndexSnapshotForTest,
 			countMinLabelScan:  e.countMemoHitsForTest,
 			hints:              hints,
+			deleteNodeVars:     deleteNodeVars,
 			inTx:               inTx,
 			memStmt:            memtrack.FromContext(ctx)},
 		&evals, prof)
@@ -142,8 +151,11 @@ func (e *Engine) execPagedStatement(
 	r.globalMem = e.globalMem
 	r.mem.Bind(memtrack.FromContext(ctx))
 	r.counters = a.counters
-	r.materialize()
+	r.materializeFresh(newFreshReader(a))
 	attachWriteProfile(r, op, prof)
+	if cerr := rs.Close(); cerr != nil && r.Err() == nil {
+		r.matErr = cerr
+	}
 	return r, notes, nil
 }
 
@@ -372,7 +384,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, entry.plan, queryReg, params, prof,
-				newHintState(entry.hints, entry.hintJoins), nil, e.maxResultRows, e.maxResultBytes)
+				newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
 		}, nil)
 	if err != nil {
 		if at.buildErr != nil && errors.Is(err, at.buildErr) {
@@ -382,7 +394,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 			}
 			return nil, fmt.Errorf("cypher: build plan: %w", err)
 		}
-		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr {
+		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr { //nolint:errorlint // identity: the Result must report this very error, not one that wraps it
 			// The statement's own error or a tripped result cap, reported
 			// through its Result; the transaction is already rolled back, so
 			// the Result reports no write effect (rmp #2823).
@@ -413,9 +425,10 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	if st.dry {
 		dry = func() error { return errPagedDryBatch }
 	}
+	deleteVars := nodeVarsOfDelete(cs)
 	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
-			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, st, st.maxRows, st.maxBytes)
+			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, st, st.maxRows, st.maxBytes)
 		}, dry)
 	defer at.discard()
 	switch {
@@ -480,7 +493,7 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 	p.tx.NextStatement()
 	a := newPagedMutator(memCtx, e, p.pg, p.tx, &p.st)
 	r, notes, berr := e.execPagedStatement(memCtx, a, entry.plan, queryReg, params, prof,
-		newHintState(entry.hints, entry.hintJoins), nil, e.maxResultRows, e.maxResultBytes)
+		newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
 	if berr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", berr)
 	}

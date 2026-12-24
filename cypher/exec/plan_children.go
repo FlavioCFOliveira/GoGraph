@@ -108,6 +108,9 @@ func (op *PagedShortestPath) PlanChildren() []Operator { return []Operator{op.in
 // engine.
 func (op *PagedVarLengthExpand) PlanChildren() []Operator { return []Operator{op.input} }
 
+// PlanChildren reports the operator whose rows hold the lists it walks.
+func (op *PagedRelListWalk) PlanChildren() []Operator { return []Operator{op.input} }
+
 // PlanChildren reports the input whose rows name the entities it updates.
 func (op *SetProperty) PlanChildren() []Operator { return []Operator{op.child} }
 

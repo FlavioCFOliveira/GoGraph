@@ -44,6 +44,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -100,7 +101,8 @@ const (
 	propsNone propMode = iota
 	// propsAll reads every property with its value.
 	propsAll
-	// propsKeys reads only the keys of a key set, with their values.
+	// propsKeys reads only the keys of a list, with their values. An entity that
+	// has some of them holds null under the others; one that has none has no map.
 	propsKeys
 	// propsKeyNames reads every key under a non-null placeholder value (keys()).
 	propsKeyNames
@@ -108,7 +110,7 @@ const (
 
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
-func (r pagedRead) node(id uint64, labels bool, mode propMode, keys map[string]struct{}) (expr.NodeValue, bool, error) {
+func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (expr.NodeValue, bool, error) {
 	k := r.ps.PagedKernel()
 	nc := k.NodeCursor()
 	defer nc.Close()
@@ -166,13 +168,12 @@ func (r pagedRead) labelNames(nc *kernel.NodeCursor) ([]string, error) {
 }
 
 // propMap materialises the properties pc is positioned on as mode and keys
-// select. A version with no selected property yields a nil map, as the old
-// engine's nodePropsToExprMap does.
-func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys map[string]struct{}) (expr.MapValue, error) {
+// select. An entity with no selected property yields a nil map.
+func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []string) (expr.MapValue, error) {
 	ts := r.ps.PagedTokens()
 	var props expr.MapValue
 	if mode == propsKeys {
-		for name := range keys {
+		for _, name := range keys {
 			tok, ok, err := ts.Lookup(r.ctx, record.TokenPropKey, name)
 			if err != nil {
 				return nil, fmt.Errorf("cypher: resolve property key %q: %w", name, err)
@@ -193,6 +194,9 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys map[st
 			}
 			if props == nil {
 				props = make(expr.MapValue, len(keys))
+				for _, k := range keys {
+					props[k] = expr.Null
+				}
 			}
 			props[name] = lpgPropToExpr(pv)
 		}
@@ -340,7 +344,7 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 // rel reads relationship relID: its stored endpoints and type, and its
 // properties as mode selects. ok is false when the relationship does not exist
 // at the snapshot.
-func (r pagedRead) rel(relID uint64, mode propMode, keys map[string]struct{}) (expr.RelationshipValue, bool, error) {
+func (r pagedRead) rel(relID uint64, mode propMode, keys []string) (expr.RelationshipValue, bool, error) {
 	k := r.ps.PagedKernel()
 	rc := k.RelCursor()
 	defer rc.Close()
@@ -399,21 +403,6 @@ func (r pagedRead) relProperty(relID uint64, key string) (lpg.PropertyValue, boo
 	return pv, true, nil
 }
 
-// relEndpoints returns the stored source and target of relationship relID and
-// whether it exists at the snapshot.
-func (r pagedRead) relEndpoints(relID uint64) (src, dst uint64, ok bool, err error) {
-	rc := r.ps.PagedKernel().RelCursor()
-	defer rc.Close()
-	ok, err = rc.Single(r.ctx, r.ps.PagedSnapshot(), relID)
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("cypher: paged read of relationship %d: %w", relID, err)
-	}
-	if !ok {
-		return 0, 0, false, nil
-	}
-	return rc.Source(), rc.Target(), true, nil
-}
-
 // relPropMode returns the property materialisation a relationship variable's
 // use needs: none when the use is proven to read only identity fields
 // (id/type/startNode/endNode, #1659), every property otherwise. Every other
@@ -461,8 +450,16 @@ func pagedUpgradeNodeID(ps exec.PagedSource, v expr.Value) expr.Value {
 	return nv
 }
 
+// markPartialNode and markPartialRel mark a value whose property map holds only
+// what one expression reads, so that reading any other property fails the
+// statement instead of answering null (rmp #3831).
+var (
+	markPartialNode = exprseam.PartialNode[expr.NodeValue]()
+	markPartialRel  = exprseam.PartialRel[expr.RelationshipValue]()
+)
+
 // pagedPartialNode is the paged buildPartialNodeValueForFn: a concrete node
-// carrying only what use needs.
+// carrying only what use needs, marked partial unless it holds every key.
 func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (expr.NodeValue, bool) {
 	iv, ok := v.(expr.IntegerValue)
 	if !ok || iv < 0 {
@@ -473,15 +470,21 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 	case use.needsKeyNames && len(use.keys) > 0:
 		mode = propsAll
 	case use.needsKeyNames:
-		mode = propsKeyNames
-	case len(use.keys) > 0:
+		mode = propsKeyNames // the placeholders also answer IS [NOT] NULL
+	case len(use.prefetchKeys) > 0:
 		mode = propsKeys
 	}
 	r := pagedReader(ps)
-	nv, exists, err := r.node(uint64(iv), use.needsLabelList || use.needsLabels, mode, use.keys)
+	nv, exists, err := r.node(uint64(iv), use.needsLabelList || use.needsLabels, mode, use.prefetchKeys)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return expr.NodeValue{}, false
+	}
+	if mode == propsKeys && nv.Properties == nil {
+		nv.Properties = use.absentProps
+	}
+	if mode == propsNone || mode == propsKeys {
+		nv = markPartialNode(nv)
 	}
 	return nv, exists
 }
@@ -569,20 +572,30 @@ func putPlainScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) bool {
 
 // pagedRelValue is the paged buildRelationshipValueFromRow for relationship
 // relID: endpoints and type from the record (D6b), so no orientation has to be
-// recovered from a slot. A relationship absent at the snapshot yields the
-// value the old engine yields for one whose endpoints do not resolve: the
-// row's endpoints, the declared type and no property.
+// recovered from a slot. One the statement deleted keeps its endpoints and
+// type and is marked Deleted (rmp #3793). Any other relationship absent at the
+// snapshot yields the value the old engine yields for one whose endpoints do not
+// resolve: the row's endpoints, the declared type and no property.
 func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredType string, use *nodeScalarUse) expr.RelationshipValue {
 	r := pagedReader(ps)
-	rv, ok, err := r.rel(relID, relPropMode(use), nil)
+	mode := relPropMode(use)
+	rv, ok, err := r.rel(relID, mode, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		ok = false
 	}
-	if !ok {
-		return expr.RelationshipValue{ID: relID, StartID: rowSrc, EndID: rowDst, Type: declaredType}
+	if ok {
+		if mode == propsNone {
+			rv = markPartialRel(rv)
+		}
+		return rv
 	}
-	return rv
+	if err == nil {
+		if rv, ok = r.deletedRel(relID); ok {
+			return rv
+		}
+	}
+	return expr.RelationshipValue{ID: relID, StartID: rowSrc, EndID: rowDst, Type: declaredType}
 }
 
 // pagedNodeResolver is the paged [expr.NodeResolver] of lazy node values.
@@ -750,21 +763,6 @@ func pagedLabelBitmap(ctx context.Context, ps exec.PagedSource, labels []string)
 	return bm, nil
 }
 
-// pagedRelInverted reports whether relationship relID is stored dst -> src
-// rather than in the traversal order src -> dst: a comparison of the record's
-// endpoints with the traversal (D6b), replacing the old engine's handle,
-// topology and slot ladder. A self-loop, an absent relationship and a read
-// failure (recorded on the view) report false.
-func pagedRelInverted(ps exec.PagedSource, src, dst graph.NodeID, relID uint64) bool {
-	r := pagedReader(ps)
-	s, t, ok, err := r.relEndpoints(relID)
-	if err != nil {
-		_ = r.fail(err) // recorded on the view, which fails the statement
-		return false
-	}
-	return ok && s != t && s == uint64(dst) && t == uint64(src)
-}
-
 // PagedNodeRanges returns the id ranges of the walker's whole-graph scan on the
 // paged engine, captured at its current snapshot, so a morsel-parallel leaf
 // over it scans disjoint ranges with one cursor per worker instead of
@@ -874,7 +872,9 @@ type statementGraphAwareRegistry struct {
 // build's view: startNode or endNode, matched as [graphAwareRegistry.Resolve]
 // matches them.
 func isViewBoundCall(n *ast.FunctionInvocation) bool {
-	return len(n.Namespace) == 0 && (strings.EqualFold(n.Name, "startnode") || strings.EqualFold(n.Name, "endnode"))
+	// Asked for every call of every row, so without the copy [ast.FunctionInvocation.Builtin]
+	// makes of a name in mixed case.
+	return !n.Host && len(n.Namespace) == 0 && (strings.EqualFold(n.Name, "startnode") || strings.EqualFold(n.Name, "endnode"))
 }
 
 // LoadCallSite implements the evaluator's call-site host capability.

@@ -39,7 +39,7 @@ ERROR: serialization conflict
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
 k|v
 -+-
@@ -54,7 +54,7 @@ v
 step s2m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v

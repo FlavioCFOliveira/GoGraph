@@ -298,7 +298,7 @@ type Writer struct {
 	syncErr error
 
 	// fsys is the path-based filesystem backend: [Open] installs [osWALFS],
-	// [OpenFS] the caller's backend (the simulator's in-memory disk in DST).
+	// [OpenFS] the caller's backend (an in-memory test disk).
 	fsys walFS
 
 	// lockFile is the open handle of the LOCK file whose flock(2) lifetime is
@@ -824,7 +824,7 @@ func (w *Writer) settleLegacy() error {
 		}
 	}
 	// Read through a read-only handle: the position of an O_APPEND handle is
-	// not guaranteed to start at 0 on every walFS (the simulator's starts at
+	// not guaranteed to start at 0 on every walFS (an in-memory one may start at
 	// the end), and the frames must be read from the first byte.
 	// An absent file reads as empty and is created by the seal below.
 	r := NewReader(eofReader{}, nil)
@@ -2110,8 +2110,8 @@ func WritePrefixMarker(walPath string) error {
 }
 
 // WritePrefixMarkerFS is [WritePrefixMarker] over a caller-supplied filesystem
-// backend, whose ParentDirSync makes the rename durable. It is the seam the
-// deterministic-simulation harness uses.
+// backend, whose ParentDirSync makes the rename durable. It is the seam
+// in-memory test backends use.
 func WritePrefixMarkerFS(fsys walFS, walPath string) error {
 	if fsys == nil {
 		return fmt.Errorf("wal: WritePrefixMarkerFS: nil filesystem")

@@ -21,6 +21,7 @@ import (
 	"io"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
@@ -112,6 +113,37 @@ type Record struct {
 	Labels []string `json:"labels,omitempty"`
 }
 
+// decodeLine decodes line, the non-empty row-th line of sc, into rec.
+//
+// A line that is not valid UTF-8 is refused with [ErrInvalidUTF8] before it
+// is decoded: [encoding/json] replaces each invalid byte inside a string with
+// U+FFFD, which would alter an imported key or value silently (rmp #3766);
+// outside a string the line is not JSON anyway. [utf8.Valid] reads the
+// scanner's buffer in place, so the line is not copied.
+//
+// When the byte cap trips or the source fails mid-line the scanner delivers the
+// partial bytes, then surfaces the cause via sc.Err(). A truncated line can fail
+// either check (a cut multi-byte rune, a cut JSON value), so the cap error is
+// returned instead, and a failure of the source is wrapped with the error of the
+// line, which may also be a complete one read before the failure (rmp #3974).
+func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
+	var err error
+	if !utf8.Valid(line) {
+		err = fmt.Errorf("jsonl row %d: %w", row, ErrInvalidUTF8)
+	} else if uerr := json.Unmarshal(line, rec); uerr != nil {
+		err = fmt.Errorf("jsonl row %d: %w", row, uerr)
+	}
+	if err != nil {
+		switch scErr := sc.Err(); {
+		case errors.Is(scErr, ErrInputTooLarge):
+			return scErr
+		case scErr != nil:
+			return fmt.Errorf("jsonl: read: %w (%w)", scErr, err)
+		}
+	}
+	return err
+}
+
 // ReadInto consumes a JSON Lines stream from r and builds an
 // adjacency list. Node records pre-intern endpoints; edge records
 // add the edge with optional weight.
@@ -166,18 +198,9 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 			continue
 		}
 		var rec Record
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// A failed unmarshal on the final token can be the symptom
-			// of a truncated read: when the byte cap trips mid-line the
-			// scanner delivers the partial bytes, then surfaces the cap
-			// error via sc.Err(). Prefer the cap error so the cause is
-			// reported faithfully rather than a misleading JSON error.
-			if scErr := sc.Err(); errors.Is(scErr, ErrInputTooLarge) {
-				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
-				return nil, rows, scErr
-			}
+		if err := decodeLine(sc, line, rows, &rec); err != nil {
 			metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
-			return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, err)
+			return nil, rows, err
 		}
 		switch rec.Type {
 		case "node":
@@ -281,18 +304,9 @@ func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg lpg.Config, ma
 			continue
 		}
 		var rec Record
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// A failed unmarshal on the final token can be the symptom
-			// of a truncated read: when the byte cap trips mid-line the
-			// scanner delivers the partial bytes, then surfaces the cap
-			// error via sc.Err(). Prefer the cap error so the cause is
-			// reported faithfully rather than a misleading JSON error.
-			if scErr := sc.Err(); errors.Is(scErr, ErrInputTooLarge) {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, scErr
-			}
+		if err := decodeLine(sc, line, rows, &rec); err != nil {
 			metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-			return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, err)
+			return nil, rows, err
 		}
 		switch rec.Type {
 		case "node":
@@ -392,6 +406,9 @@ func decodePropertyValueDepth(kind, value string, depth int) (lpg.PropertyValue,
 	case "temporal":
 		var t lpg.Temporal
 		if err := t.UnmarshalText([]byte(value)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("temporal: %w", err)
+		}
+		if err := checkTemporalRange(t); err != nil {
 			return lpg.PropertyValue{}, fmt.Errorf("temporal: %w", err)
 		}
 		return lpg.TemporalValue(t), nil

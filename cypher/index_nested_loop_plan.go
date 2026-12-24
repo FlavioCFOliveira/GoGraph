@@ -107,7 +107,9 @@ func tryBuildIndexNestedLoopJoin(
 		return nil, false, nil
 	}
 	apply, ok := sel.Child.(*ir.Apply)
-	if !ok {
+	if !ok || apply.Disjoint != nil {
+		// Disjoint names a relationship of the inner arm, which below must be a
+		// bare scan; declining keeps the check with the builds that apply it.
 		return nil, false, nil
 	}
 	lw, ok := walker.(*lpgNodeWalker)
@@ -128,10 +130,8 @@ func tryBuildIndexNestedLoopJoin(
 		return nil, false, nil
 	}
 
-	outerVars := collectPlanVars(apply.Outer)
-	innerVars := collectPlanVars(apply.Inner)
 	conjuncts := splitConjuncts(sel.PredicateExpr)
-	keyIdx, key := findEquiJoinKey(conjuncts, outerVars, innerVars)
+	keyIdx, key := bopts.joinKey(conjuncts, apply)
 	if keyIdx < 0 {
 		return nil, false, nil
 	}
@@ -230,7 +230,8 @@ func tryBuildIndexNestedLoopJoin(
 		return nil, false, nil
 	}
 	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
-	outerRows, ok := estimateOuterRows(apply.Outer, labelSrc, params)
+	_, span := bopts.indexOf(apply)
+	outerRows, ok := estimateOuterRows(apply.Outer, span.lead, labelSrc, params)
 	if !ok {
 		// No estimate means no basis to prefer this plan over the hash join that
 		// ships today. Decline rather than guess: an unanalysable outer arm is
@@ -250,19 +251,16 @@ func tryBuildIndexNestedLoopJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	outerWidth := schemaWidth(schema)
-	probeKeySchema := newRowSchema(copySchema(schema))
+	outerWidth := bopts.columns(schema)
+	innerKeyExpr := key.innerKey
+	outerKeyExpr := key.outerKey
+	// Each key is evaluated on the rows of its own arm, so its plan is made while the
+	// scope facts are those of that arm, as in tryBuildHashJoin. Only the names each
+	// key can read are bound, each whole (rmp #3326, [nodeRefsUse]).
+	probeKeyPlan := newRefsRowBindPlan(nil, newRowSchema(columnsFor(schema, outerKeyExpr)), bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	innerSchema := map[string]int{}
-	var preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys map[string]struct{}
-	var preTripletLen int
-	if bopts != nil {
-		preEdgeKeys = setSnap(bopts.edgeVarMeta)
-		prePathChainKeys = setSnap(bopts.pathVarChain)
-		prePathMetaKeys = setSnap(bopts.pathVarMeta)
-		preVLEKeys = setSnap(bopts.vleRelMeta)
-		preTripletLen = len(bopts.expandTripletSeq)
-	}
+	outerFacts := bopts.beginArm()
 	// The inner arm is built exactly as the plain-Apply case builds it, and serves
 	// the operator's FALLBACK path. A plain Apply's inner arm is uncorrelated, so
 	// re-Init'ing it per fallback row restarts it independently — the same contract
@@ -271,20 +269,12 @@ func tryBuildIndexNestedLoopJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	// Resolve the arm's plans before the rebase below (see rowbind.go).
-	bopts.flushBindPlans()
+	innerWidth := bopts.columns(innerSchema)
+	buildKeyPlan := newRefsRowBindPlan(nil, newRowSchema(columnsFor(innerSchema, innerKeyExpr)), bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	bopts.endArm(outerFacts, outerWidth)
 	for k, v := range innerSchema {
 		schema[k] = v + outerWidth
 	}
-	shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
-
-	buildKeySchema := newRowSchema(copySchema(innerSchema))
-	innerKeyExpr := key.innerKey
-	outerKeyExpr := key.outerKey
-
-	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
-	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
-	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
 
 	outerKeyFn := func(row exec.Row) (expr.Value, error) {
 		rc := buildRowCtx(row, probeKeyPlan)
@@ -312,9 +302,9 @@ func tryBuildIndexNestedLoopJoin(
 		residual = append(residual, c)
 	}
 	if len(residual) > 0 {
-		combinedSchema := copySchema(schema)
-		op = buildResidualFilter(op, residual, combinedSchema, g, params, reg, bopts)
+		op = buildResidualFilter(op, residual, columnsForAll(schema, residual, nil), g, params, reg, bopts)
 	}
+	bopts.noteWidth(sel, schema, outerWidth+innerWidth)
 	indexNestedLoopBuildCount.Add(1)
 	return op, true, nil
 }
@@ -385,10 +375,7 @@ func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label
 // store, so the non-numeric-key shortcut is not licensed and such a key takes
 // the operator's scan fallback, which reads the snapshot.
 func coverageDescribesSnapshot(snap seekSnapshot) bool {
-	if snap.paged != nil {
-		return false
-	}
-	return true
+	return snap.paged == nil
 }
 
 // indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row
@@ -457,7 +444,9 @@ func propertyKeyOf(e ast.Expression, nodeVar string) (string, bool) {
 
 // estimateOuterRows estimates B, the number of rows the outer (probe) arm will
 // produce. ok is false when no sound estimate is available, which the caller
-// treats as "decline the substitution".
+// treats as "decline the substitution". lead is the leaf arm starts from, which the
+// caller has from the [planIndex]: descending to it here would read a chain of clauses
+// once per join.
 //
 // Two sources, and no guessing beyond them:
 //
@@ -471,11 +460,11 @@ func propertyKeyOf(e ast.Expression, nodeVar string) (string, bool) {
 // An UNWIND whose list is neither (a computed expression, a subquery) has no
 // bind-time length, so it returns false rather than substituting a default: a
 // wrong B is how this optimisation would become the regression #2228 warned of.
-func estimateOuterRows(arm ir.LogicalPlan, labelSrc labelResolverIface, params map[string]expr.Value) (int, bool) {
+func estimateOuterRows(arm, lead ir.LogicalPlan, labelSrc labelResolverIface, params map[string]expr.Value) (int, bool) {
 	if n, ok := unwindRowCount(arm, params); ok {
 		return n, true
 	}
-	return estimateLeadingScanRows(arm, labelSrc)
+	return estimateLeadingScanRows(lead, labelSrc)
 }
 
 // unwindRowCount returns the exact row count of an UNWIND-rooted arm whose list

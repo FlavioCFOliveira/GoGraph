@@ -75,8 +75,13 @@ func Test_Comprehension_BasicRollUpApply(t *testing.T) {
 	if !ok {
 		t.Fatalf("proj.Child expected *ir.RollUpApply, got %T", proj.Child)
 	}
-	if rua.CollectVar != "names" {
-		t.Errorf("CollectVar = %q, want names", rua.CollectVar)
+	// The list has a name of its own, and the item gives it the column's: under the
+	// alias it would be a variable of the next item's comprehension (rmp #3854).
+	if rua.CollectVar != "__pc_0" {
+		t.Errorf("CollectVar = %q, want __pc_0", rua.CollectVar)
+	}
+	if v, ok := proj.Items[0].Expr.(*ast.Variable); !ok || v.Name != rua.CollectVar || proj.Items[0].Name != "names" {
+		t.Errorf("item = %+v, want __pc_0 AS names", proj.Items[0])
 	}
 }
 
@@ -116,9 +121,9 @@ func Test_Comprehension_VarsContainOuterAndCollect(t *testing.T) {
 	rua := proj.Child.(*ir.RollUpApply)
 
 	vars := rua.Vars()
-	// Must contain the outer variable "a" and the collect variable "names".
-	if !containsAll(vars, "a", "names") {
-		t.Errorf("Vars() = %v, want to contain a and names", vars)
+	// Must contain the outer variable "a" and the collect variable.
+	if !containsAll(vars, "a", rua.CollectVar) {
+		t.Errorf("Vars() = %v, want to contain a and %s", vars, rua.CollectVar)
 	}
 }
 

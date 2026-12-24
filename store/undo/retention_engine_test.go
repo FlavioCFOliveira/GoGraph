@@ -104,6 +104,14 @@ func TestRetention_ErrSnapshotTooOldAboveBudget(t *testing.T) {
 			if revoked != c.revoked {
 				t.Fatalf("revoked = %v, want %v (stats %+v)", revoked, c.revoked, comp.Retention.Stats())
 			}
+			// The pass that counts a plain reader is one that found nothing else to
+			// purge; the writes above may have ended before the first.
+			if !c.revocable {
+				for deadline := time.Now().Add(5 * time.Second); comp.Retention.Stats().HeldByPlain <= before.HeldByPlain && time.Now().Before(deadline); {
+					comp.Purger.Notify()
+					time.Sleep(time.Millisecond)
+				}
+			}
 			st := comp.Retention.Stats()
 			if c.revoked {
 				view.PagedSnapshot() // records the revocation as the view's failure

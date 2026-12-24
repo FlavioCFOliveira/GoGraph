@@ -13,7 +13,7 @@ import (
 
 // layoutMemoShapes are TCK-style read shapes that cross every memoised site: a
 // Filter predicate, a Projection's input snapshot and its general-path snapshot,
-// secondary expression keys (Return4 [3]), WITH chains, aggregation, expansion,
+// one expression under two names (Return4 [3]), WITH chains, aggregation, expansion,
 // OPTIONAL MATCH, an index seek, and a disjoint-component swap.
 var layoutMemoShapes = []struct {
 	q       string

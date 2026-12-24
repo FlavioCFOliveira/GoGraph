@@ -1,7 +1,10 @@
 package ir
 
 import (
+	"maps"
 	"math"
+	"reflect"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/internal/sortseam"
@@ -12,45 +15,50 @@ import (
 // A WITH clause introduces a scope boundary: variables not projected through
 // the WITH are dropped from the downstream plan. The translation strategy is:
 //
-//  1. Inspect the projection list for aggregate function calls.
-//  2. If aggregates are present, emit EagerAggregation(groupBy, aggs, child)
-//     followed by a Projection for any remaining items (currently all items are
-//     captured either as groupBy keys or as aggregate output names, so the
-//     downstream Projection is omitted when there are no non-aggregate
-//     pass-through items).
-//  3. If no aggregates, emit a plain Projection.
-//  4. A WHERE predicate on WITH wraps the result in a Selection.
+//  1. [translator.project], which RETURN shares, emits the Projection of the items,
+//     over an EagerAggregation when one of them aggregates.
+//  2. [applyProjectionTail] adds DISTINCT, ORDER BY, SKIP and LIMIT.
+//  3. A WHERE predicate on WITH wraps the result, or its child, in a Selection.
 //
 // translateWith is called from translator.go.
 
 // translateWith converts a WITH clause into a logical plan subtree.
 //
-// The WHERE clause on a WITH is applied to the pre-WITH scope: openCypher
-// 9 §5.1.5 specifies that the predicate sees both the variables bound by
-// the preceding query part and any new aliases introduced by the
-// projection (the aliases are equivalent to their source expressions).
-// Implementation: filter the child plan first with the WHERE predicate,
-// substituting any reference to a new projection alias with the alias's
-// source expression. The aggregation and projection then run over the
-// already-filtered rows. The DISTINCT / ORDER BY / SKIP / LIMIT tail
-// applies AFTER the projection because openCypher evaluates them on the
-// projected stream.
+// The WHERE of a WITH filters the results of the clause (openCypher 9, WHERE:
+// "filters the results of a WITH clause"; the grammar places it last, `WITH <return
+// statement body> [<order by and page clause>] [<where clause>]`), so it runs after
+// aggregation, DISTINCT, ORDER BY, SKIP and LIMIT. It sees the new aliases and, when
+// the projection keeps one row per row, the variables bound before the clause
+// (WithWhere7).
 //
-// Exception — aggregation: when the projection contains aggregates, the
-// WHERE behaves as SQL HAVING and must run AFTER the EagerAggregation
-// because it filters aggregated groups (`WITH a, count(*) AS c WHERE
-// c > 1`). The aggregate-rewrite pass would substitute c with `count(*)`,
-// which has no row-by-row evaluation upstream of the aggregator. In
-// that case the Selection is wrapped on top of the projection instead.
+// When the filter gives the same rows below the projection it is placed there, where
+// it can become an index seek: every alias it reads is replaced by its source
+// expression. [filterAboveWith] says when it is not the same.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
-	_, _, _, hasAgg := detectAggregation(w.Projection)
-	// A WHERE whose pattern or subquery reads an alias cannot be pushed below
-	// the projection: substVarRefs leaves those expressions untouched, so the
-	// alias would be unbound there and the pattern would match nothing
-	// (rmp #3189). It filters the projected row instead.
-	whereAbove := w.Where != nil && !hasAgg && patternReadsAlias(w.Where.Predicate, projectionAliases(w.Projection))
+	if p := t.expandStar(w.Projection, child); p != w.Projection {
+		expanded := *w
+		expanded.Projection = p
+		w = &expanded
+	}
+	if w.Where != nil {
+		// A predicate that repeats a projected expression reads its column, whatever
+		// its variables are called above: `WITH NOT a AS a WHERE NOT a` keeps the
+		// rows whose new a is true.
+		if cols, _ := projectedColumns(w.Projection); len(cols) > 0 {
+			if name, ok := cols.column(w.Where.Predicate); ok {
+				where := *w.Where
+				where.Predicate = &ast.Variable{Name: name}
+				cp := *w
+				cp.Where = &where
+				w = &cp
+			}
+		}
+	}
+	hasAgg := hasAggregate(w.Projection)
+	collapses := hasAgg || w.Projection.Distinct
+	whereAbove := w.Where != nil && (filterAboveWith(w, hasAgg) || t.sortKeyMayFail(w.Projection, child))
 
-	if w.Where != nil && !hasAgg && !whereAbove {
+	if w.Where != nil && !whereAbove {
 		// When WITH is the first clause (no preceding reading clause) child is
 		// nil — there is no scan leaf yet. Seed a single-row Argument so the
 		// WHERE Selection has a valid, non-nil child. The Argument emits exactly
@@ -67,97 +75,247 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 		}
 	}
 
-	// Hoist any PatternComprehension into its own RollUpApply layer so the
-	// downstream aggregation / projection sees only synthetic __pc_N
-	// variables — mirrors the RETURN path. rewrittenProj carries the same
-	// substitution so detectAggregation classifies count(__pc_N) correctly.
-	planAfterComp, regularItems, rewrittenProj, err := t.projectionsWithComprehensions(w.Projection, child)
+	var above ast.Expression
+	if whereAbove && !collapses {
+		above = w.Where.Predicate
+	}
+	plan, items, tail, err := t.project(w.Projection, child, above, false)
 	if err != nil {
 		return nil, err
 	}
-	aggProj := w.Projection
-	if rewrittenProj != nil {
-		aggProj = rewrittenProj
-	}
-
-	groupBy, groupByExprs, aggs, _ := detectAggregation(aggProj)
-
-	var plan LogicalPlan
-	if hasAgg {
-		plan = NewEagerAggregationWithExprs(groupBy, groupByExprs, aggs, planAfterComp)
-		// Emit a covering Projection only when there are non-aggregate items that
-		// need renaming (alias not equal to the expression string). In practice the
-		// EagerAggregation already exposes the correct output names, so the
-		// Projection is needed only to preserve ordering and aliasing.
-		var items []ProjectionItem
-		if len(regularItems) > 0 {
-			items = regularItems
-		} else {
-			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
-		}
-		// When the projection contains aggregates nested inside larger
-		// expressions, rewrite the items so they reference the synthetic
-		// __agg_N columns the EagerAggregation emits.
-		if rewritten := rewriteProjectionForAggregation(aggProj); rewritten != nil {
-			items = rewritten
-		}
-		if len(items) > 0 {
-			plan = NewProjection(items, plan)
-		}
-	} else {
-		var items []ProjectionItem
-		if len(regularItems) > 0 {
-			items = regularItems
-		} else {
-			items = projectionItems(w.Projection, starProjectionVars(planAfterComp))
-		}
-		// openCypher allows ORDER BY (and SKIP/LIMIT) on a WITH to
-		// reference variables that exist BEFORE this projection but
-		// aren't explicitly projected. To preserve them through the
-		// projection so the downstream Sort can read them, append
-		// "hidden" projection items for any pre-projection variable
-		// referenced by ORDER BY but not already in items. The final
-		// projection above ProduceResults / the next WITH will discard
-		// these extras because it only emits its declared columns.
-		// Closes WithOrderBy4 [8] (`WITH a, sum; WITH a, mod ORDER BY
-		// sum LIMIT 3` no longer drops `sum`).
-		preVars := collectAllVars(planAfterComp)
-		items = appendOrderByPassthrough(items, w.Projection, preVars, false)
-		plan = NewProjection(items, planAfterComp)
-		if whereAbove {
-			// Same position relative to DISTINCT, ORDER BY, SKIP and LIMIT as the
-			// pushed-down form: before the projection tail.
-			var err error
-			plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// DISTINCT, SKIP, ORDER BY, LIMIT — mirror the RETURN translator at
-	// translator.go so that `WITH x ORDER BY x LIMIT k` produces an actual
-	// Sort+Limit pipeline rather than silently passing the full row stream.
-	// After DISTINCT or aggregation the sort keys read the projected columns
-	// (rmp #3314).
-	tail := w.Projection
-	if hasAgg || w.Projection.Distinct {
-		tail = orderByOverProjection(tail)
-	}
 	plan = applyProjectionTail(plan, tail)
-
-	// Aggregation HAVING-style filter: WHERE applies AFTER the
-	// EagerAggregation+Projection because it filters aggregated groups
-	// rather than pre-aggregation rows.
-	if w.Where != nil && hasAgg {
-		var err error
-		plan, err = t.translateExistsPredicate(w.Where.Predicate, plan)
+	if whereAbove {
+		pred := w.Where.Predicate
+		if collapses {
+			// Only the columns are left: a projected expression is read from its own.
+			cols, parts := projectedColumns(w.Projection)
+			pred = readColumns(pred, cols, parts)
+		}
+		plan, err = t.translateExistsPredicate(pred, plan)
 		if err != nil {
 			return nil, err
 		}
 	}
+	return dropHidden(plan, items), nil
+}
 
-	return plan, nil
+// project translates the items of the RETURN or WITH projection proj over child. It
+// returns the plan, its items, hidden ones included, and the projection whose DISTINCT,
+// ORDER BY, SKIP and LIMIT follow ([applyProjectionTail]).
+//
+// The rows above the plan hold its columns only. A sort key reads a projected
+// expression from its column ([orderByOverProjection]); what else it reads of the scope
+// below, and what the predicate where reads of it, crosses the projection in a hidden
+// column. A projection that collapses rows, DISTINCT or aggregating, has none: the
+// semantic analyser rejects a key that reads more than its columns. hoistKeys lets a key
+// `n.k` cross as its value instead of its node ([hoistableSortKeyItem]).
+func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.Expression, hoistKeys bool) (LogicalPlan, []ProjectionItem, *ast.Projection, error) {
+	tail := orderByOverProjection(proj)
+	below, items, rewritten, err := t.hoistComprehensions(proj, child)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if hasAggregate(proj) {
+		agg, items := t.aggregate(rewritten, below)
+		return NewProjection(items, agg), items, tail, nil
+	}
+	if len(items) == 0 {
+		items = projectionItems(proj, t.starProjectionVars(below))
+	}
+	live := t.facts(below).live
+	if where != nil {
+		// The WHERE of a WITH also sees the variables bound before the clause
+		// (WithWhere7 [3]).
+		items = appendWherePassthrough(items, where, live)
+	}
+	items, tail = appendOrderByPassthrough(items, tail, live, hoistKeys)
+	return NewProjection(items, below), items, tail, nil
+}
+
+// hoistComprehensions is [translator.projectionsWithComprehensions] for the items of
+// proj, but for an item that puts a comprehension beside an aggregate in one expression:
+// it keeps its comprehensions, which are evaluated where the item is, above the
+// aggregation. A column below it would be gone there.
+func (t *translator) hoistComprehensions(proj *ast.Projection, child LogicalPlan) (LogicalPlan, []ProjectionItem, *ast.Projection, error) {
+	in := *proj
+	in.Items = slices.Clone(proj.Items)
+	for i, it := range proj.Items {
+		if containsAggregate(it.Expr) && holdsComprehension(extractAggregatesFromExpr(it.Expr, new([]AggregateExpr))) {
+			cp := *it
+			cp.Expr = &ast.NullLiteral{}
+			in.Items[i] = &cp
+		}
+	}
+	plan, items, out, err := t.projectionsWithComprehensions(&in, child)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for i, it := range proj.Items {
+		if in.Items[i] != it {
+			out.Items[i] = it
+		}
+	}
+	return plan, items, out, nil
+}
+
+// holdsComprehension reports whether e holds a pattern comprehension.
+func holdsComprehension(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		if _, ok := n.(*ast.PatternComprehension); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// filterAboveWith reports whether the WHERE of w must stay above the projection and
+// its tail, because the same filter below them gives other rows:
+//
+//   - an aggregation folds other rows, and SKIP and LIMIT count other rows
+//     (rmp #3844);
+//   - a pattern or subquery that reads an alias would read nothing, as
+//     [substVarRefs] leaves it untouched (rmp #3189);
+//   - a comprehension whose variable the source of an alias names too would have that
+//     variable renamed, which a pattern in the comprehension does not follow;
+//   - after DISTINCT a pattern or subquery binds a variable anew when the WITH
+//     dropped one of that name, and a non-deterministic call runs once per kept row,
+//     or is the column whose expression it repeats (rmp #3864);
+//   - an alias of a non-deterministic expression, `WITH rand() AS r WHERE r > 0.5`,
+//     would be computed a second time for the projection.
+func filterAboveWith(w *ast.With, hasAgg bool) bool {
+	proj, pred := w.Projection, w.Where.Predicate
+	if hasAgg || proj.Skip != nil || proj.Limit != nil {
+		return true
+	}
+	aliases := projectionAliases(proj)
+	if patternReadsAlias(pred, aliases) || capturesLocal(pred, aliases) || proj.Distinct && (holdsPattern(pred) || holdsNonDeterministicCall(pred)) {
+		return true
+	}
+	maps.DeleteFunc(aliases, func(_ string, source ast.Expression) bool { return !holdsNonDeterministicCall(source) })
+	if len(aliases) == 0 {
+		return false
+	}
+	for n := range ast.Walk(pred) {
+		if v, ok := n.(*ast.Variable); ok && aliases[v.Name] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// sortKeyMayFail reports whether evaluating a sort key of proj, over child, may end in an
+// error. The filter of the WITH then stays above the sort: the key is evaluated for every
+// row that reaches the clause, and a filter below would hide the error of a row it drops
+// (rmp #3916).
+func (t *translator) sortKeyMayFail(proj *ast.Projection, child LogicalPlan) bool {
+	if len(proj.OrderBy) == 0 {
+		return false
+	}
+	f := t.facts(child)
+	aliases := projectionAliases(proj)
+	for _, key := range proj.OrderBy {
+		if key == nil {
+			continue
+		}
+		e := key.Expr
+		if v, ok := e.(*ast.Variable); ok && aliases[v.Name] != nil {
+			e = aliases[v.Name]
+		} else if p, ok := e.(*ast.Property); ok {
+			// `WITH n AS m ORDER BY m.k` reads n.
+			if v, ok := p.Receiver.(*ast.Variable); ok && aliases[v.Name] != nil {
+				cp := *p
+				cp.Receiver = aliases[v.Name]
+				e = &cp
+			}
+		}
+		if !neverFails(e, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// neverFails reports whether e is of the forms whose evaluation over a row of f raises no
+// error: a variable, a literal, a parameter, or a property of a variable that holds a node
+// or null, which nothing has deleted.
+func neverFails(e ast.Expression, f *planFacts) bool {
+	switch e := e.(type) {
+	case *ast.Variable, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral, *ast.NullLiteral, *ast.Parameter:
+		return true
+	case *ast.Property:
+		v, ok := e.Receiver.(*ast.Variable)
+		return ok && f.nodes.has(v.Name) && !f.deletes
+	}
+	return false
+}
+
+// holdsNonDeterministicCall reports whether a call in e can give another value the
+// next time ([IsNonDeterministicCall]).
+func holdsNonDeterministicCall(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && IsNonDeterministicCall(fn) {
+			return true
+		}
+	}
+	return false
+}
+
+// capturesLocal reports whether a comprehension or a reduce in pred has a variable that a
+// pattern inside it names and that the source of an alias names as well.
+func capturesLocal(pred ast.Expression, aliases map[string]ast.Expression) bool {
+	captures := func(local string, body ...ast.Expression) bool {
+		if !slices.ContainsFunc(body, func(e ast.Expression) bool { return patternNames(e, local) }) {
+			return false
+		}
+		for _, source := range aliases {
+			if referencesOuterVar(source, func(name string) bool { return name == local }) {
+				return true
+			}
+		}
+		return false
+	}
+	for n := range ast.Walk(pred) {
+		switch v := n.(type) {
+		case *ast.ListComprehension:
+			if captures(v.Variable, v.Predicate, v.Projection) {
+				return true
+			}
+		case *ast.ReduceExpr:
+			if captures(v.AccVar, v.Projection) || captures(v.ElemVar, v.Projection) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// holdsPattern reports whether e holds a pattern or a subquery.
+func holdsPattern(e ast.Expression) bool {
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			return true
+		}
+	}
+	return false
+}
+
+// dropHidden returns plan, the tail of a WITH that projects items, without the
+// columns items holds only for its ORDER BY or WHERE ([ProjectionItem.Hidden]). The scope of
+// the clause ends there: a column left in the row is taken for the variable by the
+// next clause that names it, in `WITH b.k AS x ORDER BY b.j MATCH (b)` as in the
+// subqueries the row seeds at run time (rmp #3826).
+func dropHidden(plan LogicalPlan, items []ProjectionItem) LogicalPlan {
+	if !slices.ContainsFunc(items, func(it ProjectionItem) bool { return it.Hidden }) {
+		return plan
+	}
+	kept := make([]ProjectionItem, 0, len(items)-1)
+	for _, it := range items {
+		if !it.Hidden {
+			kept = append(kept, ProjectionItem{Name: it.Name, Expression: it.Name, Expr: &ast.Variable{Name: it.Name}})
+		}
+	}
+	return NewProjection(kept, plan)
 }
 
 // rewriteWithProjectionAliases returns a copy of pred in which every
@@ -505,9 +663,9 @@ func substScoped(subst map[string]ast.Expression, local string) (map[string]ast.
 	}
 	_, shadows := subst[local]
 	captures := false
-	localSet := map[string]struct{}{local: {}}
+	isLocal := func(name string) bool { return name == local }
 	for name, repl := range subst {
-		if name != local && referencesOuterVar(repl, localSet) {
+		if name != local && referencesOuterVar(repl, isLocal) {
 			captures = true
 			break
 		}
@@ -529,15 +687,15 @@ func substScoped(subst map[string]ast.Expression, local string) (map[string]ast.
 	return inner, fresh
 }
 
-// orderByOverProjection returns the projection the ORDER BY of a
-// row-collapsing RETURN or WITH — DISTINCT or aggregating — must be planned
-// from: proj itself when no sort key reads a projected expression, otherwise a
-// shallow copy whose OrderBy keys read the projection's output columns.
+// orderByOverProjection returns the projection the ORDER BY of a RETURN or WITH must
+// be planned from: proj itself when no sort key reads a projected expression, otherwise
+// a shallow copy whose OrderBy keys read the projection's output columns.
 //
-// # Why (rmp #3314)
+// # Why (rmp #3314, #3868)
 //
-// The Sort of such a projection runs over the collapsed row, which holds the
-// projected columns only: a pre-projection variable has no slot there. openCypher
+// The Sort runs over the projected row, which holds the projected columns only: a
+// pre-projection variable has no slot there, unless a hidden column carries it
+// ([appendOrderByPassthrough]). openCypher
 // still lets a sort key reuse a projected expression, as the whole key or as a
 // part of a larger one (TCK ReturnOrderBy6 [3] `RETURN me.age AS age,
 // count(you.age) AS cnt ORDER BY me.age + count(you.age)`; WithOrderBy2 [23]
@@ -557,7 +715,7 @@ func orderByOverProjection(proj *ast.Projection) *ast.Projection {
 	if proj == nil || len(proj.OrderBy) == 0 {
 		return proj
 	}
-	cols := projectedColumns(proj)
+	cols, parts := projectedColumns(proj)
 	if len(cols) == 0 {
 		return proj
 	}
@@ -566,7 +724,7 @@ func orderByOverProjection(proj *ast.Projection) *ast.Projection {
 		if s == nil || s.Expr == nil {
 			continue
 		}
-		e := cols.subst(s.Expr)
+		e := readColumns(s.Expr, cols, parts)
 		if e == s.Expr {
 			continue
 		}
@@ -593,36 +751,147 @@ type projectedColumn struct {
 	name string
 }
 
-// columnSubst maps the text of every projected expression to its column.
-type columnSubst map[string]projectedColumn
+// columnSubst holds the columns of projected expressions, by the head of the expression
+// ([headOf]). An expression is found by its structure, never by its text: the variable
+// `n.k` in backticks and the property n.k are written alike.
+type columnSubst map[exprHead][]projectedColumn
 
-// projectedColumns returns the [columnSubst] of proj's explicit items. A bare
-// variable projected under its own name maps onto itself and is left out.
-func projectedColumns(proj *ast.Projection) columnSubst {
-	var cols columnSubst
+// exprHead is what tells most expressions apart at a glance: the kind of the outermost
+// node and its name.
+type exprHead struct {
+	kind reflect.Type
+	name string
+}
+
+func headOf(e ast.Expression) exprHead {
+	h := exprHead{kind: reflect.TypeOf(e)}
+	switch n := e.(type) {
+	case *ast.Variable:
+		h.name = n.Name
+	case *ast.Property:
+		h.name = n.Key
+	case *ast.FunctionInvocation:
+		h.name = n.Name
+	case *ast.BinaryOp:
+		h.name = n.Operator
+	case *ast.UnaryOp:
+		h.name = n.Operator
+	}
+	return h
+}
+
+// add records that column name holds the value of e. The first column of an expression
+// stays, and a variable under its own name needs no entry.
+func (c columnSubst) add(e ast.Expression, name string) {
+	if v, ok := e.(*ast.Variable); ok && v.Name == name {
+		return
+	}
+	if _, dup := c.column(e); !dup {
+		h := headOf(e)
+		c[h] = append(c[h], projectedColumn{expr: e, name: name})
+	}
+}
+
+// column returns the name of the column that holds the value of e.
+func (c columnSubst) column(e ast.Expression) (string, bool) {
+	for _, col := range c[headOf(e)] {
+		if sameExpr(reflect.ValueOf(col.expr), reflect.ValueOf(e)) {
+			return col.name, true
+		}
+	}
+	return "", false
+}
+
+var positionType = reflect.TypeFor[ast.Position]()
+
+// sameExpr reports whether two syntax trees are equal, wherever they stand in the
+// source.
+func sameExpr(a, b reflect.Value) bool {
+	if a.IsValid() != b.IsValid() {
+		return false
+	}
+	if !a.IsValid() {
+		return true
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return a.IsNil() == b.IsNil() && (a.IsNil() || sameExpr(a.Elem(), b.Elem()))
+	case reflect.Struct:
+		if a.Type() == positionType {
+			return true
+		}
+		for i := range a.NumField() {
+			if !sameExpr(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice:
+		if a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !sameExpr(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return a.Equal(b)
+	}
+}
+
+// projectedColumns returns the columns an expression above proj can read: cols is for the
+// whole expression and parts for a part of it ([readColumns]).
+//
+// Above the projection a name is first of all an alias. In `RETURN a AS b, b AS a ORDER
+// BY a` the key is the column a, so neither holds a renamed variable whose name another
+// column has. An expression that is no lone variable is recognised as a whole whatever
+// its variables are called above: `RETURN n.k AS n ORDER BY n.k` sorts by the column. A
+// part of a larger one is not when an alias has the name of one of its variables: the
+// `-a` of `RETURN -a AS a ORDER BY abs(-a)` negates the column.
+func projectedColumns(proj *ast.Projection) (cols, parts columnSubst) {
+	aliases := make(map[string]struct{}, len(proj.Items))
 	for _, it := range proj.Items {
 		if it == nil || it.Expr == nil {
 			continue
 		}
 		name := projectionColumnName(it)
-		if v, isVar := it.Expr.(*ast.Variable); isVar && v.Name == name {
-			continue
-		}
-		if cols == nil {
-			cols = make(columnSubst, len(proj.Items))
-		}
-		key := it.Expr.String()
-		if _, dup := cols[key]; !dup {
-			cols[key] = projectedColumn{expr: it.Expr, name: name}
+		if v, ok := it.Expr.(*ast.Variable); !ok || v.Name != name {
+			aliases[name] = struct{}{}
 		}
 	}
-	return cols
+	cols = make(columnSubst, len(proj.Items))
+	for _, it := range proj.Items {
+		if it == nil || it.Expr == nil {
+			continue
+		}
+		if v, ok := it.Expr.(*ast.Variable); ok {
+			if _, hidden := aliases[v.Name]; hidden {
+				continue
+			}
+		}
+		cols.add(it.Expr, projectionColumnName(it))
+	}
+	return cols, cols.without(aliases)
+}
+
+// readColumns returns e, which stands above a projection, with the projected expressions
+// it repeats read from their columns ([projectedColumns]).
+func readColumns(e ast.Expression, cols, parts columnSubst) ast.Expression {
+	if name, ok := cols.column(e); ok {
+		return &ast.Variable{Name: name}
+	}
+	return parts.subst(e)
 }
 
 // targets reports whether name is the column of some entry.
 func (c columnSubst) targets(name string) bool {
-	for _, col := range c {
-		if col.name == name {
+	for _, bucket := range c {
+		if slices.ContainsFunc(bucket, func(col projectedColumn) bool { return col.name == name }) {
 			return true
 		}
 	}
@@ -633,26 +902,48 @@ func (c columnSubst) targets(name string) bool {
 // inside an expression that binds locals, such an expression names the local
 // variable, not the projected one.
 func (c columnSubst) without(locals map[string]struct{}) columnSubst {
-	var out columnSubst
-	for k, col := range c {
-		if referencesOuterVar(col.expr, locals) {
-			if out == nil {
-				out = make(columnSubst, len(c))
-				for k2, col2 := range c {
-					out[k2] = col2
-				}
+	isLocal := func(name string) bool { _, ok := locals[name]; return ok }
+	out := make(columnSubst, len(c))
+	for h, bucket := range c {
+		for _, col := range bucket {
+			if !referencesOuterVar(col.expr, isLocal) {
+				out[h] = append(out[h], col)
 			}
-			delete(out, k)
 		}
-	}
-	if out == nil {
-		return c
 	}
 	return out
 }
 
-// subst returns a copy of e in which every sub-expression whose text is a key
-// of c is replaced by a reference to its column. Nodes are rebuilt only along a
+// withoutColumn returns the entries whose column is not name.
+func (c columnSubst) withoutColumn(name string) columnSubst {
+	out := make(columnSubst, len(c))
+	for h, bucket := range c {
+		for _, col := range bucket {
+			if col.name != name {
+				out[h] = append(out[h], col)
+			}
+		}
+	}
+	return out
+}
+
+// patternNames reports whether a pattern or a subquery in e names the variable name.
+func patternNames(e ast.Expression, name string) bool {
+	for n := range ast.Walk(e) {
+		switch n.(type) {
+		case *ast.PathPattern, *ast.PatternComprehension, *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
+			for m := range mentionedNames(n) {
+				if m == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// subst returns a copy of e in which every sub-expression that has a column
+// in c is replaced by a reference to it. Nodes are rebuilt only along a
 // path that holds a replacement.
 //
 // A list comprehension, quantifier or reduce binds local variables. An entry
@@ -666,8 +957,8 @@ func (c columnSubst) subst(e ast.Expression) ast.Expression { // case-per-AST-no
 	if e == nil || len(c) == 0 {
 		return e
 	}
-	if col, ok := c[e.String()]; ok {
-		return &ast.Variable{Name: col.name}
+	if name, ok := c.column(e); ok {
+		return &ast.Variable{Name: name}
 	}
 	switch n := e.(type) {
 	case *ast.BinaryOp:
@@ -839,10 +1130,14 @@ func (c columnSubst) substMapProjection(n *ast.MapProjection) ast.Expression {
 // entry reading local is dropped. A column named local would be captured by
 // the local variable, so local is renamed to a synthetic name, which no user
 // variable can take ([IsSyntheticVar]); the caller renames its references in
-// the body with rename.
-func (c columnSubst) scoped(local string) (inner columnSubst, renamed string, rename map[string]ast.Expression) {
+// the body with rename. A pattern in body that names local cannot be renamed: local then
+// keeps its name, and the expressions of the column of that name are not replaced.
+func (c columnSubst) scoped(local string, body ...ast.Expression) (inner columnSubst, renamed string, rename map[string]ast.Expression) {
 	if local == "" {
 		return c, local, nil
+	}
+	if c.targets(local) && slices.ContainsFunc(body, func(e ast.Expression) bool { return patternNames(e, local) }) {
+		return c.without(map[string]struct{}{local: {}}).withoutColumn(local), local, nil
 	}
 	if c.targets(local) {
 		fresh := anonVarPrefix + "order_by_" + local
@@ -856,7 +1151,7 @@ func (c columnSubst) scoped(local string) (inner columnSubst, renamed string, re
 // list comprehension.
 func (c columnSubst) substListComprehension(n *ast.ListComprehension) ast.Expression {
 	src := c.subst(n.Source)
-	inner, local, rename := c.scoped(n.Variable)
+	inner, local, rename := c.scoped(n.Variable, n.Predicate, n.Projection)
 	pred, proj := n.Predicate, n.Projection
 	if rename != nil {
 		pred, proj = substVarRefs(pred, rename), substVarRefs(proj, rename)
@@ -873,8 +1168,8 @@ func (c columnSubst) substListComprehension(n *ast.ListComprehension) ast.Expres
 // substReduce is the *ast.ReduceExpr case of [columnSubst.subst].
 func (c columnSubst) substReduce(n *ast.ReduceExpr) ast.Expression {
 	init, src := c.subst(n.Init), c.subst(n.Source)
-	inner, acc, renameAcc := c.scoped(n.AccVar)
-	inner, elem, renameElem := inner.scoped(n.ElemVar)
+	inner, acc, renameAcc := c.scoped(n.AccVar, n.Projection)
+	inner, elem, renameElem := inner.scoped(n.ElemVar, n.Projection)
 	proj := n.Projection
 	if renameAcc != nil {
 		proj = substVarRefs(proj, renameAcc)
@@ -937,62 +1232,72 @@ func (c columnSubst) substPatternComprehension(n *ast.PatternComprehension) ast.
 // and the downstream Sort can resolve it. Aggregating WITHs and DISTINCT
 // projections skip this augmentation because their output schema is
 // strictly defined by the aggregation contract / DISTINCT contract.
-func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preVars []string, hoistKeys bool) []ProjectionItem {
-	if proj == nil || len(proj.OrderBy) == 0 {
-		return items
-	}
-	if proj.Distinct {
-		return items
-	}
-	preSet := make(map[string]struct{}, len(preVars))
-	for _, v := range preVars {
-		preSet[v] = struct{}{}
+//
+// It returns the items and the projection whose sort keys read them.
+func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, pre nameView, hoistKeys bool) ([]ProjectionItem, *ast.Projection) {
+	if proj == nil || len(proj.OrderBy) == 0 || proj.Distinct {
+		return items, proj
 	}
 	itemNames := make(map[string]struct{}, len(items))
 	for _, it := range items {
-		if it.Name != "" {
-			itemNames[it.Name] = struct{}{}
-		}
-		if it.Expression != "" {
-			itemNames[it.Expression] = struct{}{}
-		}
+		itemNames[it.Name] = struct{}{}
 	}
-	// Collect variable names referenced by ORDER BY but not yet in items.
-	//
 	// HOIST THE KEY INSTEAD OF THE ENTITY (rmp #2662). A key of the shape
-	// `var.prop` is projected as its OWN hidden column, so the Sort reads the
-	// scalar from a row slot and the entity never has to survive the projection
-	// at all. Everything else keeps the entity passthrough below. See
-	// [hoistableSortKeyItem] for the conditions and for why they are what they
-	// are.
+	// `var.prop` is projected as its OWN hidden column, which the key then names, so
+	// the entity never has to survive the projection at all. Everything else keeps
+	// the entity passthrough below. See [hoistableSortKeyItem] for the conditions and
+	// for why they are what they are.
 	//
 	// hoisted is separate from itemNames on purpose: itemNames is what
 	// collectOrderByVars consults to decide whether a VARIABLE still needs a
-	// passthrough, and a hoisted key column is not a variable binding. Polluting
-	// it would let a hidden key column suppress a passthrough that is genuinely
-	// needed, because Cypher admits a backtick-quoted identifier whose spelling
-	// is exactly a property path.
+	// passthrough, and a hoisted key column is not a variable binding.
 	hoisted := make(map[string]struct{}, len(proj.OrderBy))
-	var added []string
-	for _, s := range proj.OrderBy {
+	keys := slices.Clone(proj.OrderBy)
+	var added nameView
+	for i, s := range proj.OrderBy {
 		if s == nil {
 			continue
 		}
-		if it, ok := hoistableSortKeyItem(s.Expr, preSet, itemNames, hoisted, hoistKeys); ok {
-			items = append(items, it)
-			hoisted[it.Name] = struct{}{}
+		it, ok := hoistableSortKeyItem(s.Expr, pre, itemNames, hoistKeys)
+		if !ok {
+			collectOrderByVars(s.Expr, pre, itemNames, &added)
 			continue
 		}
-		collectOrderByVars(s.Expr, preSet, itemNames, &added)
+		if _, dup := hoisted[it.Name]; !dup {
+			items = append(items, it)
+			hoisted[it.Name] = struct{}{}
+		}
+		cp := *s
+		cp.Expr = &ast.Variable{Name: it.Name}
+		keys[i] = &cp
 	}
-	for _, v := range added {
+	for _, v := range added.slice() {
 		items = append(items, ProjectionItem{
 			Name:       v,
 			Expression: v,
 			Expr:       &ast.Variable{Name: v},
 			Hidden:     true, // ORDER-BY passthrough; excluded from output cols (#1805)
 		})
-		itemNames[v] = struct{}{}
+	}
+	if len(hoisted) == 0 {
+		return items, proj
+	}
+	cp := *proj
+	cp.OrderBy = keys
+	return items, &cp
+}
+
+// appendWherePassthrough appends to items a hidden passthrough of every variable of
+// pre that the WHERE predicate pred reads and items does not carry (rmp #3835).
+func appendWherePassthrough(items []ProjectionItem, pred ast.Expression, pre nameView) []ProjectionItem {
+	itemNames := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		itemNames[it.Name] = struct{}{}
+	}
+	var added nameView
+	collectOrderByVars(pred, pre, itemNames, &added)
+	for _, v := range added.slice() {
+		items = append(items, ProjectionItem{Name: v, Expression: v, Expr: &ast.Variable{Name: v}, Hidden: true})
 	}
 	return items
 }
@@ -1011,9 +1316,8 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preV
 // MemProfileRate=1, that path was 840 001 allocated objects, 7.00 per row, on a
 // query that ships ten.
 //
-// Projecting the key itself removes the reason to carry the entity: the Sort
-// resolves `p.salary` by direct schema lookup (case 1 of the physical builder's
-// irSortKeys), so there is no per-row key evaluation either. It is the shape
+// Projecting the key itself removes the reason to carry the entity: the sort key
+// becomes a reference to the column (case 1 of the physical builder's irSortKeys), so there is no per-row key evaluation either. It is the shape
 // PostgreSQL has always planned — a non-output ORDER BY expression becomes a
 // resjunk target-list entry, computed once per row with the rest of the
 // projection and stripped before the rows reach the client — and the shape
@@ -1022,31 +1326,25 @@ func appendOrderByPassthrough(items []ProjectionItem, proj *ast.Projection, preV
 //
 // # Why ONLY `var.prop`
 //
-// The hoist moves an evaluation from the sort operator into the projection, and
-// the two do not treat failure alike: [exec.sortKeyValue] maps an evaluator
-// error to NULL, whereas a projection item's error fails the query. Restricting
-// the hoist to a property read off a bare variable keeps the change to the shape
-// the defect is about, and every remaining shape keeps the entity passthrough
-// and the behaviour it had. The residual error difference this shape can still
-// produce — a property read on a non-entity, e.g. `UNWIND ['a'] AS s RETURN 1 AS
-// x ORDER BY s.foo` — is neutralised in the physical builder, which gives every
-// Hidden item the same error-to-NULL contract sortKeyValue applies.
+// Restricting the hoist to a property read off a bare variable keeps the change to
+// the shape the defect is about, and every remaining shape keeps the entity
+// passthrough. Where the key is evaluated does not show: an error of it ends the
+// statement in the projection as it does in the sort (rmp #3916).
 //
 // # The conditions
 //
 //   - e is `variable.key` with a BARE variable receiver. A receiver that is
 //     itself an expression may not be row-local in the pre-projection scope.
-//   - The receiver is in scope BEFORE this projection (preSet). Otherwise it is
+//   - The receiver is in scope BEFORE this projection (pre). Otherwise it is
 //     an alias, which the post-projection row already carries and which
 //     irSortKeys resolves by name today.
 //   - The receiver is NOT one of the projection's own output names. `RETURN
 //     p.firstName AS p ORDER BY p.salary` reads `p.salary` off the ALIAS, and
 //     hoisting would silently re-point it at the pre-projection node.
-//   - The rendered name collides with nothing: not with an item name or
-//     expression string (the post-projection schema reset would let the later
-//     entry win and re-point a real output column), and not with a
-//     pre-projection variable that a passthrough may still add.
-func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[string]struct{}, hoistKeys bool) (ProjectionItem, bool) {
+//   - The rendered name collides with nothing: not with an item name, whose column
+//     it would replace, and not with a pre-projection variable that a passthrough
+//     may still add.
+func hoistableSortKeyItem(e ast.Expression, pre nameView, itemNames map[string]struct{}, hoistKeys bool) (ProjectionItem, bool) {
 	if !hoistKeys {
 		return ProjectionItem{}, false
 	}
@@ -1064,25 +1362,17 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 	if !ok {
 		return ProjectionItem{}, false
 	}
-	if _, inPre := preSet[recv.Name]; !inPre {
+	if !pre.has(recv.Name) {
 		return ProjectionItem{}, false
 	}
 	if _, shadowed := itemNames[recv.Name]; shadowed {
 		return ProjectionItem{}, false
 	}
-	// The name is the SortItem.Expression the physical builder will look up:
-	// applyProjectionTail stores s.Expr.String() and the projection's schema
-	// reset registers ProjectionItem.Name, so the two must be the same string.
 	name := prop.String()
 	if _, taken := itemNames[name]; taken {
 		return ProjectionItem{}, false
 	}
-	if _, taken := preSet[name]; taken {
-		return ProjectionItem{}, false
-	}
-	if _, dup := hoisted[name]; dup {
-		// A second ORDER BY term on the same key (`ORDER BY p.x, p.x DESC`)
-		// reads the column the first one already projected.
+	if pre.has(name) {
 		return ProjectionItem{}, false
 	}
 	return ProjectionItem{
@@ -1094,7 +1384,7 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 }
 
 // collectOrderByVars walks the expression and appends to *out every variable
-// name that exists in preSet but not in itemNames, deduplicated. Helper for
+// name that exists in pre but not in itemNames, deduplicated. Helper for
 // appendOrderByPassthrough.
 //
 // The walk covers every expression form, including the ones that open a
@@ -1105,8 +1395,8 @@ func hoistableSortKeyItem(e ast.Expression, preSet, itemNames, hoisted map[strin
 // a row without the variable, so every row sorts as NULL and the ORDER BY is
 // silently ignored (rmp #3312). The variables a comprehension or reduce binds
 // itself are local and are not collected.
-func collectOrderByVars(e ast.Expression, preSet, itemNames map[string]struct{}, out *[]string) {
-	c := orderByVarCollector{preSet: preSet, itemNames: itemNames, out: out}
+func collectOrderByVars(e ast.Expression, pre nameView, itemNames map[string]struct{}, out *nameView) {
+	c := orderByVarCollector{pre: pre, itemNames: itemNames, out: out}
 	c.expr(e)
 }
 
@@ -1114,9 +1404,9 @@ func collectOrderByVars(e ast.Expression, preSet, itemNames map[string]struct{},
 // shadow counts, per name, the enclosing comprehension or reduce scopes that
 // bind it locally; a shadowed name does not refer to the pre-projection row.
 type orderByVarCollector struct {
-	preSet    map[string]struct{}
+	pre       nameView
 	itemNames map[string]struct{}
-	out       *[]string
+	out       *nameView
 	shadow    map[string]int
 }
 
@@ -1126,18 +1416,13 @@ func (c *orderByVarCollector) name(v string) {
 	if c.shadow[v] > 0 {
 		return
 	}
-	if _, inPre := c.preSet[v]; !inPre {
+	if !c.pre.has(v) {
 		return
 	}
 	if _, exists := c.itemNames[v]; exists {
 		return
 	}
-	for _, existing := range *c.out {
-		if existing == v {
-			return
-		}
-	}
-	*c.out = append(*c.out, v)
+	*c.out = c.out.with(v)
 }
 
 // bind opens a local scope for names; the returned function closes it.
@@ -1164,7 +1449,7 @@ func (c *orderByVarCollector) optName(v *string) {
 
 // path records every variable of a path pattern and walks its property maps.
 // A pattern variable that names a pre-projection variable refers to it; any
-// other pattern variable is new and never in preSet.
+// other pattern variable is new and never in pre.
 func (c *orderByVarCollector) path(p *ast.PathPattern) {
 	if p == nil {
 		return
@@ -1307,7 +1592,7 @@ func (c *orderByVarCollector) expr(e ast.Expression) {
 //     reserved. [ExprIsDeterministic] is the gate.
 //   - s+k OVERFLOWING int64 for literal bounds. Saturating would silently drop
 //     the LIMIT, and Neo4j's Math.addExact would THROW where this engine's
-//     pinned contract (internal/sim/surface_order.go, "SKIP past the end") says a
+//     contract ("SKIP past the end") says a
 //     SKIP beyond the input returns zero rows and no error. Refusing to fuse
 //     leaves Sort → Skip → Limit, which returns those zero rows.
 //

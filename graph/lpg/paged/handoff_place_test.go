@@ -170,6 +170,12 @@ func hasEdgeOK(ctx context.Context, pg *paged.Graph[int, int64], src, dst int) (
 // hand-off token, and a second newcomer that arrives during that attempt
 // defers to it for the adaptive limit instead of committing first. The
 // writer commits on its second attempt, before the second newcomer.
+//
+// The deferral is bounded by design (mvcc.MaxBargeDefer, "a priority hint,
+// not an exclusion"): when the host deschedules the re-run for longer than
+// the limit, the newcomer commits first after deferring the whole limit, and
+// the writer runs a third attempt. That outcome is accepted only with that
+// proof of deferral (rmp #3760); a newcomer that commits first sooner fails.
 func TestRefusedWriterKeepsItsPlace(t *testing.T) {
 	t.Parallel()
 	pg, markClosed := openPanicFamily(t, &paged.Options{})
@@ -228,8 +234,11 @@ func TestRefusedWriterKeepsItsPlace(t *testing.T) {
 	// Attempt 2 (the re-run): a second newcomer arrives and must defer.
 	awaitStep(steps[1].snapshot, "the re-run")
 	second := make(chan result, 1)
+	var deferred atomic.Int64 // the second newcomer's arrival to its commit, in ns
 	go func() {
+		start := time.Now()
 		ts, err := newcomer(4)
+		deferred.Store(int64(time.Since(start)))
 		second <- result{ts, err}
 	}()
 	time.Sleep(2 * time.Millisecond) // well inside the 50 ms deferral
@@ -249,11 +258,22 @@ func TestRefusedWriterKeepsItsPlace(t *testing.T) {
 	if w.err != nil {
 		t.Fatalf("refused writer: %v, want it to keep its place and commit", w.err)
 	}
-	if k := attempts.Load(); k != 2 {
-		t.Fatalf("refused writer ran %d attempts, want 2 (refused once, then committed)", k)
+	if n.err != nil {
+		t.Fatalf("second newcomer: %v", n.err)
 	}
-	if n.err != nil || n.ts <= w.ts {
-		t.Fatalf("second newcomer committed at %d (%v), want after the writer's %d", n.ts, n.err, w.ts)
+	k := attempts.Load()
+	if n.ts < w.ts {
+		// The newcomer went first: legitimate only once its deferral expired,
+		// and then the writer's re-run was refused by it and ran once more.
+		if d := time.Duration(deferred.Load()); d < mvcc.MaxBargeDefer {
+			t.Fatalf("second newcomer committed at %d, before the writer's %d, after %v: it did not defer for %v", n.ts, w.ts, d, mvcc.MaxBargeDefer)
+		}
+		if k != 3 {
+			t.Fatalf("refused writer ran %d attempts after the newcomer's expired deferral, want 3", k)
+		}
+		t.Logf("the re-run outlasted the %v deferral (host load): newcomer at %d, writer at %d after 3 attempts", mvcc.MaxBargeDefer, n.ts, w.ts)
+	} else if k != 2 {
+		t.Fatalf("refused writer ran %d attempts, want 2 (refused once, then committed)", k)
 	}
 	if h := waits.Handoffs(); h != 0 {
 		t.Fatalf("WaitTable.Handoffs() = %d, want 0", h)

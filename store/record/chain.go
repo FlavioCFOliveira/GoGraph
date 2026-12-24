@@ -610,6 +610,37 @@ func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, 
 	return s.walkParts(ctx, sc, ref, owner, nil, func(page uint64, _ int) bool { return yield(page) })
 }
 
+// AllocOwner returns the owner id stored in the chain page or head run that first,
+// the page pointer of a CHAINALLOC undo record, names. ok is false when first names
+// neither: [ChainStore.RollbackAlloc] reports that. The id may be that of a node or a
+// relationship, or name another kind of chain.
+func (s *ChainStore) AllocOwner(ctx context.Context, first PagePtr) (owner uint64, ok bool, err error) {
+	page := first.Page()
+	if page == 0 || page >= s.alloc.Extent() || pagefile.IsReservedPage(pagefile.FileKindProps, page) {
+		return 0, false, nil
+	}
+	if first.Offset() == 0 {
+		sc := s.scratch()
+		defer s.pool.Put(sc)
+		if err := s.pager.ReadPage(ctx, pagefile.FileKindProps, page, &sc.words); err != nil {
+			return 0, false, err
+		}
+		h := pagefile.HeaderFromWords([4]uint64(sc.words[:4]))
+		return h.Owner, h.Type == pagefile.PageTypeOverflow, nil
+	}
+	_, unit, ok := runLocation(first)
+	if !ok || s.dyn == nil {
+		return 0, false, nil
+	}
+	var head [dynHeadWords]uint64
+	var w [2]uint64
+	if _, err := s.dyn.io.copyWordsSection(ctx, nil, pagefile.FileKindProps, page, head[:], runWord(unit), w[:]); err != nil {
+		return 0, false, err
+	}
+	h, herr := checkRunHeader(&head, page, unit, w[0], w[1])
+	return h.owner, herr == nil && h.kind == OwnerChain, nil
+}
+
 // walkParts walks the chain ref: for a packed chain (§10.5) it reads and
 // validates the head run, calls head with the head bytes (aliasing sc; nil
 // head skips it; false stops the walk) and then walks the whole pages that
@@ -617,6 +648,9 @@ func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, 
 func (s *ChainStore) walkParts(ctx context.Context, sc *chainScratch, ref ChainRef, owner uint64,
 	head func([]byte) bool, visit func(page uint64, used int) bool,
 ) error {
+	if s.dyn != nil {
+		s.dyn.at(stepChain, owner)
+	}
 	if !ref.Packed() {
 		return s.walk(ctx, sc, ref, owner, visit)
 	}

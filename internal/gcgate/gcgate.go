@@ -43,7 +43,7 @@ import (
 // synthetic store (one checkpoint, forced against skipped): live 16.6 MiB,
 // peak +7.5 MiB; live 53.6 MiB, peak +25.3 MiB; live 150 MiB, +60 MiB; live
 // 490 MiB, +136 MiB. At 64 MiB a skip therefore costs at most about 32 MiB of
-// peak, while every store the simulator checkpoints runs on a 2-6 MiB live
+// peak, while every store the former deterministic simulator checkpointed ran on a 2-6 MiB live
 // heap and skips, and the audited production store (1.6-4.1 GiB live) keeps
 // every forced collection and the rmp #3144 bound.
 const CheckpointThreshold = 64 << 20

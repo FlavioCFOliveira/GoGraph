@@ -4,14 +4,39 @@ import (
 	"bufio"
 	"context"
 	"encoding/csv"
+	"errors"
+	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
+
+// ErrCRLFInKey is returned by [Write], [WriteCtx], [WriteStore] and
+// [WriteStoreCtx] when a node key written to the edge list contains a carriage
+// return followed by a line feed.
+//
+// The reader parses with [encoding/csv], which removes the carriage return of
+// every CR LF, inside a quoted field too, so such a key would read back with
+// its CR LF turned into LF. CSV has no escape that could carry it, so the
+// writer fails with this typed error instead (rmp #3761). A lone carriage
+// return or line feed round-trips.
+var ErrCRLFInKey = errors.New("csv: node key contains CR LF, which the CSV reader cannot read back")
+
+// checkKeyCells returns an error wrapping [ErrCRLFInKey] when the source or
+// destination key cell of a row contains CR LF.
+func checkKeyCells(src, dst string) error {
+	for _, s := range [2]string{src, dst} {
+		if strings.Contains(s, "\r\n") {
+			return fmt.Errorf("%w: %q", ErrCRLFInKey, s)
+		}
+	}
+	return nil
+}
 
 // Write streams every edge of a in src,dst,weight order to w.
 // Returns the number of rows written.
@@ -119,6 +144,14 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 			}
 			srcCell := src
 			dstCell := names[uint64(n)]
+			if err := checkKeyCells(srcCell, dstCell); err != nil {
+				cw.Flush()
+				// Best-effort: persist the rows already emitted before
+				// reporting the refusal; the refusal is the result.
+				_ = bw.Flush()
+				metrics.IncCounter("graph.io.csv.WriteCtx.errors", 1)
+				return written, err
+			}
 			// A weightless source (Config.Weightless) carries no weights column,
 			// so ws is nil; emit "0", identical to a genuine 0 weight.
 			var weight int64

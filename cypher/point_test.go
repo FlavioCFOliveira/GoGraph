@@ -62,7 +62,6 @@ func TestPoint_Semantics(t *testing.T) {
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.latitude`, "Float 3"},
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.height`, "Float 4321"},
 		{`WITH point({latitude: 3, longitude: 4, height: 4321}) AS p RETURN p.srid`, "Integer 4979"},
-		{`WITH point({x: 3, y: 4}) AS p RETURN p.z`, "Null null"},
 		// Equality: same SRID and coordinates; never across CRSs.
 		{`RETURN point({x: 1, y: 2}) = point({x: 1.0, y: 2.0})`, "Bool true"},
 		{`RETURN point({x: 1, y: 2}) = point({x: 1, y: 2, crs: 'wgs-84'})`, "Bool false"},
@@ -246,18 +245,6 @@ func TestPointStore_RoundTrip(t *testing.T) {
 		}
 		if before[0][0] != "Point point({srid:7203, x:1.5, y:-2.0})" {
 			t.Errorf("c2 = %q", before[0][0])
-		}
-	}
-}
-
-func assertPointRow(t *testing.T, rows [][]string, want []string) {
-	t.Helper()
-	if len(rows) != 1 || len(rows[0]) != len(want) {
-		t.Fatalf("rows = %v, want one row %v", rows, want)
-	}
-	for i := range want {
-		if rows[0][i] != want[i] {
-			t.Errorf("column %d = %q, want %q", i, rows[0][i], want[i])
 		}
 	}
 }

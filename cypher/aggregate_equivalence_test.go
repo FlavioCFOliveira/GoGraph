@@ -218,12 +218,9 @@ func TestUnion_IntFloat_Equivalence(t *testing.T) {
 	}
 }
 
-// #1868 (F2 follow-up) — count(DISTINCT …) must collapse a NodeValue and an
-// IntegerValue carrying its raw ID into one equivalence class, exactly as
-// F2 fixed for Integer/Float. This is the audit's exact repro: `n` (a
-// NodeValue after WITH re-binds it) and `id(n)` (an IntegerValue) refer to
-// the same node, so NodeValue.Equal already treats them as equal — the bug
-// was EquivalentHash disagreeing and hiding that equality from DISTINCT.
+// A node and the integer equal to its id are values of different types, so they
+// are not equivalent (CIP2016-06-14) and count(DISTINCT …) keeps both (rmp #3783,
+// which reverses the reading of #1868).
 func TestAggDistinct_NodeInteger_Equivalence(t *testing.T) {
 	t.Parallel()
 	eng := newAggEngine(t)
@@ -233,8 +230,8 @@ func TestAggDistinct_NodeInteger_Equivalence(t *testing.T) {
 	if !ok {
 		t.Fatalf("c: want IntegerValue, got %T (%v)", row["c"], row["c"])
 	}
-	if int64(got) != 1 {
-		t.Errorf("count(DISTINCT n, id(n)) = %d, want 1 (n and id(n) refer to the same node)", int64(got))
+	if int64(got) != 2 {
+		t.Errorf("count(DISTINCT n, id(n)) = %d, want 2 (a node and an integer)", int64(got))
 	}
 }
 

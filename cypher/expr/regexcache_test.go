@@ -10,9 +10,11 @@ package expr
 // Eval(`=~`) is covered alongside, using the shared cache.
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -223,7 +225,7 @@ func TestRegexCache_ConcurrentDistinctPatterns(t *testing.T) {
 }
 
 // TestEval_RegexMatch_EndToEnd verifies the `=~` operator through Eval (using
-// the shared cache) preserves match and invalid-pattern (NULL) semantics.
+// the shared cache) matches the whole subject and raises the error of an invalid pattern.
 func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 	mkStr := func(v string) *ast.StringLiteral { return &ast.StringLiteral{Value: v} }
 	mkRegex := func(subject, pattern string) *ast.BinaryOp {
@@ -239,8 +241,9 @@ func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 		{"match", "hello", "h.*o", BoolValue(true)},
 		{"no_match", "hello", "^z", BoolValue(false)},
 		{"anchored_match", "abc123", "^abc[0-9]+$", BoolValue(true)},
-		{"invalid_pattern_null", "anything", "[", Null},
-		{"another_invalid_null", "x", "a(b", Null},
+		{"invalid_pattern", "anything", "[", nil},
+		{"another_invalid", "x", "a(b", nil},
+		{"closes_the_anchoring_group", "a", "a)|(b", nil},
 		// openCypher `=~` is an anchored full-string match (Java
 		// Matcher.matches()), so an empty pattern matches ONLY the empty
 		// string. "x" =~ "" is therefore false — Go's unanchored MatchString
@@ -255,6 +258,13 @@ func TestEval_RegexMatch_EndToEnd(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := Eval(mkRegex(tc.subject, tc.pattern), RowContext{}, nil, nullRegStub{})
+			if tc.want == nil {
+				var ee *EvalError
+				if !errors.As(err, &ee) || !strings.HasPrefix(ee.Msg, "ArgumentError:") || strings.Contains(ee.Msg, `\A`) {
+					t.Fatalf("%q =~ %q: got %v, error %v, want an ArgumentError that names the pattern", tc.subject, tc.pattern, got, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Eval error: %v", err)
 			}

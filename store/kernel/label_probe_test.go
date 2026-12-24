@@ -246,8 +246,8 @@ func TestNodeCursor_ExistsWithLabelMatchesSingle(t *testing.T) {
 // reads: a node without labels costs the node page only, whatever its body;
 // a dynamic-run body with labels costs the node page and the run page: the
 // slot re-check reads no page while the node page's optimistic version still
-// validates (task 3604) — fewer than Single, which also copies and parses the
-// whole body and copies the slot again.
+// validates (task 3604). Single costs the same two pages (rmp #3940), and also
+// copies and parses the whole body.
 func TestNodeCursor_ExistsWithLabelPageAccesses(t *testing.T) {
 	t.Parallel()
 	g := openGraph(t)
@@ -311,8 +311,8 @@ func TestNodeCursor_ExistsWithLabelPageAccesses(t *testing.T) {
 	if got := accesses(labelProbe(bare)); got != 1 {
 		t.Fatalf("ExistsWithLabel of an unlabelled dynamic-body node: %d page accesses, want 1", got)
 	}
-	if got, ref := accesses(labelProbe(labelled)), accesses(single(labelled)); got != 2 || got >= ref {
-		t.Fatalf("ExistsWithLabel of a labelled dynamic-body node: %d page accesses (want 2), Single %d", got, ref)
+	if got, ref := accesses(labelProbe(labelled)), accesses(single(labelled)); got != 2 || ref != 2 {
+		t.Fatalf("a labelled dynamic-body node: ExistsWithLabel %d page accesses, Single %d, want 2 and 2", got, ref)
 	}
 }
 

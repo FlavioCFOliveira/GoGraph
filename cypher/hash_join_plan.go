@@ -141,17 +141,20 @@ func tryBuildHashJoin(
 		return nil, false, nil
 	}
 
-	outerVars := collectPlanVars(apply.Outer)
-	innerVars := collectPlanVars(apply.Inner)
-	if len(outerVars) == 0 || len(innerVars) == 0 {
-		return nil, false, nil
-	}
-
 	// Decompose the predicate into top-level AND conjuncts and find an
 	// equi-join conjunct that straddles the two arms.
 	conjuncts := splitConjuncts(sel.PredicateExpr)
-	keyIdx, key := findEquiJoinKey(conjuncts, outerVars, innerVars)
+	keyIdx, key := bopts.joinKey(conjuncts, apply)
 	if keyIdx < 0 {
+		return nil, false, nil
+	}
+	// The inner arm of a plan whose outer arm writes must read only after every
+	// outer write: the translator places an Eager over such an outer arm (rmp
+	// #3732), and the nested loop re-initialises the inner arm per outer row,
+	// after that Eager has drained. The hash join initialises its build (inner)
+	// arm BEFORE its probe (outer) arm, so the build arm could snapshot the
+	// graph before the outer writes ran.
+	if bopts.outerArmWrites(apply) {
 		return nil, false, nil
 	}
 
@@ -175,23 +178,23 @@ func tryBuildHashJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	outerWidth := schemaWidth(schema)
-	// Snapshot the probe-side schema (outer columns only) for the probe key fn.
-	probeSchema := copySchema(schema)
+	outerWidth := bopts.columns(schema)
+	innerKeyExpr := key.innerKey
+	outerKeyExpr := key.outerKey
+	// Each key is evaluated on the rows of its own arm, so its plan is made while
+	// the scope facts are those of that arm: the outer facts before beginArm, the
+	// inner ones before endArm moves them behind the outer columns. Both layouts are
+	// frozen at plan-build time (#2645) and only read afterwards, so both are safe to
+	// share across the join's parallel workers. Only the names each key can read are
+	// bound, each whole (rmp #3326, [nodeRefsUse]).
+	probeKeySchema := newRowSchema(columnsFor(schema, outerKeyExpr))
+	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	// Build the inner (build) arm with a fresh schema, then merge with the
 	// outer offset — identical bookkeeping to the *ir.Apply case in
 	// buildOperator (including the bopts metadata column shifts).
 	innerSchema := map[string]int{}
-	var preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys map[string]struct{}
-	var preTripletLen int
-	if bopts != nil {
-		preEdgeKeys = setSnap(bopts.edgeVarMeta)
-		prePathChainKeys = setSnap(bopts.pathVarChain)
-		prePathMetaKeys = setSnap(bopts.pathVarMeta)
-		preVLEKeys = setSnap(bopts.vleRelMeta)
-		preTripletLen = len(bopts.expandTripletSeq)
-	}
+	outerFacts := bopts.beginArm()
 	// Note: a plain (uncorrelated) Apply's inner ir.Argument leaf is never seeded
 	// with outer data — it emits a single empty row per Init (Cartesian). The
 	// inner build allocates its own fresh exec.Argument for that leaf, so the
@@ -200,28 +203,13 @@ func tryBuildHashJoin(
 	if err != nil {
 		return nil, false, err
 	}
-	// Resolve the arm's plans before the rebase below (see rowbind.go).
-	bopts.flushBindPlans()
+	innerWidth := bopts.columns(innerSchema)
+	buildKeySchema := newRowSchema(columnsFor(innerSchema, innerKeyExpr))
+	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	bopts.endArm(outerFacts, outerWidth)
 	for k, v := range innerSchema {
 		schema[k] = v + outerWidth
 	}
-	shiftApplyMetaColumns(bopts, outerWidth, preEdgeKeys, prePathChainKeys, prePathMetaKeys, preVLEKeys, preTripletLen)
-
-	// The build-side (inner) key function evaluates innerKey against an
-	// inner-only row using the fresh inner schema (0-based, exactly the row
-	// shape the build operator emits before the join combines arms). The
-	// probe-side (outer) key function uses the outer schema.
-	// Freeze both key layouts at plan-build time (#2645): each key fn below runs
-	// once per row, and a rowSchema is written once here and only ever read
-	// afterwards, so both are safe to share across the join's parallel workers.
-	buildKeySchema := newRowSchema(copySchema(innerSchema))
-	probeKeySchema := newRowSchema(probeSchema)
-	innerKeyExpr := key.innerKey
-	outerKeyExpr := key.outerKey
-
-	// Only the names each key can read, each whole (rmp #3326, [nodeRefsUse]).
-	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
-	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
 		rc := buildRowCtx(row, buildKeyPlan)
@@ -258,6 +246,10 @@ func tryBuildHashJoin(
 			WithByteBudget(hjMB, hjEst)
 	}
 
+	if op, err = applyRelDisjoint(op, apply, schema, bopts); err != nil {
+		return nil, false, err
+	}
+
 	// Re-apply every residual conjunct (all but the chosen key) as a Filter on
 	// the combined row, preserving Selection(fullPredicate, …) semantics.
 	residual := make([]ast.Expression, 0, len(conjuncts)-1)
@@ -268,9 +260,9 @@ func tryBuildHashJoin(
 		residual = append(residual, c)
 	}
 	if len(residual) > 0 {
-		combinedSchema := copySchema(schema)
-		op = buildResidualFilter(op, residual, combinedSchema, g, params, reg, bopts)
+		op = buildResidualFilter(op, residual, columnsForAll(schema, residual, nil), g, params, reg, bopts)
 	}
+	bopts.noteWidth(sel, schema, outerWidth+innerWidth)
 	hashJoinBuildCount.Add(1)
 	return op, true, nil
 }
@@ -303,6 +295,63 @@ func buildResidualFilter(
 		}
 		return expr.BoolValue(true), nil
 	})
+}
+
+// joinKey is [findEquiJoinKey] over the variables the two arms of apply bind. Which
+// conjunct is the key depends only on the variables the equalities mention, so only
+// those are looked up in the arms, through the build's [planIndex]; a predicate with
+// no equality reads neither arm.
+func (b *buildOpts) joinKey(conjuncts []ast.Expression, apply *ir.Apply) (int, equiJoinKey) {
+	var outer, inner map[string]struct{}
+	for _, c := range conjuncts {
+		if bin, ok := c.(*ast.BinaryOp); !ok || bin.Operator != "=" {
+			continue
+		}
+		x, span := b.indexOf(apply)
+		for n := range ast.Walk(c) {
+			v, ok := n.(*ast.Variable)
+			if !ok {
+				continue
+			}
+			if spanHas(x.binds[v.Name], span.lo, span.mid) {
+				outer = addFact(outer, v.Name)
+			}
+			if spanHas(x.binds[v.Name], span.mid, span.hi) {
+				inner = addFact(inner, v.Name)
+			}
+		}
+	}
+	if len(outer) == 0 || len(inner) == 0 {
+		return -1, equiJoinKey{}
+	}
+	return findEquiJoinKey(conjuncts, outer, inner)
+}
+
+// outerArmWrites reports whether the outer arm of apply holds an updating operator,
+// as [ir.ContainsWrite] does.
+func (b *buildOpts) outerArmWrites(apply *ir.Apply) bool {
+	x, span := b.indexOf(apply)
+	return spanHas(x.writes, span.lo, span.mid)
+}
+
+// indexOf returns the index that covers apply and the positions of its arms. The
+// build meets a chain of clauses from its last Apply down, so the index made for the
+// first serves the rest; an Apply it does not cover, that of a subquery body or of a
+// rewritten plan, gets an index of its own.
+func (b *buildOpts) indexOf(apply *ir.Apply) (*planIndex, planSpan) {
+	if b.planIndex != nil {
+		if span, ok := b.planIndex.arms[apply]; ok {
+			return b.planIndex, span
+		}
+	}
+	b.planIndex = newPlanIndex(apply)
+	return b.planIndex, b.planIndex.arms[apply]
+}
+
+// spanHas reports whether an ascending list of positions has one in [lo, hi).
+func spanHas(positions []int32, lo, hi int32) bool {
+	i, _ := slices.BinarySearch(positions, lo)
+	return i < len(positions) && positions[i] < hi
 }
 
 // splitConjuncts flattens a top-level AND tree into its conjuncts. A non-AND
@@ -382,9 +431,11 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 		if p == nil {
 			return
 		}
-		for _, v := range p.Vars() {
-			if v != "" {
-				out[v] = struct{}{}
+		if !passesVarsOn(p) {
+			for _, v := range p.Vars() {
+				if v != "" {
+					out[v] = struct{}{}
+				}
 			}
 		}
 		for _, c := range p.Children() {
@@ -393,6 +444,18 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 	}
 	walk(plan)
 	return out
+}
+
+// passesVarsOn reports whether every variable p.Vars returns is one a child of p
+// reports. Vars of such an operator descends the plan, so a walk that visits the
+// children anyway must not call it at every level.
+func passesVarsOn(p ir.LogicalPlan) bool {
+	switch p.(type) {
+	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach,
+		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck, *ir.Union, *ir.UnionAll:
+		return true
+	}
+	return false
 }
 
 // estimateLeadingScanRows returns the cardinality of the leading scan of an arm

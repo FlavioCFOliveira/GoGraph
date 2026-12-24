@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -40,6 +41,29 @@ var ErrPropertyValueTooLarge = errors.New("jsonl: encoded property value exceeds
 // ErrPropertyNestingTooDeep is returned when a list property nests deeper than
 // [maxEncodedListDepth].
 var ErrPropertyNestingTooDeep = errors.New("jsonl: property value nesting too deep")
+
+// ErrInvalidUTF8 is returned by every writer when a node key or a string
+// property value (a list element included) is not valid UTF-8. Labels and
+// property keys never are: the store refuses such a name. Every reader
+// returns it, wrapped with the row number, for an input line that is not
+// valid UTF-8.
+//
+// JSON text is UTF-8 and [encoding/json] silently replaces each invalid byte
+// with U+FFFD, which destroys the original bytes irreversibly. The writer
+// fails with this typed error instead, as the GraphML writer does with its
+// ErrInvalidXMLChar (rmp #3763), and so does the reader (rmp #3766); a
+// payload of arbitrary bytes belongs in a [lpg.BytesValue], which is written
+// as base64.
+var ErrInvalidUTF8 = errors.New("jsonl: string is not valid UTF-8")
+
+// checkUTF8 returns an error wrapping [ErrInvalidUTF8] when s, the field named
+// what, is not valid UTF-8.
+func checkUTF8(what, s string) error {
+	if utf8.ValidString(s) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s %q", ErrInvalidUTF8, what, s)
+}
 
 // Write streams every node and edge of a to w as JSON Lines. Nodes
 // come first, then edges, so that on-read every endpoint is known
@@ -92,6 +116,12 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 	for id := uint64(0); id < maxID; id++ {
 		if !live[id] {
 			continue
+		}
+		// Every edge endpoint is a live node written here first, so this
+		// check covers the edge records' src and dst too.
+		if err := checkUTF8("node key", names[id]); err != nil {
+			metrics.IncCounter("graph.io.jsonl.WriteCtx.errors", 1)
+			return written, err
 		}
 		if err := enc.Encode(Record{Type: "node", ID: &names[id]}); err != nil {
 			metrics.IncCounter("graph.io.jsonl.WriteCtx.errors", 1)
@@ -211,6 +241,9 @@ func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value stri
 	switch pv.Kind() {
 	case lpg.PropString:
 		s, _ := pv.String()
+		if err := checkUTF8("string value", s); err != nil {
+			return "", "", err
+		}
 		if lpg.IsLegacyTagged(s) {
 			// Kind "string" keeps its pre-rmp-#3186 meaning on import — a string
 			// starting with a temporal tag byte is the temporal it encodes — so a
@@ -220,6 +253,9 @@ func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value stri
 		return "string", s, nil
 	case lpg.PropTemporal:
 		t, _ := pv.Temporal()
+		if rerr := checkTemporalRange(t); rerr != nil {
+			return "", "", rerr
+		}
 		text, terr := t.MarshalText()
 		if terr != nil {
 			return "", "", terr

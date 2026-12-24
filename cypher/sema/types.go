@@ -127,8 +127,8 @@ func (e *TypeError) Error() string {
 var funcRegistry = map[string]CypherType{
 	// Aggregation (all keys lowercase — lookupFunc normalises the input)
 	"count":          TypeInteger,
-	"sum":            TypeFloat, // sum can return Integer or Float; Float is the safe upper bound
-	"avg":            TypeFloat,
+	"sum":            TypeAny, // sum and avg depend on input type: numbers or durations
+	"avg":            TypeAny,
 	"min":            TypeAny, // min/max depend on input type
 	"max":            TypeAny,
 	"collect":        TypeList,
@@ -297,6 +297,9 @@ func InferType(expr ast.Expression) (CypherType, error) {
 
 	// ── Function invocation ───────────────────────────────────────────────────
 	case *ast.FunctionInvocation:
+		if v.Host {
+			return TypeAny, nil
+		}
 		return lookupFunc(v.Namespace, v.Name), nil
 
 	// ── Operators ─────────────────────────────────────────────────────────────

@@ -14,11 +14,12 @@ package anomaly
 //
 // The number of simple cycles in a graph is exponential in the worst case. A
 // checker that hangs on a large history is a checker nobody attaches, so the
-// enumeration is bounded — and hitting the bound sets [Report.Truncated], which
-// renders as "VERDICT: INCONCLUSIVE". A bound that quietly turned a large
-// history into a clean verdict would be the exact failure mode this whole
-// package exists to remove: evidence that says nothing while looking like it
-// says everything.
+// enumeration is bounded — and hitting the bound sets [Report.Truncated]. A bound
+// that quietly turned a large history into a clean verdict would be the exact
+// failure mode this whole package exists to remove: evidence that says nothing
+// while looking like it says everything. So no verdict rests on the enumeration:
+// [witnessCycles] decides every forbidden phenomenon without a bound, and only
+// where it cannot is the verdict INCONCLUSIVE ([Report.Undecided]).
 //
 // The common case is cheap. A correct system's DSG is acyclic, Tarjan settles
 // that in linear time, and the enumeration never runs at all.
@@ -323,7 +324,7 @@ func sccs(g *DSG) [][]TxID {
 }
 
 // witnessCycles finds, for every strongly connected component of the DSG, one
-// shortest cycle of each forbidden phenomenon that the length-bounded
+// shortest cycle of each forbidden phenomenon that the bounded
 // enumeration did not report, and returns those cycles.
 //
 // # Why it exists
@@ -333,8 +334,8 @@ func sccs(g *DSG) [][]TxID {
 // many versions stale closes its G-single cycle only through the whole write
 // chain between the version it read and the one it missed. rmp #3229 saved such
 // a history, a fractured read whose shortest G-single cycle has 43 edges, and the
-// checker called it CLEAN. The length bound exists to keep the ENUMERATION
-// finite; it must never decide the VERDICT, so every forbidden class is also
+// checker called it CLEAN. The bounds on length and number exist to keep the
+// ENUMERATION finite; they must never decide the VERDICT, so every forbidden class is also
 // decided here exhaustively, in polynomial time:
 //
 //   - G0 and G1c: a cycle of only ww edges, or of only ww and wr edges, exists

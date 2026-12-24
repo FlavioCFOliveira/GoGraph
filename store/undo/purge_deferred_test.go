@@ -31,7 +31,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/sim"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -41,10 +42,10 @@ const dfPages = 4
 
 // dfOpen opens the store on d with a dfPages-page undo space and one stream,
 // calling hold (when non-nil) on the purge before its worker starts.
-func dfOpen(t *testing.T, d *sim.SimDisk, hold func(p *undo.Purger)) *ffGraph {
+func dfOpen(t *testing.T, d *simdisk.Disk, hold func(p *undo.Purger)) *ffGraph {
 	t.Helper()
 	ctx := t.Context()
-	o := d.PagedOptions(&paged.Options{
+	o := ffPagedOptions(d, &paged.Options{
 		PageCacheBytes:     4 << 20,
 		Streams:            1,
 		CheckpointInterval: 1000 * time.Hour,
@@ -201,6 +202,51 @@ func TestPurge_DeferredHeadDoesNotSpin(t *testing.T) {
 		t.Fatalf("held undo under the deferred head = %d bytes, want the one page the advance waits for (%d)", live, pagefile.PageSize)
 	}
 	ffCloseClean(t, g)
+}
+
+// TestPurge_DeferredHeadIsNoHistory: a transaction that ends at the very end of a full
+// page is purged although its head advance waits for the next page. PurgeStats.History
+// counts the unpurged ones, so it must reach 0 without another write (rmp #3954).
+func TestPurge_DeferredHeadIsNoHistory(t *testing.T) {
+	testfw.Begin(t)
+	for _, tc := range []struct {
+		name string
+		fill func(t *testing.T, g *ffGraph)
+	}{
+		{"rolled back", dfFill},
+		{"committed", func(t *testing.T, g *ffGraph) {
+			ctx := t.Context()
+			if err := g.Update(ctx, func(tx *paged.Tx[string, float64]) error {
+				for range 226 { // fills the first page
+					if _, err := tx.CreateNode(ctx, nil, nil); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfw.Begin(t)
+			g := dfOpen(t, ffNewStore(t, 39540), nil)
+			tc.fill(t, g)
+			dfAwaitDeferred(t, g)
+			// The passes that begin from here on see the deferred head only.
+			c := g.Components()
+			p0 := c.Purger.Stats().Passes
+			dfAwait(t, g, "two more passes", func() bool {
+				c.Purger.Notify()
+				return c.Purger.Stats().Passes > p0+2
+			})
+			if st := c.Purger.Stats(); st.History != 0 || c.Undo.LiveUndoBytes() != 0 {
+				t.Errorf("history %d and %d live undo bytes with every transaction purged, want 0 and 0: %+v",
+					st.History, c.Undo.LiveUndoBytes(), st)
+			}
+			ffCloseClean(t, g)
+		})
+	}
 }
 
 // TestPurge_CrashAfterDeferredFrees crashes the store after purge freed the

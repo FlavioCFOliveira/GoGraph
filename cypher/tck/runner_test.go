@@ -2116,7 +2116,7 @@ func TestTCKExecution(t *testing.T) {
 
 	suite := godog.TestSuite{
 		Name:                "openCypher TCK",
-		ScenarioInitializer: initScenario,
+		ScenarioInitializer: scenarioInitializer(defaultScenarioConfig(t)),
 		Options:             opts,
 	}
 
@@ -2317,16 +2317,22 @@ func parseUndefinedCount(raw []byte) int {
 	return n
 }
 
-// initScenario creates a fresh world per scenario and registers all step
-// definitions on it.
+// scenarioInitializer returns the godog scenario initializer of a suite run
+// whose every scenario opens its store and engine with cfg. The initializer
+// creates a fresh world per scenario and registers all step definitions on it.
 //
 // godog keeps every scenario's matched step definitions until the suite ends,
 // and their closures hold w: without the After hook below, every scenario's
 // graph and engine stayed reachable for the whole run (peak RSS 2.8 GiB over
 // the 3,897 scenarios, rmp #3164). The hook releases them when the scenario
 // ends.
-func initScenario(sc *godog.ScenarioContext) {
-	w := newWorld()
+func scenarioInitializer(cfg *scenarioConfig) func(*godog.ScenarioContext) {
+	return func(sc *godog.ScenarioContext) { initScenario(sc, cfg) }
+}
+
+// initScenario is the body of the initializer [scenarioInitializer] returns.
+func initScenario(sc *godog.ScenarioContext, cfg *scenarioConfig) {
+	w := newWorld(cfg)
 
 	// Any step taken leaves the world no longer pristine, so a later
 	// "an empty graph" rebuilds it (see [world.givenAnEmptyGraph]).

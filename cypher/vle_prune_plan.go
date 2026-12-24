@@ -51,31 +51,25 @@ func collectPruneVLE(root ir.LogicalPlan) map[*ir.VarLengthExpand]bool {
 		return nil
 	}
 	var out map[*ir.VarLengthExpand]bool
-	var stack []ir.LogicalPlan // ancestors, root first
-	var walk func(ir.LogicalPlan)
-	walk = func(p ir.LogicalPlan) {
+	var walk func(ir.LogicalPlan, *ancestry)
+	walk = func(p ir.LogicalPlan, above *ancestry) {
 		if p == nil {
 			return
 		}
 		if vle := pruneBarrierTarget(p); vle != nil {
-			spine := make([]ir.LogicalPlan, len(stack))
-			for i := range stack {
-				spine[i] = stack[len(stack)-1-i]
-			}
-			if !SuppressReorder(spine) {
+			if !above.suppressesReorder() {
 				if out == nil {
 					out = make(map[*ir.VarLengthExpand]bool, 1)
 				}
 				out[vle] = true
 			}
 		}
-		stack = append(stack, p)
+		below := above.under(p)
 		for _, c := range p.Children() {
-			walk(c)
+			walk(c, below)
 		}
-		stack = stack[:len(stack)-1]
 	}
-	walk(root)
+	walk(root, nil)
 	return out
 }
 
@@ -140,7 +134,7 @@ func pruneChainTarget(p ir.LogicalPlan) (*ir.VarLengthExpand, bool) {
 		case *ir.CorrelatedApply:
 			p = n.Inner
 		case *ir.VarLengthExpand:
-			if n.PathVar != "" || len(n.ExcludedRelVars) != 0 || n.MinDepth > 1 || n.MinDepth < 0 {
+			if n.PathVar != "" || n.ListVar != "" || len(n.ExcludedRelVars) != 0 || n.MinDepth > 1 || n.MinDepth < 0 {
 				return nil, false
 			}
 			return n, sawProjection

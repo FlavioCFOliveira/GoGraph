@@ -11,12 +11,12 @@ import (
 // fault-injection tests substitute a synthetic file without touching
 // production paths.
 //
-// It is exported so an external filesystem backend (the deterministic-
-// simulation harness, internal/sim) can name it as the return type of its
+// It is exported so an external filesystem backend (such as
+// internal/testfw/simdisk) can name it as the return type of its
 // [walFS].OpenFile method and thereby satisfy the unexported walFS interface,
 // exactly as [github.com/FlavioCFOliveira/GoGraph/store/snapshot.File] is
 // exported for the snapshot seam. Production callers open WAL files via [Open]
-// and never reference this type directly; tests and the simulator reach for
+// and never reference this type directly; tests reach for
 // [OpenWith] / [OpenFS].
 //
 // Concurrency: a WALFile is used by a single [Writer] whose own mutex
@@ -41,10 +41,10 @@ type WALFile interface {
 // a parent directory.
 //
 // The interface is intentionally unexported, mirroring the snapshot/recovery
-// seams: production callers use [Open] (which installs [osWALFS]), while the
-// deterministic-simulation harness (internal/sim) supplies an in-memory backend
-// over its SimDisk via [OpenFS], so every segment creation, control-file write
-// and segment unlink runs against the simulated disk and can be crashed.
+// seams: production callers use [Open] (which installs [osWALFS]), while a test
+// supplies an in-memory backend (internal/testfw/simdisk) via [OpenFS], so every
+// segment creation, control-file write and segment unlink runs against the
+// simulated disk and can be crashed.
 type walFS interface {
 	// OpenFile opens (or creates, per flag) the file at path. With os.O_EXCL
 	// it fails with an error satisfying errors.Is(err, os.ErrExist) when the
@@ -94,9 +94,8 @@ func OpenFS(fsys walFS, walPath string) (*Writer, error) {
 }
 
 // OpenFSWithOptions is [OpenWithOptions] over a caller-supplied filesystem
-// backend. It is the seam the deterministic-simulation harness (internal/sim)
-// uses to run the full snapshot + WAL + checkpoint stack against its in-memory
-// disk; production code uses [Open].
+// backend. It is the seam in-memory test backends (internal/testfw/simdisk)
+// use to run the WAL against a simulated disk; production code uses [Open].
 //
 // It differs from [OpenWithOptions] in two ways. It takes no OS lock (flock has
 // no analogue on an injected backend, and callers are single-writer by

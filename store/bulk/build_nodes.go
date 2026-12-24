@@ -10,12 +10,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -43,9 +43,10 @@ type builder struct {
 	labelWord map[uint32]*tokenWord
 	typeWord  map[uint32]*tokenWord
 	labelN    map[uint32]int64
+	fs        *buildFS
+	scratch   *scratchSpace
 	dir       string
 	staging   string
-	scratch   string
 	spoolPath string
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal
@@ -365,6 +366,12 @@ func (b *builder) encodeProps(ctx context.Context, owner uint64, props []Propert
 	b.props = b.props[:0]
 	for i := range props {
 		p := &props[i]
+		// The openCypher year range of a temporal (rmp #3767), as the
+		// graph/lpg/paged write boundary applies it; a migration copying an
+		// existing store keeps every value it holds (temporalbound.KeepStored).
+		if err := temporalbound.Check(p.Key, p.Value); err != nil && !temporalbound.Keeping(ctx) {
+			return nil, fmt.Errorf("%w: record %d: %w", ErrInvalidInput, owner, err)
+		}
 		k, err := b.intern(record.TokenPropKey, p.Key)
 		if err != nil {
 			return nil, err
@@ -592,11 +599,11 @@ func (b *builder) nextID(preserved, maxID uint64, hw *uint64, free *freeWords, w
 
 // buildNodes is step 1.
 func (b *builder) buildNodes(ctx context.Context) error {
-	f, err := os.CreateTemp(b.scratch, "nodes-*.spool")
+	f, err := b.scratch.create("nodes", "spool")
 	if err != nil {
 		return fmt.Errorf("bulk: create node spool: %w", err)
 	}
-	b.spoolPath = f.Name()
+	b.spoolPath = f.path
 	sw := &spoolWriter{w: bufio.NewWriterSize(f, writerBufBytes)}
 	err = b.nodeLoop(ctx, sw)
 	if err == nil {
@@ -872,7 +879,7 @@ func (s *spoolWriter) write(n *spoolNode) error {
 
 // spoolReader reads the spool written by step 1, in id order.
 type spoolReader struct {
-	f    *os.File
+	f    *scratchFile
 	r    *bufio.Reader
 	err  error
 	node spoolNode
@@ -881,7 +888,7 @@ type spoolReader struct {
 
 // openSpool opens the node spool.
 func (b *builder) openSpool() (*spoolReader, error) {
-	f, err := os.Open(b.spoolPath)
+	f, err := b.scratch.open(b.spoolPath)
 	if err != nil {
 		return nil, fmt.Errorf("bulk: open node spool: %w", err)
 	}

@@ -24,9 +24,8 @@ import (
 )
 
 // orderingOpsOf extracts, in plan order, the ordering/pagination operator names
-// a rendered physical plan contains. It reads the same rendering grammar
-// internal/sim's orderingPlanOps does — indented "Name" or "Name [detail]"
-// behind tree glyphs — so the two cannot disagree about what a plan says.
+// a rendered physical plan contains. It reads the plan rendering grammar —
+// indented "Name" or "Name [detail]" behind tree glyphs.
 func orderingOpsOf(plan string) []string {
 	var out []string
 	for _, line := range strings.Split(plan, "\n") {

@@ -162,7 +162,7 @@ func lpgNeighboursOp(g *lpg.Graph[string, float64], ids []string, worker, iter i
 		return Out{}, fmt.Errorf("GetNodeProperty(%s): absent", id)
 	}
 	v, _ := p.Int64()
-	val := uint64(deg) | uint64(len(labels))<<16 //nolint:gosec // G115: degree and label count are small and non-negative
+	val := uint64(deg) | uint64(len(labels))<<16
 	if len(labels) > 0 && labels[0] == "N" {
 		val |= 1 << 32
 	}
@@ -204,7 +204,6 @@ func checkLPGNeighbours(worker, iter int, out Out) (uint64, error) {
 func All() []Workload {
 	all := coreWorkloads()
 	all = append(all, surfaceWorkloads()...)
-	all = append(all, dstWorkloads()...)
 	all = append(all, unreachedWorkloads()...)
 	all = append(all, boltWorkloads()...)
 	return all

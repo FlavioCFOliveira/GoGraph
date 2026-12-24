@@ -18,7 +18,7 @@ step s1c: COMMIT
 step s2w: MATCH (n:Item {name:'n'}) SET n.y = 1 RETURN n.y AS y
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-
@@ -39,7 +39,7 @@ step s2w: MATCH (n:Item {name:'n'}) SET n.y = 1 RETURN n.y AS y
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-
@@ -59,7 +59,7 @@ deleted
 step s2w: MATCH (n:Item {name:'n'}) SET n.y = 1 RETURN n.y AS y
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
@@ -81,7 +81,7 @@ deleted
 (1 row)
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-
@@ -101,7 +101,7 @@ deleted
 1      
 (1 row)
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
@@ -117,7 +117,7 @@ x
 step s2w: MATCH (n:Item {name:'n'}) SET n.y = 1 RETURN n.y AS y
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
 deleted
 -------
@@ -140,7 +140,7 @@ ERROR: serialization conflict
 step s1d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
@@ -160,7 +160,7 @@ step s1d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-
@@ -179,7 +179,7 @@ step s2c: COMMIT
 step s1d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-
@@ -198,7 +198,7 @@ ERROR: serialization conflict
 step s1d: MATCH (n:Item {name:'n'}) DETACH DELETE n RETURN count(*) AS deleted
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:Item) RETURN n.name AS name, n.x AS x, n.y AS y ORDER BY name
 name|x|y
 ----+-+-

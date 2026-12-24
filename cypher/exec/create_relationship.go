@@ -20,7 +20,6 @@ package exec
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -131,21 +130,10 @@ func (op *CreateRelationship) Next(out *Row) (bool, error) {
 
 	srcID, err := op.resolveNodeID(op.startVar, childRow)
 	if err != nil {
-		if errors.Is(err, errNullEndpoint) {
-			// Null endpoint (typically from OPTIONAL MATCH): propagate
-			// the row unchanged, leaving the relationship variable
-			// (if any) at NULL.
-			*out = nullRowWithRel(childRow, op.relVar)
-			return true, nil
-		}
 		return false, fmt.Errorf("exec: CreateRelationship start: %w", err)
 	}
 	dstID, err := op.resolveNodeID(op.endVar, childRow)
 	if err != nil {
-		if errors.Is(err, errNullEndpoint) {
-			*out = nullRowWithRel(childRow, op.relVar)
-			return true, nil
-		}
 		return false, fmt.Errorf("exec: CreateRelationship end: %w", err)
 	}
 
@@ -283,30 +271,16 @@ func (op *CreateRelationship) resolveNodeID(varName string, row Row) (graph.Node
 		return graph.NodeID(val.ID), nil
 	}
 	if expr.IsNull(row[colIdx]) {
-		// OPTIONAL-MATCH-bound or otherwise null receiver: signal the
-		// caller to skip the relationship creation gracefully.
-		return 0, errNullEndpoint
+		return 0, errNullEndpoint("CREATE", varName)
 	}
 	return 0, fmt.Errorf("variable %q is not an IntegerValue (got %T)", varName, row[colIdx])
 }
 
-// errNullEndpoint signals that a CreateRelationship endpoint variable
-// resolved to NULL — callers convert this to "skip this row" rather than
-// surfacing it as a hard error, matching the openCypher semantics of
-// `CREATE (a)-[:T]->(b)` after an OPTIONAL MATCH that did not bind a/b.
-var errNullEndpoint = fmt.Errorf("create relationship: endpoint is null")
-
-// nullRowWithRel returns a copy of childRow extended by one column
-// holding NULL when the operator binds a relationship variable, or the
-// original row unchanged otherwise.
-func nullRowWithRel(childRow Row, relVar string) Row {
-	if relVar == "" {
-		return childRow
-	}
-	r := make(Row, len(childRow)+1)
-	copy(r, childRow)
-	r[len(childRow)] = expr.Null
-	return r
+// errNullEndpoint is the error of a clause that writes a relationship at a node that is
+// null, as one an OPTIONAL MATCH did not find is. The clause fails, as in Neo4j: without
+// the error the relationship would be missing in silence (rmp #3928).
+func errNullEndpoint(clause, varName string) error {
+	return &expr.EvalError{Msg: fmt.Sprintf("ArgumentError: %s of a relationship whose node %q is null", clause, varName)}
 }
 
 // Close closes the child operator.

@@ -32,7 +32,9 @@ package expr
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -196,25 +198,6 @@ func (v IntegerValue) Equal(other Value) Value {
 		return BoolValue(v == o)
 	case FloatValue:
 		return BoolValue(intEqualsFloat(int64(v), float64(o)))
-	case NodeValue:
-		// Symmetric with NodeValue.Equal — accept a raw NodeID as equal
-		// to the projected NodeValue when the underlying IDs match.
-		return BoolValue(int64(v) == int64(o.ID))
-	case RelationshipValue:
-		// Symmetric with RelationshipValue.Equal — accept a raw edge ID
-		// as equal to the projected RelationshipValue.
-		return BoolValue(int64(v) == int64(o.ID))
-	case *LazyNodeValue:
-		// Symmetric with LazyNodeValue.Equal. Closing this leg keeps the
-		// invariant LOCAL: EquivalentHash buckets a lazy entity with the
-		// same hashFloatBits(id) as the raw ID, so an asymmetric Equal
-		// would make Equivalent depend on which side the caller passed
-		// first. The escaping-value gate makes that unreachable today; it
-		// should not also be what makes it correct.
-		return BoolValue(int64(v) == int64(o.ID()))
-	case *LazyRelationshipValue:
-		// Symmetric with LazyRelationshipValue.Equal — see above.
-		return BoolValue(int64(v) == int64(o.ID()))
 	}
 	return BoolValue(false)
 }
@@ -407,24 +390,21 @@ type MapValue map[string]Value
 // Kind implements [Value].
 func (v MapValue) Kind() Kind { return KindMap }
 
-// String returns the Cypher map literal representation.
+// String returns the Cypher map literal representation, keys in ascending byte
+// order.
 func (v MapValue) String() string {
 	if len(v) == 0 {
 		return "{}"
 	}
-	// Deterministic output: iterate keys in insertion order is not guaranteed,
-	// but for diagnostics the output is acceptable.
 	b := make([]byte, 0, 2+len(v)*16)
 	b = append(b, '{')
-	first := true
-	for k, val := range v {
-		if !first {
+	for i, k := range slices.Sorted(maps.Keys(v)) {
+		if i > 0 {
 			b = append(b, ',', ' ')
 		}
-		first = false
 		b = append(b, k...)
 		b = append(b, ':', ' ')
-		b = append(b, val.String()...)
+		b = append(b, v[k].String()...)
 	}
 	b = append(b, '}')
 	return string(b)
@@ -506,6 +486,9 @@ type NodeValue struct {
 	// accessors (id, type) and the structural fields (ID, Type) stay
 	// readable so `RETURN type(r)` after `DELETE r` still works.
 	Deleted bool
+	// partial reports that Properties holds only the properties one expression
+	// reads. See partial.go.
+	partial bool
 }
 
 // Kind implements [Value].
@@ -520,12 +503,11 @@ func (v NodeValue) String() string {
 }
 
 // Equal returns Null if other is Null, BoolValue(true) iff both refer to
-// the same node (node identity per openCypher semantics). The peer may
-// be a NodeValue (canonical projected form) or an IntegerValue carrying
-// the raw NodeID (the in-pipeline encoding emitted by NodeScan/Expand);
-// both forms compare on the underlying ID so `n = m` and similar
-// equalities work when one operand has flowed through a projection and
-// the other has not.
+// the same node (node identity per openCypher semantics), in its eager or lazy
+// form. A node never equals an integer, its own id included: values of different
+// types are not equal (CIP2016-06-14). The pipeline carries a node as its raw id
+// ([IntegerValue]); a reader that compares it with another value materialises it
+// first (rmp #3783).
 func (v NodeValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -533,8 +515,6 @@ func (v NodeValue) Equal(other Value) Value {
 	switch o := other.(type) {
 	case NodeValue:
 		return BoolValue(v.ID == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.ID) == int64(o))
 	case *LazyNodeValue:
 		return BoolValue(v.ID == o.id)
 	}
@@ -805,9 +785,8 @@ func LazyNodeID(v Value) (id uint64, ok bool) {
 	return 0, false
 }
 
-// Equal compares on node identity, symmetric with [NodeValue.Equal] and
-// [IntegerValue.Equal], so a lazy node compares equal to the same node in
-// eager or raw-NodeID form.
+// Equal compares on node identity, symmetric with [NodeValue.Equal], so a lazy
+// node compares equal to the same node in eager form.
 func (v *LazyNodeValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -817,8 +796,6 @@ func (v *LazyNodeValue) Equal(other Value) Value {
 		return BoolValue(v.id == o.id)
 	case NodeValue:
 		return BoolValue(v.id == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.id) == int64(o))
 	}
 	return BoolValue(false)
 }
@@ -842,6 +819,8 @@ type RelationshipValue struct {
 	EndID      uint64
 	// Deleted — see [NodeValue.Deleted].
 	Deleted bool
+	// partial — see NodeValue.partial.
+	partial bool
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -985,8 +964,8 @@ func (v *LazyRelationshipValue) String() string {
 }
 
 // Equal compares on relationship identity, symmetric with
-// [RelationshipValue.Equal] and [IntegerValue.Equal], so a lazy relationship
-// compares equal to the same relationship in eager or raw-edge-id form.
+// [RelationshipValue.Equal], so a lazy relationship compares equal to the same
+// relationship in eager form.
 func (v *LazyRelationshipValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -996,8 +975,6 @@ func (v *LazyRelationshipValue) Equal(other Value) Value {
 		return BoolValue(v.id == o.id)
 	case RelationshipValue:
 		return BoolValue(v.id == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.id) == int64(o))
 	}
 	return BoolValue(false)
 }
@@ -1015,11 +992,8 @@ func (v RelationshipValue) String() string {
 
 // Equal returns Null if other is Null, BoolValue(true) iff both refer
 // to the same relationship (relationship identity per openCypher
-// semantics). Symmetric to [NodeValue.Equal]: the peer may be a
-// RelationshipValue (canonical projected form) or an IntegerValue
-// carrying the raw edge ID (the in-pipeline encoding emitted by
-// Expand), so `r = s` compares on the underlying ID regardless of
-// which side has flowed through a projection.
+// semantics), in its eager or lazy form. Like a node ([NodeValue.Equal]), a
+// relationship never equals an integer (rmp #3783).
 func (v RelationshipValue) Equal(other Value) Value {
 	if IsNull(other) {
 		return Null
@@ -1027,8 +1001,6 @@ func (v RelationshipValue) Equal(other Value) Value {
 	switch o := other.(type) {
 	case RelationshipValue:
 		return BoolValue(v.ID == o.ID)
-	case IntegerValue:
-		return BoolValue(int64(v.ID) == int64(o))
 	case *LazyRelationshipValue:
 		return BoolValue(v.ID == o.id)
 	}
@@ -1426,8 +1398,7 @@ func compareSameKind(k Kind, a, b Value) int {
 	case KindPath:
 		return comparePath(a.(PathValue), b.(PathValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindMap:
-		// Maps have no total natural order; use hash as a stable tiebreaker.
-		return cmpUint64(a.Hash(), b.Hash())
+		return compareMap(a.(MapValue), b.(MapValue)) //nolint:forcetypeassert // kind pre-checked
 	case KindDate:
 		da, db := a.(DateValue), b.(DateValue) //nolint:forcetypeassert // kind pre-checked
 		if c := cmpInt64(int64(da.Year), int64(db.Year)); c != 0 {
@@ -1509,6 +1480,40 @@ func compareList(al, bl ListValue) int {
 		return 1
 	}
 	return 0
+}
+
+// compareMap orders two maps: the one with fewer entries first, then, at the
+// smallest key where they differ, the one that has that key, or the order of its
+// two values. That is the element-wise comparison of the entries sorted by key,
+// without sorting them. It returns 0 exactly when the maps are [Equivalent]
+// (CIP2016-06-14: equivalent values share one position in the order).
+func compareMap(am, bm MapValue) int {
+	if len(am) != len(bm) {
+		return cmpInt64(int64(len(am)), int64(len(bm)))
+	}
+	var at string // the smallest key found to differ, when c != 0
+	c := 0
+	for k, av := range am {
+		if c != 0 && k >= at {
+			continue
+		}
+		d := -1
+		if bv, ok := bm[k]; ok {
+			d = Compare(av, bv)
+		}
+		if d != 0 {
+			at, c = k, d
+		}
+	}
+	for k := range bm {
+		if c != 0 && k >= at {
+			continue
+		}
+		if _, ok := am[k]; !ok {
+			at, c = k, 1
+		}
+	}
+	return c
 }
 
 // comparePath compares two PathValues by node count, then element-wise by ID.

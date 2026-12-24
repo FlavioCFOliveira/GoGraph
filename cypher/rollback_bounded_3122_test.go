@@ -13,7 +13,7 @@ package cypher_test
 // tombstone bitmap, and recorded a death, an exclusive adjacency claim and two
 // write-set entries that the abort then withdrew again. Measured at v0.17.1
 // with the reporter's workload — 600 committed nodes, then
-// `MATCH (a), (b), (c) CREATE ()` cut by a deadline:
+// [streamingCreate] cut by a deadline:
 //
 //   - 1 s deadline: 1.45 million nodes; the statement returned 8.6–9.2 s after
 //     its deadline, 6.8 s of it in the replay, which copied 42 GB of bitmaps.
@@ -146,7 +146,7 @@ func runCut(t *testing.T, eng *cypher.Engine, g *lpg.Graph[string, float64], d t
 		}
 	}()
 	start := time.Now()
-	err := runExpectFailure(ctx, t, eng, `MATCH (a), (b), (c) CREATE ()`)
+	err := runExpectFailure(ctx, t, eng, streamingCreate)
 	elapsed := time.Since(start)
 	close(stop)
 	wg.Wait()

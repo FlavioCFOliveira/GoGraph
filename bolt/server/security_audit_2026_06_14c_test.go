@@ -217,8 +217,9 @@ func TestSecC_RunBeforeAuthRejected(t *testing.T) {
 
 // TestSecC_ResetBeforeAuthDoesNotGrantReady verifies the RESET-from-pre-auth
 // bypass (#1345) stays closed end-to-end: a never-authenticated client that
-// sends RESET first gets a SUCCESS (RESET is universally legal) but the
-// connection returns to NEGOTIATION — so a following RUN is still rejected.
+// sends RESET first gets a FAILURE and the connection is closed
+// (bolt/message.adoc, "Request message RESET": "FAILURE followed by immediate
+// closure", rmp #3713) — so no RUN can follow.
 func TestSecC_ResetBeforeAuthDoesNotGrantReady(t *testing.T) {
 	t.Parallel()
 	addr := startTestServerWithEngine(t, newEngine(t), server.Options{
@@ -234,23 +235,16 @@ func TestSecC_ResetBeforeAuthDoesNotGrantReady(t *testing.T) {
 	_ = proto.EncodeRequest(renc, &proto.Reset{})
 	_ = renc.Flush()
 	secCSendChunked(t, conn, rb.Bytes())
-	if _, ok := secCReadResponse(t, conn).(*proto.Success); !ok {
-		t.Fatal("RESET should be answered with SUCCESS")
+	if f, ok := secCReadResponse(t, conn).(*proto.Failure); !ok || f.Code != "Neo.ClientError.Request.Invalid" {
+		t.Fatal("RESET before authentication must be answered with FAILURE Neo.ClientError.Request.Invalid (#3713)")
 	}
 
-	// Now RUN — must STILL be rejected because RESET pre-auth returns to
-	// NEGOTIATION, not READY.
-	var qb bytes.Buffer
-	qenc := packstream.NewEncoder(&qb)
-	_ = proto.EncodeRequest(qenc, &proto.Run{
-		Query:      "RETURN 1",
-		Parameters: map[string]packstream.Value{},
-		Extra:      map[string]packstream.Value{},
-	})
-	_ = qenc.Flush()
-	secCSendChunked(t, conn, qb.Bytes())
-	if _, ok := secCReadResponse(t, conn).(*proto.Failure); !ok {
-		t.Fatal("RUN after pre-auth RESET must be rejected: RESET must not grant READY (#1345)")
+	// The server must have closed the connection: RESET pre-auth never grants
+	// READY (#1345), and no further request is read.
+	if raw, err := proto.NewChunkedReader(conn).ReadMessage(); err == nil {
+		t.Fatalf("connection still open after pre-auth RESET: read a %d-byte message", len(raw))
+	} else if ne, isNet := err.(net.Error); isNet && ne.Timeout() { //nolint:errorlint // ReadMessage returns the conn's net.Error unwrapped on a deadline
+		t.Fatal("connection still open after pre-auth RESET: the read timed out instead of seeing the close")
 	}
 }
 

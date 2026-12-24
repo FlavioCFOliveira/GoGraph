@@ -132,15 +132,15 @@ const (
 	formatLostData
 )
 
-// inspectFormat classifies dir without writing anything. version is the WAL
-// control file's version, 0 when there is none.
-func inspectFormat(dir string) (f dirFormat, version uint16, err error) {
+// inspectFormatWith classifies dir, reading through p, without writing anything.
+// version is the WAL control file's version, 0 when there is none.
+func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
 	walPath := filepath.Join(dir, walFileName)
-	ctl, ok, err := wal.ReadControl(walPath)
+	ctl, ok, err := p.readControl(walPath)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: open %q: read WAL control file: %w", dir, err)
 	}
-	pages, err := pathExists(filepath.Join(dir, pagefile.PagesDir))
+	pages, err := p.dataExists(filepath.Join(dir, pagefile.PagesDir))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -154,11 +154,11 @@ func inspectFormat(dir string) (f dirFormat, version uint16, err error) {
 			return formatPaged, ctl.Version, nil
 		}
 	}
-	for _, p := range [2]string{pagefile.PagesTmpDir, bulk.StagingDirName} {
+	for _, name := range [2]string{pagefile.PagesTmpDir, bulk.StagingDirName} {
 		// pages.tmp/: data files of a creation never committed; .bulk-build/:
 		// a creation killed while its builder created the WAL, before any
 		// data file (D572).
-		staged, err := pathExists(filepath.Join(dir, p))
+		staged, err := p.dataExists(filepath.Join(dir, name))
 		if err != nil {
 			return 0, 0, err
 		}
@@ -167,8 +167,8 @@ func inspectFormat(dir string) (f dirFormat, version uint16, err error) {
 	if pages {
 		return formatUncommitted, 0, nil
 	}
-	for _, p := range [2]string{walPath, wal.SegmentDir(walPath)} {
-		legacy, err := pathExists(p)
+	for _, path := range [2]string{walPath, wal.SegmentDir(walPath)} {
+		legacy, err := p.walExists(path)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -247,13 +247,22 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 // The returned [Opened] embeds a [DB] whose Close runs the paged engine's
 // shutdown (storage format §15.8); see [DB.CloseCtx].
 //
+// # Filesystems
+//
+// The format gate, the store-size probe and the creation read and write
+// through popts.FS when it implements pagefile.DirFS, and through
+// popts.WALFS when it is set (an in-memory test disk); otherwise through the
+// operating system (see paged_open_fs.go).
+//
 // # Concurrency
 //
 // OpenPagedCtx is a one-shot bootstrap step: it must not run concurrently
 // with another open of, or a build into, the same directory (the WAL lock
 // refuses a second process with wal.ErrWALLocked). Opens of distinct
-// directories are independent. ctx bounds creation, recovery and the schema
-// load; the engine's goroutines live until Close.
+// directories are independent. ctx bounds creation, recovery, the
+// end-of-recovery checkpoint, the schema load and the drop of unacknowledged
+// schema definitions (rmp #3751, #3752); the engine's goroutines live until
+// Close.
 func OpenPagedCtx[N comparable, W any](ctx context.Context, dir string, opts Options[N, W], popts *paged.Options) (*Opened[N, W], error) {
 	defer metrics.Time("store.OpenPaged").Stop()
 	o, err := openPaged(ctx, dir, opts, popts)
@@ -276,7 +285,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", dir, err)
 	}
-	f, version, err := inspectFormat(dir)
+	f, version, err := inspectFormatWith(dir, probeOf(&po))
 	if err != nil {
 		return nil, err
 	}
@@ -300,14 +309,19 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
-		if err := createPaged(ctx, dir, weight); err != nil {
+		if err := createPaged(ctx, dir, weight, &po); err != nil {
 			return nil, err
 		}
 	}
 	if sized {
 		// Task 3602: the default arena is sized to the store just gated
 		// (and possibly just created), fixed for the life of the open.
-		data, err := dataPageBytes(dir)
+		var data int64
+		if po.FS != nil {
+			data, err = dataPageBytesFS(dir, po.FS)
+		} else {
+			data, err = dataPageBytes(dir)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -343,6 +357,11 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("store: open %q: graph: %w", dir, err), c.Close(closeCtx))
 	}
+	// Before the store is returned: no statement may list the definition of
+	// a CREATE never acknowledged (rmp #3752).
+	if err := g.DropUnacknowledgedSchema(ctx); err != nil {
+		return nil, errors.Join(fmt.Errorf("store: open %q: %w", dir, err), g.Close(closeCtx))
+	}
 	lg, err := lpg.NewWithBackend[N, W](g)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("store: open %q: graph: %w", dir, err), g.Close(closeCtx))
@@ -368,12 +387,17 @@ func startPaged[N comparable, W any](ctx context.Context, dir string, c *paged.C
 // control file (version 3) renamed into place, the creation commit point
 // (storage format §3.2). A crash before that rename leaves an uncommitted
 // store that the gate refuses.
-func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding) error {
+//
+// It builds through the filesystems of popts (see creationFS).
+func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding, popts *paged.Options) error {
 	in := &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}}
+	data, walFS := creationFS(popts)
 	if _, err := bulk.Build(ctx, dir, in, bulk.BuildOptions{
 		Weight:         weight,
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,
+		FS:             data,
+		WALFS:          walFS,
 	}); err != nil {
 		return fmt.Errorf("store: create paged store %q: %w", dir, err)
 	}

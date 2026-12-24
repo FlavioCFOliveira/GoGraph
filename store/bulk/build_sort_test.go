@@ -17,7 +17,11 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
+
+// osScratch returns a scratch space in dir on the operating system.
+func osScratch(dir string) *scratchSpace { return newScratch(pagefile.NewOSFS(nil), dir) }
 
 // sortAccount returns an account with room for budget bytes.
 func sortAccount(t *testing.T, budget int64) *memtrack.Account {
@@ -70,7 +74,7 @@ func TestSorterSortsUnsortedInput(t *testing.T) {
 			recs := randomRecords(rng, tc.n, tc.maxLen)
 			scratch := t.TempDir()
 			acct := sortAccount(t, int64(tc.chunk))
-			s, err := newSorter(acct, scratch, "test", tc.chunk, bytes.Compare)
+			s, err := newSorter(acct, osScratch(scratch), "test", tc.chunk, bytes.Compare)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,21 +137,21 @@ func TestSorterRefusals(t *testing.T) {
 	const chunk = minFanIn * readerBufBytes
 	t.Run("chunk-below-minimum", func(t *testing.T) {
 		t.Parallel()
-		_, err := newSorter(sortAccount(t, chunk), t.TempDir(), "test", chunk-1, bytes.Compare)
+		_, err := newSorter(sortAccount(t, chunk), osScratch(t.TempDir()), "test", chunk-1, bytes.Compare)
 		if !errors.Is(err, ErrBuildBudget) {
 			t.Fatalf("newSorter = %v, want ErrBuildBudget", err)
 		}
 	})
 	t.Run("account-exhausted", func(t *testing.T) {
 		t.Parallel()
-		_, err := newSorter(sortAccount(t, chunk-1), t.TempDir(), "test", chunk, bytes.Compare)
+		_, err := newSorter(sortAccount(t, chunk-1), osScratch(t.TempDir()), "test", chunk, bytes.Compare)
 		if !errors.Is(err, ErrBuildBudget) || !errors.Is(err, memtrack.ErrPoolExhausted) {
 			t.Fatalf("newSorter = %v, want ErrBuildBudget wrapping ErrPoolExhausted", err)
 		}
 	})
 	t.Run("record-above-quarter-chunk", func(t *testing.T) {
 		t.Parallel()
-		s, err := newSorter(sortAccount(t, chunk), t.TempDir(), "test", chunk, bytes.Compare)
+		s, err := newSorter(sortAccount(t, chunk), osScratch(t.TempDir()), "test", chunk, bytes.Compare)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -163,7 +167,7 @@ func TestSorterRefusals(t *testing.T) {
 		t.Parallel()
 		scratch := t.TempDir()
 		acct := sortAccount(t, chunk)
-		s, err := newSorter(acct, scratch, "test", chunk, bytes.Compare)
+		s, err := newSorter(acct, osScratch(scratch), "test", chunk, bytes.Compare)
 		if err != nil {
 			t.Fatal(err)
 		}

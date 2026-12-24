@@ -189,14 +189,15 @@ func TestUsingHints_InvalidHintIsAnError(t *testing.T) {
 	t.Parallel()
 	eng := hintFixture(t, &cypher.EngineOptions{})
 	for _, q := range []string{
-		"MATCH (a:A) USING INDEX z:A(p) WHERE a.p = 1 RETURN a",                        // not bound by the MATCH
-		"MATCH (a:A) WITH a MATCH (a)-->(b) USING INDEX a:A(p) WHERE a.p = 1 RETURN b", // bound earlier
-		"MATCH (a:A) USING INDEX a:B(p) WHERE a.p = 1 RETURN a",                        // label not on a
-		"MATCH (a:A) USING INDEX a:A(p) WHERE a.s = 'x' RETURN a",                      // property unused
-		"MATCH (a:A), (b:B) USING INDEX a:A(p) WHERE a.p = b.p RETURN a",               // two properties
-		"MATCH (a:A) USING INDEX SEEK a:A(p) WHERE a.p IS NOT NULL RETURN a",           // SEEK on a scan
-		"MATCH (a:A) USING INDEX a:A(p) USING SCAN a:A WHERE a.p = 1 RETURN a",         // two leaf hints
-		"MATCH (a:A)-[r:R]->(b) USING JOIN ON r RETURN a",                              // relationship join
+		"MATCH (a:A) USING INDEX z:A(p) WHERE a.p = 1 RETURN a",                                  // not bound by the MATCH
+		"MATCH (a:A) WITH a MATCH (a)-->(b) USING INDEX a:A(p) WHERE a.p = 1 RETURN b",           // bound earlier
+		"MATCH (a:A) WITH *, a AS c MATCH (c:A)-->(b) USING INDEX c:A(p) WHERE c.p = 1 RETURN b", // bound earlier, beside a star
+		"MATCH (a:A) USING INDEX a:B(p) WHERE a.p = 1 RETURN a",                                  // label not on a
+		"MATCH (a:A) USING INDEX a:A(p) WHERE a.s = 'x' RETURN a",                                // property unused
+		"MATCH (a:A), (b:B) USING INDEX a:A(p) WHERE a.p = b.p RETURN a",                         // two properties
+		"MATCH (a:A) USING INDEX SEEK a:A(p) WHERE a.p IS NOT NULL RETURN a",                     // SEEK on a scan
+		"MATCH (a:A) USING INDEX a:A(p) USING SCAN a:A WHERE a.p = 1 RETURN a",                   // two leaf hints
+		"MATCH (a:A)-[r:R]->(b) USING JOIN ON r RETURN a",                                        // relationship join
 	} {
 		_, _, err := hintRows(t, eng, q)
 		if !errors.Is(err, cypher.ErrInvalidHint) {

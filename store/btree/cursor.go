@@ -325,7 +325,7 @@ func (c *Cursor) fail(err error) bool {
 func (c *Cursor) seekLeaf(key []byte, after bool) error {
 	t, e := c.t, c.t.env
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	var zero [maxKeyBuf]byte
 	if key == nil {
 		key = zero[:0]
@@ -343,7 +343,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 				c.state = cursorDone
 				return nil
 			}
-			failed = p.holder.f
+			failed = p.holder.waitFrame()
 			err = errRestart
 		case err == nil && !c.eager:
 			// Search the leaf in place; Next copies the entries it returns
@@ -360,7 +360,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 			c.f, c.v, c.lw = leaf.r.f, e.versionOf(&leaf.r), leaf.r.w
 			e.releasePath(&p)
 			if !valid {
-				failed, err = c.f, errRestart
+				failed, err = leaf.r.waitFrame(), errRestart
 				break
 			}
 			if after && found {
@@ -376,7 +376,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 			c.f, c.v = leaf.r.f, e.versionOf(&leaf.r)
 			e.releasePath(&p)
 			if !ok {
-				failed, err = leaf.r.f, errRestart
+				failed, err = leaf.r.waitFrame(), errRestart
 				break
 			}
 			c.page, c.n = page, imgNode(&c.img)
@@ -424,7 +424,7 @@ func (c *Cursor) moveRight() error {
 		return corrupt(e.kind, c.page, "B+tree right sibling out of range")
 	}
 	from := c.page
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	for attempt := 0; ; attempt++ {
 		r, err := e.open(c.ctx, right, modeFor(attempt), &failed)
 		if err == nil {
@@ -452,7 +452,7 @@ func (c *Cursor) moveRight() error {
 				c.page, c.n, c.idx, c.f, c.v = right, n, 0, nf, nv
 				return nil
 			}
-			failed, err = r.f, errRestart
+			failed, err = r.waitFrame(), errRestart
 		}
 		if !errors.Is(err, errRestart) {
 			return err

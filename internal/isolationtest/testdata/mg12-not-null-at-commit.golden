@@ -21,9 +21,12 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -49,9 +52,12 @@ p
 (1 row)
 step s1x: COMMIT
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -76,10 +82,13 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -104,9 +113,12 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -133,9 +145,12 @@ p
 (1 row)
 step s1x: COMMIT
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -160,10 +175,13 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -188,9 +206,12 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -211,7 +232,10 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
@@ -219,7 +243,7 @@ p
 (1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -239,14 +263,17 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
 1
 (1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -267,9 +294,12 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
@@ -301,9 +331,12 @@ p
 (1 row)
 step s1x: COMMIT
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -328,10 +361,13 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -356,9 +392,12 @@ p
 1
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -379,7 +418,10 @@ name
 "r1"
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
@@ -387,7 +429,7 @@ p
 (1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -407,14 +449,17 @@ name
 "r1"
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
 1
 (1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -435,9 +480,12 @@ name
 "r1"
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
@@ -458,7 +506,10 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1c: CREATE (n:R {name:'r1'}) RETURN n.name AS name
 name
 ----
@@ -471,7 +522,7 @@ p
 (1 row)
 step s1x: COMMIT
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
 ----+-
@@ -486,7 +537,10 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1c: CREATE (n:R {name:'r1'}) RETURN n.name AS name
 name
 ----
@@ -498,7 +552,7 @@ p
 1
 (1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1x: COMMIT
 final final: MATCH (n:R) RETURN n.name AS name, n.p AS p ORDER BY name
 name|p
@@ -514,14 +568,17 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s1c: CREATE (n:R {name:'r1'}) RETURN n.name AS name
 name
 ----
 "r1"
 (1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1s: MATCH (n:R {name:'r1'}) SET n.p = 1 RETURN n.p AS p
 p
 -
@@ -542,9 +599,12 @@ p
 2
 (1 row)
 step s2r: MATCH (n:R {name:'r2'}) REMOVE n.p RETURN n.p AS p
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: value is null
+p   
+----
+null
+(1 row)
 step s2x: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: CREATE (n:R {name:'r1'}) RETURN n.name AS name
 name
 ----

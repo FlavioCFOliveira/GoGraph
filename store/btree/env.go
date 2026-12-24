@@ -81,6 +81,24 @@ type env struct {
 	// nest admits one two-page allocation at a time to the window in which
 	// it holds one allocator slot and waits for a second (newPages).
 	nest chan struct{}
+
+	// anchors holds the free bulk-load anchor slots of index.bin
+	// (pagefile.MetaSlotBulkAnchorFirst and up; nil for dense.bin): a bulk
+	// load of a directory tree takes one for its duration (anchor.go).
+	anchors chan int
+	// lost lists the slots failed aborts left set (anchor.go), guarded by
+	// lostMu; they are neither free nor in use.
+	lostMu sync.Mutex
+	lost   []lostAnchor
+
+	// gates exclude the steps of a [Tree.Delete] and the splits of a tree from
+	// its release or drop (Tree.excludeRelease), by the tree's owner.
+	gates [releaseGates]releaseGate
+
+	// smoDescended, when set, runs in every structure modification that starts
+	// with a descent, after it and before the first latch. Test-only seam (rmp
+	// #3952).
+	smoDescended atomic.Pointer[func()]
 }
 
 // newEnv validates cfg for data file kind k.
@@ -100,6 +118,15 @@ func newEnv(cfg Config, k pagefile.FileKind) (*env, error) {
 		alloc: cfg.Alloc, reclaim: cfg.Reclaim, kind: k,
 	}
 	e.nest = make(chan struct{}, 1)
+	for i := range e.gates {
+		e.gates[i] = newReleaseGate()
+	}
+	if k == pagefile.FileKindIndex {
+		e.anchors = make(chan int, pagefile.MetaBulkAnchorSlots)
+		for i := range pagefile.MetaBulkAnchorSlots {
+			e.anchors <- pagefile.MetaSlotBulkAnchorFirst + i
+		}
+	}
 	e.edits.New = func() any { return new(pageEdit) }
 	e.smos.New = func() any { return new(smo) }
 	e.scans.New = func() any { return new(scan) }
@@ -156,14 +183,24 @@ func modeFor(attempt int) readMode {
 	return modeOptimistic
 }
 
-// backoff waits before attempt+1 after a restart caused at frame f
-// (pagecache.UnmappedFrame when unknown).
-func (e *env) backoff(ctx context.Context, attempt int, f uint32) error {
+// waitFrame names a frame a restarted operation may wait on, and the page the
+// operation expects in it. The zero value names none.
+type waitFrame struct {
+	b pagecache.Binding // 0: none; the binding of a page is never 0
+	f uint32
+}
+
+// backoff waits before attempt+1 after a restart caused at w (the zero value
+// when unknown). The wait ends as soon as w's frame no longer holds w's page:
+// the caller may hold latches (InsertUnique its leaf, Forest.Create the pages
+// of its record), and the goroutine that latched the frame for another page
+// may wait for one of them (rmp #3951).
+func (e *env) backoff(ctx context.Context, attempt int, w waitFrame) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if attempt+1 >= optimisticAttempts && f != pagecache.UnmappedFrame && f < e.frames.NumFrames() {
-		return e.frames.WaitUnlocked(ctx, f)
+	if attempt+1 >= optimisticAttempts && w.b != 0 {
+		return e.frames.WaitUnlockedBound(ctx, w.f, w.b)
 	}
 	runtime.Gosched()
 	return nil
@@ -196,6 +233,9 @@ const (
 	latchBorrowed
 )
 
+// waitFrame returns r's frame and page for [env.backoff].
+func (r *fref) waitFrame() waitFrame { return waitFrame{b: r.b, f: r.f} }
+
 // load returns word i of the page with an atomic load (§1.3). i is in range by
 // construction (callers bound offsets by PageSize).
 func (r *fref) load(i int) uint64 { return atomic.LoadUint64(&r.w[i]) }
@@ -212,7 +252,7 @@ func (r *fref) header() node {
 // open makes page resident and opens it in mode: optimistic (version taken) or
 // shared (S latch held). A frame that cannot be begun optimistically yields
 // errRestart with *failed set to the frame.
-func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *uint32) (fref, error) {
+func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *waitFrame) (fref, error) {
 	f, err := e.pager.Fault(ctx, e.kind, page)
 	if err != nil {
 		return fref{}, err
@@ -222,7 +262,7 @@ func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *uint
 	if mode == modeOptimistic {
 		v, ok := e.frames.OptimisticBegin(f, b)
 		if !ok {
-			*failed = f
+			*failed = r.waitFrame()
 			return fref{}, errRestart
 		}
 		r.v = v
@@ -236,7 +276,7 @@ func (e *env) open(ctx context.Context, page uint64, mode readMode, failed *uint
 		return fref{}, err
 	}
 	if !ok {
-		*failed = pagecache.UnmappedFrame
+		*failed = waitFrame{}
 		return fref{}, errRestart
 	}
 	r.latch = latchS
@@ -320,9 +360,9 @@ func (e *env) upgrade(ctx context.Context, r *fref) error {
 // failOrRestart resolves a failed check on an optimistic reference: if r no
 // longer validates the check saw a concurrent change (restart); otherwise the
 // page is corrupt (§1.4 rule 7).
-func (e *env) failOrRestart(r *fref, failed *uint32, reason string) error {
+func (e *env) failOrRestart(r *fref, failed *waitFrame, reason string) error {
 	if !e.valid(r) {
-		*failed = r.f
+		*failed = r.waitFrame()
 		return errRestart
 	}
 	return corrupt(e.kind, r.page, reason)
@@ -851,20 +891,28 @@ func (e *env) take(s *smo, p *allocPage) (*pageEdit, error) {
 func (e *env) addMeta(ctx context.Context, s *smo, pages []allocPage, extra []uint64) ([]*pageEdit, error) {
 	var list [4]uint64
 	n := 0
-	push := func(p uint64) {
+	push := func(p uint64) bool {
 		for i := range n {
 			if list[i] == p {
-				return
+				return true
 			}
+		}
+		if n == len(list) {
+			return false
 		}
 		list[n] = p
 		n++
+		return true
 	}
 	for i := range pages {
-		push(pages[i].al.MapPage)
+		if !push(pages[i].al.MapPage) {
+			return nil, errors.New("btree: structure modification names too many metadata pages")
+		}
 	}
 	for _, p := range extra {
-		push(p)
+		if !push(p) {
+			return nil, errors.New("btree: structure modification names too many metadata pages")
+		}
 	}
 	// Ascending page order (§15.1); n <= 4.
 	for i := 1; i < n; i++ {
@@ -886,7 +934,10 @@ func (e *env) addMeta(ctx context.Context, s *smo, pages []allocPage, extra []ui
 			return nil, err
 		}
 	}
-	var out [2]*pageEdit
+	var out [4]*pageEdit
+	if len(extra) > len(out) {
+		return nil, errors.New("btree: structure modification names too many metadata pages")
+	}
 	for i, p := range extra {
 		out[i] = s.find(p)
 	}

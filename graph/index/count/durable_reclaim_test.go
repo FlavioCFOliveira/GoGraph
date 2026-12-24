@@ -25,7 +25,11 @@ func TestCountsChunkReuseUnderConcurrentReaders(t *testing.T) {
 		writers = 2
 		readers = 6
 		perW    = 32000
+		// A chunk is reused only when no reader is in its way, which few cores make
+		// rare: the writers then go on (rmp #3918).
+		maxRounds = 20
 	)
+	reuseSeen := func() bool { reused, _ := count.ChunkReuse(r.c); return reused > 0 }
 	base := r.clock.ReadTS()
 	var (
 		wg      sync.WaitGroup
@@ -38,7 +42,7 @@ func TestCountsChunkReuseUnderConcurrentReaders(t *testing.T) {
 		wg.Go(func() {
 			defer writing.Done()
 			var td count.TxDeltas
-			for range perW {
+			for i := 0; i < perW || i < maxRounds*perW && !reuseSeen(); i++ {
 				td.Reset()
 				td.Add(hot, 1)
 				if err := r.c.Prepare(&td); err != nil {

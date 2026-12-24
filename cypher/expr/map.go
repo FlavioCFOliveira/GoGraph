@@ -18,9 +18,14 @@ package expr
 // in the returned OrderedMapValue (if needed externally) is recorded in the
 // mapProjectionResult helper below.
 //
-// NULL subject: returns NULL per openCypher semantics.
+// NULL subject: returns NULL per openCypher semantics. A subject that is no map, node or
+// relationship is an InvalidArgumentType error, whatever the items (rmp #3920).
 
-import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+import (
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // evalMapProjection evaluates a [ast.MapProjection] node.
 func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
@@ -34,6 +39,8 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 
 	// Extract the source property map from the subject.
 	var srcProps MapValue
+	deleted := "" // the kind of the subject when it is a deleted entity
+	partial := false
 	// A detached lazy node is observed whole here (rmp #3339).
 	if lz, ok := subject.(*LazyNodeValue); ok {
 		if nv, built := lz.Materialize(); built {
@@ -42,20 +49,35 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 	}
 	switch s := subject.(type) {
 	case NodeValue:
-		srcProps = s.Properties
+		srcProps, partial = s.Properties, s.partial
+		if s.Deleted {
+			deleted = "node"
+		}
 	case RelationshipValue:
-		srcProps = s.Properties
+		srcProps, partial = s.Properties, s.partial
+		if s.Deleted {
+			deleted = "relationship"
+		}
 	case MapValue:
 		srcProps = s
 	default:
-		// Non-map subject → empty source; computed projections still work.
-		srcProps = nil
+		return nil, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: a map projection requires Map, Node, or Relationship, got %s", subject.Kind())}
 	}
 
 	result := make(MapValue, len(n.Items))
 	for _, item := range n.Items {
+		if deleted != "" && (item.IsAll || item.Value == nil) {
+			key := item.Key
+			if item.IsAll {
+				key = "*"
+			}
+			return nil, deletedPropertyError(key, deleted)
+		}
 		if item.IsAll {
 			// .* — copy all source properties.
+			if partial {
+				return nil, &EvalError{Msg: "internal error: every property was read but not loaded"}
+			}
 			for k, v := range srcProps {
 				result[k] = v
 			}
@@ -64,15 +86,11 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 
 		if item.Value == nil {
 			// .key shorthand — extract a single property from the subject.
-			if srcProps != nil {
-				if v, ok := srcProps[item.Key]; ok {
-					result[item.Key] = v
-				} else {
-					result[item.Key] = Null
-				}
-			} else {
-				result[item.Key] = Null
+			v, err := entityProperty(srcProps, item.Key, partial)
+			if err != nil {
+				return nil, err
 			}
+			result[item.Key] = v
 			continue
 		}
 

@@ -204,7 +204,9 @@ func downloadSNAP(url, dest string) error {
 			DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
-			IdleConnTimeout:       60 * time.Second,
+			// The transport serves this download only: a kept connection would
+			// hold two goroutines after it (rmp #3975).
+			DisableKeepAlives: true,
 		},
 	}
 	resp, err := client.Do(req)

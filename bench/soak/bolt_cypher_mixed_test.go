@@ -14,7 +14,7 @@
 // model realistic client behaviour and prevent spinning.
 //
 // Verified invariants:
-//   - No goroutine leak at teardown (goleak.VerifyNone).
+//   - No goroutine leak at teardown (verifyNoLeak).
 //   - Successful round-trips > 0.
 //   - Connection errors attributed to MaxConnections cap are tolerated.
 package main_test
@@ -33,8 +33,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
-
-	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -165,5 +163,5 @@ func runBoltCypherMixed(t *testing.T, nConns int, dur time.Duration) {
 		t.Error("bolt_cypher_mixed: Serve goroutine did not exit after shutdown")
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }

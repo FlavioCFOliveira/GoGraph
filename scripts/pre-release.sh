@@ -29,13 +29,13 @@
 # takes 4+ hours; run it manually before a major release.
 #
 # -timeout=30m on the race run: go test's default per-package timeout is 10
-# minutes. internal/sim (the DST/simulation harness) legitimately takes
-# ~400-420s under -race on a fast local machine (Apple M4), but GitHub-hosted
+# minutes. The slowest package when this was set (the deterministic simulator,
+# removed in rmp #3723) legitimately took ~400-420s under -race on a fast local machine (Apple M4), but GitHub-hosted
 # CI runners are slower and have been observed to exceed the 10-minute
 # default, killing the whole run with "panic: test timed out after 10m0s" —
 # a runner-speed artifact, not a hang or a real regression (verified: the
 # identical failure occurs on unrelated commits with no changes to
-# internal/sim). 30m gives roughly 4x headroom over the local measurement,
+# that package). 30m gives roughly 4x headroom over the local measurement,
 # mirroring the precedent set by raising the goreleaser job's own timeout
 # 20m->45m for the same class of issue (see .github/workflows/release.yml).
 set -euo pipefail

@@ -335,8 +335,16 @@ func runModelFrom(ctx context.Context, rt *rapid.T, h *harness, t *Tree, g keyGe
 // TestTreeModelSlotted compares a SLOTTED BYTES user tree with a reference
 // ordered map under random inserts, updates (growing ones split), deletes
 // (merges, root shrinks), point reads, range cursors and unique inserts; the
-// tree's structure is verified against every invariant of §11 as it goes.
+// tree's structure is verified against every invariant of §11 as it goes. The
+// operations start from an empty tree and from one whose internal pages have
+// split: how far they grow an empty tree is left to the draw.
 func TestTreeModelSlotted(t *testing.T) {
+	t.Run("empty", func(t *testing.T) { testTreeModelSlotted(t, 0) })
+	t.Run("deep", func(t *testing.T) { testTreeModelSlotted(t, 3) })
+}
+
+// testTreeModelSlotted runs the model on trees filled up to minHeight first.
+func testTreeModelSlotted(t *testing.T, minHeight int) {
 	ctx := testCtx(t, 5*time.Minute)
 	h := newHarness(t, harnessOpts{frames: 512})
 	var st modelStats
@@ -352,17 +360,41 @@ func TestTreeModelSlotted(t *testing.T) {
 				rt.Errorf("release: %v", err)
 			}
 		}()
-		runModel(ctx, rt, h, tr, slottedGen(), &st, func() ([]kv, int, error) {
+		check := func() ([]kv, int, error) {
 			return checkDirTreeShape(h.liveSource(ctx), tr, h.allocs[pagefile.FileKindIndex].Extent())
-		})
+		}
+		var init []kv
+		if minHeight > 0 {
+			init = fillSlotted(ctx, rt, h, tr)
+		}
+		runModelFrom(ctx, rt, h, tr, slottedGen(), init, &st, check)
 	})
 	if d := h.reclaim.duplicates(); len(d) > 0 {
 		t.Fatalf("pages retired twice: %v", d)
 	}
 	// The workload must reach internal-page splits (height 3) to prove them.
-	if st.maxHeight < 3 {
-		t.Fatalf("model runs reached height %d, want >= 3 (%d inserts)", st.maxHeight, st.inserts)
+	if st.maxHeight < minHeight {
+		t.Fatalf("model runs reached height %d, want >= %d (%d inserts)", st.maxHeight, minHeight, st.inserts)
 	}
+}
+
+// fillSlotted inserts the 60 longest keys of slottedGen, in an order drawn by rt,
+// into the empty tree tr and returns the entries. A page holds about four of
+// them, so its internal pages split.
+func fillSlotted(ctx context.Context, rt *rapid.T, h *harness, tr *Tree) []kv {
+	es := make([]kv, 60)
+	for i := range es {
+		k := append([]byte{byte(i / 10), byte(i % 10)}, bytes.Repeat([]byte{'x'}, MaxKeyBytes-2)...)
+		es[i] = kv{k: k, v: []byte{'a'}}
+	}
+	es = rapid.Permutation(es).Draw(rt, "fill")
+	lg := h.leafLogger()
+	for _, e := range es {
+		if err := tr.Insert(ctx, Entry{Key: e.k, Value: e.v}, lg); err != nil {
+			rt.Fatalf("fill: %v", err)
+		}
+	}
+	return es
 }
 
 // deepFixed is a FIXED shape with four leaf and four internal entries per

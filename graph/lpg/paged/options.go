@@ -52,7 +52,10 @@ const (
 type Options struct {
 	// FS is the data-file filesystem; nil selects the operating-system
 	// filesystem (or its no-sync form when NoSync is set). Read when the data
-	// files are opened.
+	// files are opened. When it also implements pagefile.DirFS (as
+	// pagefile.OSFS does), the external sort of an index build spills its
+	// run files through it, and store.OpenPagedCtx creates a new store
+	// through it; otherwise both use the operating system.
 	FS pagefile.FS
 	// WALFS is the filesystem of the write-ahead log (control file and
 	// segments); nil selects the operating-system filesystem (or its no-sync
@@ -89,9 +92,13 @@ type Options struct {
 	// CommitHooks is a test seam (internal/commithold, D591): nil in
 	// production. Only this module can build one.
 	CommitHooks *commithold.Hooks
-	// Streams is the number of undo streams, 1..mvcc.MaxUndoStreams; zero
-	// selects [DefaultStreams]. Read by the commit-status table, the undo
-	// store and the id allocators.
+	// Streams is the number of undo streams handed to writing transactions,
+	// 1..mvcc.MaxUndoStreams; zero selects [DefaultStreams]. Read by the
+	// commit-status table, the undo store and the id allocators. It may
+	// differ between opens of one store: an open with fewer streams than the
+	// store's recovery losers and unpurged undo history occupy also covers
+	// those streams in its commit-status table, undo store, rollback pool
+	// and purge, until purge has drained them (rmp #3740).
 	Streams int
 	// EvictionReserve is the number of free frames the background evictor
 	// keeps (task 3402); zero selects pagecache.DefaultEvictionReserve of the

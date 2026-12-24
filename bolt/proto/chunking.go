@@ -133,8 +133,10 @@ func (cr *ChunkedReader) SetInboundBudget(b *packstream.InboundBudget) {
 // allocated and owned by the caller.
 //
 // Returns io.EOF when the underlying connection is closed cleanly before any
-// bytes of the next message have arrived. Any other I/O error is wrapped and
-// returned.
+// bytes of the next message have arrived. A stream that ends anywhere else —
+// inside a chunk header, inside a chunk payload, or between the chunks of an
+// unterminated message — returns an error wrapping io.ErrUnexpectedEOF, which
+// does not match io.EOF. Any other I/O error is wrapped and returned.
 //
 // A standalone uint16(0) chunk that does NOT terminate an in-progress message
 // (i.e. a 00 00 arriving with no preceding payload chunk) is a Bolt 4.1+ NOOP
@@ -177,13 +179,13 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		// Read the 2-byte chunk length.
 		_, err := io.ReadFull(cr.r, cr.hdr[:])
 		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				if msg == nil {
-					// Clean close before any data: return io.EOF.
-					return nil, io.EOF
-				}
+			if err == io.EOF && msg == nil {
+				// Clean close before any byte of a message: return io.EOF.
+				// A NOOP keep-alive leaves msg nil, so a close after one is
+				// clean too.
+				return nil, io.EOF
 			}
-			return nil, fmt.Errorf("bolt chunk: read length: %w", err)
+			return nil, fmt.Errorf("bolt chunk: read length: %w", midMessageEOF(err))
 		}
 
 		chunkLen := int(binary.BigEndian.Uint16(cr.hdr[:]))
@@ -212,7 +214,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		// chunk lingering in the kernel buffer.
 		if len(msg)+chunkLen > cr.maxMessageBytes {
 			if _, derr := io.CopyN(io.Discard, cr.r, int64(chunkLen)); derr != nil {
-				return nil, fmt.Errorf("%w: drain offending chunk: %w", ErrMessageTooLarge, derr)
+				return nil, fmt.Errorf("%w: drain offending chunk: %w", ErrMessageTooLarge, midMessageEOF(derr))
 			}
 			return nil, fmt.Errorf("%w: cap=%d, attempted=%d", ErrMessageTooLarge, cr.maxMessageBytes, len(msg)+chunkLen)
 		}
@@ -231,7 +233,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		if cr.budget != nil {
 			if !cr.budget.TryReserve(int64(chunkLen)) {
 				if _, derr := io.CopyN(io.Discard, cr.r, int64(chunkLen)); derr != nil {
-					return nil, fmt.Errorf("%w: drain offending chunk: %w", packstream.ErrInboundBudgetExceeded, derr)
+					return nil, fmt.Errorf("%w: drain offending chunk: %w", packstream.ErrInboundBudgetExceeded, midMessageEOF(derr))
 				}
 				return nil, fmt.Errorf("%w: reassembly buffer (cap=%d, in-flight=%d, chunk=%d)", packstream.ErrInboundBudgetExceeded, cr.maxMessageBytes, len(msg), chunkLen)
 			}
@@ -242,9 +244,20 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		offset := len(msg)
 		msg = append(msg, make([]byte, chunkLen)...)
 		if _, err := io.ReadFull(cr.r, msg[offset:]); err != nil {
-			return nil, fmt.Errorf("bolt chunk: read payload: %w", err)
+			return nil, fmt.Errorf("bolt chunk: read payload: %w", midMessageEOF(err))
 		}
 	}
+}
+
+// midMessageEOF maps the io.EOF of a read that started inside a message to
+// io.ErrUnexpectedEOF: io.ReadFull and io.CopyN report a stream that ends
+// before their first byte as io.EOF, but inside a message no end of stream is
+// clean. Every other error is returned unchanged.
+func midMessageEOF(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // ChunkedWriter frames a logical Bolt message into one or more chunks and

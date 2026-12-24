@@ -51,6 +51,7 @@ const (
 	appendNone appendState = iota
 	appendKnown
 	appendUnknown
+	appendImage
 )
 
 // streamTrack is the analysis state of one undo stream.
@@ -82,6 +83,9 @@ type pagedScan struct {
 	maxCommitTS uint64
 	charged     int64
 	ckptFound   bool
+	// lastIsCkpt reports whether the last record scanned is the CHECKPOINT
+	// record whose redo LSN is p0 (PagedOutcome.EndsAtCheckpoint).
+	lastIsCkpt bool
 }
 
 // newPagedScan allocates the fixed tables, charging them to cfg.Acct.
@@ -170,6 +174,7 @@ func (sc *pagedScan) run(ctx context.Context, log *wal.Log) error {
 // record redoes and analyses the record of frame f.
 func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 	pos := f.Pos
+	sc.lastIsCkpt = false
 	rv, err := wal.DecodeRecord(f.Payload)
 	if err != nil {
 		return pagedCorrupt(pos, "v5 record", err)
@@ -199,7 +204,7 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		if pagefile.FileKind(b.FileKind) != pagefile.FileKindUndo {
 			continue
 		}
-		p, s, err := sc.trackUndo(b, pos)
+		p, s, err := sc.trackUndo(b, txid, pos)
 		if err != nil {
 			return err
 		}
@@ -273,13 +278,15 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 			return pagedCorrupt(pos, "SYS main data", err)
 		}
 		// A transactional SYS record that appends an undo record (an
-		// overflow write carrying its CHAINALLOC) moves the chain head.
+		// overflow write carrying its CHAINALLOC) moves the chain head. Its main
+		// data does not name the undo record, as that of a WRITE does: under an
+		// image of the undo page it is the last one of the page (rmp #3970).
 		if txid != 0 {
 			switch state {
-			case appendKnown:
+			case appendKnown, appendImage:
 				return sc.appendUndo(stream, txid, ptr, pos)
 			case appendUnknown:
-				return pagedCorrupt(pos, "undo append on an undo page with no image or INIT since the redo position", nil)
+				return pagedCorrupt(pos, "transactional SYS record whose undo record is not on its undo page, or on one with no image or INIT since the redo position", nil)
 			}
 		}
 	case wal.RecPurge:
@@ -299,8 +306,11 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 // trackUndo follows the free offset of undo page b.PageNo through block b and
 // returns the pointer of the last undo record the block appended, with
 // appendKnown, appendUnknown when the page's offset is not known (no image or
-// INIT since P0), or appendNone.
-func (sc *pagedScan) trackUndo(b wal.BlockView, pos uint64) (uint64, appendState, error) {
+// INIT since P0), or appendNone. A block that is an image of the page holds no
+// append, whatever the record did to the page. It returns appendImage when the last
+// undo record of the page is a CHAINALLOC of txid, and appendUnknown otherwise: a
+// record of any other kind names its undo record in its main data.
+func (sc *pagedScan) trackUndo(b wal.BlockView, txid, pos uint64) (uint64, appendState, error) {
 	page := b.PageNo
 	lower, known := sc.undoLower[page]
 	had := known
@@ -308,7 +318,13 @@ func (sc *pagedScan) trackUndo(b wal.BlockView, pos uint64) (uint64, appendState
 		// The image keeps the 32-byte header whole: the hole starts at or
 		// after offset 32 (wal checkHole).
 		if pagefile.PageType(b.Image[offPageType]) == pagefile.PageTypeUndo {
-			return 0, appendNone, sc.setLower(page, binary.LittleEndian.Uint16(b.Image[offLower:]), had)
+			lower := binary.LittleEndian.Uint16(b.Image[offLower:])
+			ptr, ok := chainAllocOfImage(b, lower, txid)
+			state := appendImage
+			if !ok {
+				state = appendUnknown
+			}
+			return ptr, state, sc.setLower(page, lower, had)
 		}
 		delete(sc.undoLower, page)
 		return 0, appendNone, nil
@@ -353,6 +369,25 @@ func (sc *pagedScan) trackUndo(b wal.BlockView, pos uint64) (uint64, appendState
 		return ptr, state, nil
 	}
 	return ptr, state, sc.setLower(page, lower, had)
+}
+
+// chainAllocOfImage returns the last undo record of the undo page image in b, whose
+// records end at lower; ok is false when it is no CHAINALLOC of txid. The logger
+// takes the image under the exclusive latch of the page that covers the append, so
+// the record a WAL record appended is the last one of its image. The size of an
+// undo record is in its trailer (§13.3).
+func chainAllocOfImage(b wal.BlockView, lower uint16, txid uint64) (ptr uint64, ok bool) {
+	off := int(lower) - undo.ChainAllocBytes
+	if off < undo.PageHeaderBytes || int(lower) > pagefile.PageSize || off%8 != 0 ||
+		b.HoleBytes > 0 && b.HoleOffset < lower {
+		return 0, false
+	}
+	rec := b.Image[off:lower]
+	if undo.Kind(rec[0]) != undo.KindChainAlloc || binary.LittleEndian.Uint64(rec[8:]) != txid ||
+		binary.LittleEndian.Uint64(rec[undo.ChainAllocBytes-8:]) != undo.ChainAllocBytes {
+		return 0, false
+	}
+	return uint64(undo.MakePtr(b.PageNo, uint16(off))), true
 }
 
 // setLower records the free offset of an undo page, charging a new entry.
@@ -425,6 +460,7 @@ func (sc *pagedScan) checkpoint(v wal.CheckpointView, pos uint64) error {
 		sc.captured[s] = e
 	}
 	sc.ckptFound = true
+	sc.lastIsCkpt = true
 	return nil
 }
 

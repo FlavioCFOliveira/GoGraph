@@ -36,7 +36,7 @@ package wal_test
 // assertions exist to catch. The class is checked separately, once, in the
 // helper.
 //
-// This complements internal/sim's checkWALLifecycle (rmp #2472), which pins the
+// This complemented the checkWALLifecycle of the former deterministic simulator (removed in rmp #3723) (rmp #2472), which pinned the
 // same two surprises from the simulator side under a ONE-SHOT disk fault — so
 // it observes only the transient regime — and does not reach AppendCtx, Sync,
 // SyncCtx, Truncate or DurableOffset.

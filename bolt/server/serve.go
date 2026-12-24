@@ -622,7 +622,9 @@ type Options struct {
 
 	// DefaultStatementTimeout is the wall-clock bound applied to an AUTOCOMMIT
 	// statement (a bare RUN outside an explicit transaction) when the client
-	// supplies no per-statement `timeout` of its own. It is the autocommit
+	// supplies no timeout of its own: the RUN extra `tx_timeout` (milliseconds,
+	// per the Bolt specification), or, only when `tx_timeout` is absent, the
+	// key `timeout` this server read before rmp #3771. It is the autocommit
 	// counterpart of DefaultTxTimeout.
 	//
 	// Three-way contract, the same for all four timeout fields:
@@ -856,9 +858,12 @@ type Server struct {
 	// connection's pooled decoder (nil-safe; disabled when the resolved limit is
 	// <= 0). It bounds aggregate pre-auth decode memory across connections.
 	inbound *packstream.InboundBudget
-	cancel  context.CancelFunc // guarded by mu; stops the accept loop
-	opts    Options
-	wg      sync.WaitGroup
+	// bookmarks numbers the bookmarks of every session of this Server, and of
+	// no other Server (rmp #3772). Safe for concurrent use.
+	bookmarks *bookmarkSeq
+	cancel    context.CancelFunc // guarded by mu; stops the accept loop
+	opts      Options
+	wg        sync.WaitGroup
 	// closeOnce guards the one-and-only Close of closer: Serve's drained-exit
 	// path and Shutdown's drain-success branch may both reach closeOwned (ctx
 	// cancellation plus an explicit Shutdown, or a double Shutdown), and the
@@ -952,6 +957,8 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 		txQuota: newTxQuota(opts.MaxOpenTxPerPrincipal),
 		txReg:   newTxRegistry(clock.Real()),
 		inbound: packstream.NewInboundBudget(resolveMaxInboundDecodeBytesReserved(opts.MaxInboundDecodeBytes, enginePageCacheBytes(eng))),
+		// The per-Server bookmark sequence (rmp #3772).
+		bookmarks: &bookmarkSeq{},
 	}, nil
 }
 
@@ -973,7 +980,7 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 // It was previously unexported, reachable only through an export_test.go wrapper
 // whose godoc claimed the DST harness used it. That claim could not have been
 // true: a _test.go file is compiled only into its own package's test binary, so
-// internal/sim could never reach it. rmp #2482 needs the seam for real — the
+// the deterministic simulator could never reach it. rmp #2482 needs the seam for real — the
 // idle-transaction reaper on a fake clock — and this is it.
 func (s *Server) SetClock(clk clock.Clock) { s.setClock(clk) }
 
@@ -1239,6 +1246,8 @@ func (s *Server) closeOwned() error {
 }
 
 // handleConn runs the full Bolt lifecycle for one accepted connection.
+//
+//nolint:gocyclo // the phases of one connection in order, each with its own way out; splitting them would hide the order
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close() //nolint:errcheck // close error is not actionable on teardown
 
@@ -1353,6 +1362,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	sess.setMaxTxIdle(s.opts.MaxTxIdleTime)
 	sess.setTxQuota(s.txQuota)
 	sess.setTxRegistry(s.txReg, remote)
+	sess.setBookmarkSeq(s.bookmarks)
 
 	// Stream RECORD messages incrementally: handlePull hands each record to
 	// this sink, which encodes and writes it to the connection immediately
@@ -1380,6 +1390,15 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// goroutine is blocked executing a statement (task #1348).
 	connCtx, cancelConn := context.WithCancel(ctx)
 
+	// workCtx is the context every message is handled under, so every statement
+	// and every BEGIN's transaction derives from it. A RESET that jumps the queue
+	// cancels it to stop the running work (rmp #3718, see resetInterrupt); the
+	// loop then replaces it before the next message. It is replaced only after a
+	// cancellation, so a connection allocates one per interrupting RESET, not one
+	// per message.
+	workCtx, workCancel := context.WithCancel(connCtx)
+	sess.interrupt.setCancel(workCancel)
+
 	// The reader goroutine owns the connection read side and reports each framed
 	// message (or the terminal read error) to the message loop; readerDone is
 	// closed when it exits.
@@ -1406,6 +1425,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	// transaction handle immediately rather than leaving it for GC to
 	// reclaim from a leaked transaction (#1309). sess.Close is idempotent.
 	defer func() {
+		workCancel() // the current work context; each earlier one was cancelled when replaced
 		cancelConn()
 		_ = conn.Close() // close error is not actionable on teardown
 		<-readerDone
@@ -1488,7 +1508,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				sendRead(connCtx, msgCh, readResultT{err: err})
 				return
 			}
-			if !sendRead(connCtx, msgCh, readResultT{raw: raw}) {
+			// A RESET on an authenticated connection jumps the queue: it is
+			// counted and interrupts the running work here, before the
+			// hand-off can block behind the message executing (rmp #3718).
+			jumped := sess.interrupt.observe(raw)
+			if !sendRead(connCtx, msgCh, readResultT{raw: raw, jumpedReset: jumped}) {
 				return // connection torn down; stop reading
 			}
 		}
@@ -1668,6 +1692,11 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				}
 				return
 			}
+			// A RESET the reader counted has reached its position: the messages
+			// ahead of it are answered, so it stops counting (rmp #3718).
+			if res.jumpedReset {
+				sess.interrupt.pending.Add(-1)
+			}
 
 			// Decode request from PackStream bytes through the connection's own
 			// reqDecoder (#1517, #3173). DecodeRequest fully materialises msg —
@@ -1676,6 +1705,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
 			msg, decErr := reqDec.decodeRequestBudgeted(res.raw, s.inbound)
+			if _, isTelemetry := msg.(*proto.Telemetry); isTelemetry && !telemetrySupported(ver) {
+				// TELEMETRY exists from Bolt 5.4. proto.DecodeRequest accepts its
+				// tag at every version, so an earlier connection refuses it here,
+				// on the same path as any other unknown request tag (rmp #3710).
+				msg, decErr = nil, errTelemetryBeforeV54
+			}
 			if decErr != nil {
 				if errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
 					// The engine-wide inbound-decode memory ceiling was reached:
@@ -1730,7 +1765,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			// client-visible errors via *proto.Failure in 'responses'). The
 			// defensive branch keeps a future internal-failure path from
 			// disappearing silently.
-			responses, handlerErr := sess.HandleMessage(connCtx, msg)
+			// A work context a RESET cancelled is replaced before the next
+			// message runs; the RESET itself has cleared whatever ran under it.
+			// The new cancel is published before busy is set: see the ordering
+			// note on resetInterrupt.
+			if workCtx.Err() != nil {
+				workCancel()
+				workCtx, workCancel = context.WithCancel(connCtx)
+				sess.interrupt.setCancel(workCancel)
+			}
+			sess.interrupt.busy.Store(true)
+			responses, handlerErr := sess.HandleMessage(workCtx, msg)
+			sess.interrupt.busy.Store(false)
 			if handlerErr != nil {
 				// A failed record-stream write means the wire may hold a partial
 				// chunked message: no further well-formed message can be sent.
@@ -1791,11 +1837,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	}
 }
 
+// errTelemetryBeforeV54 is the decode error logged for a TELEMETRY message on a
+// connection that negotiated a Bolt version below 5.4, where the message does
+// not exist.
+var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not defined before Bolt 5.4")
+
 // readResultT is one outcome of a reader-goroutine read handed to the message
 // loop: a framed message (raw, err == nil) or the terminal read error (err).
+// jumpedReset marks a RESET that resetInterrupt.observe counted.
 type readResultT struct {
-	err error
-	raw []byte
+	err         error
+	raw         []byte
+	jumpedReset bool
 }
 
 // sendRead delivers a read result to the message loop, or returns false if the
@@ -1962,7 +2015,7 @@ func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.Inbou
 // sync.Pool here allocated a fresh respBuf on every miss, and under the race
 // detector sync.Pool.Put drops one value in four by design, so a race-enabled
 // run allocated a new encoder for about one message in four (5.5 GB in the
-// internal/sim production profile, rmp #3171). Binding the encoder to the
+// production profile of the former deterministic simulator (removed in rmp #3723), rmp #3171). Binding the encoder to the
 // connection is also what the reference Bolt implementations do: the
 // neo4j-go-driver keeps one chunker buffer and packer per connection
 // (neo4j/internal/bolt/bolt5.go, chunker.go), and the Neo4j server installs its

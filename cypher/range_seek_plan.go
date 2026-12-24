@@ -210,8 +210,14 @@ func buildRangeSeekIfEnabled(
 	if bopts.selectionUncovered(sel, idxMgr) {
 		return nil, false
 	}
-	return tryBuildRangeSeekChild(sel, schema, idxMgr, g, params,
+	op, ok := tryBuildRangeSeekChild(sel, idxMgr, g, params,
 		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints)
+	if !ok {
+		return nil, false
+	}
+	nodeVar, _, _ := scanLeafNodeVar(sel.Child) // a label scan, or there is no range seek
+	bopts.bindLeaf(sel, schema, nodeVar)
+	return op, true
 }
 
 // tryBuildRangeSeekChild attempts to build a NodeByIndexRangeScan to replace
@@ -221,10 +227,10 @@ func buildRangeSeekIfEnabled(
 // range, no covering bound string btree exists, or the range is not a selective
 // win.
 //
-// On success the returned operator emits one column (the node) bound to the
-// scan's node variable at the next free schema slot — identical to what
-// NodeByLabelScan would bind — so the original predicate Filter the caller
-// stacks on top reads the node from the same column.
+// On success the returned operator emits one column, the node. The caller binds it to
+// the scan's node variable at the next free schema slot — identical to what
+// NodeByLabelScan would bind — so the original predicate Filter it stacks on top
+// reads the node from the same column.
 // prefixSeek admits the STARTS WITH prefix rewrite (#2127); when false the
 // predicate is not recognised at all and the plan is byte-identical to the one
 // built before that change. intersectSeek admits composing several indexed
@@ -248,7 +254,6 @@ func labelBitmapOf(g *lpg.ReadView[string, float64], label string) func() *roari
 
 func tryBuildRangeSeekChild(
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	params map[string]expr.Value,
@@ -289,18 +294,18 @@ func tryBuildRangeSeekChild(
 	// shipped gate, and the residual Filter is retained as always, so a declined
 	// composition falls straight through to the single-property paths below.
 	if intersectSeek && hint == nil {
-		if op, ok := tryIndexIntersectionSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
+		if op, ok := tryIndexIntersectionSeek(sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
 			return op, true
 		}
 	}
 	// Try the string-btree path first (a string range over a string-typed
 	// index). When the predicate is not a string range — typically a numeric
 	// range n.age > 30 — fall through to the unified numeric companion.
-	if op, ok := tryStringRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
+	if op, ok := tryStringRangeSeek(sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
 		hints.claim(hintIdx)
 		return op, true
 	}
-	op, ok := tryNumericRangeSeek(sel, schema, idxMgr, g, lblScan, nodeVar, params, hint)
+	op, ok := tryNumericRangeSeek(sel, idxMgr, g, lblScan, nodeVar, params, hint)
 	if !ok {
 		return nil, false
 	}
@@ -314,7 +319,6 @@ func tryBuildRangeSeekChild(
 // shared preconditions (label scan, residual filter).
 func tryStringRangeSeek(
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	lblScan *ir.NodeByLabelScan,
@@ -389,7 +393,6 @@ func tryStringRangeSeek(
 		op = exec.NewNodeByIndexRangeScan(exec.NewStringRangeIndex(sub), loB, hiB).
 			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
 	}
-	schema[nodeVar] = schemaWidth(schema)
 	return op, true
 }
 
@@ -881,7 +884,6 @@ func stringOperand(e ast.Expression, params map[string]expr.Value) (expr.StringV
 // correct).
 func tryNumericRangeSeek(
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	lblScan *ir.NodeByLabelScan,
@@ -931,7 +933,6 @@ func tryNumericRangeSeek(
 		op = exec.NewNodeByIndexRangeScan(exec.NewFloat64RangeIndex(sub), loB, hiB).
 			RestrictToLabel(labelBitmapOf(g, lblScan.Label))
 	}
-	schema[nodeVar] = schemaWidth(schema)
 	return op, true
 }
 
@@ -1173,5 +1174,6 @@ func numericImage(v expr.Value) float64 {
 	if n, ok := v.(expr.IntegerValue); ok {
 		return float64(n)
 	}
-	return float64(v.(expr.FloatValue))
+	f, _ := v.(expr.FloatValue) // the only other kind numericOperand returns
+	return float64(f)
 }

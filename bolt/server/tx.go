@@ -28,8 +28,10 @@ type Tx struct {
 	engTx *cypher.ExplicitTx
 
 	// cancel cancels the per-transaction context derived from the connection
-	// context (with the transaction timeout, if any). It is invoked when the
-	// transaction ends so the derived context and its timer are released.
+	// context (with the transaction timeout, if any). It is never a no-op:
+	// Server.TerminateTransaction calls it to interrupt a running statement. It
+	// is invoked when the transaction ends so the derived context and its timer
+	// are released.
 	cancel context.CancelFunc
 
 	// mode is "w" for write transactions and "r" for read-only.
@@ -77,10 +79,19 @@ type Tx struct {
 // own commit instant is recorded when it closes. A nil session falls back to the
 // engine's sessionless contract.
 func newTx(ctx context.Context, eng *cypher.Engine, csess *cypher.Session, mode string, timeout time.Duration) (*Tx, error) {
-	txCtx := ctx
-	cancel := context.CancelFunc(func() {}) // no-op default
+	// The transaction context is cancellable whether or not a timeout bounds it:
+	// cancel is what Server.TerminateTransaction invokes to stop a statement
+	// already executing (registerTx), and DefaultTxTimeout is 0 by default, so a
+	// no-op cancel would let a terminated statement run to completion before the
+	// rollback (rmp #3725). Commit and Rollback release it.
+	var (
+		txCtx  context.Context
+		cancel context.CancelFunc
+	)
 	if timeout > 0 {
 		txCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		txCtx, cancel = context.WithCancel(ctx)
 	}
 	var (
 		engTx *cypher.ExplicitTx

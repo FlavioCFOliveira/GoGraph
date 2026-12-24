@@ -5,7 +5,8 @@ package proto_test
 // The existing TestNegotiateV54 covers a single exact point. This file adds
 // four representative offer vectors to fully satisfy the AC:
 //  1. Range offer spanning several v5 minors: server must pick the highest.
-//  2. Multiple slots: server must pick the highest mutual across all slots.
+//  2. Multiple slots: server must pick from the client's first matching slot
+//     (rmp #3711; see TestNegotiateClientFirstMatch).
 //  3. Single exact v5.0 offer: no range, no alternatives.
 //  4. Exact v5.6 offer: highest server-supported minor today.
 //
@@ -23,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // runNegotiate drives the server side of a handshake and returns the agreed
@@ -91,28 +93,36 @@ func TestNegotiateV5HighestMutualRangeOffer(t *testing.T) {
 	}
 }
 
-// TestNegotiateV5MultipleSlotsBestPick covers offer vector #2:
-// client sends two slots; the server must select the highest mutual version
-// across both slots, not just the first match.
-//
-// Slots:
-//   - [0x00, 0x00, 0x00, 0x05] — only v5.0
-//   - [0x00, 0x02, 0x06, 0x05] — v5.4 through v5.6
-//
-// Server should pick v5.6 (higher than v5.0 from the first slot).
-func TestNegotiateV5MultipleSlotsBestPick(t *testing.T) {
-	t.Parallel()
-
-	v, rawResp := runNegotiate(t, [][4]byte{
-		{0, 0, 0, 5}, // [pad, range=0, minor=0, major=5]: v5.0 only
-		{0, 2, 6, 5}, // [pad, range=2, minor=6, major=5]: v5.4–v5.6
-	})
-
-	if v.Major != 5 || v.Minor != 6 {
-		t.Errorf("want v5.6 (best from slot 2), got v%d.%d", v.Major, v.Minor)
-	}
-	if rawResp != ([4]byte{0, 0, 6, 5}) {
-		t.Errorf("wire response: want [0 0 6 5], got %v", rawResp)
+// TestNegotiateClientFirstMatch covers offer vector #2: the client's slots are
+// in its order of preference, and the server selects from the first slot that
+// matches a supported version — within that slot, the highest supported minor
+// in its range. bolt/handshake.adoc, §Version negotiation: "if a match occurs
+// for more than one version, the first match should be selected." (rmp #3711)
+func TestNegotiateClientFirstMatch(t *testing.T) {
+	testfw.Begin(t)
+	for _, tc := range []struct {
+		name  string
+		slots [][4]byte
+		want  proto.Version
+	}{
+		// [pad, range, minor, major]
+		{"5.0 before 5.4-5.6", [][4]byte{{0, 0, 0, 5}, {0, 2, 6, 5}}, proto.Version{Major: 5, Minor: 0}},
+		{"4.4 before 5.6", [][4]byte{{0, 0, 4, 4}, {0, 0, 6, 5}}, proto.Version{Major: 4, Minor: 4}},
+		{"5.2 before 4.4 before 5.6", [][4]byte{{0, 0, 2, 5}, {0, 0, 4, 4}, {0, 0, 6, 5}}, proto.Version{Major: 5, Minor: 2}},
+		{"range 5.0-5.3 before 5.6", [][4]byte{{0, 3, 3, 5}, {0, 0, 6, 5}}, proto.Version{Major: 5, Minor: 3}},
+		{"unsupported 6.0 skipped", [][4]byte{{0, 0, 0, 6}, {0, 0, 4, 4}, {0, 0, 6, 5}}, proto.Version{Major: 4, Minor: 4}},
+		{"unsupported 4.3 skipped", [][4]byte{{0, 0, 3, 4}, {0, 0, 1, 5}}, proto.Version{Major: 5, Minor: 1}},
+		{"highest first", [][4]byte{{0, 6, 6, 5}, {0, 0, 4, 4}}, proto.Version{Major: 5, Minor: 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, rawResp := runNegotiate(t, tc.slots)
+			if v != tc.want {
+				t.Errorf("negotiated v%d.%d, want v%d.%d", v.Major, v.Minor, tc.want.Major, tc.want.Minor)
+			}
+			if want := [4]byte{0, 0, tc.want.Minor, tc.want.Major}; rawResp != want {
+				t.Errorf("wire response %v, want %v", rawResp, want)
+			}
+		})
 	}
 }
 

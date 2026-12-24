@@ -1,5 +1,10 @@
 # Deterministic Simulation Testing (DST)
 
+> **Historical record.** The deterministic simulator this document describes,
+> `internal/sim` (and its driver `cmd/sim`), was removed from the repository in
+> rmp #3723; its code is recoverable from git history (last present at commit
+> `29ec7c38`). Nothing below describes the current tree.
+
 This document describes GoGraph's Deterministic Simulation Testing harness:
 its architecture, the invariants it enforces, the scenario catalogue, and how
 to run, reproduce, replay, and shrink a failing run.

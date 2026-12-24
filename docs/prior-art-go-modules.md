@@ -82,7 +82,7 @@ remaining sections follow GoGraph's components.
 | Graph I/O | `graph/io/csv`, `graph/io/dot`, `graph/io/graphml`, `graph/io/jsonl`, `cmd/gograph-import` |
 | Concurrency, memory | `internal/memlimit`, `internal/clock`, `internal/synclatency`, sharded and atomic structures across `graph/lpg` |
 | Observability | `metrics`, `internal/metrics`, `internal/metrics/prometheus` |
-| Testing | `internal/sim` (DST simulator), `internal/isolationtest`, `internal/crashinject`, `internal/crashpoint`, `internal/testfs`, `internal/shapegen`, `pgregory.net/rapid`, `go.uber.org/goleak`, `cucumber/godog` (TCK) |
+| Testing | `internal/testfw` (seeded randomised test framework), `internal/isolationtest`, `internal/crashinject`, `internal/crashpoint`, `internal/testfs`, `internal/shapegen`, `pgregory.net/rapid`, `go.uber.org/goleak`, `cucumber/godog` (TCK) |
 
 Not present in GoGraph at the checked HEAD (searched by name in `graph/`, `cypher/`,
 `search/`): vector (ANN) index, full-text index, graph colouring, clique enumeration,
@@ -381,9 +381,9 @@ GoGraph has no full-text index.
 | `github.com/cockroachdb/pebble/vfs/errorfs` | see section 9 | BSD-3-Clause → **compatible** | `e0818dd07ec5` (L) | see section 9 | I/O fault-injection DSL, latency injection | `internal/testfs`, `internal/synclatency` | See top opportunity 4. |
 | `github.com/spf13/afero` | <https://github.com/spf13/afero> | Apache-2.0 → **compatible** | `eb6a92826ea5` (M) | ★6710 · 2026-10-06 | Filesystem abstraction, in-memory FS | `internal/testfs` | Low value versus Pebble's vfs for durability semantics. |
 | `github.com/sasha-s/go-deadlock` | <https://github.com/sasha-s/go-deadlock> | Apache-2.0 → **compatible** | `222d9c980ff7` (L) | ★1197 · 2026-08-01 | Drop-in mutexes with lock-order inversion and timeout detection | `graph/lpg/reentrancy_*.go` test builds | Lock-order checking in a test build tag. |
-| `github.com/hmdsefi/faultline` | <https://github.com/hmdsefi/faultline> | Apache-2.0 → **compatible** | `b3910de25b59` (M) | ★1 · 2026-10-08 | DST with simulated network and time | `internal/sim` | Watch only. |
-| `github.com/formancehq/dst` | <https://github.com/formancehq/dst> | MIT → **compatible** | `1289386c0525` (M) | ★3 · 2026-08-18 | DST harness | `internal/sim` | Watch only. |
-| `github.com/k1LoW/detest` | <https://github.com/k1LoW/detest> | MIT → **compatible** | `bab42f2dd54d` (M) | ★0 · 2026-10-08 | In-process DST | `internal/sim` | Watch only. |
+| `github.com/hmdsefi/faultline` | <https://github.com/hmdsefi/faultline> | Apache-2.0 → **compatible** | `b3910de25b59` (M) | ★1 · 2026-10-08 | DST with simulated network and time | `internal/testfw` | Watch only. |
+| `github.com/formancehq/dst` | <https://github.com/formancehq/dst> | MIT → **compatible** | `1289386c0525` (M) | ★3 · 2026-08-18 | DST harness | `internal/testfw` | Watch only. |
+| `github.com/k1LoW/detest` | <https://github.com/k1LoW/detest> | MIT → **compatible** | `bab42f2dd54d` (M) | ★0 · 2026-10-08 | In-process DST | `internal/testfw` | Watch only. |
 | `github.com/pingcap/go-ycsb` | <https://github.com/pingcap/go-ycsb> | Apache-2.0 → **compatible** | `f030f9942393` (M) | ★642 · 2025-12-31 | YCSB workloads and generators (zipfian, latest) | `bench/*` | Zipfian key generators for skewed concurrency benchmarks. |
 | `go.uber.org/goleak` (dependency) | <https://github.com/uber-go/goleak> | MIT → **compatible** | `b656bfda2fbf` (M) | ★5291 · 2026-09-15 | Goroutine leak detection | tests | Already used. |
 | `github.com/cucumber/godog` (dependency) | <https://github.com/cucumber/godog> | MIT → **compatible** | `42208e75a9f7` (M) | ★2678 · 2026-09-25 | Gherkin runner | `cypher/tck` | Already used. |
@@ -419,7 +419,7 @@ Every expected gain is a hypothesis to be measured in GoGraph; none is establish
 
 ### 3. Linearizability checking in the isolation harness
 - **Module and files:** `github.com/anishathalye/porcupine` — `checker.go`, `model.go`, `porcupine.go`, `bitset.go`.
-- **Target:** `internal/isolationtest`, `internal/sim` concurrent scenarios.
+- **Target:** `internal/isolationtest`, `internal/testfw` concurrent scenarios.
 - **Expected gain:** correctness: detects isolation anomalies on single-key registers (property values, counters, label membership) that golden-file scenarios cannot enumerate.
 - **Licence:** MIT → compatible.
 - **Verify:** seed a known anomaly (the regression of an already-fixed isolation defect) and assert the checker reports it; assert a correct history passes.
@@ -461,7 +461,7 @@ Every expected gain is a hypothesis to be measured in GoGraph; none is establish
 
 ### 9. Differential Cypher fuzzing with Dinkel
 - **Module and files:** `github.com/CelineWuest/dinkel` — `translator/`, `dbms/`, `scheduler/`, `targets-config.yml`.
-- **Target:** a new `cmd/` fuzz driver or `internal/sim` adapter targeting GoGraph over Bolt.
+- **Target:** a new `cmd/` fuzz driver or `internal/testfw` adapter targeting GoGraph over Bolt.
 - **Expected gain:** correctness and security: state-aware query generation found bugs in Neo4j, FalkorDB, Apache AGE, and Memgraph according to its README; differential runs against Neo4j expose semantic divergences the TCK does not cover.
 - **Licence:** MIT → compatible.
 - **Verify:** run against GoGraph's Bolt server for a fixed seed budget; every crash or divergence becomes a regression test.

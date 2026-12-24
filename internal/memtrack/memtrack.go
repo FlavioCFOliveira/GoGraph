@@ -94,7 +94,11 @@ const (
 // its reservation, or closes — never per row.
 type Pool struct {
 	used atomic.Int64
-	_    [56]byte // keep used alone on its cache line
+	// query is the part of used that statements hold; the rest is held by the
+	// metadata accounts of a [Budget]. It changes only with used, at the same
+	// rare points, so it shares its cache line.
+	query atomic.Int64
+	_     [48]byte // keep used and query alone on their cache line
 
 	limit int64 // > 0 enforced; <= 0 tracks without refusing
 
@@ -156,6 +160,25 @@ func (p *Pool) tryReserve(n int64) bool {
 	}
 }
 
+// tryReserveQuery is tryReserve for a statement: the bytes count as query
+// memory ([Budget.QueryUsed]) until releaseQuery returns them.
+func (p *Pool) tryReserveQuery(n int64) bool {
+	if !p.tryReserve(n) {
+		return false
+	}
+	p.query.Add(n)
+	return true
+}
+
+// releaseQuery is release for bytes tryReserveQuery reserved.
+func (p *Pool) releaseQuery(n int64) {
+	if n <= 0 {
+		return
+	}
+	p.query.Add(-n)
+	p.release(n)
+}
+
 // release returns n bytes and admits queued statements that now fit.
 func (p *Pool) release(n int64) {
 	if n <= 0 {
@@ -179,7 +202,7 @@ func (p *Pool) release(n int64) {
 func (p *Pool) dispatchLocked() {
 	for len(p.queue) > 0 {
 		w := p.queue[0]
-		if !p.tryReserve(w.n) {
+		if !p.tryReserveQuery(w.n) {
 			return
 		}
 		w.granted = true
@@ -193,7 +216,7 @@ func (p *Pool) dispatchLocked() {
 // admit reserves n bytes for a statement, waiting in FIFO order up to wait (a
 // negative wait does not wait at all) or until ctx is done.
 func (p *Pool) admit(ctx context.Context, n int64, wait time.Duration) error {
-	if p.waiting.Load() == 0 && p.tryReserve(n) {
+	if p.waiting.Load() == 0 && p.tryReserveQuery(n) {
 		return nil
 	}
 	if wait < 0 {
@@ -227,7 +250,7 @@ func (p *Pool) admit(ctx context.Context, n int64, wait time.Duration) error {
 		// Granted between the wake-up and the lock: give the bytes back, which
 		// also admits whoever now fits.
 		p.mu.Unlock()
-		p.release(n)
+		p.releaseQuery(n)
 		return err
 	}
 	for i, q := range p.queue {
@@ -365,7 +388,7 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 			continue
 		}
 		if nu > s.reserved {
-			if !s.pool.tryReserve(nu - s.reserved) {
+			if !s.pool.tryReserveQuery(nu - s.reserved) {
 				poolShort = true
 				continue
 			}
@@ -397,7 +420,7 @@ func (s *Stmt) giveBack(n int64) {
 	s.used -= n
 	keep := max(s.used, s.floor)
 	if s.reserved > keep {
-		s.pool.release(s.reserved - keep)
+		s.pool.releaseQuery(s.reserved - keep)
 		s.reserved = keep
 	}
 }
@@ -411,7 +434,7 @@ func (s *Stmt) Close() {
 		return
 	}
 	s.closed = true
-	s.pool.release(s.reserved)
+	s.pool.releaseQuery(s.reserved)
 	s.reserved, s.used = 0, 0
 }
 
@@ -422,7 +445,7 @@ func (s *Stmt) Finish() (peak int64, refused error) {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.closed = true
-		s.pool.release(s.reserved)
+		s.pool.releaseQuery(s.reserved)
 		s.reserved, s.used = 0, 0
 	}
 	return s.peak, s.refused

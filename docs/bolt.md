@@ -47,6 +47,9 @@ go func() {
 - Bolt 5.0–5.6 (preferred)
 - Bolt 4.4 (fallback)
 
+The server selects from the client's first matching version slot, the highest
+supported minor within that slot's range (rmp #3711).
+
 ## Authentication
 
 ```go
@@ -122,8 +125,8 @@ value.
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
 | `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the decoded-collection memory in flight across **all** connections while messages are being decoded, so the per-message cap multiplied by `MaxConnections` is not the real bound. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one, and falls back to 1 GiB when they have not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. When the pool is drawn down, further inbound decodes fail fast with a retryable transient error rather than allocating. |
 | `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout`, both of which also ship at 0. The cost is that a transaction which keeps talking but never finishes holds its versions and its horizon slot for as long as its connection lives. |
-| `DefaultStatementTimeout` | `DefaultStatementTimeout` (**0 — disabled**) | The autocommit counterpart: the bound applied to a bare `RUN` outside an explicit transaction when the client supplies no `timeout`. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `statement_timeout`. THE COST, stated plainly: a default server has no wall-clock bound on an autocommit statement, which is the state #1828 recorded as a defect. A super-linear query whose result collapses to a single row (a disconnected Cartesian product such as `MATCH (a),(b),(c),(d),(e) RETURN count(*)`) never trips the row or byte caps and pins a CPU core until it finishes or the client disconnects. What still bounds it: the engine's result caps for any statement whose result actually grows, `MaxConnections` for how many can run at once, and cancellation on disconnect. Set this field, or `MaxStatementTimeout`, to bound it by the clock. |
-| `MaxStatementTimeout` | 0 (no server-side cap) | Server-side ceiling on per-statement execution time. A client-supplied timeout is silently clamped to it, and when positive it is applied unconditionally to a client that supplies none. |
+| `DefaultStatementTimeout` | `DefaultStatementTimeout` (**0 — disabled**) | The autocommit counterpart: the bound applied to a bare `RUN` outside an explicit transaction when the client supplies no timeout: the `RUN` extra `tx_timeout` in milliseconds (the key the Bolt specification defines and the official drivers send), or, only when `tx_timeout` is absent, the legacy key `timeout`. A client timeout binds that one statement only. A `tx_timeout` that is not a positive Integer within range counts as unset and still disables the `timeout` fallback. Inside an explicit transaction a `RUN` timeout is not used; the transaction's own deadline, set at `BEGIN`, applies. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `statement_timeout`. THE COST, stated plainly: a default server has no wall-clock bound on an autocommit statement, which is the state #1828 recorded as a defect. A super-linear query whose result collapses to a single row (a disconnected Cartesian product such as `MATCH (a),(b),(c),(d),(e) RETURN count(*)`) never trips the row or byte caps and pins a CPU core until it finishes or the client disconnects. What still bounds it: the engine's result caps for any statement whose result actually grows, `MaxConnections` for how many can run at once, and cancellation on disconnect. Set this field, or `MaxStatementTimeout`, to bound it by the clock. |
+| `MaxStatementTimeout` | 0 (no server-side cap) | Server-side ceiling on per-statement execution time. A client-supplied timeout (`tx_timeout`, or `timeout` when `tx_timeout` is absent) is silently clamped to it, and when positive it is applied unconditionally to a client that supplies none. |
 
 The four remaining fields are not bounds and so are not in the table: `Auth`
 (required — see [Authentication](#authentication)), `TLSConfig` (see [TLS](#tls)),
@@ -317,8 +320,11 @@ one and one no driver would actually retry.
 
 Termination is delivered rather than performed inline: a `Session` is
 single-threaded by contract, so the rollback runs on the owning connection's own
-goroutine. The transaction's context is cancelled synchronously, so a statement
-already executing is interrupted immediately. Call `Transactions` again to confirm
+goroutine. The transaction's context is cancelled synchronously, whether or not
+a transaction timeout is configured, so a statement already executing is
+interrupted immediately: the client receives `Neo.ClientError.Transaction.Terminated`
+at the RUN or at the PULL that follows it, and none of the statement's writes
+survive. Call `Transactions` again to confirm
 it has gone. Both calls are safe from any goroutine while the server is serving.
 
 (A 2026-07 measurement recorded here — a reader blocked behind an abandoned
@@ -341,32 +347,57 @@ expired bound are different operational events.
 | LOGON      | Client → Server | Authenticates (Bolt 5.1+); AUTHENTICATION only |
 | LOGOFF     | Client → Server | Logs off; READY only                    |
 | GOODBYE    | Client → Server | Orderly teardown                        |
-| RESET      | Client → Server | Returns connection to READY state       |
+| RESET      | Client → Server | Returns connection to READY state. On an authenticated connection it jumps the queue: the running statement is interrupted (FAILURE `Neo.TransientError.General.RequestInterrupted`) and requests queued ahead of it answer IGNORED. Before READY (NEGOTIATION/AUTHENTICATION) answers FAILURE and closes the connection |
 | RUN        | Client → Server | Executes a Cypher query                 |
 | PULL       | Client → Server | Fetches rows from an open cursor        |
 | DISCARD    | Client → Server | Discards rows without streaming them    |
 | BEGIN      | Client → Server | Opens an explicit transaction           |
 | COMMIT     | Client → Server | Commits an explicit transaction         |
 | ROLLBACK   | Client → Server | Rolls back an explicit transaction      |
-| ROUTE      | Client → Server | Requests the routing table              |
+| ROUTE      | Client → Server | Requests the routing table; READY only  |
+| TELEMETRY  | Client → Server | Driver API hint (Bolt 5.4+); READY only, answers SUCCESS {}; IGNORED in FAILED |
 | SUCCESS    | Server → Client | Request succeeded                       |
 | FAILURE    | Server → Client | Request failed (typed error code)       |
 | IGNORED    | Server → Client | Request was ignored (failed state)      |
 | RECORD     | Server → Client | One row of result data                  |
 
 `IGNORED` is emitted for a request-phase message (RUN/PULL/DISCARD/BEGIN/
-COMMIT/ROLLBACK/ROUTE) received on an authenticated connection that is in the
+COMMIT/ROLLBACK/ROUTE, and TELEMETRY on Bolt 5.4+) received on an authenticated connection that is in the
 FAILED state, until the client sends `RESET` (per the Bolt v5 spec).
+
+A request the state table does not define in the current state is a protocol
+error (bolt/message.adoc, "Protocol errors"): the server answers `FAILURE`
+(`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and closes
+the connection (DEFUNCT), as Neo4j does. A legal request that fails on its own
+terms (a query error, an unsupported `BEGIN` mode or `imp_user`, the
+open-transaction quota, an unknown `qid`, an invalid `TELEMETRY` `api`) answers
+`FAILURE` and enters `FAILED`, which `RESET` recovers. A malformed or
+undecodable message answers `FAILURE` and keeps the connection open.
+
+On an authenticated connection a `RESET` jumps ahead of the messages queued
+before it (bolt/message.adoc, "Request message RESET"). The statement executing
+when it arrives is stopped and answers `FAILURE`
+(`Neo.TransientError.General.RequestInterrupted`), or its normal outcome if it
+had already finished. Until the `RESET` is reached, `RUN`, `PULL`, `DISCARD`,
+`BEGIN`, `COMMIT`, `ROLLBACK`, `ROUTE` and `TELEMETRY` answer `IGNORED` without
+executing, and `HELLO`, `LOGON` and `LOGOFF` answer `FAILURE` and close the
+connection. Every `RESET` answers `SUCCESS {}` and returns the connection to
+`READY`. The server sees a `RESET` early only when at most one message sits
+between it and the message executing, as in the `RUN`, `PULL`, `RESET` sequence
+drivers send; a `RESET` further back is processed in order. Before
+authentication `RESET` is always processed in order.
 
 `LOGON` and `LOGOFF` follow the Bolt 5.1 specification (rmp #3188):
 
 * `LOGON` is accepted only in `AUTHENTICATION`: after a credential-less `HELLO`,
-  or after a `LOGOFF`. In any other state it is an illegal message: `FAILURE`
-  (`Neo.ClientError.Request.Invalid`) and `FAILED`, with no credential checked. A
-  failed authentication answers `FAILURE` and closes the connection.
+  or after a `LOGOFF`. In any other state it is a protocol error: `FAILURE`
+  (`Neo.ClientError.Request.Invalid`), with no credential checked, and the
+  connection closes. A failed authentication answers `FAILURE` and closes the
+  connection.
 * `LOGOFF` is accepted only in `READY`: it logs the user off and moves the
-  connection to `AUTHENTICATION`, where only `LOGON`, `RESET` and `GOODBYE` are
-  legal. In any other state it answers `FAILURE`
+  connection to `AUTHENTICATION`, where only `LOGON` and `GOODBYE` are
+  legal; any other request, `RESET` included, answers `FAILURE`
+  (`Neo.ClientError.Request.Invalid`) and closes the connection. In any other state it answers `FAILURE`
   (`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and
   closes the connection.
 * Re-authentication is therefore `LOGOFF` then `LOGON`, the sequence the official
@@ -379,6 +410,9 @@ server keeps the statement's MVCC snapshot and its operator tree open across
 `PULL` round trips and produces each row when it is pulled, so a large result
 is never held in memory whole. A writing statement, and every statement of an
 explicit transaction, is executed in full at `RUN`, as before.
+A runtime error raised by such a statement inside an explicit transaction is still
+reported through its result: the `RUN` answers `SUCCESS`, and a following `PULL`
+or `DISCARD` answers `FAILURE`, possibly after some records.
 
 - Every row is read at the statement's single instant and checked before it is
   sent. If the MVCC retention budget revokes an open stream's snapshot, the
@@ -404,13 +438,18 @@ explicit transaction, is executed in full at `RUN`, as before.
 
 ### Protocol conformance notes
 
-The server is strictly single-stream (a `RUN` is rejected while a result is
-already streaming), which bounds the following intentional limitations:
+An explicit transaction may hold several result streams: a `RUN` in
+`TX_STREAMING` opens another one and the connection stays in `TX_STREAMING`
+until every stream is finished (bolt/server-state.adoc). Autocommit stays
+single-stream.
 
-- **`qid`** — the single open result stream always has `qid = -1`. A `PULL` or
-  `DISCARD` carrying an explicit `qid >= 0` names a stream that does not exist
-  and is rejected with `Neo.ClientError.Request.Invalid`; `qid = -1` (the
-  default, "current stream") is served normally.
+- **`qid`** — inside an explicit transaction each `RUN` `SUCCESS` carries the
+  statement's `qid`, 0, 1, 2 … per transaction. `PULL` and `DISCARD` with
+  `qid = -1` address the latest stream, and any other `qid` the stream it names.
+  A `qid` that names no open stream (never assigned, or already finished)
+  answers `Neo.ClientError.Request.Invalid` and enters `FAILED`. An autocommit
+  `RUN` `SUCCESS` carries no `qid`, and its stream is addressed only with
+  `qid = -1`. `MaxInFlightPerConnection` bounds the streams of one transaction.
 - **`tx_metadata`** — accepted in `BEGIN`/`RUN` extras and silently ignored; the
   server stores and echoes no transaction metadata.
 - **`db`** — reported in the `RUN` and terminal `PULL`/`DISCARD` `SUCCESS`
@@ -433,6 +472,8 @@ already streaming), which bounds the following intentional limitations:
   explicit transaction, where the Bolt specification puts the bookmark on the
   `COMMIT` (rmp #2563). The token names work that is already durable. The server
   is single-host, so incoming bookmarks are logged and otherwise ignored.
+  Each `Server` numbers its own bookmarks, starting at 1 (rmp #3772); two
+  servers in one process do not share a sequence.
 - **`notifications`** — sent when the statement produced any, in Neo4j's
   notification shape.
 - **`plan`** / **`profile`** — sent when the statement carried an `EXPLAIN` or a
@@ -533,8 +574,10 @@ seconds. This satisfies drivers that require a routing table before sending
 queries.
 
 `ROUTE` is gated on authentication and on session state: an unauthenticated
-connection, or one that is neither in READY nor in TX_READY, is answered with
-`Neo.ClientError.Request.Invalid` and receives no routing table. That is
+connection is answered with `Neo.ClientError.Request.Invalid` and receives no
+routing table. `ROUTE` is legal only in READY: inside a transaction (TX_READY or
+TX_STREAMING) it is a protocol error, so the server answers `FAILURE`, rolls the
+transaction back and closes the connection, as Neo4j does. That is
 wire-compatible with the official driver, which completes `HELLO` (and `LOGON`
 on Bolt 5.1 and above) before issuing `ROUTE`.
 
@@ -728,10 +771,10 @@ bolt.server.HandleMessage.message.<kind>
 ```
 
 where `<kind>` is one of `hello`, `logon`, `logoff`, `goodbye`, `reset`, `run`,
-`pull`, `discard`, `begin`, `commit`, `rollback`, `route`, and `other`.
+`pull`, `discard`, `begin`, `commit`, `rollback`, `route`, `telemetry`, and `other`.
 Cardinality is bounded by construction: the label is chosen by a type switch over
 the message types `bolt/proto` defines, never taken from the wire, and the
-thirteen names are built once at init so an emission allocates nothing.
+fourteen names are built once at init so an emission allocates nothing.
 
 Two of these quantities are conceptually gauges — the number of live
 connections and the number of open transactions. The `metrics.Backend`
@@ -800,9 +843,14 @@ The rules are tested in the order below; the first match wins.
 | `*parser.SemaError` | `Neo.ClientError.Statement.SemanticError` |
 | `*sema.SemanticError` | `Neo.ClientError.Statement.SyntaxError`, `.TypeError` or `.SemanticError`, from its TCK-pinned `Category` |
 | `*expr.EvalError` | `Neo.ClientError.Statement.TypeError`, `.EntityNotFound`, `.ArgumentError` or `.ArithmeticError`, from its message's TCK-pinned prefix |
+| `*funcs.TypeError` (an argument of a built-in function has the wrong type) | `Neo.ClientError.Statement.TypeError` |
+| `*funcs.ArityError` (a built-in function called with the wrong number of arguments) | `Neo.ClientError.Statement.SyntaxError` |
+| `*sema.ErrParamMissing` (a statement run without one of its parameters) | `Neo.ClientError.Statement.ParameterMissing` |
+| `*sema.ParamTypeError` | `Neo.ClientError.Statement.TypeError` |
 | `cypher.ErrUnsupportedParamType` | `Neo.ClientError.Statement.TypeError` |
+| `lpg.ErrInvalidTemporal` (a stored date or time outside the supported years) | `Neo.ClientError.Statement.ArgumentError` |
 | `cypher.ErrWriteInReadOnlyTx` | `Neo.ClientError.Request.Invalid` |
-| `txn.ErrTransactionTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
+| `txn.ErrTransactionTooLarge`, `paged.ErrTxTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `txn.ErrTokenTooLong` (a label, relationship type, property key or schema identifier over 65535 bytes) | `Neo.ClientError.Schema.TokenLengthError` |
 | `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
 | `wal.ErrDurabilityFailed` | `Neo.DatabaseError.General.UnknownError` |
@@ -810,16 +858,19 @@ The rules are tested in the order below; the first match wins.
 | `mvcc.ErrSnapshotTooOld` (a snapshot revoked by the MVCC retention budget) | `Neo.TransientError.Transaction.Outdated` |
 | `cypher.ErrMemoryPoolExhausted` (the statement memory pool, `EngineOptions.MemoryBudget`), `cypher.ErrGlobalMemoryExceeded` (the engine-wide result-byte ceiling, `EngineOptions.GlobalMaxResultBytes`) | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
 | `cypher.ErrStatementMemoryExceeded` (`EngineOptions.MaxStatementMemory`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
-| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge` | `Neo.ClientError.General.LimitExceeded` |
+| `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge`, and the step cap of a variable-length pattern `exec.ErrVarLenCapExceeded` | `Neo.ClientError.General.LimitExceeded` |
 | `*exec.ConstraintViolationError` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintViolation` (the sentinel alone, with no typed error to recover) | `Neo.ClientError.Schema.ConstraintValidationFailed` |
+| `exec.ErrDeleteNodeHasRelationships`, and `schema.ErrTypeMismatch`, `schema.ErrMissingRequired`, `schema.ErrUnknownProperty` of a schema the host declared | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintNotFound` | `Neo.ClientError.Schema.ConstraintDropFailed` |
 | `exec.ErrConstraintAlreadyExists` | `Neo.ClientError.Schema.ConstraintAlreadyExists` |
 | `exec.ErrConstraintNameConflict` | `Neo.ClientError.Schema.ConstraintWithNameAlreadyExists` |
 | `index.ErrIndexExists` | `Neo.ClientError.Schema.IndexAlreadyExists` |
 | `index.ErrIndexNotFound` | `Neo.ClientError.Schema.IndexNotFound` |
 | `procs.ErrProcNotFound` | `Neo.ClientError.Procedure.ProcedureNotFound` |
-| an untyped engine error whose message carries a TCK category (`cypher: SyntaxError.`, `SemanticError.`, `TypeError.`, `ArgumentError.`) | the matching `Neo.ClientError.Statement.*` code |
+| an untyped engine error whose message carries a TCK category (`cypher: SyntaxError.`, `SemanticError.`, `TypeError.`, `ArgumentError.`, `ParameterMissing: `) | the matching `Neo.ClientError.Statement.*` code |
+| schema DDL inside an explicit transaction | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
+| `EXPLAIN` or `PROFILE` of `CALL { … } IN TRANSACTIONS` | `Neo.ClientError.Statement.SyntaxError` |
 | any refusal from the hand-written DDL parser, wrapped as `cypher: DDL parse: …` | `Neo.ClientError.Statement.SyntaxError` |
 | (any other error) | `Neo.DatabaseError.General.UnknownError` |
 
@@ -881,11 +932,11 @@ A few codes are produced directly by the session handlers rather than by the
 
 | Condition | Neo4j error code |
 |---|---|
-| Malformed message, unrecognised message type, or illegal state transition | `Neo.ClientError.Request.Invalid` |
+| Malformed or undecodable message, or unrecognised message type (the connection stays open, in its state) | `Neo.ClientError.Request.Invalid` |
+| Illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
 | In-flight cursor cap exceeded (`MaxInFlightPerConnection`) | `Neo.ClientError.General.LimitExceeded` |
-| Nested `BEGIN` | `Neo.ClientError.Statement.SemanticError` |
 | Unknown auth scheme | `Neo.ClientError.Security.AuthProviderFailed` |
-| Context cancelled mid-request or mid-`PULL` | `Neo.TransientError.General.RequestInterrupted` |
+| Context cancelled mid-request or mid-`PULL`, or statement interrupted by `RESET` | `Neo.TransientError.General.RequestInterrupted` |
 
 ### Connection refused
 

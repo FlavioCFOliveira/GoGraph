@@ -28,7 +28,8 @@ package exec
 //     boxed column, a string/bool column under a numeric aggregate, a non-numeric
 //     cell under min/max) it boxes THAT cell via [Chunk.BoxCell] and funnels it into
 //     the SAME state transition — so a heterogeneous batch, or a numeric column that
-//     later turns non-numeric, stays byte-identical to the row path.
+//     later turns non-numeric, stays byte-identical to the row path. SUM and AVG hand
+//     a group that meets a non-numeric cell to its aggregator ([boxedGroups]).
 //   - Group-key equivalence is untouched: hashing/collision resolution stay in
 //     [EagerAggregation] over [expr.EquivalentHash]/[expr.Equivalent] (#2049/#2050).
 //
@@ -153,6 +154,7 @@ type sumKernel struct {
 	fSum   []float64
 	isF    []bool
 	hasAny []bool
+	boxed  boxedGroups
 }
 
 func (k *sumKernel) grow(ngroups int) {
@@ -200,7 +202,7 @@ func (k *sumKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 		return nil
 	}
 	switch {
-	case src.IsInt64Column(argCol):
+	case k.boxed == nil && src.IsInt64Column(argCol):
 		data, valid, allValid := src.Int64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -209,7 +211,7 @@ func (k *sumKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 				}
 			}
 		}
-	case src.IsFloat64Column(argCol):
+	case k.boxed == nil && src.IsFloat64Column(argCol):
 		data, valid, allValid := src.Float64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -217,16 +219,31 @@ func (k *sumKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 			}
 		}
 	default:
-		// Boxed / promoted / string / bool column: mirror funcs.SumAgg.Step on the
-		// boxed cell — integers and floats fold, NULL and non-numeric skip.
+		// Boxed / promoted / string / bool column, or a group handed over: mirror
+		// funcs.SumAgg.Step on the boxed cell — integers and floats fold, every
+		// other cell goes to the group's own funcs.SumAgg.
 		for row, gid := range gids {
-			switch val := src.BoxCell(argCol, row).(type) {
+			v := src.BoxCell(argCol, row)
+			if a := k.boxed[gid]; a != nil {
+				if err := a.Step(v); err != nil {
+					return err
+				}
+				continue
+			}
+			switch val := v.(type) {
 			case expr.IntegerValue:
 				if err := k.stepInt(gid, int64(val)); err != nil {
 					return err
 				}
 			case expr.FloatValue:
 				k.stepFloat(gid, float64(val))
+			default:
+				if expr.IsNull(v) {
+					continue
+				}
+				if err := k.boxed.take(gid, &funcs.SumAgg{}, k.hasAny[gid], v); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -236,6 +253,9 @@ func (k *sumKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 // result mirrors funcs.SumAgg.Result: an empty/all-NULL group yields integer 0 (NOT
 // NULL), a promoted group a float, and an integer-only group the exact int64 sum.
 func (k *sumKernel) result(gid int) expr.Value {
+	if a := k.boxed[gid]; a != nil {
+		return a.Result()
+	}
 	if !k.hasAny[gid] {
 		return expr.IntegerValue(0)
 	}
@@ -253,8 +273,9 @@ func (k *sumKernel) result(gid int) expr.Value {
 // count. AvgAgg accumulates integer inputs through the same float64 sum, so the
 // kernel does too — bit-identical, with no separate exact-integer path.
 type avgKernel struct {
-	sum []float64
-	n   []int64
+	sum   []float64
+	n     []int64
+	boxed boxedGroups
 }
 
 func (k *avgKernel) grow(ngroups int) {
@@ -267,7 +288,7 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 		return nil
 	}
 	switch {
-	case src.IsInt64Column(argCol):
+	case k.boxed == nil && src.IsInt64Column(argCol):
 		data, valid, allValid := src.Int64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -275,7 +296,7 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 				k.n[gid]++
 			}
 		}
-	case src.IsFloat64Column(argCol):
+	case k.boxed == nil && src.IsFloat64Column(argCol):
 		data, valid, allValid := src.Float64Column(argCol)
 		for row, gid := range gids {
 			if allValid || BitSet(valid, row) {
@@ -285,26 +306,67 @@ func (k *avgKernel) stepColumn(src *Chunk, argCol int, gids []int) error {
 		}
 	default:
 		for row, gid := range gids {
-			switch val := src.BoxCell(argCol, row).(type) {
+			v := src.BoxCell(argCol, row)
+			if a := k.boxed[gid]; a != nil {
+				if err := a.Step(v); err != nil {
+					return err
+				}
+				continue
+			}
+			switch val := v.(type) {
 			case expr.IntegerValue:
 				k.sum[gid] += float64(int64(val))
 				k.n[gid]++
 			case expr.FloatValue:
 				k.sum[gid] += float64(val)
 				k.n[gid]++
+			default:
+				if expr.IsNull(v) {
+					continue
+				}
+				if err := k.boxed.take(gid, &funcs.AvgAgg{}, k.n[gid] > 0, v); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// result mirrors funcs.AvgAgg.Result: NULL when the group saw no numeric value, else
-// the float64 mean.
+// result mirrors funcs.AvgAgg.Result: NULL when the group saw no value, the mean of
+// its durations, or the float64 mean of its numbers.
 func (k *avgKernel) result(gid int) expr.Value {
+	if a := k.boxed[gid]; a != nil {
+		return a.Result()
+	}
 	if k.n[gid] == 0 {
 		return expr.Null
 	}
 	return expr.FloatValue(k.sum[gid] / float64(k.n[gid]))
+}
+
+// boxedGroups holds, by group id, the [funcs.Aggregator] of each group of a numeric
+// kernel whose values are durations. Its Step holds the rules for them, so the kernel
+// and the row path accept and refuse the same values. nil until such a group exists.
+type boxedGroups map[int]funcs.Aggregator
+
+// take steps agg, a zero aggregator of the kernel, with v, a cell of group gid that is
+// neither a number nor NULL, and keeps agg for the group. hasNumbers tells that the
+// group already holds numbers, which refuses every such v.
+func (b *boxedGroups) take(gid int, agg funcs.Aggregator, hasNumbers bool, v expr.Value) error {
+	if hasNumbers {
+		if err := agg.Step(expr.IntegerValue(0)); err != nil {
+			return err
+		}
+	}
+	if err := agg.Step(v); err != nil {
+		return err
+	}
+	if *b == nil {
+		*b = boxedGroups{}
+	}
+	(*b)[gid] = agg
+	return nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

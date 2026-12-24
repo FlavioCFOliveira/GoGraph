@@ -48,21 +48,41 @@ import (
 // When K's head is not T's delete — revived by a later Intern (same id, user
 // decision 2026-12-11) or deleted again by a later transaction — and
 // KEY_BY_ID(X) is not T's cursor, T's purge changes nothing: KEY_BY_ID(X) and
-// its chain belong to the newer version, and node purge's own [VersionGuard]
-// keeps X allocated. Another transaction's cursor is left to that
-// transaction's purge.
+// its chain belong to the newer version, which keeps X allocated (below).
+// Another transaction's cursor is left to that transaction's purge.
 //
 // The node-delete path writes the key's delete stamp before the node's, and
 // purge walks T's records forward and completes every batch of R before
 // returning, so KEY_BY_ID(X) is removed before node purge (W13's SlotPurger)
 // releases X: a reused X never meets a stale KEY_BY_ID entry.
 //
+// # A revived key keeps its node id (task 3708)
+//
+// A revival is two writes of one transaction: Intern's ID_BY_KEY version,
+// then the node revival over the delete stamp. Purge of T may run between
+// them: R then changes nothing (K's head is the revival), while the node
+// head is still T's delete stamp, so node purge's [VersionGuard] alone would
+// release X under the revived key. The same holds when the reviver rolls back
+// after Intern: its rollback restores K's delete stamp, which then names X.
+// So [UserKeyStore.PurgeRecord] withholds the committed delete of node X from
+// the rest of the chain while KEY_BY_ID(X) holds a key (inline or chained):
+// it is present at that point only when R changed nothing, i.e. a newer
+// version of K owns X. X stays allocated and its slot keeps the delete stamp
+// the revival writes over, exactly as when the revival is written before
+// purge. Nothing is logged, so a re-walk after a crash rules again on the
+// recovered trees. The rule is stable: KEY_BY_ID(X) is inserted only for a
+// newly allocated id and removed only by purge, which runs on one goroutine.
+// A cursor at that point is another transaction's (T's own is completed
+// before the walk reaches T's node record), whose delete of K is newer than
+// T's, so the node head is not T's version and node purge skips it anyway.
+//
 // # Wiring (task 3424 NOTE)
 //
 // [UserKeyStore] implements [undo.RecordPurger] for target kind user key and
-// delegates every other record to its configured Next. The engine places it in
-// the chain behind SlotPurger: SlotPurgerConfig.Next = the user-key store
-// (whose Next is the dense/schema purger, when one exists).
+// delegates every other record to its configured Next. The engine places it
+// ahead of the record purger: the index purger's Next is the user-key store,
+// whose Next is the dense purger, whose Next is SlotPurger
+// (graph/lpg/paged/assemble.go), so every node record passes it first.
 
 // Purge batch bounds (UNMEASURED; task 3424 DECISION 4664).
 const (
@@ -91,7 +111,9 @@ const ukPurgeBlockCredits = pagefile.PageSize + 64 + wal.BlockRefBytes
 // PurgeRecord implements [undo.RecordPurger]: it purges the committed delete
 // stamps of user-key entries (see userkeypurge.go) and hands every record of
 // another target kind to the configured Next (ErrPurgeUnsupported without
-// one). It returns no released id: node purge releases the node id.
+// one), except the committed delete of a node whose id a revived key still
+// names, which it withholds (task 3708, see userkeypurge.go). It returns no
+// released id: node purge releases the node id.
 //
 // A chained key is freed by several PURGE REMOVE records. An error after the
 // first of them leaves a purge cursor that the retried call continues from:
@@ -102,6 +124,9 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 		return undo.ReleasedID{}, fmt.Errorf("%w: nil undo record", ErrInvalidConfig)
 	}
 	if rec.Kind != undo.KindUpdate || rec.TargetKind != undo.TargetUserKey {
+		if held, err := s.keyHoldsDeletedNode(ctx, tx, rec); err != nil || held {
+			return undo.ReleasedID{}, err
+		}
 		if s.next == nil {
 			return undo.ReleasedID{}, fmt.Errorf("%w: target kind %d", ErrPurgeUnsupported, rec.TargetKind)
 		}
@@ -147,6 +172,30 @@ func (s *UserKeyStore) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *un
 			return undo.ReleasedID{}, nil
 		}
 	}
+}
+
+// keyHoldsDeletedNode reports whether rec is the committed delete of a node
+// whose KEY_BY_ID entry still holds a key — a newer version of that key owns
+// the id, so the delete must not be purged (task 3708, see userkeypurge.go).
+// It counts such a record as a skipped purge.
+func (s *UserKeyStore) keyHoldsDeletedNode(ctx context.Context, tx undo.PurgeTx, rec *undo.Record) (bool, error) {
+	if tx.State != undo.TxCommitted || rec.TargetKind != undo.TargetNode || rec.Flags&undo.FlagDelete == 0 || rec.TargetID > MaxNodeID {
+		return false, nil
+	}
+	if err := s.Err(); err != nil {
+		return false, err
+	}
+	sc := s.scratch()
+	defer s.bufs.Put(sc)
+	e, err := s.readKeyByID(ctx, rec.TargetID, sc)
+	if err != nil {
+		return false, err
+	}
+	if e.form != keyByIDInline && e.form != keyByIDChain {
+		return false, nil
+	}
+	s.purgeSkipped.Add(1)
+	return true, nil
 }
 
 // purgeStep logs the next PURGE REMOVE record of the purge of delete stamp

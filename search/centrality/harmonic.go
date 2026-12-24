@@ -44,7 +44,8 @@ func Harmonic[W any](c *csr.CSR[W]) []float64 {
 }
 
 // HarmonicCtx is the context-aware variant of [Harmonic]. ctx.Err() is checked
-// at every source-node boundary; on cancellation it returns (nil, wrapped err).
+// before the first source and then every 1024 sources; on cancellation it
+// returns (nil, wrapped err).
 func HarmonicCtx[W any](ctx context.Context, c *csr.CSR[W]) ([]float64, error) {
 	defer metrics.Time("search.centrality.HarmonicCtx").Stop()
 	verts := c.VerticesSlice()

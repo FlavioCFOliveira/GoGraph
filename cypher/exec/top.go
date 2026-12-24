@@ -240,8 +240,8 @@ func (op *Top) Close() error {
 func (op *Top) consumeAndFinish() error {
 	if op.n == 0 {
 		// ORDER BY … LIMIT 0 admits nothing but must still drain the child, so
-		// that every write below it runs to completion (#1801). Nothing is
-		// evaluated and nothing is retained.
+		// that every write below it runs to completion (#1801). The keys are
+		// evaluated for their errors (rmp #3916), and nothing is retained.
 		return op.drainChild()
 	}
 
@@ -317,7 +317,9 @@ func (op *Top) consumeAndFinish() error {
 				// hostile or simply enormous n) the operator stays in
 				// accumulation for good and behaves exactly as Sort does, count
 				// cap and byte budget included.
-				op.decorateArrivals()
+				if err := op.decorateArrivals(); err != nil {
+					return err
+				}
 				op.selectBest()
 				selected = true
 			}
@@ -327,9 +329,11 @@ func (op *Top) consumeAndFinish() error {
 		// Past the selection every arrival is a CANDIDATE, and a candidate needs
 		// its keys before the admission test can reject it.
 		if h.decorated {
-			for j := range op.keys {
-				scratch[j] = sortKeyValue(op.keys[j], row)
+			if err := decorateRow(op.ctx, op.keys, row, seq, scratch); err != nil {
+				return err
 			}
+		} else if err := checkSortKeys(op.ctx, op.keys, row, seq); err != nil {
+			return err
 		}
 
 		if !heapBuilt {
@@ -357,7 +361,9 @@ func (op *Top) consumeAndFinish() error {
 		op.emitFromEntries(!heapBuilt)
 		return nil
 	}
-	op.decorateArrivals()
+	if err := op.decorateArrivals(); err != nil {
+		return err
+	}
 	op.orderArrivalsAndTruncate()
 	return nil
 }
@@ -373,9 +379,17 @@ func (op *Top) consumeAndFinish() error {
 // one sized allocation in place of an append growth series. The difference is
 // what separated this operator's allocated bytes from Sort's on a bound close to
 // the input size.
-func (op *Top) decorateArrivals() {
+//
+// The control arm stores nothing: it evaluates the keys for their errors alone, which
+// its comparators cannot return.
+func (op *Top) decorateArrivals() error {
 	if !op.h.decorated {
-		return
+		for i, row := range op.rows {
+			if err := checkSortKeys(op.ctx, op.keys, row, i); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	n, k := len(op.rows), len(op.keys)
 	kv := op.kvBuf
@@ -384,16 +398,11 @@ func (op *Top) decorateArrivals() {
 	} else {
 		kv = kv[:n*k]
 	}
-	for r, row := range op.rows {
-		base := r * k
-		for j := range op.keys {
-			kv[base+j] = sortKeyValue(op.keys[j], row)
-		}
-	}
 	op.kvBuf = kv
+	return decorateRows(op.ctx, op.keys, op.rows, kv)
 }
 
-// drainChild consumes the child for its side effects alone.
+// drainChild consumes the child for its side effects and the errors of its rows' keys.
 func (op *Top) drainChild() error {
 	var row Row
 	iter := 0
@@ -410,6 +419,9 @@ func (op *Top) drainChild() error {
 		}
 		if !ok {
 			return nil
+		}
+		if err := checkSortKeys(op.ctx, op.keys, row, iter); err != nil {
+			return err
 		}
 	}
 }
@@ -758,7 +770,7 @@ func (h *topHeap) siftDown(i, n int) {
 // [Sort.rowLess].
 func rowCompareForKeys(a, b Row, keys []SortKey) int {
 	for _, key := range keys {
-		c := expr.Compare(sortKeyValue(key, a), sortKeyValue(key, b))
+		c := compareKey(key, a, b)
 		if !key.Ascending {
 			c = -c
 		}

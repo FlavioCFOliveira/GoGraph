@@ -417,7 +417,7 @@ func (pe *patternEvaluator) varLenEnum(ctx context.Context, vs *varLenSearch, me
 		if r := vs.s.rel; r.Variable != nil {
 			rels := make(expr.ListValue, len(hops))
 			for i, h := range hops {
-				rels[i] = pe.varLenRelValue(h, r)
+				rels[i] = pe.varLenRelValue(h)
 			}
 			next.Set(*r.Variable, rels)
 		}

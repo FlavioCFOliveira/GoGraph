@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -22,10 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
-	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
-	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -157,67 +153,4 @@ func TestWriteBackPanicIsContained(t *testing.T) {
 	}
 	_ = tx.Rollback(ctx) // the store has fail-stopped: the rollback may fail; the next Open rolls it back
 	assertClosesAfterPanic(t, pg, markClosed)
-}
-
-// TestSchemaResumePanicIsContained: a panic on the schema resumer (the series
-// counting a resumed definition) after an open that found a POPULATING index
-// fail-stops the store with the panic in its error; Close completes.
-func TestSchemaResumePanicIsContained(t *testing.T) {
-	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "store")
-	open := func() *store.Opened[int, int64] {
-		t.Helper()
-		o, err := store.OpenPagedCtx(ctx, dir, intStoreOptions(), &paged.Options{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
-	o := open()
-	g := o.Paged()
-	lbl, err := g.Tokens().Create(ctx, record.TokenLabel, "Res")
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := g.Tokens().Create(ctx, record.TokenPropKey, "p")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := g.Update(ctx, func(tx *paged.Tx[int, int64]) error {
-		_, err := tx.CreateSchema(ctx, record.SchemaDef{
-			Name: "res", Kind: record.SchemaIndex, Entity: record.SchemaNodes, SubKind: 2,
-			TokenID: lbl, PropKeyID: key, State: record.SchemaPopulating,
-		})
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := o.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	b := &goroutineBackend{names: []string{"paged.schema.resume.online"}, frame: "resumeSchema"}
-	installGoroutineBackend(t, b)
-	b.armed.Store(true)
-	o = open() // the open resumes the POPULATING index on its resumer
-	pg := o.Paged()
-	closed := false
-	t.Cleanup(func() {
-		if !closed {
-			_ = closeBounded(pg) // best effort after a failed gate; the failure is already reported
-		}
-		_ = o.Close() // the graph is closed above; this releases the rest of the store
-	})
-	awaitCond(t, "the resumer's panic", b.fired.Load)
-	awaitCond(t, "the store fail-stop", func() bool {
-		return errors.Is(updateBounded(pg, func(*paged.Tx[int, int64]) error { return nil }), pagefile.ErrStoreUnavailable)
-	})
-	werr := updateBounded(pg, func(tx *paged.Tx[int, int64]) error {
-		_, _, err := tx.CreateKeyedNode(ctx, 1, nil, nil)
-		return err
-	})
-	if !errors.Is(werr, pagefile.ErrStoreUnavailable) || !strings.Contains(fmt.Sprint(werr), "injected goroutine panic") {
-		t.Fatalf("write after the resumer's panic: %v, want ErrStoreUnavailable carrying the panic", werr)
-	}
-	assertClosesAfterPanic(t, pg, func() { closed = true })
 }

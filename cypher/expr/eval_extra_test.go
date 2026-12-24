@@ -152,20 +152,15 @@ func TestEval_Property_RelationshipMissingKey(t *testing.T) {
 	}
 }
 
-func TestEval_Property_NonMap_Null(t *testing.T) {
-	// Property access on IntegerValue / FloatValue receivers returns Null
-	// (not an error) because the parser sometimes reconstructs
-	// long-decimal float literals as Property{IntLiteral, "digits"}; see
-	// commit 6dbffac. The TypeError path remains for other scalar kinds
-	// (StringValue, BoolValue, ListValue, …).
-	row := expr.RowContextOf(map[string]expr.Value{"n": expr.IntegerValue(42)})
-	e := &ast.Property{Receiver: varExpr("n"), Key: "x"}
-	v, err := expr.Eval(e, row, nil, nil)
-	if err != nil {
-		t.Errorf("property on integer should return Null, got error %v", err)
-	}
-	if !expr.IsNull(v) {
-		t.Errorf("property on integer = %v, want Null", v)
+// TestEval_Property_NonMap: a property of a number is an error, as of any value that has
+// no properties (rmp #3920).
+func TestEval_Property_NonMap(t *testing.T) {
+	for _, n := range []expr.Value{expr.IntegerValue(42), expr.FloatValue(1.5), expr.StringValue("a")} {
+		row := expr.RowContextOf(map[string]expr.Value{"n": n})
+		v, err := expr.Eval(&ast.Property{Receiver: varExpr("n"), Key: "x"}, row, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
+			t.Errorf("property on %s = %v, error %v, want InvalidArgumentType", n.Kind(), v, err)
+		}
 	}
 }
 
@@ -264,10 +259,9 @@ func TestEval_StringOp_Regex(t *testing.T) {
 		}
 	})
 	t.Run("invalid_pattern", func(t *testing.T) {
-		// Invalid regex pattern → NULL per openCypher semantics.
-		v := eval(t, binary(strLit("hello"), "=~", strLit("[invalid")), expr.RowContext{}, nil)
-		if !expr.IsNull(v) {
-			t.Errorf("invalid regex pattern should return null, got %v", v)
+		v, err := expr.Eval(binary(strLit("hello"), "=~", strLit("[invalid")), expr.RowContext{}, nil, noReg)
+		if err == nil || !strings.Contains(err.Error(), "invalid regular expression") {
+			t.Errorf("got %v, error %v, want the error of the pattern", v, err)
 		}
 	})
 	t.Run("null_null", func(t *testing.T) {
@@ -297,11 +291,10 @@ func TestEval_UnaryPlus(t *testing.T) {
 	}
 }
 
-func TestEval_UnaryMinus_NonNumeric_Null(t *testing.T) {
-	// Unary minus on a non-numeric → NULL.
-	v := eval(t, unary("-", strLit("hello")), expr.RowContext{}, nil)
-	if !expr.IsNull(v) {
-		t.Errorf("unary minus on string should be null, got %v", v)
+func TestEval_UnaryMinus_NonNumeric(t *testing.T) {
+	v, err := expr.Eval(unary("-", strLit("hello")), expr.RowContext{}, nil, noReg)
+	if err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
+		t.Errorf("unary minus on a string: got %v, error %v, want InvalidArgumentType", v, err)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -89,7 +90,9 @@ var ErrProcNotFound = errors.New("procs: procedure not found")
 // Registry is safe for concurrent use.
 type Registry struct {
 	entries map[string]ProcEntry
-	mu      sync.RWMutex
+	// onRegister are the functions [Registry.OnRegister] added.
+	onRegister []func()
+	mu         sync.RWMutex
 }
 
 // NewRegistry creates an empty Registry.
@@ -115,12 +118,27 @@ func fqn(namespace []string, name string) string {
 func (r *Registry) Register(sig Signature, impl ProcImpl) error {
 	key := fqn(sig.Namespace, sig.Name)
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if _, exists := r.entries[key]; exists {
+		r.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrProcAlreadyExists, key)
 	}
 	r.entries[key] = ProcEntry{Sig: sig, Impl: impl}
+	notify := r.onRegister
+	r.mu.Unlock()
+	for _, fn := range notify {
+		fn()
+	}
 	return nil
+}
+
+// OnRegister makes every later [Registry.Register] call fn after the procedure can be
+// looked up and before Register returns. An engine drops there what it compiled
+// without the procedure's signature. fn may be called concurrently and may use the
+// registry.
+func (r *Registry) OnRegister(fn func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onRegister = append(slices.Clip(r.onRegister), fn)
 }
 
 // Lookup retrieves the ProcEntry for (namespace, name). It returns a wrapped

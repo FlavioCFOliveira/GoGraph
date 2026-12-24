@@ -102,6 +102,9 @@ func (s *UserKeyStore) chainStep(ctx context.Context, pos *ukChainPos, id uint64
 // key), first to last, and stops early when fn returns false. The payload
 // slice is valid only during the call.
 func (s *UserKeyStore) scanChain(ctx context.Context, ref ChainRef, id uint64, sc *ukScratch, fn func(p []byte) bool) error {
+	if s.chains.dyn != nil {
+		s.chains.dyn.at(stepChain, userKeyChainOwner(id))
+	}
 	pos := chainStart(ref)
 	n, err := s.checkChainBound(&pos)
 	if err != nil {

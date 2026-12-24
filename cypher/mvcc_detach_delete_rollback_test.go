@@ -18,8 +18,8 @@ package cypher_test
 //     unconditionally, so a refused removal still left inverses behind — and an
 //     inverse re-adds its arc.
 //
-// Together they made a rolled-back edge SURVIVE both rollbacks. Found by the DST
-// (`sim.RunMVCCSessions` seed 29 at ticks 60 and 61,
+// Together they made a rolled-back edge SURVIVE both rollbacks. Found by the
+// former deterministic simulator (`RunMVCCSessions` seed 29 at ticks 60 and 61,
 // `[ACID_CONSISTENCY] edge-count mismatch: oracle=3 engine=4`), which is an
 // Atomicity violation: work from a transaction that was told it failed stayed in
 // the graph.

@@ -48,8 +48,6 @@ package cypher
 // this one.
 
 import (
-	"strings"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
@@ -62,63 +60,108 @@ import (
 // reorder is order-safe. An empty spine (reorder at the root) is safe.
 func SuppressReorder(spine []ir.LogicalPlan) bool {
 	for _, p := range spine {
-		switch n := p.(type) {
-		case *ir.Sort:
-			// A total sort re-establishes a complete order, masking every
-			// permutation below it; a non-total sort leaves tie-groups in arrival
-			// order and therefore observes the reorder.
-			if isTotalOrderSort(n.SortItems, n) {
-				return false
-			}
-			return true
-		case *ir.Top:
-			if isTotalOrderSort(n.SortItems, n) {
-				return false
-			}
-			return true
-		case *ir.Limit, *ir.Skip:
-			// A bare LIMIT/SKIP reached before any dominating total sort selects
-			// WHICH rows survive — a multiset change, not merely a reorder.
-			return true
-		case *ir.EagerAggregation:
-			if aggregationSuppressesReorder(n) {
-				return true
-			}
-			// Order-blind aggregation: neutral, keep walking.
-		case *ir.Projection:
-			if projectionSuppressesReorder(n) {
-				return true
-			}
-			// Scalar projection / WITH: neutral, keep walking.
-		case *ir.RollUpApply:
-			// Pattern comprehension: the collected list reflects arrival order.
-			return true
-		case *ir.ProcedureCall:
-			// A procedure's YIELD order is observable (TCK "in order" for yields).
-			return true
-		case *ir.Unwind:
-			// Conservative: UNWIND fans a row out into list order, and its own
-			// input order is then carried into that expansion.
-			return true
-		case *ir.Selection,
-			*ir.Distinct,
-			*ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply,
-			*ir.SemiApply, *ir.AntiSemiApply,
-			*ir.Expand, *ir.OptionalExpand, *ir.VarLengthExpand,
-			*ir.ShortestPath, *ir.ProjectEndpoints, *ir.NamedPath,
-			*ir.Union, *ir.UnionAll,
-			*ir.SubqueryExists, *ir.SubqueryCount,
-			*ir.Eager, *ir.ProduceResults:
-			// Neutral: none of these observes the arrival order of the reordered
-			// bag (aggregations are order-blind here; set operators compare as
-			// bags/sets; subqueries open their own scope).
-		default:
-			// Any operator not proven order-transparent (write operators, FOREACH,
-			// future node types) suppresses conservatively.
-			return true
+		if suppress, decided := reorderVerdict(p); decided {
+			return suppress
 		}
 	}
 	return false
+}
+
+// reorderVerdict returns what one ancestor of a reorder point says of it: decided
+// is false for an operator that neither observes the row order nor hides it, and the
+// next ancestor is asked.
+func reorderVerdict(p ir.LogicalPlan) (suppress, decided bool) {
+	switch n := p.(type) {
+	case *ir.Sort:
+		// A total sort re-establishes a complete order, masking every
+		// permutation below it; a non-total sort leaves tie-groups in arrival
+		// order and therefore observes the reorder.
+		return !isTotalOrderSort(n.SortItems, n), true
+	case *ir.Top:
+		return !isTotalOrderSort(n.SortItems, n), true
+	case *ir.Limit, *ir.Skip:
+		// A bare LIMIT/SKIP reached before any dominating total sort selects
+		// WHICH rows survive — a multiset change, not merely a reorder.
+		return true, true
+	case *ir.EagerAggregation:
+		// An order-blind aggregation is neutral.
+		s := aggregationSuppressesReorder(n)
+		return s, s
+	case *ir.Projection:
+		// A scalar projection / WITH is neutral.
+		s := projectionSuppressesReorder(n)
+		return s, s
+	case *ir.RollUpApply:
+		// Pattern comprehension: the collected list reflects arrival order.
+		return true, true
+	case *ir.ProcedureCall:
+		// A procedure's YIELD order is observable (TCK "in order" for yields).
+		return true, true
+	case *ir.Unwind:
+		// Conservative: UNWIND fans a row out into list order, and its own
+		// input order is then carried into that expansion.
+		return true, true
+	case *ir.Selection,
+		*ir.Distinct,
+		*ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply,
+		*ir.SemiApply, *ir.AntiSemiApply,
+		*ir.Expand, *ir.OptionalExpand, *ir.VarLengthExpand,
+		*ir.ShortestPath, *ir.ProjectEndpoints, *ir.NamedPath,
+		*ir.Union, *ir.UnionAll,
+		*ir.SubqueryExists, *ir.SubqueryCount,
+		*ir.Eager, *ir.EntityCheck, *ir.ProduceResults:
+		// Neutral: none of these observes the arrival order of the reordered
+		// bag (aggregations are order-blind here; set operators compare as
+		// bags/sets; subqueries open their own scope).
+		return false, false
+	}
+	// Any operator not proven order-transparent (write operators, FOREACH,
+	// future node types) suppresses conservatively.
+	return true, true
+}
+
+// ancestry is a plan's chain of ancestors during a walk of the plan, nearest first.
+// It answers [SuppressReorder] for the chain at a cost shared by every site of one
+// walk: each ancestor is asked once, however many sites are below it.
+type ancestry struct {
+	plan   ir.LogicalPlan
+	parent *ancestry
+	asked  bool
+	unsafe bool
+	// named reports a NamedPath in the chain.
+	named bool
+}
+
+// under returns the ancestry of the children of p, whose own ancestry is a.
+func (a *ancestry) under(p ir.LogicalPlan) *ancestry {
+	_, named := p.(*ir.NamedPath)
+	return &ancestry{plan: p, parent: a, named: named || a != nil && a.named}
+}
+
+// suppressesReorder reports whether a reorder below the chain is observable. A nil
+// chain, the plan's root, observes nothing.
+func (a *ancestry) suppressesReorder() bool {
+	if a == nil {
+		return false
+	}
+	// The answer is that of the nearest ancestor that decides or was asked before.
+	last := a
+	for last.parent != nil && !last.asked {
+		s, decided := reorderVerdict(last.plan)
+		if decided {
+			last.asked, last.unsafe = true, s
+			break
+		}
+		last = last.parent
+	}
+	if !last.asked {
+		s, decided := reorderVerdict(last.plan)
+		last.asked, last.unsafe = true, decided && s
+	}
+	for b := a; b != last; b = b.parent {
+		b.asked, b.unsafe = true, last.unsafe
+	}
+	return last.unsafe
 }
 
 // isTotalOrderSort reports whether a sort's key list establishes a TOTAL order
@@ -172,10 +215,10 @@ func sortKeyPinnedVar(e ast.Expression) (string, bool) {
 	case *ast.Variable:
 		return n.Name, true
 	case *ast.FunctionInvocation:
-		if len(n.Namespace) != 0 || n.Distinct || n.CountStar || len(n.Args) != 1 {
+		if n.Distinct || n.CountStar || len(n.Args) != 1 {
 			return "", false
 		}
-		switch strings.ToLower(n.Name) {
+		switch n.Builtin() {
 		case "id", "elementid":
 			if v, ok := n.Args[0].(*ast.Variable); ok {
 				return v.Name, true
@@ -243,7 +286,7 @@ func exprHasOrderSensitiveConstruct(root ast.Expression) bool {
 		}
 		switch n := e.(type) {
 		case *ast.FunctionInvocation:
-			if len(n.Namespace) == 0 && normaliseAggName(n.Name) == "collect" {
+			if n.Builtin() == "collect" {
 				found = true
 				return
 			}

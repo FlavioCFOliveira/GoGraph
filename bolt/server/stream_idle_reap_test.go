@@ -73,8 +73,8 @@ func (c *timerCountingClock) NewTimer(d time.Duration) clock.Timer {
 // D4: MaxTxIdleTime bounds an autocommit result that holds a read snapshot, which
 // only a STREAMED Result does. A write is executed and committed in full at RUN,
 // so its materialised Result holds no snapshot and must arm no reclaim timer.
-// Before the fix every autocommit RUN armed one, which the internal/sim
-// transaction-registry oracles caught as two timers per honest write window.
+// Before the fix every autocommit RUN armed one, which the transaction-registry
+// oracles of the former deterministic simulator (removed in rmp #3723) caught as two timers per honest write window.
 func TestIdleBound_ArmsOnlyForAStreamedAutocommitResult(t *testing.T) {
 	t.Parallel()
 	clk := &timerCountingClock{Clock: clock.NewFake(time.Unix(0, 0))}

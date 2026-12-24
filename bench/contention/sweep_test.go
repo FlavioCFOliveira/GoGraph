@@ -166,6 +166,7 @@ func TestSweep(t *testing.T) {
 // back the metrics it wrote.
 func runWindow(t *testing.T, workload string, level int, win contention.Window, pairDir string) (contention.Metrics, error) {
 	t.Helper()
+	quietRaceExit(t)
 	dir := filepath.Join(pairDir, string(win))
 	stdout, stderr, err := subproc.RunWithTimeout(t, 20*time.Minute,
 		childMode, workload, strconv.Itoa(level), string(win), dir)

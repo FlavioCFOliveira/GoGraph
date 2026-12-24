@@ -15,7 +15,7 @@ import (
 // satisfying errors.Is(err, os.ErrNotExist) when the path does not exist.
 //
 // Production code uses [OpenLog], which reads the operating-system filesystem;
-// the deterministic-simulation harness supplies its in-memory disk.
+// tests supply an in-memory disk (internal/testfw/simdisk).
 //
 // Concurrency: a [Log] calls its LogFS from one goroutine at a time; an
 // implementation shared by several Logs must be safe for concurrent use.
@@ -76,9 +76,12 @@ type segEntry struct {
 	firstPos int64 // position of its first frame; -1 when it holds none
 	// firstPrevLen is the prevLen of its first frame.
 	firstPrevLen uint32
-	// partial reports bytes after the header that do not form a complete
-	// first frame (a torn first frame).
+	// partial reports bytes after the header that do not decode as a first
+	// frame: a torn first frame, or a corrupt one (corrupt set).
 	partial bool
+	// corrupt reports a first frame that fails decoding for a reason other
+	// than a tear: a checksum, magic, version or length failure.
+	corrupt bool
 }
 
 // segListing is the validated segment set of a log.
@@ -142,8 +145,18 @@ func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segLi
 	// every segment before it lies wholly below OR.
 	or := int64(c.OldestRetainedPos) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 	start, framed := -1, false
+	// undecoded is the first segment, before any segment whose first frame
+	// decodes, whose first frame does not decode; corruptAt is the first
+	// segment whose first frame fails decoding for a reason other than a tear.
+	undecoded, corruptAt := -1, -1
 	for i, s := range out.segs {
 		if s.firstPos < 0 {
+			if s.partial && !framed && undecoded < 0 {
+				undecoded = i
+			}
+			if s.corrupt && corruptAt < 0 {
+				corruptAt = i
+			}
 			continue
 		}
 		framed = true
@@ -153,8 +166,24 @@ func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segLi
 	}
 	switch {
 	case start >= 0:
+	case framed && undecoded >= 0:
+		// Every decodable first frame lies above OR, so OR lies in a segment
+		// whose first frame does not decode. That frame is damaged, not
+		// missing (rmp #3730): the stream starts at the first such segment
+		// and stops at that frame with its decode error, an unclean tail
+		// (ADR-004), never ErrSegmentGap. Starting at the first keeps every
+		// segment that may hold OR out of the leftovers.
+		start = undecoded
 	case framed:
 		return out, fmt.Errorf("%w: no retained segment holds position %d", ErrSegmentGap, or)
+	case fam == familyPaged && c.Flags&ControlPrefixTruncated != 0 && corruptAt >= 0:
+		// As above, for a paged log none of whose retained first frames
+		// decodes, one of them corrupt: the stream reports a decode error
+		// (the first undecoded segment precedes or is the corrupt one, so a
+		// tear there is not the tail). With torn first frames only, the next
+		// case refuses: streamed, the tear would read as the benign torn tail
+		// of an empty log.
+		start = undecoded
 	case fam == familyPaged && c.Flags&ControlPrefixTruncated != 0:
 		// A paged log whose control file names a checkpoint keeps that
 		// checkpoint's CHECKPOINT record, at or after its redo position, in
@@ -227,7 +256,7 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 	default:
 		// A corrupt first frame: recorded as a frame-bearing segment of unknown
 		// position; the stream reports the decode error when it reaches it.
-		e.partial = true
+		e.partial, e.corrupt = true, true
 	}
 	return e, true, nil
 }

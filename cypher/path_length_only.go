@@ -62,7 +62,7 @@ func pathLengthOnlyValue(row exec.Row, b *boundVar) (expr.Value, bool) {
 		}
 	}
 	if b.kind&bindPathVLE != 0 {
-		if hops, ok := vlePathHops(row, b.meta.path); ok {
+		if hops, ok := vlePathHops(row, &b.meta.path); ok {
 			return lengthOnlyPath(hops), true
 		}
 	}
@@ -104,72 +104,12 @@ func chainPathHops(row exec.Row, cinfo pathChainInfo) (int, bool) {
 
 // vlePathHops returns the number of relationships [buildPathValueFromVLEMeta]
 // would put in the path, and false whenever that builder would not return a
-// path. It walks the same leading steps and segments with the same checks,
-// counting instead of building.
-func vlePathHops(row exec.Row, pmeta pathVarInfo) (int, bool) {
-	segments := pmeta.segments
-	if len(segments) == 0 {
-		segments = []pathVarSegment{{listCol: pmeta.listCol, edgeType: pmeta.edgeType}}
-	}
-	nodes, rels := 0, 0
-	for i, step := range pmeta.leadingSteps {
-		if step.edgeCol >= len(row) || step.dstCol >= len(row) || step.srcCol >= len(row) {
-			break
-		}
-		_, eOK := row[step.edgeCol].(expr.IntegerValue)
-		_, dOK := row[step.dstCol].(expr.IntegerValue)
-		_, sOK := row[step.srcCol].(expr.IntegerValue)
-		if !eOK || !dOK || !sOK {
-			break
-		}
-		if i == 0 {
-			nodes++
-		}
-		nodes++
-		rels++
-	}
-	leadingNodeCount := nodes
-	for segIdx, seg := range segments {
-		if seg.listCol >= len(row) {
-			return 0, false
-		}
-		lv, ok := row[seg.listCol].(expr.ListValue)
-		if !ok {
-			return 0, false
-		}
-		if len(lv) == 0 {
-			continue
-		}
-		nHops := (len(lv) - 1) / exec.VLEHopStride
-		if segIdx == 0 && leadingNodeCount == 0 {
-			if _, ok2 := lv[0].(expr.IntegerValue); !ok2 {
-				return 0, false
-			}
-			nodes++
-		}
-		for h := 0; h < nHops; h++ {
-			_, ok1 := lv[1+exec.VLEHopStride*h].(expr.IntegerValue)
-			_, ok2 := lv[2+exec.VLEHopStride*h].(expr.IntegerValue)
-			_, ok3 := lv[3+exec.VLEHopStride*h].(expr.IntegerValue)
-			if !ok1 || !ok2 || !ok3 {
-				return 0, false
-			}
-			if nodes == 0 {
-				if _, ok4 := lv[0].(expr.IntegerValue); ok4 {
-					nodes++
-				}
-			}
-			if nodes == 0 {
-				// The builder indexes an empty node list here; let it, so the
-				// outcome stays exactly its own.
-				return 0, false
-			}
-			nodes++
-			rels++
-		}
-	}
-	if nodes == 0 {
-		return 0, false
-	}
-	return rels, true
+// path. It walks the same parts ([pathVarInfo.walk]), counting instead of building.
+func vlePathHops(row exec.Row, pmeta *pathVarInfo) (int, bool) {
+	nodes, rels := false, 0
+	ok := pmeta.walk(row,
+		func(*pathChainStep, uint64, uint64, uint64) { nodes = true; rels++ },
+		func(uint64) { nodes = true },
+		func(*pathVarSegment, uint64, uint64) { rels++ })
+	return rels, ok && nodes
 }

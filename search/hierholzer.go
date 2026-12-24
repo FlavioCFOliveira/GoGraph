@@ -25,7 +25,8 @@ var ErrNoEulerian = errors.New("search: graph has no Eulerian circuit or path")
 // in-degree == out-degree for a circuit, or at most one vertex
 // with out-in==1 and one with in-out==1 for a path) are not met,
 // or the graph is not connected through its non-zero degree
-// vertices.
+// vertices. A graph without arcs (including one without vertices)
+// has no trail start and yields [ErrNoEulerian] with a nil trail.
 func Hierholzer[W any](c *csr.CSR[W]) ([]graph.NodeID, error) {
 	defer metrics.Time("search.Hierholzer").Stop()
 	res, err := HierholzerCtx(context.Background(), c)
@@ -35,8 +36,9 @@ func Hierholzer[W any](c *csr.CSR[W]) ([]graph.NodeID, error) {
 	return res, err
 }
 
-// HierholzerCtx is the context-aware variant of [Hierholzer]. ctx.Err()
-// is checked every 4096 trail steps; on cancellation returns
+// HierholzerCtx is the context-aware variant of [Hierholzer], with the
+// same [ErrNoEulerian] outcomes, including for a graph without arcs.
+// ctx.Err() is checked every 4096 trail steps; on cancellation returns
 // (nil, wrapped ctx.Err()).
 func HierholzerCtx[W any](ctx context.Context, c *csr.CSR[W]) ([]graph.NodeID, error) {
 	defer metrics.Time("search.HierholzerCtx").Stop()
@@ -135,7 +137,8 @@ func pickStart(verts []uint64, indeg []int, maxID int) (int, bool) {
 
 // HierholzerStore is [HierholzerCtx] over the outgoing projection of the
 // paged store, built from src through filter and run under the shared budget (D11a).
-// The trail lists store node ids; no Eulerian trail returns [ErrNoEulerian].
+// The trail lists store node ids; no Eulerian trail returns [ErrNoEulerian],
+// and so does a projection without arcs (an empty store included).
 //
 // Working state reserved before the run: the in-degree and next-arc arrays
 // (8n bytes each), the trail (8 bytes per arc, plus one) and the DFS stack

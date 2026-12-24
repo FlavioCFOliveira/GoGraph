@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"iter"
 
-	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -33,6 +33,12 @@ type bulk struct {
 	last   [maxKeyBuf]byte
 	lastN  int
 	any    bool
+	// slot is the anchor slot the load holds (anchor.go); 0 for a tree of
+	// dense.bin, which has none.
+	slot int
+	// anchor is the page slot names durably: 0 until the first page's
+	// record is logged.
+	anchor uint64
 }
 
 // emptyRoot returns the root page of t when t is empty: 0 for a tree without
@@ -41,7 +47,7 @@ type bulk struct {
 func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 	e := t.env
 	var p path
-	failed := pagecache.UnmappedFrame
+	var failed waitFrame
 	var key [maxKeyBuf]byte
 	k := key[:0]
 	if t.desc.Layout == LayoutFixed {
@@ -56,7 +62,7 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 				e.releasePath(&p)
 				return 0, nil
 			}
-			failed, err = p.holder.f, errRestart
+			failed, err = p.holder.waitFrame(), errRestart
 		case err == nil:
 			leaf := p.last()
 			empty := p.depth == 1 && leaf.n.count == 0
@@ -68,7 +74,7 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 				}
 				return root, nil
 			}
-			failed, err = leaf.r.f, errRestart
+			failed, err = leaf.r.waitFrame(), errRestart
 		}
 		e.releasePath(&p)
 		if !errors.Is(err, errRestart) {
@@ -87,16 +93,31 @@ func (t *Tree) emptyRoot(ctx context.Context) (uint64, error) {
 // each page is built unreachable and logged as SMO records of kind 6
 // (sub-tree create) as it is allocated and when it is complete.
 //
+// A load of an index.bin tree holds one of the pagefile.MetaBulkAnchorSlots
+// anchor slots of the meta page for its duration, waiting (bounded by ctx)
+// while every slot is taken; the slot names its unpublished pages, so a crash
+// or a fail-stop during the load leaves none of them allocated after the next
+// open (anchor.go, rmp #3744).
+//
 // It fails with ErrNotEmpty, ErrUnsorted, ErrEntryTooLarge or ErrInvalidKey
 // (the entry's checks), ErrTooTall, src's error, or ctx's error; on failure
-// every page built so far is handed to the Reclaimer and the tree is unchanged.
-// BulkLoad must not run concurrently with other writers of the same tree.
+// every page built so far is handed to the Reclaimer and the tree is
+// unchanged. When retiring them fails too, the pages of an index.bin tree stay
+// named by the load's anchor slot, which is lost until a later BulkLoad or
+// the next open retires them; with every slot lost and their pages still not
+// retirable, BulkLoad fails with ErrNoAnchorSlot. BulkLoad must not run
+// concurrently with other writers of the same tree.
 func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error {
 	old, err := t.emptyRoot(ctx)
 	if err != nil {
 		return err
 	}
 	b := &bulk{t: t}
+	if t.where == rootInDirectory {
+		if b.slot, err = t.env.takeAnchor(ctx); err != nil {
+			return err
+		}
+	}
 	// Pooled: a stack array captured by the range-over-func loop body moves
 	// to the heap, one ~4 KiB allocation per load.
 	buf := t.env.getBuf()
@@ -125,9 +146,11 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 		var root uint64
 		if root, err = b.finish(ctx); err == nil {
 			if root == 0 {
+				b.putSlot() // nothing was built: the slot was never written
 				return nil
 			}
-			if err = t.publishRoot(ctx, old, root); err == nil {
+			if err = t.publishRoot(ctx, old, root, b.slot); err == nil {
+				b.putSlot() // the publish record cleared it
 				if old != 0 {
 					t.env.retire(old)
 				}
@@ -139,8 +162,9 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 		}
 	}
 	// The abort must run to the end even when ctx ended the load: the pages
-	// built so far are ALLOCATED and unreachable, and only the abort marks
-	// them RETIRED; skipped, they would leak for good (no space-map audit
+	// built so far are ALLOCATED and unreachable, and only the abort (or,
+	// for an anchored load, the next open) marks them RETIRED; skipped, the
+	// pages of a dense.bin load would leak for good (no space-map audit
 	// exists). Its waits are WAL credits and latches of unreachable pages.
 	if aerr := b.abort(context.WithoutCancel(ctx)); aerr != nil {
 		return errors.Join(err, aerr)
@@ -218,6 +242,16 @@ func (b *bulk) add(ctx context.Context, lvl int, key, ent []byte, child uint64) 
 func (b *bulk) newPage(ctx context.Context, lvl int, prev *pageEdit, leftmost uint64) (*pageEdit, error) {
 	t := b.t
 	e := t.env
+	// The first page of a level is the highest level's first page: an
+	// anchored load points its slot at it in the page's own record.
+	anchorIt := b.slot != 0 && prev == nil
+	var extra []uint64
+	if anchorIt {
+		extra = []uint64{pagefile.MetaPageNo}
+		if err := e.prefaultMaps(ctx, pagefile.MetaPageNo); err != nil {
+			return nil, err
+		}
+	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
 		return nil, err
@@ -245,11 +279,20 @@ func (b *bulk) newPage(ctx context.Context, lvl int, prev *pageEdit, leftmost ui
 		if err := pe.initPage(uint8(lvl), t.desc, t.owner, left, 0, leftmost, 0); err != nil { //nolint:gosec // G115: lvl < MaxTreeHeight
 			return err
 		}
-		if _, err := e.addMeta(ctx, s, pages, nil); err != nil {
+		meta, err := e.addMeta(ctx, s, pages, extra)
+		if err != nil {
 			return err
+		}
+		if anchorIt {
+			if err := meta[0].metaSet(b.slot, pages[0].al.Page); err != nil {
+				return err
+			}
 		}
 		if err := e.commit(s, t.id, wal.SMOSubTreeCreate); err != nil {
 			return err
+		}
+		if anchorIt {
+			b.anchor = pages[0].al.Page
 		}
 		e.detach(s, pe)
 		out = pe
@@ -325,7 +368,21 @@ func (b *bulk) finish(ctx context.Context) (uint64, error) {
 	return 0, ErrTooTall
 }
 
-// abort releases the pages still latched and retires every page built.
+// putSlot returns the load's anchor slot, which names no page, to the free
+// slots.
+func (b *bulk) putSlot() {
+	b.t.env.putAnchor(b.slot)
+	b.slot, b.anchor = 0, 0
+}
+
+// abort releases the pages still latched and retires every page built: the
+// pages are marked RETIRED, the anchor slot is cleared, and only then are the
+// pages handed to the Reclaimer, in a second walk of the levels (no page list
+// is kept), so no page the slot still names is freed. When marking or
+// clearing fails, the pages stay named by the slot (or RETIRED) and the slot
+// is lost: the next takeAnchor or the next open retires them (anchor.go).
+// When the hand-over walk fails, the pages stay RETIRED and the Reclaimer's
+// scan of the space maps finds them at the next open.
 func (b *bulk) abort(ctx context.Context) error {
 	t := b.t
 	e := t.env
@@ -340,7 +397,29 @@ func (b *bulk) abort(ctx context.Context) error {
 	var errs []error
 	for i := range b.levels {
 		if first := b.levels[i].first; first != 0 {
-			if err := t.retireLevel(ctx, first, i); err != nil {
+			if err := t.retireLevel(ctx, first, i, true); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if len(errs) == 0 && b.anchor != 0 {
+		if err := e.clearAnchor(ctx, b.slot); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		if b.anchor != 0 {
+			e.loseAnchor(b.slot, b.anchor)
+			b.slot, b.anchor = 0, 0
+		} else {
+			b.putSlot()
+		}
+		return errors.Join(errs...)
+	}
+	b.putSlot()
+	for i := range b.levels {
+		if first := b.levels[i].first; first != 0 {
+			if err := t.retireLevel(ctx, first, i, false); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -348,10 +427,10 @@ func (b *bulk) abort(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// retireLevel retires the chain of pages of level lvl starting at first:
-// each batch is marked RETIRED in SYS PAGE_RETIRE records, then handed to the
-// Reclaimer (retire.go).
-func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
+// retireLevel walks the chain of pages of level lvl starting at first: with
+// mark set it marks them RETIRED in SYS PAGE_RETIRE records (retire.go);
+// otherwise it hands them, already RETIRED, to the Reclaimer.
+func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, mark bool) error {
 	e := t.env
 	pe, _ := e.edits.Get().(*pageEdit)
 	if pe == nil {
@@ -364,10 +443,13 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 		if nb == 0 {
 			return nil
 		}
-		if err := e.markRetired(ctx, batch[:nb]); err != nil {
-			return err
+		if mark {
+			if err := e.markRetired(ctx, batch[:nb]); err != nil {
+				return err
+			}
+		} else {
+			e.retire(batch[:nb]...)
 		}
-		e.retire(batch[:nb]...)
 		nb = 0
 		return nil
 	}
@@ -396,10 +478,27 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 }
 
 // publishRoot sets t's root from old to root in one SMO record (root grow).
-func (t *Tree) publishRoot(ctx context.Context, old, root uint64) error {
+// The same record clears anchor slot slot (0: none), so the load's pages pass
+// from the anchor to the tree atomically. The record's metadata pages are
+// latched in one ascending pass (§15.1): the meta page, the space-map page of
+// old and the root-directory page.
+func (t *Tree) publishRoot(ctx context.Context, old, root uint64, slot int) error {
 	e := t.env
 	if err := e.prefaultMaps(ctx, t.holderMeta(), old); err != nil {
 		return err
+	}
+	var oldMap uint64
+	if old != 0 {
+		_, mp, _, ok := pagefile.SpaceMapLocate(e.kind, old)
+		if !ok {
+			return corrupt(e.kind, old, "replaced root outside the space map")
+		}
+		oldMap = mp
+	}
+	if slot != 0 {
+		if err := e.prefaultMaps(ctx, pagefile.MetaPageNo); err != nil {
+			return err
+		}
 	}
 	s, err := e.newSMO(ctx)
 	if err != nil {
@@ -422,11 +521,23 @@ func (t *Tree) publishRoot(ctx context.Context, old, root uint64) error {
 		}
 		holder = lpe
 	} else {
-		meta, err := e.addMeta(ctx, s, nil, []uint64{t.holderMeta()})
+		extra := []uint64{t.holderMeta()}
+		if slot != 0 {
+			extra = append(extra, pagefile.MetaPageNo)
+		}
+		if old != 0 {
+			extra = append(extra, oldMap)
+		}
+		meta, err := e.addMeta(ctx, s, nil, extra)
 		if err != nil {
 			return err
 		}
 		holder = meta[0]
+		if slot != 0 {
+			if err := meta[1].metaSet(slot, 0); err != nil {
+				return err
+			}
+		}
 	}
 	if err := t.setRoot(holder, old, root); err != nil {
 		return err

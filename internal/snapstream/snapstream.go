@@ -137,7 +137,7 @@ func Open(dir string) (Source, error) {
 }
 
 // OpenFS is [Open] reading through fsys, which must implement store/snapshot's
-// filesystem seam; the simulator passes its in-memory disk adapter.
+// filesystem seam; a test may pass an in-memory disk adapter.
 func OpenFS(fsys any, dir string) (Source, error) {
 	mustRegistered()
 	return open(fsys, dir)
@@ -147,13 +147,13 @@ func OpenFS(fsys any, dir string) (Source, error) {
 type WeightLayout uint8
 
 const (
-	// WeightsNone: the snapshot carries no weights; every [CSREdge.Weight] is
+	// WeightsNone means that the snapshot carries no weights; every [CSREdge.Weight] is
 	// empty.
 	WeightsNone WeightLayout = iota
-	// WeightsDense: every weight is [CSRInfo.WeightWidth] little-endian bytes,
+	// WeightsDense means that every weight is [CSRInfo.WeightWidth] little-endian bytes,
 	// the native encoding of a fixed-width primitive weight type.
 	WeightsDense
-	// WeightsCodec: every weight is the variable-length output of the store's
+	// WeightsCodec means that every weight is the variable-length output of the store's
 	// weight codec.
 	WeightsCodec
 )

@@ -24,7 +24,8 @@ var ErrNoPosition = fmt.Errorf("%w: cursor not positioned on a record", ErrInval
 // to its kernel's pool. It holds no latch or pin between calls; positioned
 // data stays valid until the next Single, Scan, Next or Close.
 type NodeCursor struct {
-	k *Kernel
+	k   *Kernel
+	inv cursorInv // invariant state (gograph_invariants); empty otherwise
 	//nolint:containedctx // the context of the current Single or Scan, honoured by every Next and accessor
 	ctx   context.Context
 	snap  mvcc.Snapshot
@@ -55,7 +56,9 @@ func (c *NodeCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 // exist. A later Next returns false. Single waits only on latches and page
 // I/O, honouring ctx; errors are the record stores' (corruption, I/O, ctx).
 func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.inv.live("NodeCursor.Single")
 	c.reset(ctx, s)
+	c.inv.set(stateExhausted)
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, nil
 	}
@@ -64,6 +67,7 @@ func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 		c.err = err
 		return false, err
 	}
+	c.inv.set(stepState(found))
 	return found, nil
 }
 
@@ -77,7 +81,9 @@ func (c *NodeCursor) Single(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 // the record stores' (slot or undo corruption, I/O, ctx). A corrupt body of an
 // existing node is not detected here but by its first label or property read.
 func (c *NodeCursor) Exists(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
+	c.inv.live("NodeCursor.Exists")
 	c.reset(ctx, s)
+	c.inv.set(stateExhausted)
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, nil
 	}
@@ -128,7 +134,9 @@ func (k *Kernel) NodeExists(ctx context.Context, s mvcc.Snapshot, id uint64) (bo
 // later body section of an existing node is not detected here but by its
 // first property or adjacency read.
 func (c *NodeCursor) ExistsWithLabel(ctx context.Context, s mvcc.Snapshot, id uint64, label uint32) (exists, has bool, err error) {
+	c.inv.live("NodeCursor.ExistsWithLabel")
 	c.reset(ctx, s)
+	c.inv.set(stateExhausted)
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, false, nil
 	}
@@ -168,9 +176,12 @@ func (c *NodeCursor) ExistsWithLabel(ctx context.Context, s mvcc.Snapshot, id ui
 // range supports morsel partitioning: disjoint ranges may be scanned by
 // distinct cursors concurrently. Errors surface through Next and Err.
 func (c *NodeCursor) Scan(ctx context.Context, s mvcc.Snapshot, from, to uint64) {
+	c.inv.live("NodeCursor.Scan")
 	c.reset(ctx, s)
+	c.inv.set(stateInitial)
 	if err := c.scan.start(c.k, pagefile.FileKindNodes, from, to, c.k.nodeIDs.HighWater()); err != nil {
 		c.err = err
+		c.inv.set(stateExhausted)
 		return
 	}
 	c.scanning = true
@@ -181,8 +192,13 @@ func (c *NodeCursor) Scan(ctx context.Context, s mvcc.Snapshot, from, to uint64)
 // an error (see Err), and after Single. It allocates nothing when the pages
 // are cached.
 func (c *NodeCursor) Next() bool {
+	c.inv.live("NodeCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
 	c.positioned = false
 	if !c.scanning || c.err != nil {
+		c.inv.set(stateExhausted)
 		return false
 	}
 	for {
@@ -192,6 +208,7 @@ func (c *NodeCursor) Next() bool {
 		}
 		if !ok {
 			c.scanning = false
+			c.inv.set(stateExhausted)
 			return false
 		}
 		found, err := c.load(id)
@@ -199,6 +216,7 @@ func (c *NodeCursor) Next() bool {
 			return c.fail(err)
 		}
 		if found {
+			c.inv.set(statePositioned)
 			return true
 		}
 	}
@@ -206,6 +224,7 @@ func (c *NodeCursor) Next() bool {
 
 // fail ends the iteration with err.
 func (c *NodeCursor) fail(err error) bool {
+	c.inv.set(stateExhausted)
 	c.err, c.scanning, c.positioned = err, false, false
 	c.scan.stop()
 	return false
@@ -235,17 +254,27 @@ func (c *NodeCursor) load(id uint64) (bool, error) {
 }
 
 // Err returns the error that ended the last Single or iteration, or nil.
-func (c *NodeCursor) Err() error { return c.err }
+func (c *NodeCursor) Err() error {
+	c.inv.live("NodeCursor.Err")
+	return c.err
+}
 
 // ID returns the id of the current node.
-func (c *NodeCursor) ID() uint64 { return c.id }
+func (c *NodeCursor) ID() uint64 {
+	c.inv.access("NodeCursor.ID")
+	return c.id
+}
 
 // LabelCount returns the number of labels of the current node.
-func (c *NodeCursor) LabelCount() int { return c.body.LabelCount() }
+func (c *NodeCursor) LabelCount() int {
+	c.inv.access("NodeCursor.LabelCount")
+	return c.body.LabelCount()
+}
 
 // HasLabel reports whether the current node carries label. An inline label
 // list is binary-searched; a chained list is read once per position.
 func (c *NodeCursor) HasLabel(label uint32) (bool, error) {
+	c.inv.live("NodeCursor.HasLabel")
 	if !c.positioned {
 		return false, ErrNoPosition
 	}
@@ -268,6 +297,7 @@ func (c *NodeCursor) HasLabel(label uint32) (bool, error) {
 // Labels appends the labels of the current node to dst, in ascending id
 // order, and returns the extended slice.
 func (c *NodeCursor) Labels(dst []uint32) ([]uint32, error) {
+	c.inv.live("NodeCursor.Labels")
 	if !c.positioned {
 		return dst, ErrNoPosition
 	}
@@ -307,6 +337,7 @@ func (c *NodeCursor) chainedLabels() ([]byte, error) {
 // pc copies the property block (or reads a chained one), so it stays valid
 // after this cursor moves.
 func (c *NodeCursor) Properties(pc *PropertyCursor) error {
+	c.inv.live("NodeCursor.Properties")
 	if !c.positioned {
 		return ErrNoPosition
 	}
@@ -314,8 +345,11 @@ func (c *NodeCursor) Properties(pc *PropertyCursor) error {
 }
 
 // Close ends any iteration and returns the cursor to its kernel's pool. The
-// cursor must not be used afterwards; Close is idempotent.
+// cursor must not be used afterwards; Close is idempotent (under the
+// gograph_invariants tag a second Close panics instead, and the cursor is not
+// recycled: invariants.go).
 func (c *NodeCursor) Close() {
+	c.inv.close("NodeCursor.Close")
 	if !c.live {
 		return
 	}
@@ -323,5 +357,7 @@ func (c *NodeCursor) Close() {
 	c.ctx = nil
 	c.chain = trimBuf(c.chain, 1)
 	c.live = false
-	c.k.nodePool.Put(c)
+	if !invariantsEnabled {
+		c.k.nodePool.Put(c)
+	}
 }

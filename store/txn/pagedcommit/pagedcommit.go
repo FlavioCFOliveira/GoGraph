@@ -632,7 +632,10 @@ func (a *applier[N, W]) pairRel(ctx context.Context, srcKey, dstKey N) (uint64, 
 func (a *applier[N, W]) checkType(ctx context.Context, id uint64, label string) error {
 	cur := a.g.Kernel().RelCursor()
 	found, err := cur.Single(ctx, a.tx.Snapshot(), id)
-	typ := cur.Type()
+	var typ uint32
+	if found { // otherwise the cursor has no position to read (rmp #3764)
+		typ = cur.Type()
+	}
 	cur.Close()
 	if err != nil {
 		return err

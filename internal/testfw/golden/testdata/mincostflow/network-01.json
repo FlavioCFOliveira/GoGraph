@@ -1,0 +1,1 @@
+{"schema":1,"family":"mincostflow","name":"network-01","seed":"603A98AB294469F0","generator_sha256":"62ca027bd11156ac4890fc1ce448f4abd7a0f7a7cb7d9d23122eee91ba089fe4","networkx":"3.2.1","scipy":"1.13.1","numpy":"2.0.2","graph":{"n":3,"arcs":[[1,2],[1,0],[2,1],[2,0]],"caps":[11,7,5,15],"costs":[6,6,11,7],"source":0,"target":2},"params":{},"values":{"value":0,"cost":0}}

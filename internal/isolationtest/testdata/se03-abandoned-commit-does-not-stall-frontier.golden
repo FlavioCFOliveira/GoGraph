@@ -12,7 +12,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -47,7 +47,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1w: MATCH (n:Item {name:'x'}) SET n.v = 1 RETURN n.v AS v
 v
 -
@@ -82,7 +82,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1w: MATCH (n:Item {name:'x'}) SET n.v = 1 RETURN n.v AS v
 v
 -
@@ -117,7 +117,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1w: MATCH (n:Item {name:'x'}) SET n.v = 1 RETURN n.v AS v
 v
 -
@@ -157,7 +157,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -192,7 +192,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
@@ -227,7 +227,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
@@ -263,7 +263,7 @@ v
 (1 row)
 step s1c: COMMIT
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -298,7 +298,7 @@ v
 (1 row)
 step s1c: COMMIT
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
@@ -338,7 +338,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -367,7 +367,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -402,7 +402,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
@@ -437,7 +437,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1c: COMMIT
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
@@ -473,7 +473,7 @@ name
 (1 row)
 step s1c: COMMIT
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -508,7 +508,7 @@ name
 (1 row)
 step s1c: COMMIT
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
@@ -548,7 +548,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -578,7 +578,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -613,7 +613,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s1r: <sessionless> MATCH (n:Item {name:'x'}) RETURN n.v AS v
 v
 -
@@ -653,7 +653,7 @@ v
 1
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------
@@ -688,7 +688,7 @@ name
 "bad"
 (1 row)
 step s0c: COMMIT
-ERROR: exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
+ERROR: constraint "r_p": exec: constraint violation: NOT NULL constraint on (R).p: property is null on a node carrying the constrained label in its committed state
 step s0st: <purge drain; undo and purge counters>
 pending_purge|undo_streams_held|active_snapshots|purge_lag
 -------------+-----------------+----------------+---------

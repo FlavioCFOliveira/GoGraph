@@ -261,6 +261,7 @@ func probeRepeats(t *testing.T) int {
 // runEffect runs one unprofiled window of one workload in a fresh child.
 func runEffect(t *testing.T, root, workload string, level, round int) (contention.Metrics, error) {
 	t.Helper()
+	quietRaceExit(t)
 	dir := filepath.Join(root, fmt.Sprintf("%s@%d", workload, level), fmt.Sprintf("r%d", round))
 	stdout, stderr, err := subproc.RunWithTimeout(t, 20*time.Minute,
 		childMode, workload, strconv.Itoa(level), string(contention.WindowEffect), dir)

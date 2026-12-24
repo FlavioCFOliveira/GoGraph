@@ -98,6 +98,7 @@ type Merge struct {
 	// they are applied separately via [applyWholeEntityValueToNode] (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
+	checkTarget    MergeTargetCheck
 	// outerRelCols carries the endpoint/handle triplet an [Expand] leaves in the
 	// row for each relationship variable a PRECEDING clause bound. An action
 	// naming one is a legitimate target — `MATCH ()-[rr:U]->() MERGE (z:P)
@@ -146,13 +147,52 @@ type mergeAction struct {
 	ord int
 }
 
+// MergeItem is one ON CREATE / ON MATCH SET item in structured form: a property
+// item sets Key and Value, a label item sets Labels. The names are the query's
+// identifiers verbatim, whatever characters they hold (rmp #3780).
+type MergeItem struct {
+	// TargetVar is the variable the item writes.
+	TargetVar string
+	// Key is the property key, and Value the printed right-hand side: parsed when
+	// it is a literal, otherwise computed by the evaluator registered under
+	// [MergeActionEvalKey].
+	Key, Value string
+	// Labels are the labels to add.
+	Labels []string
+	// Ord is the item's position in its list.
+	Ord int
+}
+
+// mergeActionsOf converts items to the operators' internal form.
+func mergeActionsOf(items []MergeItem) []mergeAction {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]mergeAction, len(items))
+	for i := range items {
+		it := &items[i]
+		out[i] = mergeAction{nodeVar: it.TargetVar, key: it.Key, value: it.Value, setLabels: it.Labels, ord: it.Ord}
+	}
+	return out
+}
+
+// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
+// structured form, replacing any that [NewMerge] parsed from text. Returns op for
+// chaining.
+func (op *Merge) WithActionItems(onCreate, onMatch []MergeItem) *Merge {
+	op.onCreateActions = mergeActionsOf(onCreate)
+	op.onMatchActions = mergeActionsOf(onMatch)
+	return op
+}
+
 // NewMerge creates a Merge operator.
 //
 // nodeVar is the variable bound to the merged node. labels and properties are
 // the node-pattern components used when creating a new node; properties is the
 // parsed property map (a *ast.MapLiteral, nil when absent), whose keys are used
 // verbatim. onCreateStrs and
-// onMatchStrs are opaque SET-item strings from the IR translator. searchFn
+// onMatchStrs are SET items as text (see [parseMergeActions] for its limits; the
+// engine passes none and uses [Merge.WithActionItems]). searchFn
 // executes the read side of the match. schema maps variable names to column
 // indices. mutator is the graph write surface.
 func NewMerge(
@@ -227,6 +267,13 @@ func (op *Merge) WithConstraints(reg *ConstraintRegistry, mgr *index.Manager) *M
 func (op *Merge) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *Merge {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
+	return op
+}
+
+// WithTargetCheck attaches the check of the action targets a preceding clause
+// computed; see [MergeTargetCheck]. Returns op for chaining.
+func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
+	op.checkTarget = check
 	return op
 }
 
@@ -315,6 +362,9 @@ func (op *Merge) resolveActionRel(targetVar string, row Row) (entityBinding, boo
 func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction, row Row) error {
 	return applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
+			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
+				return err
+			}
 			if err := op.applyAction(a, evals, row); err != nil {
 				return err
 			}
@@ -322,6 +372,9 @@ func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn,
 			return nil
 		},
 		func(a MergeSetAllAction) error {
+			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
+				return err
+			}
 			if err := op.applySetAllAction(a, row); err != nil {
 				return err
 			}
@@ -734,9 +787,8 @@ func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row R
 		return nil
 	}
 	if !ok {
-		// Literal null (preserve prior skip behaviour), a non-literal RHS
-		// with no evaluator, or an evaluator no-op (eval error / unstorable
-		// type — matching regular SET). No write.
+		// A non-literal RHS with no evaluator, or an evaluator no-op (eval
+		// error / unstorable type — matching regular SET). No write.
 		return nil
 	}
 	// Released-then-reserved inside SetNodeProperty (rmp #2358), which is what
@@ -756,8 +808,8 @@ func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row R
 //
 // It returns (value, ok, remove, err):
 //   - a literal RHS returns (pv, true, false, nil) — the fast path;
-//   - a literal null RHS returns (_, false, false, nil) — preserving the prior
-//     skip behaviour of the node-only Merge operator;
+//   - a literal null RHS returns (_, false, true, nil), a removal request, as SET
+//     does (rmp #3908);
 //   - a non-literal RHS with a registered evaluator returns the evaluated
 //     value (pv, true, false, nil), a removal request (_, false, true, nil)
 //     when it evaluates to null, or a no-op (_, false, false, nil) when the
@@ -777,7 +829,7 @@ func (op *Merge) resolveActionValue(a *mergeAction, evals map[string]ValueEvalFn
 	case perr == nil:
 		return lit, true, false, nil
 	case isNullPropertyValueErr(perr):
-		return lpg.PropertyValue{}, false, false, nil
+		return lpg.PropertyValue{}, false, true, nil
 	case isInvalidPropertyValueErr(perr):
 		// A nested collection, or a list with a null element, is a hard
 		// InvalidPropertyType error, not a deferrable non-literal RHS:
@@ -876,6 +928,10 @@ func MergeActionEvalKey(ord int, targetVar, key string) string {
 //   - `var:Label1:Label2…`         → label-set on the node
 //
 // Items that do not match either pattern are silently skipped.
+//
+// The text does not mark where a name ends, so a variable, key or label holding
+// `=`, `.`, `:` or edge whitespace is misread. The engine therefore never
+// parses query text here: it passes [MergeItem]s (rmp #3780).
 func parseMergeActions(strs []string) ([]mergeAction, error) {
 	out := make([]mergeAction, 0, len(strs))
 	for ord, s := range strs {

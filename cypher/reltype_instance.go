@@ -41,10 +41,9 @@ func pagedRecordType(ps exec.PagedSource, relID uint64) (string, bool) {
 }
 
 // edgeSlotTypesByHandle is the write-path mutators' form of the per-handle
-// read: the types the slot of (src, dst) carrying handle holds through its
-// label column and the pair's overflow, and whether such a slot exists. It
-// reads g at the view's instant, or the stored state when view is nil.
-func edgeSlotTypesByHandle(g *lpg.Graph[string, float64], view *lpg.ReadView[string, float64], src, dst string, handle uint64) ([]string, bool) {
+// read: the types of the relationship handle at the view's instant, and
+// whether it exists.
+func edgeSlotTypesByHandle(view *lpg.ReadView[string, float64], handle uint64) ([]string, bool) {
 	ps := pagedOf(view)
 	// The handle is the record id (D6b; 0 is a valid id): its record holds
 	// its one type.

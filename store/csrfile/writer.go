@@ -121,8 +121,8 @@ func WriteToFile[W any](path string, c *csr.CSR[W]) (Header, error) {
 }
 
 // WriteToFileWith is [WriteToFile] over a caller-supplied filesystem
-// backend. It exists for the deterministic-simulation harness
-// (internal/sim), which passes an in-memory backend so it can crash
+// backend. It exists for in-memory test backends
+// (internal/testfw/simdisk), which let a test crash
 // between any two of the write/fsync/rename/parent-fsync steps and replay
 // the result. The backend parameter type is unexported (mirroring
 // [github.com/FlavioCFOliveira/GoGraph/store/wal.OpenWith]); production
@@ -137,8 +137,8 @@ func WriteToFileWith[W any](fsys fs, path string, c *csr.CSR[W]) (Header, error)
 // [osFS], whose methods delegate verbatim to the os.* calls the function
 // used before the seam existed, so the published-file bytes and the
 // durability ordering (write -> fsync file -> rename -> fsync parent) are
-// unchanged. The deterministic-simulation harness passes an in-memory
-// backend so it can crash between any two of those steps.
+// unchanged. An in-memory test backend lets a test crash between any two
+// of those steps.
 func writeToFileWith[W any](fsys fs, path string, c *csr.CSR[W]) (h Header, err error) {
 	defer metrics.Time(metricWrite).Stop()
 	defer func() {

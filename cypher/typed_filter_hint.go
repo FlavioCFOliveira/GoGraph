@@ -70,7 +70,6 @@ package cypher
 // the typed grammar decides, Dates included.
 
 import (
-	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -254,7 +253,7 @@ func parseRowDateOperand(e ast.Expression, schema map[string]int, bopts *buildOp
 // argument that is a literal, a parameter, or a map literal of literals and
 // parameters: a value fixed for the statement.
 func isConstantDurationCall(fi *ast.FunctionInvocation) bool {
-	if len(fi.Namespace) != 0 || fi.Distinct || fi.CountStar || len(fi.Args) != 1 || !strings.EqualFold(fi.Name, "duration") {
+	if fi.Distinct || fi.CountStar || len(fi.Args) != 1 || fi.Builtin() != "duration" {
 		return false
 	}
 	if ml, isMap := fi.Args[0].(*ast.MapLiteral); isMap {

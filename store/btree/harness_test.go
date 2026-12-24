@@ -173,36 +173,44 @@ func (h *harness) buildCache(o harnessOpts) {
 }
 
 // close releases every component in the order of graph/lpg/paged.Cache.Close,
-// then the WAL and the files.
+// then the WAL and the files. It is idempotent: a test may close a harness
+// early, before the cleanup registered by newHarness runs.
 func (h *harness) close() {
 	if h.evictor != nil {
 		h.evictor.Close()
+		h.evictor = nil
 	}
 	if h.pager != nil {
 		if err := h.pager.Close(); err != nil {
 			h.t.Errorf("close pager: %v", err)
 		}
+		h.pager = nil
 	}
 	if h.pages != nil {
 		h.pages.Close()
+		h.pages = nil
 	}
 	if h.frames != nil {
 		h.frames.Close()
+		h.frames = nil
 	}
 	if h.arena != nil {
 		if err := h.arena.Close(); err != nil {
 			h.t.Errorf("close arena: %v", err)
 		}
+		h.arena = nil
 	}
 	if h.wal != nil {
 		if err := h.wal.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
 			h.t.Errorf("close WAL: %v", err)
 		}
+		h.wal = nil
 	}
 	if h.files != nil {
 		if err := h.files.Close(); err != nil {
 			h.t.Errorf("close data files: %v", err)
 		}
+		h.files = nil
 	}
 }
 

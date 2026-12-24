@@ -9,7 +9,7 @@ import (
 // returns for it. ok is false for null and for every kind toString() does not
 // accept (list, map, node, relationship, path, point); the caller decides what
 // that means for it: toString() returns null or a type error, and STRING + v
-// returns null.
+// returns null for null and an error for the rest.
 //
 // It is the single conversion shared by toString() (cypher/funcs) and the
 // STRING + non-STRING concatenation in [evalArith] (rmp #3365), so toString(v)

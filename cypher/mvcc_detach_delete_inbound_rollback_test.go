@@ -30,8 +30,8 @@ package cypher_test
 //	A rolls back → withdraws Z→X. Correct.
 //	B rolls back → its inverse RE-ADDS Z→X, which it never removed.
 //
-// The arc now belongs to no transaction. Measured end to end by the DST
-// (`sim.RunMVCCSessions` seeds 447 and 760).
+// The arc now belongs to no transaction. Measured end to end by the
+// `RunMVCCSessions` scenario of the former deterministic simulator (removed in rmp #3723), seeds 447 and 760.
 //
 // # Why the raw adjacency is asserted and not only the query result
 //

@@ -180,6 +180,11 @@ MATCH (a)-[:KNOWS|FOLLOWS*1..3]-(b)
 RETURN b
 ```
 
+When the relationship variable is already bound to a list of relationships, the
+pattern matches only the path that list spells, in order. The `PagedRelListWalk`
+operator reads each relationship of the list once. A null, a list holding a null, and
+a list holding a relationship twice match nothing.
+
 **Shortest paths.** `shortestPath(...)` returns one minimum-hop path (an
 arbitrary one when several are tied); `allShortestPaths(...)` returns every
 minimum-hop path. Both wrap a single relationship pattern between two node
@@ -201,6 +206,11 @@ The hop count is the only metric (unweighted). The lower hop bound must be
 produces one row with the path variable set to `null`. Over a multigraph,
 each relationship in the returned path reports its own type and properties
 (parallel edges of different types are not collapsed).
+
+A relationship is bound at most once in one `MATCH`: every relationship pattern of the
+clause, in all its comma-separated paths and including variable-length ones, binds a
+different relationship. Separate `MATCH` clauses are independent. The relationships of a
+`shortestPath()` or `allShortestPaths()` pattern do not take part.
 
 ### WHERE
 
@@ -227,8 +237,14 @@ Supported predicates:
 | `AND`, `OR`, `XOR`, `NOT` | `n.a = 1 AND NOT n.b IS NULL` |
 | A label predicate | `n:Person` |
 | `EXISTS { MATCH … }` | `WHERE EXISTS { MATCH (n)-[:KNOWS]->(m) }` |
+| `exists(…)` | `exists(n.email)`, `exists((n)-[:KNOWS]->())` |
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
 | `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
+
+An operator over a value of a type it is not defined for raises `InvalidArgumentType`, and an invalid
+pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAINS`, `STARTS WITH` and
+`ENDS WITH` with a left operand that is no string. An error does not hide a result that another operand
+decides: `error OR true` is true, and `error AND false` is false.
 
 The engine pushes predicates through the plan tree; a filter on a labelled
 property that has an index is converted automatically into an index access path
@@ -236,6 +252,21 @@ property that has an index is converted automatically into an index access path
 `NodeByIndexRangeScan` for a range or a `STARTS WITH` prefix. There is no
 operator named `IndexScan`; use `Engine.Explain` to see which of the three a
 query gets.
+
+#### The exists() function
+
+`exists()` is the openCypher 9 predicate function. It returns `true` or `false`,
+never `null`, and is usable wherever an expression is. It takes one of two
+arguments; the engine compiles each to the equivalent form, with the same plan:
+
+| Argument | Equivalent | True when |
+|---|---|---|
+| A property of a variable that holds a node, a relationship or a map | `n.email IS NOT NULL` | the property exists; a map entry that is `null` does not count |
+| A relationship pattern | `EXISTS { (n)-[:KNOWS]->() }` | at least one match exists |
+
+A pattern in `exists()` introduces no variable: every name in it must be bound
+already. Any other argument, `DISTINCT`, or another number of arguments is
+refused at compile time.
 
 #### Subquery expression bodies
 
@@ -330,6 +361,9 @@ LIMIT 5
 the order. `NULL` values sort last in ascending order and first in descending
 order.
 
+A key is evaluated for every row that reaches the clause, also with `LIMIT 0`, and an error in it ends
+the statement. A key that is null without an error, such as a missing property, sorts as `NULL`.
+
 `LIMIT` is fused with `ORDER BY` into a `Top` operator (O(M log N) heap)
 when both appear on the same projection, which avoids materialising all M rows.
 
@@ -345,6 +379,9 @@ RETURN DISTINCT n.name
 ```
 
 `DISTINCT` may appear on `RETURN` or `WITH`.
+
+A node or relationship is never equal or equivalent to a number, its own `id()` included, so
+`DISTINCT` and grouping keep `n` and `id(n)` apart.
 
 ### OPTIONAL MATCH
 
@@ -464,13 +501,13 @@ and `WITH`:
 | Function | Description |
 |---|---|
 | `count(expr)` | Number of non-null values; `count(*)` counts all rows |
-| `sum(expr)` | Sum of numeric values |
-| `avg(expr)` | Average of numeric values |
+| `sum(expr)` | Sum of numbers or of durations; 0 without a value |
+| `avg(expr)` | Average of numbers or of durations; null without a value |
 | `min(expr)` | Minimum value |
 | `max(expr)` | Maximum value |
 | `collect(expr)` | List of all non-null values |
-| `stDev(expr)` | Sample standard deviation (N−1 denominator) |
-| `stDevP(expr)` | Population standard deviation (N denominator) |
+| `stDev(expr)` | Sample standard deviation (N−1 denominator); 0.0 for one value, null without a value |
+| `stDevP(expr)` | Population standard deviation (N denominator); 0.0 for one value, null without a value |
 | `percentileCont(expr, p)` | Continuous (interpolated) percentile, `p` in `[0, 1]` |
 | `percentileDisc(expr, p)` | Discrete percentile — an actual value from the input |
 
@@ -478,6 +515,11 @@ Those ten names are the whole set: `cypher/ir/aggregation.go` recognises
 `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP`,
 `percentileCont` and `percentileDisc`, case-insensitively, and any other
 function is planned as a scalar.
+
+Every aggregate skips null. `sum()` and `avg()` accept numbers or durations, not both
+in one group; `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()` accept
+numbers. Any other value ends the statement with `InvalidArgumentType`. `count()`,
+`min()`, `max()` and `collect()` accept values of every type.
 
 ```cypher
 MATCH (n:Person)
@@ -493,10 +535,51 @@ rows before emitting any output. The number of distinct groups is bounded by
 
 ---
 
+### Function results
+
+- `ceil()`, `floor()` and `round()` return a Float, also for an Integer argument. Use
+  `toInteger(ceil(x))` where an Integer is required, as in `LIMIT`.
+- `sign()` returns the Integer -1, 0 or 1 for Integers and Floats; `sign(NaN)` is 0.
+- `left()`, `right()` and `substring()` return null for a null string. A null or negative length or
+  start is an error, as openCypher 9 requires; Neo4j returns null for a null one.
+- `trim()`, `lTrim()` and `rTrim()` remove Unicode whitespace.
+- `keys()` returns the keys in ascending byte order.
+- `percentileDisc()` returns the chosen element unchanged: an Integer stays an exact Integer.
+- `duration.between(a, b)` counts the whole months from `a`, then the days from the shifted date, in
+  both directions. `duration.between`, `inMonths`, `inDays` and `inSeconds` return null for a null
+  argument and raise a type error for any other non-temporal one.
+- `duration.between` of two DateTimes counts months and days on the calendar of the first value's
+  zone; the remainder is elapsed time. `a + duration.between(a, b)` is `b`.
+- Adding or subtracting months keeps the day of the month, or takes the last day of a shorter month:
+  `date('2018-01-31') + duration('P1M')` is `2018-02-28`.
+- `percentileDisc()` and `percentileCont()` rank NaN above every number, as `ORDER BY`, `min()` and
+  `max()` do.
+- `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
+  Maps equal up to Integer or Float representation share one position.
+- A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
+  which is a syntax error.
+
 ## Writing data
 
 Write queries must be executed through `Engine.RunInTx` (or via an explicit
 Bolt transaction when using the server). Writes inside `Run` return an error.
+
+**Clause-at-a-time evaluation.** A statement is evaluated clause by clause: a
+reading clause sees the graph as the earlier updating clauses left it after all
+of their rows, and an updating clause never changes what an earlier reading
+clause matched. Over six nodes, `UNWIND range(1, 3) AS x MATCH () CREATE ()`
+therefore produces 18 rows and creates 18 nodes. Where a read and a write of one
+statement could otherwise observe each other, the planner inserts an `Eager`
+operator that materialises the rows between them; it appears in
+`Engine.Explain` and `Engine.ExplainLogical`. `Eager` is bounded by the row and
+byte caps of the other pipeline breakers (`exec.ErrEagerMemoryExceeded`).
+
+A `WITH`, `RETURN` or `UNWIND` reads the properties and labels of the entities its
+rows carry after every row of the preceding updating clauses: over two `:P` nodes,
+`UNWIND [1, 2, 3] AS x MATCH (a:P) SET a.c = x RETURN a.c` returns 3 on every row
+(rmp #3738). No `Eager` is planned when each row reads only an entity it wrote
+itself, so `MATCH (n:P) SET n.x = 1 RETURN n` streams. An inserted `Eager` does not
+change the error a statement fails with.
 
 ### CREATE
 
@@ -516,6 +599,9 @@ CREATE (a)-[:KNOWS]->(b)
 
 `CREATE` always produces a new element; it never reuses an existing one.
 
+A relationship at a node that is null, as one an `OPTIONAL MATCH` did not find is, ends the
+statement with an `ArgumentError`, in `CREATE` and in `MERGE`.
+
 ### MERGE
 
 Finds an element matching the pattern; creates it if it does not exist.
@@ -526,6 +612,10 @@ MERGE (n:Person {email: 'alice@example.com'})
 
 `MERGE` is atomic with respect to the current transaction. It is equivalent to
 "find or create" and is safe to retry.
+
+`MERGE` matches as `MATCH` does: two node patterns may bind the same node, so an existing
+self-loop matches. A list of numbers on an indexed key is matched by a label scan, because no
+index seek answers it.
 
 ### SET
 
@@ -591,7 +681,9 @@ and `[x IN l | x.age]` return the new value.
 ### DELETE / DETACH DELETE
 
 `DELETE` removes a node or relationship. A node with existing relationships
-cannot be deleted unless `DETACH DELETE` is used.
+cannot be deleted unless `DETACH DELETE` is used. The relationships are looked for when the `DELETE`
+clause has processed all its rows, or, in the body of a `FOREACH` or a `CALL`, those of one run of the
+body; Neo4j looks when the transaction ends. Delete the relationships in an earlier clause.
 
 ```cypher
 // delete a relationship
@@ -602,6 +694,21 @@ DELETE r
 MATCH (n:Person {name: 'Alice'})
 DETACH DELETE n
 ```
+
+Expressions evaluated before the clause see the graph as it was before any row was deleted.
+After it, `id()` of a deleted node still answers; reading its properties or labels raises
+`EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
+relationship.
+`properties()`, `keys()` and `labels()` of a deleted entity raise the same error.
+
+A property or label write to an entity that the statement deleted does nothing. A copy of all
+properties from one (`SET a = b`, `SET a += b`) raises `EntityNotFound: DeletedEntityAccess`, and a
+relationship cannot be created at a deleted node.
+
+`type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
+by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties
+raises the same error. A relationship deleted by a committed batch of `CALL { … } IN TRANSACTIONS`
+is not covered: its `type()` is an empty string in the outer query.
 
 ### FOREACH
 
@@ -672,6 +779,9 @@ CREATE INDEX FOR (n:Person) ON (n.email)
 // idempotent
 CREATE INDEX IF NOT EXISTS person_email FOR (n:Person) ON (n.email)
 ```
+
+The words of a schema statement may be separated by any whitespace or comments. One `;` may end the
+statement; any other text after it is an error.
 
 By default a hash index is created. A BTree index is selected with an `OPTIONS`
 clause:
@@ -2162,7 +2272,7 @@ RETURN point({x: 3, y: 4}).srid AS srid, point({x: 3, y: 4}).crs AS crs
   count that does not match the CRS raises `ArgumentError`.
 * **Components**: `p.x`, `p.y`, `p.crs` and `p.srid` on every point; `p.z` on a
   3D point; `p.longitude` and `p.latitude` on a WGS-84 point; `p.height` on a
-  WGS-84 3D point. A component the point does not have returns null.
+  WGS-84 3D point. A component the point does not have is an error.
 * **`point.distance(a, b)`** returns a float: Pythagoras for Cartesian points, in
   the points' units; for `wgs-84`, the haversine great-circle distance in metres
   over a sphere of radius 6 378 140 m; for `wgs-84-3d`, the haversine distance at
@@ -2202,6 +2312,68 @@ list, and survives the WAL, snapshots and recovery (see
 fields `srid`, `x`, `y`, `z`), both in results and as a `RUN` parameter.
 Property indexes do not index points; an equality filter on a point property
 returns the same rows with or without an index on that property.
+
+## Temporal values
+
+`date()`, `localtime()`, `time()`, `localdatetime()`, `datetime()` and `duration()` build a value from a
+string, a component map or another temporal value, and return null for a null argument. Where the openCypher
+TCK is silent they follow Neo4j 5. An argument that names no value raises an `ArgumentError`; it is never
+moved to a neighbouring value nor turned into null.
+
+**Ranges.** They hold for strings and for maps.
+
+| Field | Range |
+|---|---|
+| year | -999999999 to 999999999; with four digits in a string, or a sign and one to nine digits |
+| month, day | 1 to 12, 1 to the last day of the month |
+| week, day of the week | 1 to 53, 1 (Monday) to 7 |
+| ordinal day | 1 to 365, or 366 in a leap year |
+| quarter, day of the quarter | 1 to 4, 1 to 92 |
+| hour, minute, second | 0 to 23, 0 to 59, 0 to 59: `24:00` and a leap second are errors |
+| fraction of a second | up to nine digits |
+| offset | -18:00 to +18:00 |
+| duration | its length in seconds, a month being 2,629,746, fits in an Int64 |
+
+A string with week 53 of a year of 52 weeks, or with a day past the end of its quarter, is an error. **A map
+with the same fields is not**: as in Neo4j, `date({year: 2019, week: 53})` is 2019-12-30, a day of the first
+week of 2020, and `date({year: 2021, quarter: 1, dayOfQuarter: 91})` is 2021-04-01.
+
+**Strings.** Dates are `2020-02-29`, `2020-W09-6`, `2020-Q1-60` or `2020-060`, or the same without dashes,
+and may stop after the year, the month, the week or the quarter. Times are `12:30:15.5` or `123015.5`, and may
+stop after the hour or the minute. `T` stands between the two. An offset is `Z`, `+01`, `+0100` or `+01:00`,
+with seconds where a historical zone has them, and a zone name follows it or stands alone, in brackets.
+The result of `+`, `-`, `*`, `/` and `sum()` over durations has the same limit. A division by zero, `0.0`
+included, and a NaN or infinite factor are errors; Neo4j gives `PT0S` for the floats.
+
+Durations are `P1Y2M3W4DT5H6M7.5S`, units in that order and each once, or `P2012-02-02T14:37:21`.
+
+**Maps.** A component is an Integer. Without a base value a date needs `year`, a time needs `hour`, and a
+smaller unit needs the larger one; the components of a calendar, week, ordinal and quarter date do not mix. A
+base value (`date`, `time` or `datetime`) supplies what the map leaves out, and its day becomes the last day of
+a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
+
+**Time zones.**
+
+- A value without a zone is in UTC.
+- `timezone` takes an offset `±HH:MM[:SS]`, the same after `UTC`, or a name of the time zone database in any
+  case. An unknown name is an error, and so are null, `EST`, `HST`, `MST` and `ROC`, which Neo4j does not know,
+  and an offset that the named zone does not have at that time (`+05:00[Europe/Lisbon]`).
+- A time that a clock change skips moves forward by the length of the gap, and a time that it repeats is the
+  first of the two, unless an offset selects the second.
+- A time without a date takes the offset that a named zone has at the current instant.
+- The rules of a zone come from the file that the environment variable `ZONEINFO` names, else from the
+  database of the host, else from a copy in the program, so a known zone resolves on every host. Dates before
+  1970 can differ by host: some systems, Debian among them, keep the old times of zones that others have
+  merged. Set `ZONEINFO` to pin one database.
+
+**Components.** `d.year` reads a component of a temporal value. One that its kind does not have
+(`localtime('10:00').year`, `d.foo`) is an error, and so is one that does not fit in an Integer, such as the
+`milliseconds` of a duration of 9e18 seconds, where Neo4j wraps.
+
+**Differences from Neo4j.** A null date component gives null, and a null time component counts as left out.
+`dayOfYear` is another name of `ordinalDay`, and `duration()` accepts `quarters`. Component names are
+case-sensitive in the constructors. A `datetime` base keeps its instant in the hour that a zone repeats. After a
+truncation to a part of a second, every given part of a second counts.
 
 ## Declared divergence: string ordering is by code point
 

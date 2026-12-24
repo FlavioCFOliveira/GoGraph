@@ -296,7 +296,7 @@ func countVarWalk(n ir.LogicalPlan, v string, bound *bool) bool {
 	// the named-path variable each have their own value semantics and none of them
 	// was measured to be worth the risk here.
 	case *ir.VarLengthExpand:
-		if t.RelVar == v || t.ToVar == v || t.PathVar == v {
+		if t.RelVar == v || t.ToVar == v || t.PathVar == v || t.BindsFrom && t.FromVar == v {
 			return false
 		}
 

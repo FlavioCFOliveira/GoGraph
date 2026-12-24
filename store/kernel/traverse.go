@@ -48,7 +48,8 @@ const (
 // returns it to its kernel's pool. It holds no latch or pin between calls;
 // positioned data stays valid until the next Init, InitInto, Next or Close.
 type RelTraversalCursor struct {
-	k *Kernel
+	k   *Kernel
+	inv cursorInv // invariant state (gograph_invariants); empty otherwise
 	//nolint:containedctx // the context of the current Init, honoured by every Next
 	ctx  context.Context
 	snap mvcc.Snapshot
@@ -124,6 +125,8 @@ func directionSegments(d record.Direction, dst *[3]record.Dir) (int, bool) {
 // duplicates; it is copied. A node that does not exist at s has no
 // relationships. Errors surface through Next and Err.
 func (c *RelTraversalCursor) Init(ctx context.Context, s mvcc.Snapshot, node uint64, dir record.Direction, types []uint32) {
+	c.inv.live("RelTraversalCursor.Init")
+	c.inv.set(stateInitial)
 	c.start(ctx, s, node, dir, types, false, 0)
 }
 
@@ -132,6 +135,8 @@ func (c *RelTraversalCursor) Init(ctx context.Context, s mvcc.Snapshot, node uin
 // binary search in an inline segment or one key range of the dense sub-tree
 // (§12.10). With nbr equal to node it returns the node's self-loops.
 func (c *RelTraversalCursor) InitInto(ctx context.Context, s mvcc.Snapshot, node uint64, dir record.Direction, types []uint32, nbr uint64) {
+	c.inv.live("RelTraversalCursor.InitInto")
+	c.inv.set(stateInitial)
 	c.start(ctx, s, node, dir, types, true, nbr)
 }
 
@@ -208,8 +213,13 @@ func (c *RelTraversalCursor) start(ctx context.Context, s mvcc.Snapshot, node ui
 // It returns false at the end and on an error (see Err). It allocates nothing
 // when the pages are cached.
 func (c *RelTraversalCursor) Next() bool {
+	c.inv.live("RelTraversalCursor.Next")
+	if c.inv.exhausted() {
+		return false
+	}
 	c.position = false
 	if c.err != nil {
+		c.inv.set(stateExhausted)
 		return false
 	}
 	var ok bool
@@ -224,6 +234,7 @@ func (c *RelTraversalCursor) Next() bool {
 		c.closeDense()
 	}
 	c.position = ok
+	c.inv.set(stepState(ok))
 	return ok
 }
 
@@ -433,28 +444,47 @@ func (c *RelTraversalCursor) closeDense() {
 }
 
 // Err returns the error that ended the last iteration, or nil.
-func (c *RelTraversalCursor) Err() error { return c.err }
+func (c *RelTraversalCursor) Err() error {
+	c.inv.live("RelTraversalCursor.Err")
+	return c.err
+}
 
 // Node returns the node the traversal started from.
-func (c *RelTraversalCursor) Node() uint64 { return c.node }
+func (c *RelTraversalCursor) Node() uint64 {
+	c.inv.live("RelTraversalCursor.Node")
+	return c.node
+}
 
 // RelID returns the id of the current relationship.
-func (c *RelTraversalCursor) RelID() uint64 { return c.curRel }
+func (c *RelTraversalCursor) RelID() uint64 {
+	c.inv.access("RelTraversalCursor.RelID")
+	return c.curRel
+}
 
 // Type returns the type token id of the current relationship.
-func (c *RelTraversalCursor) Type() uint32 { return c.curType }
+func (c *RelTraversalCursor) Type() uint32 {
+	c.inv.access("RelTraversalCursor.Type")
+	return c.curType
+}
 
 // Dir returns the direction code of the current relationship relative to the
 // traversal's node: record.DirOut (the node is the source), record.DirIn (the
 // node is the target) or record.DirLoop (both).
-func (c *RelTraversalCursor) Dir() record.Dir { return c.curDir }
+func (c *RelTraversalCursor) Dir() record.Dir {
+	c.inv.access("RelTraversalCursor.Dir")
+	return c.curDir
+}
 
 // Other returns the other endpoint of the current relationship; the
 // traversal's node for a self-loop.
-func (c *RelTraversalCursor) Other() uint64 { return c.curNbr }
+func (c *RelTraversalCursor) Other() uint64 {
+	c.inv.access("RelTraversalCursor.Other")
+	return c.curNbr
+}
 
 // Source returns the source node of the current relationship.
 func (c *RelTraversalCursor) Source() uint64 {
+	c.inv.access("RelTraversalCursor.Source")
 	if c.curDir == record.DirIn {
 		return c.curNbr
 	}
@@ -463,6 +493,7 @@ func (c *RelTraversalCursor) Source() uint64 {
 
 // Target returns the target node of the current relationship.
 func (c *RelTraversalCursor) Target() uint64 {
+	c.inv.access("RelTraversalCursor.Target")
 	if c.curDir == record.DirOut {
 		return c.curNbr
 	}
@@ -474,6 +505,7 @@ func (c *RelTraversalCursor) Target() uint64 {
 // or false when the store keeps weights only in the relationship record, which
 // [RelCursor.Weight] then reads.
 func (c *RelTraversalCursor) Weight() (uint64, bool) {
+	c.inv.access("RelTraversalCursor.Weight")
 	if !c.k.weightCopy {
 		return 0, false
 	}
@@ -485,6 +517,7 @@ func (c *RelTraversalCursor) Weight() (uint64, bool) {
 // the relationship record (D6b). A relationship absent at the snapshot while
 // an adjacency entry the snapshot sees names it is corruption.
 func (c *RelTraversalCursor) Properties(pc *PropertyCursor) error {
+	c.inv.live("RelTraversalCursor.Properties")
 	if !c.position {
 		return ErrNoPosition
 	}
@@ -500,8 +533,11 @@ func (c *RelTraversalCursor) Properties(pc *PropertyCursor) error {
 }
 
 // Close ends any iteration and returns the cursor to its kernel's pool. The
-// cursor must not be used afterwards; Close is idempotent.
+// cursor must not be used afterwards; Close is idempotent (under the
+// gograph_invariants tag a second Close panics instead, and the cursor is not
+// recycled: invariants.go).
 func (c *RelTraversalCursor) Close() {
+	c.inv.close("RelTraversalCursor.Close")
 	if !c.live {
 		return
 	}
@@ -510,5 +546,7 @@ func (c *RelTraversalCursor) Close() {
 	c.types = trimBuf(c.types, 4)
 	c.groups = trimBuf(c.groups, 48)
 	c.live = false
-	c.k.travPool.Put(c)
+	if !invariantsEnabled {
+		c.k.travPool.Put(c)
+	}
 }

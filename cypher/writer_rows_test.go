@@ -85,15 +85,17 @@ func TestWriteRows_LaterRowsObserveEarlierRows(t *testing.T) {
 			why:   "the second MATCH must see the value the SET wrote",
 		},
 		{
-			// 3, not 4, and the arithmetic is the property. The statement
-			// streams row by row: k=1 MERGEs :O{1} and its MATCH then sees ONE
-			// :O; k=2 MERGEs :O{2} and its MATCH sees TWO. 1+2 = 3. A count of
-			// 4 would mean both MERGEs had completed before either MATCH ran,
-			// and a count of 2 would mean neither row saw its own work.
-			name:  "OPTIONAL MATCH correlates against work done earlier in the statement",
+			// 4, and the arithmetic is the property. openCypher evaluates the
+			// statement clause by clause (rmp #3732): both MERGEs complete
+			// before the later MATCH (n:O) reads, so each of the two rows sees
+			// both :O nodes, 2 x 2 = 4. This case asserted 3 (1 + 2: row N's
+			// MATCH seeing only rows 1..N's MERGEs) until #3732; that was the
+			// streaming defect, not the semantics — Neo4j plans an Eager
+			// between the MERGE's :O creates and the later :O read.
+			name:  "a later MATCH sees every row of an earlier MERGE",
 			query: "UNWIND [1, 2] AS k MERGE (a:O {k: k}) WITH a OPTIONAL MATCH (a)-[:E]->(b) WITH a, b MATCH (n:O) RETURN count(n) AS n",
-			want:  3,
-			why:   "the correlated apply re-runs per outer row, and row N sees rows 1..N's work",
+			want:  4,
+			why:   "the later MATCH must read after the MERGE has processed every row",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -124,6 +124,9 @@ const (
 	// per-row path never asks the question, so recording an answer would be a
 	// fact nothing reads.
 	bindScalarUsed
+	// bindNodeOfDelete — the statement deletes, and the name holds a node by its
+	// id in this scope ([buildOpts.bindsNodeOfDelete]).
+	bindNodeOfDelete
 )
 
 // bindEntityKinds is the subset whose reconstruction can FAIL and fall through to
@@ -132,9 +135,8 @@ const (
 const bindEntityKinds = bindPathChain | bindPathVLE | bindVLERel | bindEdge
 
 // bindScalarPassThrough is the subset whose row cell is forwarded unchanged. The
-// two are distinct sets at BUILD time — the colliding-alias guard in
-// buildIRProjection reads scalarCols and not projAliasScalarCols — but the per-row
-// action they select is the same one, so the row path tests them together.
+// two are distinct sets at BUILD time, by the operator that made the column, but the
+// per-row action they select is the same one, so the row path tests them together.
 const bindScalarPassThrough = bindScalarCol | bindProjAliasScalarCol
 
 // bindMeta carries the metadata a resolved entity binding needs, taken by VALUE
@@ -688,6 +690,22 @@ func (b *buildOpts) endScope(keep func(string) bool, scalarOut []string) {
 	}
 }
 
+// dropVariable resolves the plans made so far, which read the variable name, then drops
+// its facts: the name binds another variable from here on. A nil receiver is a no-op.
+func (b *buildOpts) dropVariable(name string) {
+	if b == nil {
+		return
+	}
+	b.flushBindPlans()
+	delete(b.scalarCols, name)
+	delete(b.projAliasScalarCols, name)
+	delete(b.aggKeyScalarCols, name)
+	delete(b.edgeVarMeta, name)
+	delete(b.pathVarMeta, name)
+	delete(b.pathVarChain, name)
+	delete(b.vleRelMeta, name)
+}
+
 // dropFacts deletes from m every name keep does not report.
 func dropFacts[V any](m map[string]V, keep func(string) bool) {
 	for name := range m {
@@ -832,6 +850,9 @@ func resolveBoundVar(w schemaBinding, b *buildOpts, scalarUse map[string]*nodeSc
 			if _, ok := b.projAliasScalarCols[w.name]; ok {
 				v.kind |= bindProjAliasScalarCol
 			}
+		}
+		if b.bindsNodeOfDelete(w.name) {
+			v.kind |= bindNodeOfDelete
 		}
 	}
 	if scalarUse != nil {

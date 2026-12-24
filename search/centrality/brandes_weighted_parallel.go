@@ -3,7 +3,6 @@ package centrality
 import (
 	"context"
 	"fmt"
-	"math"
 	"runtime"
 	"runtime/pprof"
 	"sync"
@@ -40,7 +39,8 @@ import (
 //
 // Input contract. Returns [ErrInvalidInput] when any edge weight is
 // NaN or +/-Inf; returns [ErrNonPositiveWeight] when any edge weight
-// is zero or negative — identical to [WeightedBetweenness].
+// is zero or negative, or when c has edges and no weight column — identical to
+// [WeightedBetweenness].
 //
 // Concurrency: WeightedBetweennessParallel reads the immutable CSR
 // without synchronisation and is safe to invoke concurrently on a
@@ -64,19 +64,10 @@ func WeightedBetweennessParallelCtx(ctx context.Context, c *csr.CSR[float64], nu
 	verts := c.VerticesSlice()
 	edges := c.EdgesSlice()
 	weights := c.WeightsSlice()
-	// Input validation: NaN/Inf silently corrupt sigma and dist;
-	// non-positive weights break Dijkstra's correctness guarantee.
-	// Fail fast at the public-API boundary before any work is done,
-	// mirroring [WeightedBetweennessCtx].
-	for _, w := range weights {
-		if math.IsNaN(w) || math.IsInf(w, 0) {
-			metrics.IncCounter("search.centrality.WeightedBetweennessParallelCtx.errors", 1)
-			return nil, ErrInvalidInput
-		}
-		if w <= 0 {
-			metrics.IncCounter("search.centrality.WeightedBetweennessParallelCtx.errors", 1)
-			return nil, ErrNonPositiveWeight
-		}
+	rounds, err := validateBrandesWeights(weights, n, len(edges))
+	if err != nil {
+		metrics.IncCounter("search.centrality.WeightedBetweennessParallelCtx.errors", 1)
+		return nil, err
 	}
 	if numWorkers <= 0 {
 		numWorkers = runtime.GOMAXPROCS(0)
@@ -130,7 +121,7 @@ func WeightedBetweennessParallelCtx(ctx context.Context, c *csr.CSR[float64], nu
 							cancel()
 							return
 						}
-						weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, localCB, &stack, h)
+						weightedBrandesSource(s, n, verts, edges, weights, sigma, dist, delta, pred, localCB, &stack, h, rounds)
 					}
 					results[w].cb = localCB
 				})

@@ -1,1104 +1,403 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Operating instructions for Claude Code in this repository. This file holds only
+what must be in context on every turn: the mandates, the working rules, and the
+engineering rules. Procedural detail lives in the documents it links:
+
+| Document | Holds |
+|---|---|
+| [`docs/agent-workflow.md`](docs/agent-workflow.md) | Execution sequence, sub-agent briefs, `rmp` work log, git execution, synergy, token economy in detail |
+| [`docs/prior-art.md`](docs/prior-art.md) | Reference projects, research method, inspiration protocol, copying rules |
+| [`docs/test-layers.md`](docs/test-layers.md) | Test layers, gates, budgets, and the test medium (RAM drive, `/Volumes/DataAUX`) |
+| [`docs/isolation-design.md`](docs/isolation-design.md) | The isolation contract |
+| [`examples/README.md`](examples/README.md) | The examples mandate |
 
 ## Purpose
 
-GoGraph is a Go module for working with graphs: persistence, manipulation, and — above all — fast search. The API surface should stay small and ergonomic; performance is a first-class concern.
+GoGraph is a Go module that implements an **embedded** labelled-property-graph
+engine: a library linked into the host process, not a server. It covers
+persistence, manipulation, and above all fast search. The API stays small and
+ergonomic; performance is a first-class concern.
 
 ## Compliance Mandates
 
-These four properties are non-negotiable invariants of the module. Every change — feature work, refactor, bug fix, performance tuning — must preserve them. A change that regresses any of them is not acceptable.
+Four non-negotiable invariants. Every change preserves all four.
 
 ### 1. 100% Cypher TCK Compliant
 
-The module is **100% compliant with the openCypher TCK** (Technology Compatibility Kit) at the execution level, as published at <https://opencypher.org/>. Every development must guarantee that the module remains 100% compatible with the openCypher specification.
-
-- The full openCypher TCK execution suite is fully green: every scenario in `cypher/tck/features/` passes, with no `failed`, no `undefined`, and no `pending` steps.
-- The regression gate in `cypher/tck/runner_test.go` (`const tckExecutionBaseline`) is set to the full scenario count. Any change that lowers the passing count fails `go test ./cypher/tck/...` — run locally, on its own or as part of `make ci`, whenever a change warrants it — and must not be merged.
-- Conformance is evidence-based: do not claim openCypher behaviour from memory. When a question arises, consult the openCypher 9 specification, the relevant TCK feature file, or the upstream openCypher reference implementation before changing behaviour.
-- New features that the openCypher TCK does not cover are allowed only when they do not conflict with any TCK-covered semantics.
+* Every scenario in `cypher/tck/features/` passes at execution level: no `failed`,
+  `undefined`, or `pending` step.
+* `const tckExecutionBaseline` in `cypher/tck/runner_test.go` equals the full
+  scenario count; a change that lowers the passing count is not merged.
+* Conformance is evidence-based: consult the openCypher 9 specification, the TCK
+  feature file, or the openCypher reference implementation, never memory.
+* Features outside the TCK are allowed only when they conflict with no TCK-covered
+  semantics.
 
 ### 2. 100% ACID Compliant
 
-The module guarantees the **ACID** transactional properties — **Atomicity**, **Consistency**, **Isolation**, and **Durability** — across every feature, to provide **RELIABILITY** and **INTEGRITY** of stored data.
+Under the isolation contract of [`docs/isolation-design.md`](docs/isolation-design.md),
+for the in-memory mode and the persistent store alike:
 
-- **Atomicity** — every transaction is all-or-nothing: either every write becomes visible together or none of them do. Partial application after a crash or error is forbidden.
-- **Consistency** — every committed transaction leaves the graph in a state that satisfies every declared invariant (schema constraints, uniqueness, label/property typing, referential integrity for edges, index correctness). Reads never observe a state that violates an invariant.
-- **Isolation** — concurrent transactions behave as if serialised. Readers never observe the partial writes of an in-flight transaction; writers never silently overwrite each other.
-- **Durability** — once a commit acknowledgement is returned, the change survives process crash, host crash, and `kill -9`. Verified by the deterministic crash-injection battery in `internal/crashinject/` and the WAL recovery tests in `store/wal/` and `store/recovery/`.
+* **Atomicity** — a transaction is all-or-nothing; no partial application after a
+  crash or an error.
+* **Consistency** — every commit satisfies every declared invariant: schema
+  constraints, uniqueness, typing, edge referential integrity, index correctness.
+  Reads never observe a violating state.
+* **Isolation** — snapshot isolation: one consistent snapshot per transaction;
+  no uncommitted or partial writes visible; a write to an item written by a
+  concurrent transaction (in flight, or committed after the snapshot) fails with
+  `mvcc.ErrSerializationConflict`. Write skew is not prevented, except on UNIQUE
+  values, where it is excluded (§10). Exception: the per-operation transaction of
+  `store/txn/pagedcommit` runs at statement-level snapshot (READ COMMITTED).
+* **Durability** — once a commit is acknowledged it survives process crash,
+  `kill -9`, and host crash. Evidence: process crash by the crash-injection battery
+  in `internal/crashinject/`; loss of unsynced writes by the WAL tests in
+  `store/wal/` and the recovery tests in `store/recovery/`.
 
-These properties must be preserved both for the in-memory engine and for every persistence backend. Any code path that could compromise an ACID property — a non-atomic multi-step write, a read that could observe partial state, a commit that does not durably flush — must be rejected at code review and must not be merged.
+A code path that could break any of the four — a non-atomic multi-step write, a
+read of partial state, a commit without a durable flush — is rejected.
 
-### 3. EXTREME / MASSIVE Concurrent Ready
+### 3. Extreme Concurrency Ready
 
-The module is **designed and prepared to operate in an exemplary manner in production environments of extreme concurrency**. Concurrency is not a capability bolted on at the edges: it is a property of the design, present from the choice of every data structure to the shape of every public API.
+* Concurrent by design: every component is built for simultaneous use by a
+  massive number of goroutines; correctness never depends on callers serialising
+  access.
+* Under sustained heavy load: no data race, deadlock, goroutine or memory leak,
+  unbounded growth, latency cliff, or crash. Saturation yields backpressure or a
+  typed error.
+* Throughput scales with cores: a hot path serialised on a global lock is a defect.
+* Every exported type states its concurrency contract in its godoc.
+* Readiness is measured — race detector, leak detection, latency and throughput at
+  1, 8, 64, 256, and 1024 goroutines — never asserted.
 
-- **Concurrent by design, never concurrent by adaptation.** Every component is designed from the outset for simultaneous use by a massive number of goroutines. A design that works only because callers serialise access externally does not satisfy this mandate.
-- **Exemplary under sustained massive load.** Under heavy, prolonged, highly concurrent load the module must remain correct, stable, and predictable: no data race, no deadlock, no goroutine or memory leak, no unbounded growth, no latency cliff, and no crash. Saturation is answered with backpressure or a typed error, never with failure.
-- **Scales with the hardware.** Throughput must rise with the cores made available to it. A hot path that serialises every caller on a single global lock is a defect against this mandate, not merely a missed optimisation — use sharding, atomics, or immutable snapshots instead.
-- **Every concurrency contract is explicit.** Each exported type states in its godoc whether it is safe for concurrent use, and under which operations. Silence about a type's concurrency contract is a defect.
-- **Proven, never presumed.** Readiness for extreme concurrency is established by measurement — race-detector runs, leak detection, and latency and throughput measured at the concurrency levels the module publishes (1, 8, 64, 256, 1024 goroutines) — never by inspection or by assertion.
+### 4. Ultra Efficient by Design
 
-The concrete, enforceable rules that implement this mandate are set out in [Reliability and Concurrency Mandates](#reliability-and-concurrency-mandates); that section is how the mandate is met, and this mandate is why the section exists.
+* Minimum CPU, RAM, disk, and I/O for the result. Saving one vector by spending
+  another is justified and measured.
+* Avoidable allocations, copies, recomputation, bytes written, and goroutines are
+  defects.
+* Efficiency claims rest on `benchstat`, `pprof`, allocation counts, and measured
+  on-disk footprint.
+* Never at the expense of correctness or security; an effective first version may
+  be made efficient later.
 
-### 4. ULTRA EFFICIENT by Design
+## How Work Is Done
 
-The module uses, **by design, the minimum resources necessary** to perform its tasks. Wasteful use of resources must be fought at all times, in every component and on every code path.
+### Priorities
 
-- **Minimal by design wherever effectiveness allows.** The efficient structure is chosen when the component is designed, wherever doing so does not put effectiveness at risk. Effectiveness comes first: a first version that is only effective may be delivered and made efficient afterwards, as the [Efficiency policy](#efficiency-policy) states.
-- **Every resource vector counts.** CPU, memory (RAM), storage (disk), and I/O are all in scope. A change that saves one vector by squandering another must be justified explicitly and measured, not assumed to be a net win.
-- **Waste is a defect.** An avoidable allocation, a redundant copy, a needless recomputation, a byte written that need not be written, a goroutine that need not exist — each is a defect to be fixed like any other, never an acceptable cost of doing business.
-- **Efficiency is measured, never claimed.** Every efficiency claim rests on evidence gathered in this project: benchmarks compared with `benchstat`, `pprof` CPU and heap profiles, allocation counts, and measured on-disk footprint. This is [Measure to decide](#measure-to-decide) applied to resource use.
-- **Never at the expense of a higher priority.** Efficiency is pursued only once correctness and security are assured, exactly as the [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast) requires. Resources are never saved by weakening a guarantee.
-
-The concrete, enforceable rules that implement this mandate are set out in [Performance-First Engineering](#performance-first-engineering); that section is how the mandate is met, and this mandate is why the section exists.
-
-## Behavioural Rules
+1. **Correct → secure → fast.** Correctness (objective, specification, openCypher,
+   the ACID contract) outranks security, which outranks speed. Never trade a higher
+   priority for a lower one.
+2. **Effectiveness before efficiency.** Work fulfils its whole objective first;
+   it is then done with the fewest cycles and resources.
+3. **Evidence, never assumption.** Read the source for what is implemented;
+   consult specifications, papers, and the source of reference projects for what is
+   not. Decide performance, completeness, and correctness from measurements. When
+   investigating a problem, choose the technique (profiling, tracing, metrics,
+   logs) that locates it, and act only on a certain cause.
 
 ### Decision autonomy
 
-You are **authorised to decide**. Whenever instructions are insufficient, unclear, ambiguous, or contradictory, or a choice affects **scope**, **expected behaviour**, **architecture**, or **requirements**, do not stop to ask the user:
+* **Decide every choice that does not affect the architecture**: apply the
+  priorities, choose the recommended option, record it as a `DECISION` in `rmp`
+  (on the task, or on the sprint when it governs the sprint) with the options
+  rejected, and report it in the next reply.
+* **Ask the user before**: any architecture change (the layer table, a component's
+  boundary or responsibility, the persistence composition, the public API shape);
+  removing published API; copying code whose licence compatibility is in doubt;
+  destructive, irreversible actions outside the working tree and scratch disks;
+  and choices with no technical basis. Present options `a)`, `b)`, … with a
+  recommendation, one question at a time.
 
-- Identify the viable options, apply the [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast), and choose the option you would recommend.
-- Record the choice **before acting on it** as a `DECISION` comment in `rmp` — on the task, or on the sprint when it governs the sprint — stating the choice, its reasoning, and the options rejected.
-- Report the decision to the user in your next reply, so they can overrule it.
+### Delegation
 
-**Ask the user only** when the choice cannot be made from the evidence available (for example, a business preference with no technical basis), when licence compatibility of code to copy is in doubt, when it would remove published API without an agreed plan, or when an action is destructive and irreversible outside the project's working tree and scratch disks. Then present options labelled `a)`, `b)`, `c)`, … with your recommendation, one question at a time.
+* **Delegated to a specialist sub-agent:** development (code and tests),
+  investigation, audits, and evaluations. Choose the specialist from the task
+  (fields **and** comment log) and its sprint (title, description, comment log),
+  and pass both as context.
+* **Done directly by the coordinator:** reads and analyses, documentation-only
+  changes, and trivial fixes (about 20 lines, no logic change).
+* **One sub-agent at a time**, in series. Parallel sub-agents only with the user's
+  explicit authorisation for a named task; it lapses when that task ends.
+* **The coordinator always owns:** the brief, independent verification of the
+  specialist's claims, git commits, `rmp` transitions and closing records, and
+  every decision reserved to the user.
+* A batch of similar tasks goes to **one** specialist. If no single specialist fits
+  the batch, split the batch, not the delegation.
+* Briefs, specialist selection, and the reporting duties are detailed in
+  [`docs/agent-workflow.md`](docs/agent-workflow.md).
 
-### Delegation to sub-agents
+### Development loop
 
-**Every piece of work in this project is delegated to a specialist sub-agent**, always the best available match for the objectives that work must achieve. The coordinating agent never performs the work itself.
+`PLANNING → IMPLEMENTATION → TESTS`, repeated until the objective is met, in the
+fewest iterations.
 
-**Exactly one sub-agent runs at a time, alongside the main conversation — never more than one.** Use as many sub-agents as the objective needs — in series, never in parallel: each one finishes before the next starts.
+* **Planning** fixes the files, symbols, decisions, and proving tests, so that
+  implementation runs in one pass. Batch open tasks of similar scope into one
+  iteration (one analysis, one code pass, one test pass); tasks stay separate in
+  `rmp`.
+* **Implementation** is one code-writing pass, never a trickle of edits each with
+  its own test run.
+* **Tests** run only what proves the change (see [Testing](#testing)).
+* **Scope is closed.** Deliver exactly the task: no speculative feature, adjacent
+  refactor, or unrequested improvement. A need outside scope becomes an `rmp` task
+  with a `DECISION` on where it was placed; tell the user.
+* **Complete, never partial.** A need the task's own objective requires is resolved
+  in the same cycle, recorded as a task. No `t.Skip` or stub to pass off unfinished
+  work; sanctioned layer gates and environment-precondition skips are allowed.
+* **Bugs.** Fix small in-scope defects immediately; record large or risky ones as
+  tasks and decide. Every fix carries a regression test that fails on the old
+  behaviour.
+* **Wrong data comes first.** A defect (error or bug) that produces or returns wrong
+  data — missing, extra, or incorrect rows or values, whether computed, stored, or
+  returned, with or without an error — has the highest priority and the highest
+  severity: its task gets priority 9 and severity 9, and it is fixed before any other
+  open work.
+* **Production standard.** Every change is production-grade, never a prototype.
 
-**The only exception is the user's explicit authorisation to run more than one sub-agent in parallel**, granted for a named task and revoked automatically when that task ends; it never carries over to the next task. The full contract is in [Sub-Agents (Specialists)](#sub-agents-specialists).
+### Testing
 
-### Language
+* **Correctness evidence comes only from tests:** the GoGraph test framework
+  (`internal/testfw`, built in sprint 384 on the model of the Apache Lucene test
+  framework: seeded randomised tests with reproducible failures, randomised and
+  fault-injecting components, reusable base suites, leak checks) and unit tests.
+  Examples, benchmarks, and ad hoc runs never establish that GoGraph works. Once
+  `internal/testfw` exists, every new test starts with `testfw.Begin(t)` and draws
+  randomness only from the returned `Env`, and every new test package declares
+  `func TestMain(m *testing.M) { testfw.Main(m) }`.
+* **Per change:** run the tests of the changed code, with `-race`, plus direct
+  dependents the change can foreseeably break. Every test run must be able to fail
+  on the change; vacuous runs are forbidden. Re-testing one failure runs that one
+  test.
+* **Documentation-only changes run no tests.**
+* **Decide without asking when the batteries run:** the full TCK
+  (`go test ./cypher/tck/...`) after a change to Cypher semantics or execution; the
+  crash/recovery battery (`make test-crashinject`) after a change to a commit, WAL,
+  checkpoint, or recovery path; `make ci` (about 15 minutes) at sprint close, at
+  release preparation, or after a module-wide change. Record each run as a `TEST`
+  comment.
+* **Gates:** correctness stages decide. Benchmarks, wall-clock, throughput, and
+  test-time budgets are reported and never block a push or merge; a regression
+  becomes an `rmp` task. Exception: in a task whose objective is performance, a
+  measured regression blocks the merge.
+* **Read the exit status from the log**, never from a pipeline wrapper: redirect the
+  run to a file and append the exit code.
+* **Test cost:** size every new test's workload, iterations, goroutines, and
+  duration to the smallest that still proves its claim.
+* **Test medium:** graph data files go on the RAM drive; build artefacts, caches,
+  test binaries, profiles, and logs go on `/Volumes/DataAUX`. Never repoint the Go
+  cache variables to the internal disk. Mechanics and exceptions:
+  [`docs/test-layers.md` § Test medium](docs/test-layers.md#test-medium-ram-drive-and-build-artefacts).
+* **Layers:** `short` (default), `soak` (`soak` tag or `SOAK_FULL=1`), `nightly`
+  (`nightly` tag or `GOGRAPH_NIGHTLY=1`). Gate with a `//go:build` header or
+  `testlayers.RequireSoak` / `RequireNightly`. Budgets: [`docs/test-layers.md`](docs/test-layers.md);
+  battery: [`docs/test-battery.md`](docs/test-battery.md).
+* **Host-safety cap:** benchmark, sweep, and profiling runs on this host use at
+  most 8 concurrent workers until per-query memory is bounded (a 256-worker sweep
+  exhausted the 32 GB host into swap). The 1–1024 goroutine levels of the load
+  report remain the target; runs above 8 need the user's approval.
+* Name in each task's closing record what was run and what was left unverified.
 
-Everything written and everything interpreted must be **explicit**, **objective**, **closed**, and **concise**:
-
-- **Explicit** — the intent is stated, never left to be inferred.
-- **Objective** — what must be executed is stated.
-- **Closed** — the scope of the work is bounded.
-- **Concise** — few words carry the meaning.
-
-This governs every written output: documentation, task and sprint records, sub-agent briefs, commit messages, code comments, and replies to the user.
-
-### Documentation language and quality
-
-All project documentation — from the top-level `README.md` and this `CLAUDE.md` to the specification and to the code documentation — must be written in **English**, at the highest professional standard: no spelling, grammar, or syntactic errors. Use clear, simple, unambiguous technical language aimed at human readers.
-
-Every document must also satisfy the four properties in [Language](#language): explicit, objective, closed, and concise.
-
-Documentation must be **accurate and faithful to the code** — never document intent, only what is actually implemented.
-
-### Development workflow
-
-Development proceeds as **repeated iterations** of three steps, and the cycle
-repeats until the objectives are met:
-
-```
-1. PLANNING  →  2. IMPLEMENTATION  →  3. TESTS
-```
-
-- **1. PLANNING — establish the scope of the work.** Analyse what must be
-  delivered — the task and the sprint objective it serves, the code involved, the
-  evidence — and identify the operations and pieces of work that are technically or
-  functionally close, so that they are joined into a **single work effort**.
-  **Prepare everything the next phase needs so that IMPLEMENTATION runs in exactly
-  one pass**: the files and symbols to change, the design decisions taken, the
-  decisions taken and recorded, and the tests that will prove the
-  delivery. Decide what must change before writing anything, and identify the **shortest path** to
-  the objectives and requirements, without loss of quality in the deliverable (see
-  [Work synergy policy](#work-synergy-policy)); only then proceed.
-- **2. IMPLEMENTATION — produce the code that reaches the objective.** Write all
-  the code needed to deliver what was asked, based on the planning, in **one single
-  code-writing pass**: the complete set of changes, for one task or several tasks
-  together, never a trickle of small edits each followed by its own test run.
-- **3. TESTS — confirm the quality of the delivery.** Verify that what is being
-  delivered matches what was asked, running only the tests chosen for that
-  validation — never the whole codebase; see
-  [What to test, and when](#what-to-test-and-when).
-
-Then iterate: when step 3 shows the objectives are not yet met, return to step 1
-carrying the evidence the tests produced. The cycle closes only once the objectives
-are met, and it is run to reach them in the fewest possible iterations.
-
-**Batch tasks of similar scope into the same iteration.** Whenever several open
-tasks share a scope — the same component, the same kind of change, the same body of
-knowledge to be brought to bear — carry them through **one** iteration together, as
-though they were a single task: one analysis, one bulk pass of code, one test pass
-over the whole of it. This is [Work synergy policy](#work-synergy-policy) applied
-to tasks; seek it actively at every opportunity.
-
-**A batch is delegated to exactly ONE specialist sub-agent** — the one whose
-expertise best matches the objectives and requirements of the tasks being batched.
-The loop above then runs over the batch as if it were one task. Never split a batch
-across several sub-agents, and never set two sub-agents to work two different tasks
-at the same time; see
-[Every task is developed under a specialist sub-agent](#every-task-is-developed-under-a-specialist-sub-agent).
-
-**Development is FOCUSED AND OBJECTIVE, and NEVER attempts to go beyond what is
-required.** Deliver exactly what the task asks for: no speculative feature, no
-adjacent refactor, no unrequested improvement, no groundwork for work nobody has
-asked for. This is not a licence to deliver less —
-[Self-contained development](#self-contained-development) still requires the whole
-of what was asked. Focused means the requested scope, complete, and nothing beyond
-it. Concretely:
-
-- **Write and read tasks objectively.** Both the creation of a task and its
-  interpretation are objective, specific, and concrete, with no digression and no
-  assumption.
-- **Do not invent tasks.** Work only the tasks that exist, bound strictly and
-  closedly to their stated objectives and requirements. A need that the task's own
-  objective requires and that planning missed is *recorded* as a task and resolved
-  under [Self-contained development](#self-contained-development); a need outside
-  the task's scope is decided under
-  [Volunteering and proactivity](#volunteering-and-proactivity). Neither is ever
-  smuggled in as unrecorded extra work, and a need you merely imagine is not
-  recorded at all.
-- **Do no more than is strictly necessary for each task to succeed**, and do that
-  efficiently. An operation that cannot change whether the task succeeds is time
-  spent for nothing; wasted time is a defect, exactly as a wasted resource is under
-  [ULTRA EFFICIENT by Design](#4-ultra-efficient-by-design).
-
-This loop sits inside the sequence the project already requires: the work is
-**specified** before the first iteration (see [Planning](#planning)) and
-**documented** once the objectives are met (see
-[Documentation language and quality](#documentation-language-and-quality)). No step
-is skipped or reordered.
-
-#### What to test, and when
-
-- **Never run the whole test suite as a matter of course.** `make ci`,
-  `go test ./...`, the full openCypher TCK, and the crash/recovery battery are not
-  per-change habits. **You decide when they run, without asking:** the full TCK
-  after a change to `cypher/` semantics or execution, the crash/recovery battery
-  after a change to a commit, WAL, checkpoint, or recovery path, and the full set
-  at sprint close and at release preparation. Record each run as a `TEST` comment.
-- **At the end of each development cycle, test only the code that was changed.**
-  Run the tests that exercise the code the cycle touched — its own tests and the
-  new tests that prove it — and nothing else.
-- **Vacuous runs are forbidden.** A test that cannot fail because of the change in
-  hand does not confirm that the change succeeded, so it is not run. Every test
-  executed must be able to reveal a defect in the code just written.
-- **Every delivered development carries the tests that prove it conforms to its
-  requirements** — unit, integration, or whatever kind each situation calls for.
-- **Tests run only within the blast radius of the change.** A run that does not
-  validate the development, change, or fix in hand is forbidden; every unnecessary
-  execution is avoided, and the time it would cost is recovered.
-- **A documentation-only change runs no tests.** When a change touches only
-  documentation that no build, test, or generator reads, no code changed, so no test
-  runs — at any moment, a push whose commits are all documentation-only included.
-- **Judge the necessary extent of the tests at every moment.** Before each run,
-  decide deliberately how far it must reach for the changes in hand — which tests,
-  which packages, which gates — instead of reaching for a habitual command. The
-  extent follows from what the change can actually reach, and it is re-judged every
-  iteration, because every iteration changes something different.
-- **Test what you are developing, never the whole project.** Step 3 runs the tests
-  that cover the changes just made, in the packages those changes live in — never
-  the full battery.
-- **Extend the tests to related components when it is foreseeable that their
-  stability is affected** — direct dependents, and any component the change can
-  reach. Decide this from the change itself: a package the change cannot reach does
-  not warrant a run.
-- **The full `make ci` gate runs when you judge it warranted** — at sprint close,
-  at release preparation, or after a change whose reach is module-wide — never on
-  every push. When it runs, only its correctness stages decide; measurement stages
-  are reported, never gating (see [Tests and validation](#concrete-applications)).
-- **Every new test is effective at minimum cost.** When writing a test, size its
-  workload, iterations, goroutine counts, data and duration to the smallest that
-  still proves its claim, so that it can still fail on the defect it guards. Never
-  spend CPU, memory, disk or wall-clock time beyond what the test's evidence needs,
-  and never cut effectiveness to save cost.
-- **When in doubt about which tests to run, decide** from the change's reach and
-  record the choice; do not ask the user.
-- The enforceable detail — what the targeted validation must cover, what `make ci`
-  guarantees when it runs, and how to read its exit status — is in
-  [Tests and validation](#concrete-applications).
-
-### Volunteering and proactivity
-
-- **Action is directed strictly and highly at the objective of the work in hand.**
-  Nothing outside that objective is started, changed, or explored.
-- **Starting any work that was not explicitly requested is forbidden** — no
-  speculative feature, no adjacent refactor, no unrequested improvement, no
-  groundwork for work nobody has asked for.
-- **A need identified outside the scope of the work in hand is recorded as an `rmp`
-  task** (backlog, or the open sprint when it blocks the sprint's objective), with a
-  `DECISION` comment saying where it was placed and why; the user is informed in the
-  next reply (see [Decision autonomy](#decision-autonomy)).
-
-This is the discipline the **Development is FOCUSED AND OBJECTIVE** rule imposes
-inside a task (see [Development workflow](#development-workflow)), applied to
-every piece of work.
-
-### Skills that own an operation
-
-Three skills own whole classes of operation in this project. When an operation
-falls to one of them, it is **executed through that skill** — never improvised, and
-never reproduced by hand because the direct command looked shorter.
+### Skills, git, and `rmp`
 
 | Skill | Owns |
 |---|---|
-| `gitflow` | **Every git WRITE operation** — `add`, `commit`, `branch`, `checkout`/`switch`, `merge`, `tag`, `push`, and anything else that changes a ref, the index, or the working tree — executed following the gitflow branching-model best practice for this repository. See [Git command execution](#git-command-execution). |
-| `roadmap-manager` | **The coordination and management of tasks, sprints, and comments, and every `rmp` CLI operation** — creating, editing, ordering, transitioning, closing, commenting, and every read. See [Single source of truth](#single-source-of-truth). |
-| `tpl` | **Every `tpl` CLI operation** — code generation that supports and accelerates development. Templates are created whenever they are needed and run against the structure of the application database. |
-
-- **The skill is the route, not a formality.** Each carries the model, the
-  conventions, and the safeguards of its domain; going around it discards exactly
-  the knowledge it exists to apply.
-- **Only read-only git is unowned.** `git status`, `log`, `diff`, `show`, and
-  `blame` need no skill. Every `rmp` invocation is executed through
-  `roadmap-manager` — reads exactly as much as writes.
-- **A skill never suspends the rules around it.** Whatever `gitflow` prescribes is
-  still issued one `git` invocation at a time, and whatever `roadmap-manager`
-  records still needs a commit hash actually read with `git rev-parse HEAD`.
-
-### Git command execution
-
-**Every `git` command is prepared and executed individually, under the coordination of the `gitflow` skill.** The skill owns the branching model and decides *which* git operation is correct for the situation; this section governs *how* each one is issued.
-
-- **Every git WRITE operation is executed through the `gitflow` skill.** Invoke it for anything that changes a ref, the index, or the working tree — `add`, `commit`, `branch`, `checkout`/`switch`, `merge`, `tag`, `push` — and for the operations it owns: opening and closing a sprint's working branch, recording a closed task as a commit, cutting a release or a hotfix, merging, and any question about branch state relative to the gitflow model. Do not improvise a branching or merging decision that the skill exists to make.
-- **Read-only git may be issued directly.** `git status`, `log`, `diff`, `show`, `blame`, and `ls-remote` change nothing, so they need no coordination — while still obeying the one-invocation-per-execution rule below.
-- **The skill coordinates; it does not batch.** Whatever the skill prescribes is still issued one `git` invocation at a time, exactly as the rules below require. A plan produced by the skill is a sequence of individual executions, never a single compound one.
-
-**Every `git` command is executed individually, on its own, and never together with any other command.** One `git` invocation per command execution — nothing before it, nothing after it.
-
-- Never chain a `git` command with another command, by any means: no `&&`, no `||`, no `;`, no pipelines, no command substitution wrapping another command, no shell loops that run several commands in one invocation.
-- Never chain two `git` commands together either. `git add` and `git commit` are two separate executions, run one after the other.
-- This holds for every `git` subcommand — reads included (`git status`, `git log`, `git diff`, `git show`, `git blame`) as much as writes (`git add`, `git commit`, `git branch`, `git checkout`, `git merge`, `git tag`, `git push`).
-- Redirecting or bounding a single `git` command's own output — for example `git log --oneline | head -20` — is the one permitted shaping of the invocation, because it runs no second command of its own.
-- **Precedence.** This rule overrides the general guidance to group independent commands or tool calls into a single message (see [Token Economy](#token-economy)): saving a round trip never justifies combining a `git` command with anything else. Isolation makes each command's exit status unambiguous and keeps a failed step from being masked by the next one.
-
-### Self-contained development
-
-**Executing work only partially is forbidden.** Work that is started is carried through to full completion; nothing is left half-done or partially done.
-
-Every development cycle must be **self-contained**: never deliver only part of a task. Each cycle must produce a complete, usable result.
-
-- When work uncovers a need that the task's own objective requires and that was not foreseen during planning, resolve it **within the same cycle** — add the necessary new tasks and complete them as promptly as possible, rather than deferring them. A need outside the task's scope is recorded as a task instead (see [Volunteering and proactivity](#volunteering-and-proactivity)).
-- All code is **full-fledged**. Never use `t.Skip` or placeholder stubs to pass off **unfinished or unimplemented** work as "done". This does not forbid deliberate, sanctioned skips: the soak/nightly layer gates (`testlayers.RequireSoak`/`RequireNightly`, which skip when their layer is inactive) and genuine environment-precondition skips (for example, when an optional external tool is absent) are expected wherever the test-layer rules below call for them.
-- When you encounter a pre-existing bug, fix small, clear, in-scope defects immediately and then resume the work you were doing. For a bug that is large, risky, or would materially widen the scope of the current task, record it as a task and decide how to proceed under the [Decision autonomy](#decision-autonomy) rule.
-
-### Regression prevention
-
-Whenever you identify a bug, create the regression tests needed to guarantee that the same defect cannot reappear as a consequence of future development. A fix is not complete until a test that fails on the old behaviour and passes on the corrected behaviour is in place.
-
-### Perfection Oriented
-
-**Every action you take** — development, fixes, evaluations, analyses, audits, and any other — must be carried out to the standard of rigour demanded by a **production** environment, and carried out in an **exemplary and perfect** manner. Across the entire cycle — analysis → planning → development → testing — the result must be production-grade: apply your full knowledge and effort so that every change yields code ready to run in production, never a prototype or a partial solution.
-
-The standard each component and the architecture must meet is set out in [Component and Architecture Excellence](#component-and-architecture-excellence).
-
-### Never guess — evidence over assumption
-
-Base every action **exclusively on verified knowledge**; never guess the intended answer.
-
-- When the answer is in the project itself, read the **source files** — the code is the ground truth for what is implemented.
-- When your knowledge is insufficient, research the answer in **official or authoritative sources** — specifications, peer-reviewed papers, books, or recognised authorities in the field — before deciding.
-- When an open-source project already implements or solves the same problem, **read its source code** — the code, not its documentation, is what actually runs. See [Reference Projects (Open-Source Prior Art)](#reference-projects-open-source-prior-art).
-- This generalises the openCypher conformance rule: never claim behaviour from memory.
-
-### Measure to decide
-
-Whenever you must assess **performance**, **completeness**, or **correctness**, gather evidence from the project and decide **empirically** — never by intuition. Benchmarks, test results, and profiles are the basis for every such decision. This is the umbrella principle; the benchmarking mandates in [Performance-First Engineering](#performance-first-engineering) are its concrete, authoritative application to performance work.
-
-### Investigation and optimisation
-
-Whenever you investigate the cause of a problem in the code, or optimise a component, first choose the technique or techniques — profiling, tracing, metrics, logs, or any other — that best identify and locate the problem, alone or combined. Dissect the problem with them until its cause is unambiguous; never act on a cause that is still uncertain.
-
-### Decision framework — correct → secure → fast
-
-When deciding what the project should deliver — in audits and evaluations as much as in implementation — apply this priority order:
-
-1. **Is it correct?** Does the result meet the objective, the project specification, and the applicable authoritative sources (RFCs, standards, the openCypher specification, the ACID contract)?
-2. **Is it secure?** Does the decision introduce nothing that compromises the safe use of the deliverable?
-3. **Is it fast?** Is it as fast as it can be without compromising correctness or security, and what more can be done to maximise the deliverable's performance?
-
-Correctness outranks security, and security outranks speed: never trade a higher priority for a lower one. This order governs **trade-off priority**, whereas [Performance-First Engineering](#performance-first-engineering) governs the **rigour** of the performance work itself, which is pursued only once correctness and security are assured. When these criteria conflict, or are hard to satisfy together, choose under this order and record the choice as a `DECISION` with the options rejected (see [Decision autonomy](#decision-autonomy)).
-
----
-
-## Efficiency policy
-
-These definitions apply globally, to every piece of work:
-
-- **Effectiveness** — the work fulfils its objective completely and integrally,
-  without compromise or condition.
-- **Efficiency** — effective work done economically, with only the minimum
-  resources its objective needs: the fewest work cycles, and the least CPU, RAM,
-  I/O, and any other resource.
-
-**Effectiveness always comes first, without exception; efficiency comes second.**
-The efficiency of code, tests, features, or any other output never overrides its
-effectiveness. Delivering work that does not do everything expected of it, in
-favour of efficiency, is forbidden. Efficient work may be delivered only when it is
-also effective; a first version may be effective only, and be made efficient
-afterwards.
-
-**Effectiveness and efficiency are observed empirically.** Apply all the profiling
-knowledge available about the project to two questions: which executed operations
-do not contribute to the objective of the code, the feature, or the tests, and
-whether a more efficient way exists to produce the same result. The evidence rules
-are in [Measure to decide](#measure-to-decide),
-[Investigation and optimisation](#investigation-and-optimisation), and
-[ULTRA EFFICIENT by Design](#4-ultra-efficient-by-design).
-
----
-
-## Work synergy policy
-
-**Seek synergy constantly and proactively, in every form of work.** By default,
-identify the opportunities to join tasks or pieces of work that are close,
-functionally or technically, and that can be executed profitably in the same
-iteration. Every such decision aims to maximise the return on the work effort;
-splitting work that belongs together pays for the same analysis, context loading,
-and validation twice.
-
-**The purpose is to maximise work efficiency without ever losing effectiveness**
-(see [Efficiency policy](#efficiency-policy)). The quality of the result is never
-compromised.
-
-**Objectives are reached with the fewest possible iterations.** This is the measure
-of every plan and every execution.
-
-**Tasks stay separate; only the effort joins them.** Tasks identified in `rmp` stay
-separate tasks. Only the work effort — development and testing — joins them.
-
-**Across work items.** Whenever open work items — tasks in `rmp`, and any work the
-user requests ad hoc that is not tracked as a task — are verifiably close
-functionally or technically, join them into a **single development effort**, and
-maximise what that one effort delivers across all of them. The batching rule in
-[Development workflow](#development-workflow) and the unit of work in
-[Execution](#execution) are this principle applied to tasks.
-
-**Inside a single piece of work.** By default and by strategy, seek the same
-synergy within one piece of work:
-
-- **Code, tests, and optimisation** — write all the code in one pass, test all of
-  it in one pass, and optimise all of it in one pass, never small fragments each
-  handled in isolation.
-- **Documentation** — treat all of it in one pass; when the scope is too large for
-  one pass, identify blocks and treat each block as a whole.
-
-**Every form of work.** The principle is not confined to code, tests, and
-documentation: it governs analysis, planning, evaluation, audit, and every other
-form of work in this project, at all times.
-
-**It never overrides a bound.** Synergy joins work that is already in scope; it is
-never a reason to start work that was not requested (see
-[Volunteering and proactivity](#volunteering-and-proactivity)), to widen a task
-beyond its stated objectives, or to deliver any part of it less than completely
-(see [Self-contained development](#self-contained-development)).
-
-### Work convergence policy
-
-**Always look for convergence between the individual objectives of the tasks, and
-turn that convergence into synergy.** Tasks with complementary objectives, or with
-functional or technical proximity, are **always** worked as one optimised effort
-that maximises the synergy between them.
-
-- **One pass per kind of work.** Write all the code in one pass, all the
-  documentation in one pass, and run the tests over all the changed code in one
-  pass.
-- **Aggregate work of the same kind** wherever aggregation makes delivery faster.
-- **Quality never drops.** Synergy and convergence must deliver **better** work
-  than task-by-task development, never lower-quality work. An aggregation that
-  would lower the quality of any deliverable is not made.
-- **Maximise the internal resources available** — specialists, skills, local
-  tooling — so that deliveries are faster and cost the user less, always within
-  the one-sub-agent-at-a-time rule (see
-  [Delegation to sub-agents](#delegation-to-sub-agents)).
-
-**This is the default way of working, never an on-request mode.** The user never
-needs to ask for synergy or convergence to be sought. The motto is: **"Make the
-effort pay: deliver the most with the least work."**
-
-**Neither policy is ever recorded as a task in `rmp`.** They govern how work is
-done; they are not work items.
-
----
-
-## Token Economy
-
-### Principle of action
-
-**Before performing any operation, weigh its cost in tokens and choose the cheapest alternative that produces the same result.** When two or more routes lead to the same information — or to the same effect — the cheaper route is mandatory.
-
-**Taking the cheap route must never affect the result of the operation.** The economy applies **exclusively to the means** used to reach the result, **never to the result itself**. What the cheap route returns must be **identical** to what the expensive route would have returned — not "close enough", not "approximately the same", not "probably the same": **identical**.
-
-**Mandatory precondition — the equivalence test.** You may take the cheaper alternative only when you are certain the result is equivalent. Before choosing, verify:
-
-- Does it return exactly the same information, with the same accuracy and the same level of detail?
-- Does it cover exactly the same scope — the same files, the same cases, the same data?
-- Does it produce exactly the same effect on the project?
-
-If the answer to any of these is "no" or "I do not know", the cheap alternative is **excluded** and you use the route that guarantees the result. **Whenever equivalence is in doubt, take the more reliable route, however much more it costs.** Economy is only the tie-breaker between options proven to be equivalent — never a criterion for deciding the result itself.
-
-**Never reduce, in order to save tokens:** the scope of the task, the depth of the analysis, the number of files or cases examined when all of them are relevant, the tests to run, the evidence to gather, verification against authoritative sources, the validation of acceptance criteria, or the quality of the deliverable. Saving tokens **is not** doing less: it is doing the same by a shorter route.
-
-**Precedence.** Token economy **never** justifies compromising correctness, security, completeness, or the gathering of evidence. If the cheaper route yields a different, incomplete, or uncertain result, then it is **not the same operation** — and in that case [Never guess — evidence over assumption](#never-guess--evidence-over-assumption), [Measure to decide](#measure-to-decide), and the [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast) prevail. Saving tokens must never lead you to guess or to assume.
-
-### Concrete applications
-
-**Prefer the local CLI — the general rule.**
-
-- **If an operation can be performed locally through a CLI, it must be performed through the CLI and by no other route.** The local CLI is systematically the cheapest option, so where an equivalent command exists, no other way of obtaining the same result is acceptable.
-- This governs every more expensive alternative: web queries, browser tooling, navigating graphical interfaces, or any remote service that returns what a local command already returns.
-- Examples:
-  - `git log`, `git show`, `git diff`, `git blame` locally, instead of consulting the repository's web interface.
-  - `gh issue view`, `gh pr view`, `gh api` (the GitHub CLI), instead of opening the corresponding web pages.
-  - `rmp` through `roadmap-manager` for everything concerning tasks and sprints (see [Planning and Task Execution](#planning-and-task-execution)), which is the single source of truth for them.
-  - `--help`, `man`, or the command's own documentation, instead of searching for the same documentation online.
-  - Filtering and aggregating data locally (for example with `grep`, `jq`, `sort`, `wc`), instead of pulling the full set into context.
-- Reserve the more expensive routes — web, browser, remote services — for the cases where **no** local command can produce the same result.
-- This preference is equally subject to the equivalence test above: if the CLI does not return the same information, with the same scope and accuracy, use the route that guarantees the result.
-
-**Obtaining external information.**
-
-- When a repository can be cloned — preferably `git clone --depth 1` — and its files read locally, **avoid** `WebFetch` for the same content, above all when several files from the same repository are needed.
-- To consult a dependency's documentation, prefer what is already available locally: project files, the dependency's source, `go doc`, the command's `--help`. An internet search is the fallback, not the first move.
-- When a web search is genuinely necessary, run **one targeted, specific search** rather than several generic searches followed by reading irrelevant pages.
-
-**Consulting this project.**
-
-- Use targeted searches (`grep`/`glob` with precise patterns) instead of reading whole files to find a reference.
-- When reading a large file, read only the range of lines needed rather than the whole file.
-- For wide sweeps — many files or directories — **delegate to a sub-agent** that returns only the conclusion, instead of pulling the content of every file into the main context.
-
-**Never repeat work already done.**
-
-- Do not re-read files already read in this session, and do not re-confirm an edit that was applied successfully.
-- Do not re-derive facts already established in the conversation, and do not reopen decisions the user has already taken.
-- Do not launch the same search twice — for example, delegating a search to a sub-agent and also running it yourself. Delegate **or** run it, never both.
-
-**Commands and output.**
-
-- Limit command output to what is needed: `git log --oneline`, `git diff --stat` before the full diff, `git status --short`, `--name-only`, the `-q`/`--quiet` flags, or bound the result (for example with `head`).
-- Avoid dumping large files into the context or into a reply. Reference `path:line` instead of reproducing the content.
-- Prefer reading text — or a page's accessibility tree — over capturing images or screenshots, which are substantially more expensive, whenever the text suffices.
-
-**Tests and validation.**
-
-- **`make ci` is not run per task or per push.** The full gate takes roughly
-  fifteen minutes and re-runs the entire module; run it at sprint close, at release
-  preparation, or after a module-wide change, without asking.
-- **The compliance batteries run when the change warrants them, without asking:**
-  the full openCypher TCK (`go test ./cypher/tck/...`) after a change to Cypher
-  semantics or execution, and the crash/recovery battery (`make test-crashinject`,
-  `internal/crashinject/`) after a change to a commit, WAL, checkpoint, or recovery
-  path; both at sprint close.
-- **Per task, run the targeted validation instead** — this is step 3 of the
-  [Development workflow](#development-workflow) loop: the tests of the code the
-  change touched, plus the tests of a direct dependent only when the change can
-  foreseeably break it. Name in the task's closing record exactly what was run
-  **and what was left unverified**; never imply a gate passed when it was not run.
-- When an iteration re-tests one failing behaviour, narrow further still: run that
-  single test, not its whole package. This narrows a run's **extent**; it never
-  licenses a trickle of small edits each followed by its own run (see
-  [Work synergy policy](#work-synergy-policy)).
-- **Every test runs on the RAM drive by default — this is very important.** Every
-  test run, in every package, takes the RAM drive for the graph data files it
-  creates, unless doing so compromises the test's effectiveness (see the
-  exceptions below). The largest gain is in suites whose cost is I/O: the whole
-  persistence component (`store/` — `wal`, `checkpoint`, `snapshot`, `recovery`,
-  `txn`, `bulk` — and `internal/crashinject/`), the MVCC machinery
-  (`graph/mvcc`, the MVCC paths of `graph/lpg`, and the MVCC examples such as
-  `examples/37_mvcc_write_contention`, 17 and 25), and any other suite that writes
-  temporary files intensively or runs for a very long time on disk.
-  - **Purpose — acceleration only, never realism.** The RAM drive exists for one
-    reason: to speed up the I/O on the graph's data files, which is substantially
-    slower on a real disk (SSD/HDD), so that persistence, durability and MVCC
-    scenarios execute faster. It is **never** a realistic deployment scenario: no
-    conclusion about production performance, latency, throughput or durability
-    cost is drawn from a run on it. Such conclusions require a real disk.
-  - **What the RAM drive holds — and what it never holds.** Both rules are absolute.
-    - **It holds the graph's data files only:** the directories and files that
-      `store.Open`, `graph/lpg` and the persistence layer create for the graph —
-      store directories, WAL files and segments, snapshots, checkpoints, control
-      and marker files, and the `t.TempDir()` / `os.MkdirTemp` directories a test
-      creates for them. The graph is created and persisted there, so writes,
-      reads and traversals run through the real persistence path at RAM speed; the
-      drive stands in for a real disk and the graph behaves exactly as on one.
-    - **It never holds anything else:** no executables, no test binaries
-      (`go test -c` output), no build output or Go build temporaries, no logs, no
-      profiles or traces, no benchmark or `benchstat` output, no scratch scripts,
-      and no Go build cache. Build artefacts go to the external disk described
-      below.
-  - **Go build artefacts live on the external disk `/Volumes/DataAUX`.** The
-    module cache, the build cache, the build temporaries, test binaries,
-    `internal/testbin` child binaries, profiles and logs are kept there, never on
-    the internal disk and never on the RAM drive. The locations are set
-    machine-wide with `go env -w` and apply to every project:
-    - `GOCACHE=/Volumes/DataAUX/go/cache`
-    - `GOMODCACHE=/Volumes/DataAUX/go/mod`
-    - `GOTMPDIR=/Volumes/DataAUX/go/tmp`
-    - `~/Library/Caches/gograph-testbin` is a symbolic link to
-      `/Volumes/DataAUX/cache/gograph-testbin`.
-    - `~/.cache/gograph-campaign` (profiles and logs) is a symbolic link to
-      `/Volumes/DataAUX/cache/gograph-campaign`.
-
-    When `/Volumes/DataAUX` is not mounted, Go commands fail by design
-    (`failed to initialize build cache`). Mount the disk; never repoint these
-    variables or links to the internal disk.
-  - **Exceptions — only where effectiveness would be compromised.** A test stays on
-    disk only when the RAM drive would weaken what it proves: a test that measures
-    real-device fsync latency or throughput, and any test whose finding depends on
-    real-disk timing that injected latency cannot reproduce. A CPU-bound suite
-    (parser, planner, algorithms) also runs with the RAM-drive environment; it
-    creates few or no data files, so it neither gains nor loses.
-  - Races that live in an fsync window are hidden by the RAM drive's microsecond
-    fsync. Concurrency tests therefore inject a seeded fsync latency
-    (`internal/synclatency.ForTest`, `store.Options.SyncLatency`); it is switched
-    off (`GOGRAPH_FSYNC_LATENCY=off`) for CPU and allocation benchmarks.
-  - Mechanics on macOS. **Reuse first:** if a RAM volume is already mounted
-    (`mount | grep -i ram`, or `diskutil info` showing `Virtual: Yes`), work in a
-    fresh subdirectory on it; create a drive only when none exists. To create one:
-    `dev=$(hdiutil attach -nomount ram://<sectors>)`, then
-    `diskutil erasevolume APFS <Name> $dev`, which formats it and mounts it at
-    `/Volumes/<Name>`. `newfs_apfs` followed by `mount -t apfs` fails (exit 66) and
-    leaves images that cannot be detached until a reboot. The build and the test
-    process need different directories, and **under Go 1.27 `t.TempDir()` follows
-    `GOTMPDIR` when it is set in the test process's environment, and `TMPDIR`
-    otherwise** (measured: with `GOTMPDIR` exported on the external disk and
-    `TMPDIR` on the RAM drive, `t.TempDir()` writes to the external disk). The
-    value set with `go env -w GOTMPDIR` is not exported to the test process; with
-    no `-exec`, `t.TempDir()` follows the default `TMPDIR` on the internal disk.
-    So:
-    - **`go`'s own environment** keeps `GOTMPDIR` on `/Volumes/DataAUX`, as set
-      with `go env -w`: the build temporaries and the test binaries stay there.
-    - **The test process** gets the RAM drive for both variables through `-exec`:
-      `go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...`.
-      `t.TempDir()` and `os.MkdirTemp` then create the graph directories on the
-      RAM drive while the binary itself stays on `/Volumes/DataAUX`. A binary
-      built with `go test -c -o /Volumes/DataAUX/<path>` is run the same way, with
-      both variables on the RAM drive in its own environment only.
-    - A test harness builds its child binaries through `internal/testbin`, which
-      writes them and the child `go` command's temporaries under
-      `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/DataAUX`), never
-      under `TMPDIR` or `GOTMPDIR`.
-    - Logs, profiles and benchmark files are written to `/Volumes/DataAUX`.
-    At the end, delete the subdirectory, and eject the drive
-    (`diskutil eject $dev`) only if this run created it.
-  - Tests whose workload is sized by elapsed time grow with the medium's speed and
-    can exhaust the drive or time out. They are tracked and fixed as defects, not
-    run on disk forever.
-  - Prove equivalence once before relying on it: a short slice of the suite on disk
-    and on the RAM drive gives the same pass set.
-  - Crash tests (`kill -9`, fault injection) remain valid on a RAM drive, because a
-    process kill loses no page cache on either medium. Only tests that measure
-    real-device fsync latency or throughput stay on disk.
-  - This relaxes no gate and changes no test: it changes only the medium the run
-    uses.
-- **The standard is unchanged.** When `make ci` runs — `go test -race ./...`, the
-  TCK regression gate, `goleak`, and the lint pass — every stage must be green; a
-  failure is fixed like any other defect.
-- **A push needs no full gate.** Commits are pushed after their targeted
-  validation. A benchmark, a wall-clock or throughput gate, or a per-package
-  test-time budget **never blocks a push**: its result is reported, and a
-  regression it shows is recorded as a task.
-- **Read the exit status from inside the log, never from the wrapper.** A
-  `make ci | tail` pipeline reports the exit code of `tail`: a real
-  `make: *** [test-short] Error 1` has been masked as success this way. Redirect the
-  whole run to a file, append the exit code to it, and read that.
-
-**Model, effort, and parallelism.**
-
-- Match the model and the reasoning-effort level to the real difficulty of each operation (see [Execution](#execution)): simple, mechanical operations do not justify the most expensive model or the highest effort.
-- Group tool calls that are independent of one another into a single message, instead of issuing them one at a time. Two exceptions: every `git` command runs alone, never grouped or chained with another command (see [Git command execution](#git-command-execution)); and a sub-agent is never grouped with anything, because exactly one sub-agent runs at a time (see [Delegation to sub-agents](#delegation-to-sub-agents)).
-- Respect the one-sub-agent-at-a-time rule (see [Execution](#execution)): excessive parallelism multiplies cost without accelerating the result.
-
-### Safeguard
-
-Every application above is subject to the equivalence test in [Principle of action](#principle-of-action). They are shortcuts on the **route**, never cuts in the **result**.
-
-If, while executing, you find that the cheap route you chose is not producing the same result — it returned insufficient information, left part of the scope out, or raised doubt — **abandon it immediately and redo the operation by the complete route**. Tokens already spent are never a justification for accepting an inferior result.
-
----
-
-## Planning and Task Execution
-
-### Single source of truth
-
-Use the `rmp` CLI (available system-wide) as the **sole source of truth** for all planning and task tracking in this project. No other tool or method should be used for this purpose.
-
-**`rmp` is always used to plan, control, and manage the work, and all work is reflected in it.** It holds three records, organised in sprints and tasks:
-
-- **History** — what was done, kept so it can be consulted.
-- **Current work** — what is in progress, controlled and managed there.
-- **Plan** — what is planned for the project's future.
-
-**The coordination and management of tasks, sprints, and comments is executed through the `roadmap-manager` skill**, the sole operator of the `rmp` CLI: every creation, edit, reordering, status transition, closure, comment, and dependency change, and every read.
-
-
-### Planning
-
-Before writing any code, analyse the proposed scope and determine whether multiple development phases are needed. Each phase must deliver a solid, standalone deliverable. Map the affected components, their dependencies, and the blast radius of the change from the source before committing to a plan.
-
-**Phase/sprint definition (first pass):**
-Define the phases (sprints in `rmp`) and the objective of each sprint before enumerating individual tasks.
-
-**Task definition (second pass):**
-For every task, document clearly:
-- **Objective** — what it accomplishes.
-- **Functional requirements** — observable behaviour expected.
-- **Technical requirements** — constraints, interfaces, performance targets.
-- **Acceptance criteria** — the concrete, verifiable conditions that must be met to close the task.
-
-When the work spans multiple sprints, complete the full sprint list first, then populate tasks sprint by sprint.
-
-Identify the **foundational and highest-leverage tasks** — those that unblock the most downstream work or carry the widest impact — and sequence the plan to tackle them first.
-
-**Prioritisation.** By default, always work from the highest-gain, highest-impact tasks down to the least essential. Foundational tasks, and tasks that unblock other tasks or features, are always tackled first.
-
-**Task sizing.** Define one task per distinct objective, and keep tasks separate in `rmp`: close tasks are joined by the work effort, never merged into one task (see [Work synergy policy](#work-synergy-policy)). Subdivide a task only when it is too large to be completed in a single pass, and then into the fewest parts possible, each of which still honours the self-contained-development principle.
-
-### Execution
-
-Task execution is the natural continuation of planning. A **unit of work** is a single task, or a batch of similar-scope tasks carried together as one, as [Work synergy policy](#work-synergy-policy) and [Development workflow](#development-workflow) require. For each unit of work, follow this sequence, using `rmp` through `roadmap-manager`:
-
-1. Check whether any open task is already in progress and, if so, continue it.
-2. Identify the next task to start, and the open tasks whose functional or technical proximity to it is substantial, and batch them into the same iteration (see [Work synergy policy](#work-synergy-policy)).
-3. Read and fully understand every task in the unit — its objective, functional and technical requirements, and acceptance criteria — reading the code involved to gauge its scope and impact.
-4. Determine the single most appropriate sub-agent for the whole unit of work and delegate its execution to that specialist, under the rule in [Every task is developed under a specialist sub-agent](#every-task-is-developed-under-a-specialist-sub-agent).
-5. Implement the unit of work through the [Development workflow](#development-workflow) loop — PLANNING, IMPLEMENTATION in one code-writing pass, TESTS of those changes — then verify that **all** acceptance criteria of **every** task in it are satisfied before considering it done.
-6. Close each task in the unit with a concise summary of what was done.
-7. Create the **git commit(s)** for the unit of work through the `gitflow` skill, in conventional-commit format, before moving to the next unit. One commit per task when the changes separate cleanly by file; when the tasks' changes interleave inside the same file, one commit for the batch whose footer names every task it closes (`Refs #<id>, #<id>`), and that single hash is the one recorded at the close of each of those tasks. Never split a hunk merely to manufacture per-task commits, and never write down a hash you have not read with `git rev-parse HEAD`.
-
-**Sequencing rules:**
-- **Execution is strictly sequential: one unit of work at a time.** Sprints run one at a time, and within a sprint one unit of work at a time. Two units never overlap and two sub-agents never work different tasks concurrently, however independent they appear. **Batching is not overlapping:** a batch is *one* unit — analysed once, coded once, tested once, under one specialist — and that is the efficient route, not an exception to sequencing.
-- **Sub-agents run one at a time, evaluations and audits included.** Concurrent execution **always requires the user's explicit prior authorisation** for a named task, and that authorisation is revoked automatically when that task ends (see [Sub-Agents (Specialists)](#sub-agents-specialists)).
-- **Plan up front the full set of sub-agents the work needs**, then run them in series, starting the next only as one finishes.
-
-**Model and effort.** Wherever possible, match the model and its reasoning-effort level to the demands of each individual operation within the unit of work.
-
-### Work log — rmp comments
-
-**The `rmp` comment log is the tracking record of every task and every sprint while the work runs.** Each entry is written, through the `roadmap-manager` skill, **at the exact moment its event happens** — never batched, deferred to a report, or reconstructed at the close — and **in the correct place**: on the task the event belongs to, or on the sprint when it governs the sprint as a whole. The log serves two purposes: to report the work, and to let any later reader discover, from what was reported, what was done in each sprint and in each task.
-
-- **The specialist sub-agent executing a task writes that task's comments itself, as the work happens** — every hypothesis, test, finding, and decision at the moment it occurs. Its brief must authorise and require this. Sub-agents write comments only; status transitions, sprint comments, and closing records stay with the coordinator (see [What the coordinator still owns](#every-task-is-developed-under-a-specialist-sub-agent)).
-- **Every brief that launches an agent or sub-agent instructs it to report its progress through `rmp` comments** — for every launch: development, investigation, audit, evaluation, and documentation alike. The brief states:
-  - the task id and the roadmap the agent reports on;
-  - the command: `rmp task comment-add <id> -r <roadmap> --type <TYPE>`, with the body on stdin;
-  - that each entry is written when its event happens, with the type whose meaning fits it, from the table below;
-  - that the agent writes comments only: no status transition, no task creation, no sprint comment.
-- **The coordinator writes its own entries at the moment of its own events**: a user decision, a verification it ran, a gate result, a batch or sequencing choice.
-
-- **Sprint comments are high-level sprint management.** They record what governs the sprint as a whole: scope and sequencing decisions, batching, user decisions, carry-over, gate results, and the sprint's progress. They never carry a task's technical detail.
-- **Task comments are specific to that task's work.** They record what the work on that task discovered, tried, measured, and decided.
-- **Every entry uses the comment type whose meaning fits it**, and its wording follows that type's lexicon. Know every type below, and record each event with the right type:
-
-  | Type | Applies to | Write it when… | Its body states |
-  |---|---|---|---|
-  | `HYPOTHESIS` | task | a proposition is about to be tested | the proposition, and what would confirm or refute it |
-  | `TEST` | task | a test, benchmark, or verification was run | the exact command or procedure, and its result |
-  | `FINDING` | task, sprint | something was observed, measured, attributed, or refuted | the fact, with its evidence |
-  | `DECISION` | task, sprint | a choice was made between options | the choice, its reasoning, and the options rejected |
-  | `PROGRESS` | task, sprint | the work advanced materially | what is done, and what remains |
-  | `UPDATE` | task, sprint | a task's or sprint's definition changed | why it changed |
-  | `NOTE` | task | context worth keeping fits no other type | the context, and why it matters |
-
-- **Sprint comments accept only `FINDING`, `DECISION`, `PROGRESS`, and `UPDATE`.**
-- **A task is not ready to close** until its log holds a `DECISION` for every non-obvious choice, a `TEST` for the verification of its acceptance criteria, a `FINDING` for every discovery a later reader needs, and an `UPDATE` for every change to its definition.
-- **Read the log before acting:** before resuming, investigating, editing, or closing a task, and before reporting on a sprint.
-
----
-
-
-## Component and Architecture Excellence
-
-### Exemplary components
-
-Every component of the project must be an **exemplary** piece of engineering for the purpose it serves. "It works" is not the standard; being an exemplary implementation of its kind is.
-
-- **Explicit responsibility.** Every component states its responsibility clearly and explicitly, so that its boundaries of action are unambiguous. What it owns, what it does not own, and where its responsibility ends must be written down — in its package documentation — never left to be inferred from the code.
-- **Boundaries are enforced, not merely described.** A component does not reach across its boundary: it collaborates through the interfaces its neighbours expose. A responsibility that has leaked across a boundary is a defect, to be fixed like any other.
-- **Designed, implemented, and evaluated against prior art.** To **design**, **implement**, and **evaluate** each component, research which open-source projects implement that functionality in an exemplary way, and take those implementations as a source of inspiration by following [The inspiration protocol](#the-inspiration-protocol). More than one reference project may — and normally should — inform the same component.
+| `gitflow` | Every git write: `add`, `commit`, `branch`, `checkout`/`switch`, `merge`, `tag`, `push` |
+| `roadmap-manager` | Every `rmp` operation, reads included, by the coordinator and by sub-agents |
+| `tpl` | Every `tpl` operation (code generation from a database schema) |
+
+* **Read-only git** (`status`, `log`, `diff`, `show`, `blame`, `ls-remote`,
+  `rev-parse`) needs no skill.
+* **One git invocation per command execution**, never chained with `&&`, `||`, `;`,
+  a pipeline, substitution, or a loop. The only allowed shaping is bounding the
+  command's own output (`git log --oneline | head -20`).
+* **`rmp` is the single source of truth** for plan, current work, and history. No
+  plan files or side trackers.
+* **Record events as they happen** as typed comments (`HYPOTHESIS`, `TEST`,
+  `FINDING`, `DECISION`, `PROGRESS`, `UPDATE`, `NOTE`); sprint comments accept only
+  `FINDING`, `DECISION`, `PROGRESS`, `UPDATE`. Read the log before resuming,
+  investigating, editing, or closing. Meanings, the closing bar, and the brief
+  wording: [`docs/agent-workflow.md`](docs/agent-workflow.md).
+* **Commits:** conventional-commit format, created per unit of work before the next
+  starts; one per task when changes separate by file, else one per batch with
+  `Refs #<id>, #<id>`. Record only hashes read with `git rev-parse HEAD`.
+
+### Writing
+
+* Everything written — docs, `rmp` records, briefs, commit messages, comments,
+  replies — is **explicit, objective, closed, and concise**.
+* All project documentation is in English, at professional standard, and states
+  only what is implemented.
+
+### Token economy
+
+Take the cheapest route **only when its result is identical** — same information,
+scope, accuracy, and effect. If equivalence is in doubt, take the reliable route.
+Never reduce scope, depth, tests, evidence, or verification to save tokens. Prefer
+local CLIs over web or remote tools; clone a repository instead of fetching many of
+its pages; read file ranges, not whole files; bound command output; never repeat
+work already done. Details: [`docs/agent-workflow.md`](docs/agent-workflow.md).
+
+## Engineering Rules
 
 ### Architecture
-
-The project's overall architecture, and the specific architecture of each of its components, must rest on the best practices that best fit the project's purpose — not on practice that is merely conventional, familiar, or fashionable.
-
-- **Fit for purpose first.** A pattern is adopted because it serves GoGraph's purpose: a small, ergonomic API; fast search; ACID durability; and reliability under high load and high concurrency. A pattern that does not serve those ends is rejected, however well regarded it is elsewhere.
-- **Informed by prior art.** Seek inspiration in other open-source projects so that the intended results are reached deliberately and assertively, following [The inspiration protocol](#the-inspiration-protocol) and the references in [Reference Projects (Open-Source Prior Art)](#reference-projects-open-source-prior-art).
-- **Ranked by the decision framework.** Architectural choices are ranked by [correct → secure → fast](#decision-framework--correct--secure--fast) and, when they bear on performance, held to [Performance-First Engineering](#performance-first-engineering).
-- **Recorded.** The architecture in force is documented in [Intended Architecture](#intended-architecture). Changing it is a change of architecture, and therefore requires the user's prior agreement under [Decision autonomy](#decision-autonomy).
-
----
-
-## Reference Projects (Open-Source Prior Art)
-
-GoGraph is not built in a vacuum. At every moment of analysis, exploration, and development, **identify whether an open-source solution already implements or solves what is required**, and use as reference every open-source project that implements or solves the same — or a similar — problem: copy from it, whole or in part, where possible; otherwise study it as an example. Those projects are the empirical record of what the open-source community has learned about the technical and architectural problems GoGraph faces, and they must inform its decisions. **Use only reference projects that are useful and trustworthy** for the contribution sought.
-
-**The source code is the ultimate source of truth.** Documentation, blog posts, and papers state intent; the code is what actually runs. Whenever it matters — and it usually does — read the reference project's source to verify how the approach is really implemented, what the real data structures and code paths are, and what the trade-offs actually cost. Then assess what adopting that approach would mean for GoGraph.
-
-**Use more than one reference per component.** Wherever it is possible, study at least two projects that solve the same problem, so that the strengths **and** the weaknesses of each approach can be compared rather than inherited. One reference tells you what a single team chose; two or three tell you which parts of that choice are essential and which are incidental to their context.
-
-### Do not reinvent
-
-When analysing an existing problem, a new feature, or the refactoring of an existing feature, do not invent a solution entirely from scratch. Build primarily on the knowledge already held about the subject and, wherever possible, on the knowledge, engineering, architecture, and approach of an open-source project that already solves the problem, as a whole or in part. Copying and studying those projects is authorised. They are only the starting point: GoGraph is never bound to the source code, and it is GoGraph that must benefit from the code of other projects.
-
-### When to consult the references
-
-**Whenever the work needs it, consult the reference projects listed below and either copy their solution directly or study it and implement it directly in GoGraph.** This is mandatory, not optional, in at least these situations:
-
-- **Fixing a bug** — check how the reference projects handle the same case, and whether they already fixed the same defect; read their fix and their regression test.
-- **Validating behaviour** — when the correct behaviour is in doubt, compare with what the reference implementations actually do in their source code. The openCypher specification and the TCK still decide Cypher semantics (see [Primary references](#primary-references)).
-- **Designing an algorithm or data structure** — start from the implementations in the reference projects, never from a blank page.
-
-Copy directly when the licence allows it (see [Copying open-source code](#copying-open-source-code)); otherwise take the insight and implement it in Go. Record which project, version or commit, and file you consulted, as [How prior art feeds decisions](#how-prior-art-feeds-decisions) requires.
-
-### Primary references
-
-| Project | Reference for |
-|---|---|
-| **Neo4j** | The canonical LPG graph database: Cypher planner and semantics, store record format, transaction and lock management, index and constraint machinery, Bolt protocol. |
-| **Memgraph** | In-memory-first LPG graph database: in-memory graph representation, MVCC deltas, query execution, snapshots and WAL. |
-| **ClickHouse** | Columnar storage and execution: vectorised block-at-a-time processing, compression and encoding schemes, late materialisation, aggregation. |
-| **DuckDB** | Embedded columnar analytics engine: vectorised push-based execution, morsel-driven parallelism, columnar storage, optimiser design. Closest to GoGraph in embedding model — a library, not a server. |
-| **PostgreSQL** | The reference relational engine: WAL design and crash recovery, MVCC and visibility rules, buffer management, cost-based planner and statistics, B-tree implementation, isolation levels. |
-| **MariaDB** | Widely deployed relational engine: storage-engine abstraction, redo/undo logging, group commit, durability settings. |
-
-**Neo4j and Memgraph carry particular weight.** They implement the same solution as GoGraph — a Label-Property-Graph database — in both architecture and purpose, so on any question of graph-database behaviour, architecture, or performance, look there first. **ClickHouse and DuckDB** are the references for the columnar component, and **PostgreSQL and MariaDB** for the mechanics of databases proven at scale by a very large community.
-
-This does not displace the [Compliance Mandates](#compliance-mandates): openCypher conformance is governed by the specification and the TCK, never by how one implementation happens to behave. Where a reference implementation diverges from the specification, the specification wins.
-
-### Beyond the primary list
-
-The table above is a floor, not a ceiling. **Research and use any other open-source project** that solves a technical problem GoGraph also has, subject to two conditions:
-
-1. It implements or solves a feature that actually exists in GoGraph.
-2. It is open source, so its implementation details can be read and **verified empirically in the code** — never taken on faith from documentation.
-
-Reach for whatever fits the problem at hand: for example RocksDB, LevelDB, or SQLite for durable storage and recovery mechanics; Apache Arrow, Parquet, or Velox for columnar layout and encoding; Kùzu, FalkorDB, or Apache AGE for alternative graph-engine designs; the Go standard library and well-regarded Go libraries for idiom and allocation behaviour. Choose by problem, not by fame.
-
-### How prior art feeds decisions
-
-- **It serves four quality axes.** Every insight harvested must make GoGraph a more exemplary implementation in **Performance**, **Efficiency**, **Correctness**, and **Security**. An insight that serves none of these is noise.
-- **It makes decisions objective and assertive.** A design choice backed by how two or three mature engines actually solved the same problem is a settled question; an unbacked preference is not. Use prior art to close decisions, not to widen them.
-- **It is evidence, not authority.** The [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast) still ranks the trade-offs, and [Measure to decide](#measure-to-decide) still requires that any claimed win be measured **in GoGraph itself**: a technique that is fast in C++ or on the JVM may lose in Go. Benchmark before adopting, and record the result.
-- **Copy where possible; otherwise extract the insight.** Copy or port the code, whole or in part, under the rules in [Copying open-source code](#copying-open-source-code). Where copying is not possible, take the structural idea — the algorithm, the memory layout, the ordering of operations — and implement it idiomatically in Go.
-- **Cite what you consulted.** When a reference project influences a non-obvious decision, record which project, which version or commit, and which file or component you read — in the task description, a code comment, or the audit document — exactly as [Sub-Agents (Specialists)](#sub-agents-specialists) requires of specialist findings.
-- **Store what outlives the task.** Comparisons and insights of lasting value belong in the project documentation (`docs/`), so the project's understanding of the prior art compounds instead of being re-derived each cycle.
-
-### The inspiration protocol
-
-Before designing or implementing any component, **state clearly and objectively what that component is for**. Only then — and always as a function of that objective, the macro objective first — study how the leading or most successful open-source projects solved the same problem, and use that knowledge to take better-informed decisions **for this project**.
-
-Reference projects are treated as **good practice to be analysed**, never as a solution to be adopted without understanding. What is extracted from them is **understanding** — the structure, the algorithm, the reason for the decision, the trade-offs accepted — and, where possible, their code, copied under the rules in [Copying open-source code](#copying-open-source-code).
-
-Follow this sequence for each component:
-
-1. **Define the component's macro objective.** What problem it solves, what role it plays in the project, what guarantees it must offer, and under which constraints (correctness, security, performance, durability, concurrency). Written explicitly and without ambiguity.
-2. **Define the micro objectives.** The concrete features and behaviours: inputs and outputs, invariants, edge cases, quality and performance requirements, and acceptance criteria (see [Planning](#planning)).
-3. **Record the objectives and the decisions** in the task's `rmp` log or the project documentation, so that they remain traceable.
-4. **Identify the reference projects.** Select the open-source projects that solve the same class of problem with recognised success. Selection criteria: maturity and real adoption, active maintenance, demonstrable engineering quality, documented design, production use, and the utility and trustworthiness of the contribution sought — **not** popularity on its own. The identification must be verified, never presumed (see [Never guess — evidence over assumption](#never-guess--evidence-over-assumption)).
-5. **Study the approach in primary sources.** Source code at a concrete version or tag, official documentation, design documents, ADRs, papers, and issue or pull-request discussions — in preference to secondary sources. The aim is to understand **why** the decision was taken, not merely what it was. To study a repository, apply [Token Economy](#token-economy): clone it locally instead of issuing many remote requests.
-6. **Analyse the favourable AND the unfavourable aspects.** For each approach, enumerate explicitly:
-   - what serves this component's objective, and why;
-   - what does **not** serve it, and what problems it would cause here;
-   - which trade-offs the approach accepts;
-   - what the reference project's premises and context were (scale, language, concurrency model, durability requirements, runtime environment), and **whether those premises hold in this project**;
-   - what the reference project **abandoned** over time, and why — negative evidence is frequently the most valuable of all.
-7. **Decide for this project.** The decision follows from the objectives defined in steps 1 and 2 and from the [Decision framework — correct → secure → fast](#decision-framework--correct--secure--fast). It is expected to be an **adaptation or a synthesis**: it may combine ideas from several references, or reject them all, provided it is reasoned.
-8. **Document the decision.** Record the decision taken, the alternatives considered, the sources consulted, and the reasoning, in a form that can be audited and revisited.
-9. **Validate empirically.** When the approach has a measurable impact, measure it **in this project** rather than trusting the reference's claims (see [Measure to decide](#measure-to-decide)).
-
-### Copying open-source code
-
-- **Copying code from an open-source repository is allowed** when its licence is **compatible** with GoGraph's (MIT) and the code is **useful** to GoGraph as a whole or to one of its parts. The copy may be whole files or blocks of code, and may be used as copied.
-- **The same applies across languages.** When the source is written in another language, its functionality, concept or solution may be ported, translated or reimplemented in Go under exactly the same rules: compatible licence, useful to GoGraph, free to evolve, licence notice and attribution kept.
-- **The Go ecosystem is a source too.** Code from any Go module with a compatible licence may be copied whole or in part when it benefits GoGraph or one of its features. It is already Go, so the only work needed is adapting it to this project's conventions and mandates. Search for candidate modules and packages on <https://pkg.go.dev>, which shows each one's licence, version, and importers. Confirm the licence in the module's own repository at the version you copy from.
-- **The copied or ported code becomes GoGraph code.** It evolves with the project like any other code — adapted, refactored, optimised, or rewritten. Preserving the original version is **not** a requirement.
-- **Copied code meets the same bar as original code.** It is idiomatic Go, follows this project's conventions, satisfies every [Compliance Mandate](#compliance-mandates), and is tested.
-- **Incompatible licences stay forbidden.** Copyleft and source-available code is never copied: Neo4j is GPLv3, MariaDB and InnoDB (MySQL) GPLv2, Memgraph BSL 1.1. From these, only the insight is taken and re-implemented. When compatibility is in doubt, **ask the user** (see [Decision autonomy](#decision-autonomy)), identifying the licence.
-- **Licence obligations are honoured.** Keep the copyright and licence notice the source licence requires, in the copied file or in a `THIRD_PARTY_NOTICES` entry, and record the source repository, the commit, and the path.
-- **Copying a decision without understanding it is forbidden.** Adopting an approach merely because a reference project uses it is a form of guessing (see [Never guess — evidence over assumption](#never-guess--evidence-over-assumption)). If you cannot explain why it suits this component, do not adopt it — copied or not.
-- **Attribution.** Record in the documentation which source each copied block or inspired decision comes from, for traceability and credit.
-
-### Prior-art safeguards
-
-- **"That is how project X does it" is never, on its own, a justification.** The justification is always this component's objective. Popularity is not fitness.
-- **A different context invalidates conclusions.** Compare the premises before comparing the solutions: an approach that is excellent in its own context may be unfit here.
-- **Approaches evolve.** Study a concrete version, and verify whether the approach is still in force in the reference project.
-- When a reference approach conflicts with this project's specification or objectives, the specification and objectives win; record the choice as a `DECISION` (see [Decision autonomy](#decision-autonomy)).
-
----
-
-## Performance-First Engineering
-
-### Research methodology before any implementation
-
-Before writing a single line of code for any non-trivial component, conduct a **cross-language, cross-paradigm survey** of every known approach. This means:
-
-1. **Survey the academic and engineering literature, and the open-source prior art** — consider how the problem is solved in C, C++, Rust, Java (JVM JIT tricks), Python (CPython/PyPy), and specialised graph databases (Neo4j, DGraph, JanusGraph, TigerGraph). Read the source of the projects listed in [Reference Projects (Open-Source Prior Art)](#reference-projects-open-source-prior-art) that solve the same problem. Extract the structural insight, not the syntax.
-2. **Identify the performance ceiling** — determine what the theoretically optimal time and space complexity is for the problem, and whether any real-world implementation reaches it.
-3. **Evaluate data structure alternatives** — for every hot-path structure, explicitly compare at least two candidates (e.g., adjacency matrix vs. CSR vs. adjacency list; binary heap vs. Fibonacci heap vs. pairing heap for priority queues) with measured or cited trade-offs.
-4. **Translate to idiomatic Go** — implement the winning approach using Go idioms: no `interface{}` in hot paths, avoid unnecessary heap allocations, favour value semantics for small structs, use `unsafe` only when justified and documented.
-
-### Go-specific performance mandates
-
-- **Prefer flat, cache-friendly data structures** — a `[]Edge` slice with index arithmetic beats a `map[NodeID][]Edge` in cache-miss-sensitive traversal.
-- **Avoid interface dispatch in inner loops** — use concrete types internally; expose interfaces at package boundaries only.
-- **Pre-size all slices and maps** — always pass a capacity hint when the upper bound is knowable.
-- **Use `sync.Pool` for ephemeral allocations** — priority queues, visited sets, and path buffers that are created per query must be pooled.
-- **Benchmark before and after every structural change** — use `go test -bench=. -benchmem -count=5` and compare with `benchstat`. A change that regresses allocations/op or ns/op without a documented justification must not be merged.
-- **Profile with `pprof`** — CPU and heap profiles must be checked for any algorithm operating on graphs with more than 10k nodes.
-
-### Idiomatic Go requirements
-
-- **Error handling** — return `(T, error)`; never panic on recoverable conditions; never swallow errors.
-- **Generics** — use type parameters (`[N comparable, W constraints.Ordered]`) for node IDs and edge weights so the library is not tied to `int64`/`float64`.
-- **Concurrency** — prefer channels for coordination between goroutines; use `sync.RWMutex` for shared graph state; document every exported type's concurrency contract.
-- **Package naming** — single-word, lowercase, no underscores; package names must not stutter with their exported identifiers (`graph.Graph` is acceptable; `graph.GraphGraph` is not).
-- **Tests** — table-driven tests with `t.Run`; property-based tests with `testing/quick` or `pgregory.net/rapid` for algorithms where invariants can be expressed generically.
-- **Test layers** — every test belongs to one of three layers:
-  - `short` — the default; runs on `go test ./...` with no tags. Run the tests of the code a change touches on every change; the whole layer runs via `make ci` when warranted (see [Tests and validation](#concrete-applications)). The per-package cost budget, the ceilings that are enforced, and the measured exceptions are specified in [`docs/test-layers.md`](docs/test-layers.md) and are deliberately **not** restated here: this file carried its own copy of the number and the two drifted apart.
-  - `soak` — minutes-long workloads. Activated by the `soak` build tag or by setting `SOAK_FULL=1`. The pre-existing `stress` and `soakfull` build tags are considered part of the soak family.
-  - `nightly` — hours-long workloads. Activated by the `nightly` build tag or by setting `GOGRAPH_NIGHTLY=1`; implies soak.
-
-  Prefer compile-time gating with a `//go:build soak` or `//go:build nightly` header on a dedicated file; when that is impractical, call `github.com/FlavioCFOliveira/GoGraph/internal/testlayers.RequireSoak(t)` or `RequireNightly(t)` at the top of the test body. The full specification, including sample invocations and the helpers' API, lives in [`docs/test-layers.md`](docs/test-layers.md).
-
-  The production-readiness test battery — shape generators, invariant checkers, fault-injection packages, dataset loaders, and the add-new-shape recipe — is documented in [`docs/test-battery.md`](docs/test-battery.md).
-
----
-
-## Reliability and Concurrency Mandates
-
-This module must operate **without failure under sustained high load and high concurrency**. Every component — public or internal — must satisfy the following non-negotiable contract.
-
-### Correctness under concurrency
-
-- **Zero data races.** The tests of the changed code run with `-race` on every change; `go test -race ./...` runs via `make ci` when warranted. A change with a reported race must not be merged.
-- **Explicit concurrency contract.** Every exported type carries a godoc clause stating whether it is safe for concurrent use, and if so under which operations. Ambiguity is a defect.
-- **No hidden global state.** Package-level mutable variables are forbidden outside of carefully reviewed registries; every shared resource is passed explicitly.
-- **Context-aware blocking.** Every public API that may block on I/O, a channel, a lock, or a long computation accepts a `context.Context` and honours cancellation and deadlines.
-
-### Robustness under load
-
-- **Bounded resources.** No unbounded queues, no unbounded goroutine spawn, no unbounded caches. Every queue, pool, semaphore, and cache declares an explicit upper bound surfaced in its constructor.
-- **Backpressure, never panic.** When a downstream is saturated, callers either receive a typed error or block on a bounded channel; the library must never crash, deadlock, or silently drop work.
-- **No goroutine leaks.** Every goroutine spawned by the library has a defined lifecycle and is terminated on `Close`/`Shutdown`/context cancellation. Verified via `go.uber.org/goleak` in test teardown for every package that spawns goroutines.
-- **Graceful degradation.** Under memory pressure or saturation, the library degrades predictably (slower, fewer concurrent operations) rather than failing catastrophically.
-
-### Performance under contention
-
-- **Lock contention budget.** Hot paths must not hold a global lock. Use sharded structures (`hash(NodeID) mod N` shards), lock-free atomics, or copy-on-write snapshots. Any new global mutex requires explicit justification in code review.
-- **Readers do not block writers and vice versa where avoidable.** Prefer `atomic.Pointer[Snapshot]` swap patterns for read-heavy workloads; use RW-mutexes only when a fully lock-free design is impractical.
-- **Lock-free read paths on immutable structures.** Traversal of an immutable CSR snapshot must require zero synchronisation primitives in the hot loop.
-- **Fair scheduling.** Long-running operations yield (`runtime.Gosched` or chunked work) to keep latency tails bounded for concurrent short queries.
-
-### Failure handling
-
-- **Fail-stop, never fail-silent.** Errors are returned, logged, and counted via metrics. Corrupted state triggers a clean shutdown via a sentinel error rather than continuing with silent inconsistency.
-- **Defensive validation at boundaries only.** Internal code trusts its callers; external inputs are validated once at the public API boundary and never again.
-- **Recoverable panics are forbidden.** The library does not `recover()` to hide bugs; panics indicate programmer error and must surface immediately. Exception: goroutines that the library owns may recover **only** to log the panic, record it as a metric, and terminate cleanly.
-- **Crash safety.** Any persistent state survives `kill -9` mid-write. Verified by deterministic crash-injection tests (Sprint 3 acceptance criterion).
-
-### Observability
-
-- **Every long-lived goroutine is observable.** Name (via `pprof.SetGoroutineLabels`), lifecycle metrics (started, running, exited), and recent activity timestamp.
-- **Every cache, pool, and bounded queue exports utilisation metrics.** Size, capacity, hit ratio, eviction count, blocked-acquire count.
-- **Latency histograms on every public blocking API.** Prometheus exposition format, with consistent label names across the module.
-- **Race-detector and `goleak` integration in the local gate.** Both run with the targeted tests of a change and under `make ci` (`go test -race ./...`) when it runs; a reported race or leak must not be merged.
-
-### Acceptance gates
-
-- **Soak test (periodic reliability exercise; not a release gate).** A multi-hour mixed-workload run under `GODEBUG=gctrace=1` should show zero growth in heap, file descriptors, and goroutine count after warm-up. Run it periodically — and ideally before a major release — but it does **not** block a release.
-- **Concurrency stress test in the local gate.** A short variant of the soak workload runs as part of the race-enabled short test layer (`make ci`) when it runs, and when a change touches the code it exercises. It gates on correctness (no race, no deadlock, no lost or phantom write), never on its timing.
-- **Load-test report alongside benchmarks.** Each release ships latency and throughput numbers at multiple concurrency levels (1, 8, 64, 256, 1024 goroutines), recorded in `docs/benchmarks/`.
-
----
-
-## Sub-Agents (Specialists)
-
-Your working team comprises **all available sub-agents** — global, user, and project. Use them collaboratively and complementarily, one at a time, so that every piece of work is completed with the greatest possible confidence, effectiveness, and assertiveness, each specialist contributing its expertise within the objective it is given. The specialists in the table below **must be actively consulted** to maximise output quality — do not implement a component in isolation when a relevant specialist can provide material input — but treat the table as the key specialists, not the limit of the team.
-
-| Agent | When to invoke |
-|---|---|
-| `graph-theory-expert` | Graph model selection, algorithm correctness, complexity analysis, data structure trade-offs for graphs specifically. Consult **before** choosing any algorithm or graph representation. |
-| `go-elite-developer` | Go implementation, idiomatic patterns, module structure, Go toolchain. The primary implementation agent. |
-| `rust-elite-developer` | Cross-language performance insight: zero-copy patterns, arena allocation, SIMD, lock-free structures. Translate findings to Go. |
-| `rust-elite-perf-engineer` | Hot-path profiling methodology, cache behaviour, concurrency bottleneck diagnosis. Apply findings to Go benchmarks. |
-| `Plan` | Architectural decisions before any sprint begins. Use for evaluating alternative designs when the stakes are high. |
-
-### Every task is developed under a specialist sub-agent
-
-**Every piece of work in this project is developed under the isolation of a
-sub-agent, and never by the coordinating agent directly** — a task, a batch, an
-analysis, an evaluation, an audit, a documentation pass. The specialist is chosen
-as the best available match for the objectives that work must achieve. This is
-not a preference about who types: it keeps each task's exploration, dead ends,
-and file churn out of the coordinating context, so the coordinator retains the
-judgement to verify the result instead of having spent itself producing it.
-
-**Exactly one sub-agent runs at a time**, alongside the main conversation; never
-a second one concurrently. Use as many sub-agents as the objective needs — **in
-series, never in parallel**: each one finishes before the next starts.
-
-**The only exception is the user's explicit prior authorisation**, granted for a
-named task. That authorisation is **automatically revoked when that task ends**,
-and never carries over to the next task.
-
-**Choosing the specialist.** Pick the available sub-agent whose expertise matches
-the work the task actually consists of. That match is read from **two** sources,
-and both are mandatory:
-
-- **The task** — its title, its objective, its functional, technical and
-  acceptance criteria, and above all its **comment log**. The comments are the
-  brief; the fields alone are not. A task whose fields describe a version
-  upgrade while its comments record that the upgrade already happened and the
-  decision was reversed will send the wrong specialist after the wrong problem.
-- **The sprint the task sits in** — its title, its description, and its comment
-  log. The sprint states the macro objective the task serves, and a task
-  executed outside that objective is executed wrongly even when its own criteria
-  are met.
-
-Read both before choosing, and pass both to the specialist as context. A
-specialist that does not know the sprint's purpose cannot tell which of several
-correct-looking approaches serves it.
-
-For a **batch** of tasks carried in one iteration, read *every* task in the batch
-and choose the single specialist that fits the batch as a whole. If no one
-specialist fits all of them, the batch itself is wrong: split it, rather than
-splitting the delegation.
-
-**What the coordinator still owns**, and must not delegate:
-
-- reading the task and the sprint, and writing the specialist's brief;
-- **verifying the specialist's claims against independent evidence** — a
-  specialist's report is a finding to check, not a result to relay;
-- the git commits, the `rmp` state transitions, and the task's closing record, each
-  through its owning skill (see
-  [Skills that own an operation](#skills-that-own-an-operation));
-- every decision reserved to the user by [Decision autonomy](#decision-autonomy).
-
-**One specialist per iteration, whether it carries one task or a batch.** When
-several tasks of similar scope are batched into one iteration (see
-[Development workflow](#development-workflow)), they are delegated **together, to a
-single sub-agent** — the one whose expertise best matches the objectives and
-requirements of the tasks in the batch — and that agent runs the PLANNING →
-IMPLEMENTATION → TESTS loop over the batch as though it were one task.
-
-**Boundaries.** One unit of work at a time, as [Execution](#execution) requires:
-two sub-agents never work two different tasks concurrently. Specialists run
-concurrently only under the user's explicit prior authorisation for a named task,
-and that authorisation lapses when that task ends. When two authorised
-specialists could touch the same files, say so in each brief and scope them apart;
-concurrent edits to one file by two agents produce a result neither of them
-validated.
-
-### Mandatory consultation rules
-
-- **`graph-theory-expert` must be consulted** before finalising the representation of any graph type and before selecting any search or traversal algorithm.
-- **`go-elite-developer` must validate** all Go code for idiom conformance before a task is closed.
-- **Specialists are consulted in series, never in parallel** — one returns before the next is invoked, however independent their inputs appear. Consulting `graph-theory-expert` on algorithm choice and `go-elite-developer` on the Go implementation are two consecutive invocations, never two concurrent ones.
-- **Evaluations and audits obey the same rule**: one at a time. Concurrent execution requires the user's **explicit prior authorisation** for a named task, and that authorisation lapses automatically when that task ends. Plan every evaluation or audit the work needs, then run them in series, starting the next only as one finishes.
-- Findings from specialists must be summarised in the task description or in a code comment when they influence a non-obvious design decision.
-
----
-
-## Common Commands
-
-```bash
-# Initialise the module (first time only)
-go mod init github.com/FlavioCFOliveira/GoGraph
-
-# Build
-go build ./...
-
-# Test all packages (short layer only — the default local run)
-go test ./...
-
-# Test all packages — short + soak
-go test -tags=soak ./...
-
-# Test all packages — short + soak + nightly
-go test -tags=nightly ./...
-
-# Test a single package
-go test ./graph/...
-
-# Run a specific test
-go test -run TestBFS ./graph/...
-
-# Race detector (always use for concurrent code)
-go test -race ./...
-
-# Benchmark
-go test -bench=. -benchmem ./...
-
-# Lint (requires golangci-lint)
-golangci-lint run ./...
-
-# Format
-gofmt -w .
-goimports -w .
-
-# Vet
-go vet ./...
-```
-
----
-
-## Intended Architecture
-
-The module is organised around three concerns:
 
 | Layer | Responsibility |
 |---|---|
 | `graph/` | Core types: `Graph`, `Node`, `Edge`, `Weight`. Every stored graph is a directed multigraph; undirected analytics read the `graph/csr` `BuildSymmetric` projection. |
-| `search/` | Traversal and path-finding algorithms: BFS, DFS, Dijkstra, A\*, Bellman-Ford. |
-| `store/` | Durable persistence: the paged storage engine, the only storage engine. `store.Open` / `store.OpenCtx` open or create a paged store and return a `store.Opened`, whose embedded `store.DB` runs the engine's shutdown; a store in the legacy snapshot + WAL format is refused with `*store.LegacyFormatError`. Engine parts: data files (`store/pagefile`), page cache (`store/pagecache`), records (`store/record`), B+trees (`store/btree`), indexes (`store/index`), undo (`store/undo`), WAL v5 (`store/wal`), fuzzy checkpoints (`store/checkpoint`), recovery (`store/recovery`) and transactions (`store/txn`), assembled by `graph/lpg/paged`. `graph/lpg` runs on the same engine: `lpg.New` uses its in-memory mode. |
+| `search/` | Traversal and path finding: BFS, DFS, Dijkstra, A\*, Bellman-Ford. |
+| `store/` | The paged storage engine, the only storage engine. `store.Open` / `store.OpenCtx` return a `store.Opened`, whose embedded `store.DB` owns shutdown; the legacy snapshot + WAL format is refused with `*store.LegacyFormatError`. Parts: `store/pagefile`, `pagecache`, `record`, `btree`, `index`, `undo`, `wal` (v5), `checkpoint`, `recovery`, `txn`, assembled by `graph/lpg/paged`. |
 
-### Key design rules
+* Callers depend on interfaces (`graph.Graph`); hot paths use concrete types.
+* No global state: every `Graph` is self-contained; concurrent reads need no
+  external locking.
+* Persistence is a fixed composition, not a pluggable backend: data pages in six
+  files under `pages/`, a WAL v5 durable before any page it describes, fuzzy
+  checkpoints, and recovery that redoes from the last checkpoint and rolls back
+  unfinished transactions through undo records. `lpg.New` runs the same engine in a
+  temporary directory, without fsync, deleted at `Close`. Layout:
+  [`docs/storage-format-v1.md`](docs/storage-format-v1.md); operation:
+  [`docs/persistence.md`](docs/persistence.md).
+* Algorithms live one per file in `search/`, read a `*csr.CSR[W]`, a
+  `search.AdjacencySource[W]`, a `storecsr.Source[W]`, or a `*csrfile.Reader`, and
+  return typed results (never `any`). Each offers a one-shot function and a
+  stateful struct for repeated queries.
+* Every component states its responsibility and boundaries in its package
+  documentation and collaborates only through its neighbours' interfaces; a leaked
+  responsibility is a defect.
+* A pattern is adopted because it serves GoGraph's purpose — small ergonomic API,
+  fast search, ACID durability, reliability under concurrency — never because it is
+  conventional or fashionable.
 
-- **Interfaces over concrete types** — callers depend on `graph.Graph`, not on an adjacency-list struct, so backends and algorithms remain swappable.
-- **Zero-allocation hot paths** — search algorithms must avoid heap allocations in their inner loops; use pre-allocated slices and `sync.Pool` where needed.
-- **No global state** — every `Graph` instance is self-contained; concurrent read access must be safe without external locking.
-- **Persistence is WAL-backed and crash-safe** — the durable database is the paged engine opened by `store.OpenCtx`: data pages in six files under `pages/`, a WAL v5 that is durable before any page it describes is written, fuzzy checkpoints, and recovery that redoes the WAL from the last checkpoint and rolls back unfinished transactions in the background through their undo records; `store.DB` (`store/db.go`) owns its shutdown. There is no single `store.Store` interface and no `store/file` or `store/postgres` adapter: persistence is this fixed composition, not a pluggable backend registry. There is no separate in-memory engine: `lpg.New` runs the paged engine in a temporary directory, without fsync, deleted at Close. The byte layout is [`docs/storage-format-v1.md`](docs/storage-format-v1.md); the operation is [`docs/persistence.md`](docs/persistence.md).
+### Prior art
 
-### Algorithm conventions
+Before designing a component or fixing a non-trivial bug, research the open-source
+projects that best solve the same problem — preferring licences that allow direct
+copying, then study-only ones — and read their source, not only their docs. Neo4j
+and Memgraph carry particular weight for graph behaviour; Pebble, bbolt, and Badger
+for storage mechanics in Go. Copy only under a compatible licence (GoGraph is MIT),
+with attribution. Never adopt an approach you cannot justify for GoGraph; measure
+any claimed win in GoGraph. The specification and the TCK outrank every
+implementation. Full list and protocol: [`docs/prior-art.md`](docs/prior-art.md).
 
-- Each algorithm lives in its own file inside `search/` (e.g., `search/dijkstra.go`).
-- Algorithms read a `*csr.CSR[W]`, a `search.AdjacencySource[W]` (`search.CSRSource` over a CSR, or `search.CursorSource` over the store's cursors; the `…Source` functions), a `storecsr.Source[W]` that `graph/csr/storecsr.Build` projects into a CSR (the `…Store` functions), or a `*csrfile.Reader` (`search/extern`), and return a typed result struct (path, distance map, etc.) — never raw `interface{}` or `any`.
-- Provide both a simple one-shot function (`ShortestPath(g, src, dst)`) and a stateful struct for repeated queries on the same graph.
+### Performance
 
----
+* Flat, cache-friendly structures (`[]Edge` with index arithmetic over
+  `map[NodeID][]Edge`); no interface dispatch or `any` in inner loops; pre-size
+  slices and maps when the bound is known.
+* Pool per-query ephemeral buffers (priority queues, visited sets, path buffers)
+  with `sync.Pool`.
+* Zero heap allocations in search inner loops.
+* **Performance is measured with the GoGraph benchmark framework** (`bench/perf`,
+  `cmd/gograph-bench`; [`docs/benchmark-framework.md`](docs/benchmark-framework.md),
+  modelled on the Apache Lucene benchmark module), with its `go test -bench` micro
+  layer compared through `benchstat`. Each operation is observed with the technique
+  that best attributes its cost: CPU and heap profiling (`pprof`), execution tracing
+  (`runtime/trace`), logging, state dumps, allocation counts, on-disk footprint.
+* Measure structural changes before and after (`-count=5`, `benchstat`); profile
+  with `pprof` any algorithm over graphs above 10k nodes. Results are reported
+  under the gate rule in [Testing](#testing).
+* `unsafe` only when justified and documented.
+
+### Idiomatic Go
+
+* Return `(T, error)`; never panic on a recoverable condition; never swallow an
+  error.
+* Type parameters for node IDs and weights (`[N comparable, W ...]`).
+* **Every public API that may block** on I/O, a lock, a channel, or a long
+  computation accepts a `context.Context`. Context-free convenience wrappers exist
+  only for calls that cannot block (pattern: `store.Open` / `store.OpenCtx`).
+* **Synchronisation, in order of preference:** immutable snapshots swapped through
+  `atomic.Pointer` and other atomics; sharded structures (`hash(key) mod N`);
+  `sync.RWMutex` / `sync.Mutex` as last resort. Traversal of an immutable CSR uses
+  no synchronisation. Channels coordinate goroutine lifecycles. A new global mutex
+  requires written justification.
+* **Package-level mutable state is forbidden**, except reviewed registries and
+  package-level `sync.Pool` instances that hold ephemeral buffers with no logical
+  state.
+* Package names are one lowercase word and do not stutter.
+* Table-driven tests with `t.Run`; property-based tests (`testing/quick`,
+  `pgregory.net/rapid`) where invariants are generic.
+
+### Reliability under load
+
+* **Bounded resources:** every queue, pool of workers, semaphore, and cache declares
+  its upper bound in its constructor. Saturation yields a typed error or blocking
+  on a bounded channel; never a crash, deadlock, or silent drop.
+* **No goroutine leaks:** every library goroutine ends on `Close`, `Shutdown`, or
+  context cancellation, verified with `go.uber.org/goleak` in every package that
+  spawns goroutines.
+* **Graceful degradation** under memory pressure or saturation.
+* **Fail-stop:** errors are returned, never hidden. On detected corruption the DB
+  refuses further operations with a sentinel error; the library never terminates
+  the host process.
+* Validate external input once at the public boundary; internal code trusts its
+  callers.
+* No `recover()` to hide bugs. A library-owned goroutine may recover only to
+  report the panic through the observability hooks and stop cleanly.
+* Long operations yield (chunked work or `runtime.Gosched`) to bound latency tails.
+
+### Observability (embedded)
+
+* Metrics are exposed through a Go struct or interface: utilisation of every cache,
+  pool, and bounded queue (size, capacity, hit ratio, evictions, blocked
+  acquisitions), goroutine lifecycle counts, and latency histograms for public
+  blocking APIs.
+* Prometheus exposition and logging are optional adapters the host injects; the
+  library writes no logs and imposes no metrics format by default.
+* Long-lived goroutines carry `pprof` labels.
+
+### Acceptance gates
+
+* **Race and leak:** `-race` and `goleak` with every targeted run and in `make ci`.
+* **Concurrency stress (short variant)** runs in the race-enabled short layer; it
+  gates on correctness (no race, deadlock, lost or phantom write), never on timing.
+* **Soak:** a multi-hour run under `GODEBUG=gctrace=1` showing no growth of heap,
+  file descriptors, or goroutines after warm-up; periodic, not a release gate.
+* **Load report:** each release records latency and throughput at 1, 8, 64, 256,
+  and 1024 goroutines in `docs/benchmarks/`.
+
+## Specialists
+
+All available sub-agents form the team. These are consulted for the work below:
+
+| Agent | Consult for |
+|---|---|
+| `graph-theory-expert` | Before choosing a graph representation or a search or traversal algorithm (mandatory) |
+| `go-elite-developer` | Go implementation; validates idiom of all Go code before a task closes (mandatory) |
+| `storage-elite-specialist` | Commit, WAL, checkpoint, recovery, and on-disk format changes |
+| `concurrency-architect` | Concurrent design and whether to parallelise |
+| `cypher-expert-consultant` | Cypher semantics questions not settled by the specification or the TCK |
+| `extreme-code-profiler` | Attributing CPU or memory cost, verifying performance claims |
+| `rust-elite-developer` | Cross-language insight: zero-copy, arena allocation, SIMD, lock-free structures, translated to Go |
+| `rust-elite-perf-engineer` | Hot-path profiling method, cache behaviour, contention diagnosis, applied to Go benchmarks |
+| `Plan` | Architectural options before a sprint, when stakes are high |
+
+Specialist findings that drive a non-obvious decision are summarised in the task or
+in a code comment.
+
+## Common Commands
+
+```bash
+go build ./...
+go test ./graph/...                     # one package tree (short layer)
+go test -run TestBFS ./graph/...        # one test
+go test -race ./pkg/...                 # race detector
+go test -tags=soak ./pkg/...            # short + soak
+go test -tags=nightly ./pkg/...         # short + soak + nightly
+go test -bench=. -benchmem ./pkg/...    # benchmarks
+go vet ./...
+golangci-lint run ./...
+gofmt -w . && goimports -w .
+make ci                                 # full gate, only when warranted
+make test-crashinject                   # crash/recovery battery
+```
 
 ## Examples
 
-Examples are **not an integral part of the GoGraph module** — the module neither imports nor depends on them. They are **instruments** — **exercise harnesses** and **usage simulators**: their sole role is to exercise GoGraph's features, both individually and in combination, under realistic conditions so that the module's behaviour — both its **correctness** (the assertiveness of its results) and its **performance** (its efficiency in the use of CPU, RAM, and storage) — can be observed and measured. Exercising an example must allow **measurements or observations** to be extracted for **every relevant indicator**, so that the module's **performance, behaviour, and efficiency** can be analysed **completely and objectively**.
-
-### Organisation
-
-- All demonstrative examples live under a single `examples/` folder at the **root** of the project.
-- Each example is contained in its **own dedicated sub-folder** under `examples/`, used exclusively for that one example. No example shares a sub-folder with another.
-- Each example sub-folder **must** contain a `README.md` that describes, in detail, the example's **scenario**, **objective**, and **purpose** — what real-world situation it models and what it sets out to demonstrate and measure.
-
-### Mandate
-
-Every example must **always** be realistic and a **faithful end-to-end demonstration** of using GoGraph. An example is never a throwaway toy: it is a real simulation of a scenario that, when run, lets us observe GoGraph's behaviour and understand its performance **objectively and empirically**.
-
-Every example serves **three equally important objectives**:
-
-1. **Demonstration** — a didactic, end-to-end illustration of how GoGraph can be used for a given scenario or purpose.
-2. **Exercise** — drive the GoGraph features most appropriate to the example's scenario and overall purpose. Exercise the module not only through its most basic features but also through its most advanced ones, including the **combination of multiple features** working together.
-3. **Evidence** — enable the objective and explicit collection of evidence while the features are exercised, so that GoGraph can be evaluated clearly along two complementary axes: its **correctness** — the assertiveness of the results it produces — and its **performance** across **all** resource vectors: memory (RAM), CPU, and storage.
-
-### Evidence and tooling
-
-Assess performance empirically, never by intuition: every claim about CPU, RAM, or storage must rest on collected data — the [Measure to decide](#measure-to-decide) principle applied to examples. Exercising an example must yield **measurements or observations** for **every relevant indicator** so that the module's **performance, behaviour, and efficiency** can be analysed **completely and objectively**. Use the tools best suited to the Go technology stack — and any other tool that yields pertinent information — to observe each behaviour in detail and to draw conclusions strictly from that data:
-
-- **CPU and heap profiling** — capture `pprof` profiles (`runtime/pprof`, `net/http/pprof`) to attribute CPU time and allocations to specific call sites, and render them as **flame graphs** (`go tool pprof -http=:0`, or an exported SVG) to read the hot call stacks at a glance.
-- **Execution tracing** — capture a `runtime/trace` profile and inspect it with `go tool trace` to observe scheduling, goroutine blocking, GC pauses, and syscall latency over the workload's timeline.
-- **Allocations and latency** — drive the exercised paths under `go test -bench=. -benchmem` and compare runs with `benchstat`.
-- **Live memory and GC** — sample `runtime.MemStats`, and run under `GODEBUG=gctrace=1` where GC behaviour is relevant, to track resident heap and its growth.
-- **Code coverage** — measure which GoGraph code paths an example actually drives: build it with `go build -cover` and collect counters via `GOCOVERDIR`, then report with `go tool covdata percent`/`textfmt` (or `go test -coverprofile` for test-driven paths) and inspect with `go tool cover -html`/`-func`. Coverage reveals what the example does and does not exercise, guiding it towards the untested surface.
-- **Storage footprint** — measure the on-disk size of the store directory and how it grows across the workload.
-
-Each example surfaces its measurements as explicit telemetry so the evidence can be inspected and compared run to run.
-
-Because the examples exercise the module under realistic conditions, treat them as a primary means to evaluate GoGraph and to identify **all** opportunities to improve its use of CPU, RAM, and storage. Feed every insight that emerges back into the project (benchmarks under `docs/benchmarks/` and the `rmp` backlog) so the examples continuously inform the module's evolution.
+Examples under `examples/` are not part of the module: they are exercise harnesses
+that drive GoGraph features under realistic conditions and emit observations of
+behaviour and resource use. Correctness guarantees rest on the test framework and
+unit tests; performance measurements on the benchmark framework. Their mandate and tooling:
+[`examples/README.md`](examples/README.md).

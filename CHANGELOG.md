@@ -6,6 +6,413 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
+  `ErrNodeNotFound` (rmp #3913).
+- `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
+  failed half-way; it wraps the error of that write (rmp #3968).
+- `store/undo.Tx.Writes`: the number of changes the transaction has logged (rmp #3968).
+- `cypher/exec.DeletedRelReader`: optional `GraphMutator` capability that returns a relationship its
+  statement deleted (rmp #3793).
+- `cypher/ir.FromASTContext`: `FromAST` that stops when its context is done (rmp #3800).
+- `cypher/expr.PureFunctionRegistry`: an optional interface with which a function registry declares its
+  pure functions (rmp #3864).
+- `cypher/parser.ParseStatementHostExists`, and `Host`, `Internal` and `Builtin` on
+  `cypher/ast.FunctionInvocation` (rmp #3883).
+- The openCypher 9 function `exists()`, over a property (`exists(n.name)`) or a relationship pattern
+  (`exists((n)-[:KNOWS]->())`). It compiles to `IS NOT NULL` or to `EXISTS { … }`; any other argument
+  is refused at compile time. Before, it passed the analysis and failed when it ran.
+  `cypher/ast.ExistsSubquery` gains the field `Call`, set for the pattern form (rmp #3840).
+
+### Changed
+
+- **Breaking:** expressions over a value of the wrong type raise `InvalidArgumentType` instead of giving
+  null: arithmetic and unary minus over kinds they are not defined for, a property of a number, a map
+  projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
+  and one that is no string, is an error too. A null operand still gives null. An error does not hide a
+  result that another operand decides: `error OR true` is true (rmp #3920).
+- **Breaking:** `sum()`, `avg()`, `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()`
+  raise `InvalidArgumentType` for a value that is neither null nor of a type they accept; they skipped
+  it. `sum()` and `avg()` accept durations and return a duration, where they returned 0 and null;
+  numbers and durations in one group are an error (rmp #3919).
+- `stDev()` of one value is 0.0 instead of null, and `stDevP()` of one NaN or infinity is 0.0 instead of
+  NaN (rmp #3919).
+- **Breaking:** a component that a temporal value or a point does not have (`duration('P1D').foo`,
+  `localtime('10:00').year`) is an error; it gave null (rmp #3931).
+- **Breaking:** `CREATE` and `MERGE` of a relationship at a null node raise an `ArgumentError`. `CREATE`, and
+  `MERGE` of one relationship between bound nodes, left the relationship out without an error (rmp #3928).
+- **Breaking:** an `ORDER BY` key whose evaluation fails ends the statement with that error, as the same
+  expression in `RETURN` does; it was sorted as null, in an arbitrary order. The percentile argument of
+  `percentileCont()` and `percentileDisc()` must be a number; an error, a null or another value was taken
+  for 0.5 (rmp #3916).
+- **Breaking:** the temporal functions follow Neo4j 5 where the openCypher TCK is silent (rmp #3921):
+  - A string that is no temporal value raises an `ArgumentError`; it gave null. So does a value that does
+    not exist, in a string or a map: `localtime('99:99')` gave `100:39`, `date('2019-366')` a day of 2020
+    and `date({year: 2020, month: 13})` a day of 2021. `24:00`, second 60, more than nine decimals of a
+    second, an offset beyond ±18:00, `duration('P')`, units out of order (`P1M1Y`) and a duration longer
+    than an Int64 of seconds are refused.
+  - A map component must be an Integer. A smaller unit needs the larger one (`{year: 2020, day: 5}` needs
+    `month`), a date needs `year`, the components of two date forms do not mix, and `duration()` refuses a
+    key it does not know, which it ignored.
+  - An unknown time zone, `timezone: null` and an offset that the named zone does not have are errors;
+    they gave UTC or were ignored. `EST`, `HST`, `MST` and `ROC` are no zone names. A `timezone` that is
+    an offset is written `±HH:MM`.
+  - A time that a clock change skips moves forward by the gap, and one that it repeats is the first of the
+    two, in every zone. `time({…, timezone: 'Asia/Tokyo'})` applies the zone, which it ignored.
+  - `X.truncate()` refuses an unknown unit and a source without the date or the time it needs, and applies
+    `week`, `quarter`, `ordinalDay` and `dayOfQuarter`, which it ignored.
+- The temporal strings also accept the forms of Neo4j that gave null: one-digit fields (`2020-1-1`),
+  quarter dates (`2020-Q1-05`), a decimal comma, a leading `T`, `datetime('2020-01-01')` and durations with
+  a sign before the `P` (rmp #3921).
+- The time zone database of Go is part of every program that uses the engine (about 410 KB), for hosts
+  without one; the database of the host comes first (rmp #3921).
+- `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
+  (rmp #3908).
+- `SET a = b` with `b` null removes all properties of `a`, as `SET a = null` does; it did nothing before
+  (rmp #3908).
+- `ceil()`, `floor()` and `round()` of an Integer return a Float, as openCypher 9 specifies.
+  `LIMIT ceil(2)` is therefore refused; write `LIMIT toInteger(ceil(2))` (rmp #3785).
+- `sign()` of a Float returns the Integer -1, 0 or 1 instead of a Float; `sign(0.0)` is 0, not 1.0,
+  and `sign(NaN)` is 0 (rmp #3785).
+- `left()`, `right()` and `substring()` raise an error for a null length or start instead of
+  returning null. `substring()` also checks the length when the start is past the end of the string
+  (rmp #3785).
+- `duration.between()`, `duration.inMonths()`, `duration.inDays()` and `duration.inSeconds()` raise a
+  type error for a non-temporal argument instead of returning null (rmp #3786).
+- `keys()` returns the keys in ascending byte order (rmp #3788).
+- Conditions of a WHERE that read one side of a Cartesian product are applied before the product:
+  `MATCH (a), (b) WHERE id(a) = $s AND id(b) = $d` no longer tests every pair of nodes (rmp #3825).
+- **Breaking:** the branches of a UNION must return the same column names, also with `*` and without
+  AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
+  write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
+- A pattern that names a variable holding a value of the wrong kind raises `InvalidArgumentType`
+  instead of matching the entity whose id the value equals; an element of a list literal has a type,
+  so `UNWIND [1] AS a MATCH (a)` is `VariableTypeConflict` (rmp #3843, #3850).
+- Inside a FOREACH, CREATE or MERGE of a lone node named as an outer variable is refused with
+  `VariableAlreadyBound`, as outside it. CREATE wrote nothing, and MERGE worked (rmp #3887).
+- A number that a projection gives a name is refused at compile time with `VariableTypeConflict` where a
+  pattern uses that name as an entity (rmp #3896).
+- A pattern that runs once per row starts at its first bound node, so it no longer reads every
+  relationship of a type for each row (rmp #3890).
+- A clause of an `EXISTS`, `COUNT` or `COLLECT` subquery that binds the name of an outer variable again is
+  refused with `VariableAlreadyBound`. The alias of its final RETURN may still repeat one (rmp #3882).
+- A procedure argument whose value does not match the declared kind raises `InvalidArgumentType`; only
+  literals were checked before (rmp #3857).
+- Planning memory grows linearly with the number of clauses for joins without a numeric index on the
+  key, `EXISTS`, `CALL { }`, pattern comprehensions, `MERGE`, `DELETE`, `SET` of a map and `FOREACH`
+  (rmp #3839).
+- `ORDER BY` on maps orders by size, then by the smallest key that differs, instead of by hash
+  (rmp #3787).
+- `properties()` and `keys()` of a node or relationship deleted earlier in the statement raise
+  `EntityNotFound: DeletedEntityAccess` instead of returning its content or an empty value
+  (rmp #3797).
+- Compile-time errors carry the TCK's details: a name declared twice is `VariableAlreadyBound`, a
+  duplicate WITH alias is `ColumnNameConflict`, and a property of a scalar or a list is a `TypeError`
+  (rmp #3807).
+- WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
+  (rmp #3801).
+- Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
+- `make test-short`, and so `make ci`, reports a package above `HARD_BUDGET` and no longer fails on it
+  (rmp #3935).
+
+### Removed
+
+- **Breaking:** `bolt/server.NextBookmark`. No server used it since each `Server` numbers its own
+  bookmarks (rmp #3772, #3774); it kept a process-wide counter.
+
+### Fixed
+
+- The GraphML and JSON Lines readers report the error of a source that fails in the middle of a character or
+  a line. They reported a malformed document instead, without the cause (rmp #3974).
+- A first write that is refused no longer costs the store a part of its write capacity until it is reopened.
+  When a transaction failed at its first write, because of the undo space limit, a full disk, a context that
+  ended or a panic of the metrics backend, one of its undo streams stopped working some 255 transactions
+  later. With all streams lost, every write failed with `mvcc.ErrNoUndoStream` (rmp #3973).
+- An index entry no longer stays for good after a write that failed or was cut off by a crash. It did when
+  the write gave a node or relationship a label, value or deleted key back whose old index entry was still
+  there, stopped before its own index records, and purge ran meanwhile. Queries were not affected: they
+  check every entry. The rollback of a large transaction that changed existing nodes takes about a fifth
+  longer, and about 70 % longer when single statements also gave them values stored in a chain. Entries
+  already left in an existing store stay (rmp #3972).
+- A crash or a stop after an I/O error no longer leaves space of a long property value unused for good. It
+  did when the transaction was interrupted right after it took a page or a run for the value, and that was
+  the first change of its undo page after a checkpoint: recovery missed the allocation and did not undo it.
+  Space already lost in an existing store is not recovered (rmp #3970).
+- Two writers could wait for each other until their contexts ended: a write that held an index page waited for
+  the memory of a second page after the page cache had given that memory to another page (rmp #3951).
+- `store/undo`: `PurgeStats.History` and the metric `undo.purge.history` counted a transaction that was
+  already purged when its undo ended exactly at the end of a page, until a later write used the same
+  undo stream (rmp #3954).
+- A scan of an index or of the relationships of a dense node could skip entries without an error. A page
+  that a merge removed from the tree was reused under a reader that had started just before the merge, when
+  no other reader was active (rmp #3949).
+- A crash could lose the entries of a B+tree page, and the store then stopped with "page corrupt". A page
+  that a cancelled page allocation had cleared was written to its file before the WAL held the last change
+  of its earlier content. Reading such a page again also stopped a running store (rmp #3950).
+- The rollback of a transaction in the background, after a crash or a cancelled rollback, could report a valid
+  store as corrupt and stop it, when a dropped index or the emptied relationship tree of a node was freed at
+  the same time (rmp #3952).
+- `DROP INDEX` while the same index is being built or checked no longer leaks a page of the index file, or stops
+  the reuse of its pages until the store is opened again (rmp #3956).
+- Purge drops the empty relationship tree of a node also when a busy page, the end of its context or a crash
+  stopped it after it had removed the last entry; the tree and its pages stayed in the store for good
+  (rmp #3961).
+- The rollback of a transaction that added more than about 170 relationships of one type to a node no longer
+  leaves an empty page in the file of the relationship trees for good (rmp #3965).
+- The same page no longer stays when the transaction, or the process, ends right after it created the
+  relationship tree and before it wrote the first entry (rmp #3967).
+- A transaction no longer commits a write that failed half-way. When a write of a transaction of `graph/lpg` or
+  `graph/lpg/paged` failed after its first change (its context ended, or a UNIQUE value was refused) and the
+  caller committed all the same, the commit kept the part already written: a relationship missing from its
+  nodes, a node or value missing from an index, a duplicate of a UNIQUE value, wrong counts. The commit is now
+  refused with `paged.ErrWriteFailed` and everything is rolled back; later writes of the transaction are
+  refused too. A write refused before it changed anything still leaves the transaction usable (rmp #3968).
+- A write or a query that runs at the moment of a `DROP INDEX` or of the `DROP CONSTRAINT` of a UNIQUE
+  constraint no longer fails with "btree: tree not found" (rmp #3962).
+- A read of a node that overlaps a write to it and the rollback of that write returns the committed node. It
+  could report a valid page as corrupt ("run does not belong to the record that references it") or return
+  the rolled-back values, and a write could then commit them. Purge could free a large property value, or
+  fail, in the same way. Nodes whose record exceeds 96 bytes were affected (rmp #3940).
+- A purge that runs while a write over the purged version of a node or relationship rolls back no longer
+  leaves that version linked to the purged undo record. After a crash, purge could then stop for good, or free
+  the storage of a live record and lose its committed properties (rmp #3942).
+- Purge no longer stops with a corruption error when a transaction rolls back while purge reads a relationship
+  or a long property list that the transaction wrote; undo space and ids were then not reclaimed until the
+  store was opened again (rmp #3945).
+- A write of a UNIQUE value whose other writer rolls back at that moment succeeds or reports a conflict; for a
+  value longer than 1023 bytes it could report a valid page as corrupt (rmp #3946).
+- A read whose snapshot was revoked reports `ErrSnapshotTooOld` also when purge has already freed the version it
+  reads; it could report a valid page as corrupt (rmp #3943).
+- Two transactions that create the same key longer than about 4000 bytes, one of which rolls back, no longer get
+  a corruption error for a valid page (rmp #3947).
+- The gauge `memtrack.budget.reserved_bytes{consumer="query"}` counts only what open statements hold; memory of
+  another consumer that was being taken or returned could appear in it (rmp #3953).
+- A rollback that is interrupted, by the end of its context or by a read error, right after it logged a step is
+  finished in the background from the next step. The logged step ran again, reported corruption and stopped the
+  store until it was opened again (rmp #3957).
+- A subquery that matches a relationship of the outer row again with a property map
+  (`EXISTS { MATCH ()-[r {i: c.k}]-()--(c) }`) no longer fails with an internal error when the expression also
+  reads `id(r)`, `type(r)` or an endpoint (rmp #3930).
+- The components `milliseconds`, `microseconds` and `nanoseconds` of a duration and `epochMillis` raise an
+  `ArithmeticOverflow` where the number does not fit in an Integer; they wrapped (rmp #3932).
+- A CALL subquery that writes through a variable with the name of an outer one no longer changes what the
+  outer clause still has to read: `MATCH (c {i: 1}) CALL { MATCH (c) SET c.i = 2 }` lost rows, and with a
+  DELETE it failed (rmp #3936).
+- `MERGE … ON MATCH SET x = q`, `ON CREATE SET x = q` and `SET x = coalesce(q, …)` followed by a write to `q`
+  copy `q` as it was before that write on every row (rmp #3937).
+- `SET` and `REMOVE` on a relationship whose node the statement has deleted (`DETACH DELETE b SET r.k = 9`)
+  do nothing; they failed with an internal error (rmp #3938).
+- Arithmetic of durations without a valid result is an error: a division by zero (`duration('P1D') / 0` gave
+  `PT0S`), a NaN or infinite factor, and a sum, difference, product or `sum()` longer than `duration()`
+  accepts, which was clamped, wrapped or returned (rmp #3929).
+- A duration is divided and multiplied exactly: `duration('P49D') / 49` gave `PT24H` instead of `P1D`,
+  `duration('PT0.5S') * 10` lost the seconds of the fraction, and `duration({…})` rounded the nanoseconds
+  of a long duration (rmp #3924, #3921).
+- A date taken from a base with a shorter month keeps to that month: `date({date: date('2020-01-31'),
+  month: 2})` is 2020-02-29, not 2020-03-02 (rmp #3921).
+- A write that fails under `LIMIT 0`, alone or before another clause, ends the statement with its error and
+  leaves nothing. It reported success and kept the writes made before the failure, in autocommit, in an
+  explicit transaction, in each batch of `CALL { … } IN TRANSACTIONS` and over Bolt. The operators of a
+  write statement are closed before it commits, so an error while they close rolls it back (rmp #3927).
+- Bolt: an error the statement is at fault for reaches the client with a `Neo.ClientError` code and its own
+  message; these had `Neo.DatabaseError.General.UnknownError` and a hidden message. They are: a wrong type
+  or number of arguments of a function, a missing parameter, `SET n = x` and `CREATE (n $p)` with a value
+  that is no map, DELETE of a node that keeps relationships, a relationship at a deleted or null node, a
+  date outside the supported years, a value a declared schema excludes, the step cap of a variable-length
+  pattern, a transaction too large for the log, DDL in an explicit transaction, and EXPLAIN of
+  `CALL { … } IN TRANSACTIONS` (rmp #3926).
+- `range()` with a step of zero raises `ArgumentError: NumberOutOfRange`, as openCypher 9 requires; it
+  reported a wrong number of arguments (rmp #3926).
+- A node bound by MERGE and deleted on an earlier row stays a node; it was read as an integer (rmp #3914).
+- A property or label write to a node deleted in the same statement does nothing instead of failing, and a
+  copy of all properties from one is an error; it emptied the target (rmp #3913).
+- A write to a relationship deleted earlier in the statement no longer reaches a parallel relationship, and
+  copying from it is an error. A MERGE action that copies a relationship onto a node takes the properties of
+  that relationship (rmp #3907).
+- `ON CREATE SET` and `ON MATCH SET` write what `SET` writes for the same items: a null removes the
+  property, and a relationship or a map in a variable is copied. An integer is never taken for a node; SET
+  did so too (rmp #3908).
+- The body of a FOREACH runs for one element after the other, also when it has a MERGE, so the MERGE sees
+  what the body wrote for the element before (rmp #3909).
+- A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
+  (rmp #3910).
+- A scan of all nodes or relationships passes over pages whose ids are all free. After a large delete, or
+  the rollback of a large create, every later scan read all those pages again, also after the store was
+  opened again (rmp #3912).
+- A write to a relationship deleted earlier in the statement no longer reaches a parallel relationship, and
+  copying from it is an error. A MERGE action that copies a relationship onto a node takes the properties of
+  that relationship (rmp #3907).
+- `ON CREATE SET` and `ON MATCH SET` write what `SET` writes for the same items: a null removes the
+  property, and a relationship or a map in a variable is copied. An integer is never taken for a node; SET
+  did so too (rmp #3908).
+- The body of a FOREACH runs for one element after the other, also when it has a MERGE, so the MERGE sees
+  what the body wrote for the element before (rmp #3909).
+- A FOREACH whose variable has the name of a node no longer fails when an earlier row deleted that node
+  (rmp #3910).
+- Undo history stays near the retention budget (`UndoRetentionBytes`) when purge gets too little processor
+  time: a new writer waits a bounded time for purge and then proceeds. A reader is cancelled with
+  `ErrSnapshotTooOld` only for history that it holds, no longer because purge is behind (rmp #3906).
+- With many concurrent writers a statement no longer fails with `ErrCacheExhausted` while the page cache is
+  being written back: it waits as long as write-back advances, or until its context ends. A write-back
+  worker could also wait for a page whose writer waited for a free frame (rmp #3905).
+- Of two adjacent updating clauses that can touch the same entity, the first finishes for every row before
+  the second starts. They ran row by row, and the last row could undo the second (rmp #3893).
+- A named path of a MERGE holds the elements of the MERGE, inside a FOREACH too. It could hold the nodes and
+  relationships of an earlier clause, be null or fail. An unnamed element no longer disturbs the clauses
+  after the MERGE (rmp #3894, #3895, #3901).
+- Clauses are kept apart by what their variables hold, not by name. A CALL subquery, a WITH alias or a
+  comprehension that used a name again could run before an earlier clause had finished for every row
+  (rmp #3902, #3903).
+- A variable-length pattern over a bound list of relationships walks the list. It enumerated every trail
+  and failed with `safety cap exceeded` from 9 parallel relationships on (rmp #3904).
+- `percentileDisc()` returns the chosen element exactly: Integers above 2^53 are no longer rounded,
+  and an Integer in a group with Floats stays an Integer (rmp #3784).
+- `lTrim()` and `rTrim()` remove the same Unicode whitespace as `trim()` (rmp #3785).
+- `duration.between()` and the subtraction of two temporal values count the days from the shifted
+  first date: `2018-03-11` to `2016-06-24` is `P-1Y-8M-17D`, not `P-1Y-8M-15D`, and `2018-01-31` to
+  `2018-03-01` is `P1M1D`, not `P1M-2D` (rmp #3786).
+- Maps that differ only in Integer or Float representation compare as equal in ordering (rmp #3787).
+- One map always renders its entries in the same order (rmp #3788).
+- `type()` of a relationship deleted earlier in the statement returns its type instead of an empty
+  string or another type of the pattern, and `startNode()` and `endNode()` return its stored ends.
+  Reading a property of a relationship removed by `DETACH DELETE` raises
+  `EntityNotFound: DeletedEntityAccess` instead of returning null (rmp #3793).
+- Adding or subtracting a duration with months takes the last day of a shorter month instead of
+  running into the next one: `date('2018-01-31') + duration('P1M')` is `2018-02-28`, not
+  `2018-03-03`. The same holds for LocalDateTime and DateTime (rmp #3794).
+- Adding a duration without months or days to a DateTime no longer moves it by an hour when its local
+  time occurs twice at the end of daylight saving (rmp #3794).
+- `duration.between()`, `duration.inMonths()` and the subtraction of two DateTimes count months and
+  days in the zone of the first value instead of in UTC: from `2018-03-01T00:30+05:00` to
+  `2018-04-01T00:30+05:00` is `P1M`, not `P1M3D` (rmp #3795).
+- `percentileDisc()` and `percentileCont()` rank NaN above every number instead of below
+  (rmp #3796).
+- Translating a statement takes time linear in its length, except for chains of `WITH *`, and stops
+  when the context is done. A statement of a few kilobytes could keep the planner busy for seconds,
+  and no timeout stopped it (rmp #3800).
+- Schema statements accept any whitespace and comments between their words, and `ParseDDL` returns a
+  nil plan with every error (rmp #3803, #3808).
+- `ParseStrict` reads `shortestPath()`, `ir.Explain` accepts a plan without input, and `ast.Print`
+  writes back every construct it dropped (rmp #3804, #3805, #3806).
+- `duration.inDays()` counts calendar days across a change of offset (rmp #3810).
+- A subscript or map projection of a deleted entity raises `DeletedEntityAccess` (rmp #3811).
+- `datetime()` keeps the instant in the hour a zone repeats (rmp #3817).
+- The GraphML reader reports `ErrInputTooLarge` wherever the cap cuts the text (rmp #3818).
+- `EnableCyclicIntersect` keeps the row order when the closing hop has several types (rmp #3821).
+- A node property tested only with `IS NULL` or `IS NOT NULL` was read as missing when the same
+  expression also used `id()`, `elementId()`, `labels()`, or `=` / `<>` on that node, so the query
+  returned wrong rows without an error. The property is now loaded, and a property the engine did not
+  load can no longer be mistaken for an absent one (rmp #3831).
+- A variable that WITH drops is out of scope for every later clause. A clause that named it again
+  after an OPTIONAL MATCH, or in OPTIONAL MATCH, CREATE, MERGE, FOREACH or a pattern comprehension,
+  took it for the old variable: it returned too few rows, created nothing, or failed. The same
+  happened to a variable read only by the ORDER BY of a WITH. A named path can now be read in the
+  property map of a later MATCH (rmp #3826).
+- A variable returned by a CALL subquery keeps its kind. Reusing a returned node as a relationship, or
+  the reverse, is `SyntaxError: VariableTypeConflict` (rmp #3827).
+- The path of a variable-length pattern stays in scope for `*`, later clauses and subqueries; it was
+  read as null (rmp #3832).
+- CREATE, MERGE and SET read paths and variable-length relationship lists correctly. They failed or
+  stored a wrong number, such as 4 for the length of a path of one hop (rmp #3833).
+- A null node or relationship matches nothing, also when it is the whole pattern (rmp #3834).
+- A subquery or pattern in the WHERE of a WITH sees the variables the WITH drops (rmp #3835).
+- An alias has its type in the WHERE and ORDER BY of its own clause, and a YIELD variable has the type
+  its procedure declares. Misuse is `VariableTypeConflict` (rmp #3836, #3837).
+- Items after `*` in WITH and RETURN are kept: `RETURN *, 1 AS y` lost `y`. An item that repeats a
+  variable of the `*` is a `ColumnNameConflict` (rmp #3838).
+- The WHERE of a WITH filters the rows the WITH returns, after its ORDER BY, SKIP and LIMIT, and reads
+  the same value of `rand()` that the WITH returns (rmp #3844).
+- After aggregation or DISTINCT, the WHERE of a WITH sees only the projected columns and expressions.
+  Another variable, or an undefined one in the property map of a pattern, is `UndefinedVariable`
+  (rmp #3845).
+- ORDER BY, SKIP and LIMIT after `RETURN *` are checked as after any projection (rmp #3846).
+- Registering a procedure recompiles the statements compiled before it (rmp #3848).
+- An `EXISTS` in the WHERE of an OPTIONAL MATCH sees every variable of the outer query; rows were lost
+  (rmp #3886).
+- The names, functions, types and parameters of a FOREACH are checked at compile time; an undefined name
+  was null, and the statement wrote with it (rmp #3887).
+- An aggregate function outside the items and sort keys of RETURN and WITH is refused with
+  `SyntaxError.InvalidAggregation`. SET, CREATE, MERGE, DELETE, REMOVE, FOREACH, UNWIND, LIMIT and
+  property maps accepted it, evaluated it once per row and could write the wrong value (rmp #3889).
+- A node, relationship or path held in a list, map or other value reflects later SET, REMOVE and DELETE
+  clauses of the same statement, including across the batches of `CALL { } IN TRANSACTIONS`
+  (rmp #3878).
+- The variables of the outer query stay visible in every clause of an `EXISTS`, `COUNT` or `COLLECT`
+  subquery; a WITH in the subquery hid them, and a later MATCH bound the name anew (rmp #3882).
+- A host function that its registry does not declare pure is evaluated once per row where the statement
+  writes it. `WITH f() AS r WHERE r = 1`, `SKIP f() LIMIT f()` and a MERGE of several nodes evaluated
+  it twice (rmp #3864).
+- A function registry that replaces an openCypher function, an aggregating one included, is honoured
+  wherever the name stands. The planner, the analysis and the evaluator could use the built-in
+  meaning, so `size([(n)-->() | 1])` returned the degree of `n` (rmp #3883).
+- A subquery no longer sees a name that `WITH p AS c` dropped (rmp #3872), and the path of a pattern
+  comprehension has its value in UNWIND and inside another comprehension (rmp #3875).
+- `OPTIONAL MATCH q = (a), …` over a bound `a` gives a null path when the pattern does not match
+  (rmp #3877).
+- The property maps of a MERGE may read nodes on both sides (rmp #3865).
+- Every item of an aggregating projection is evaluated over the row before the projection, whatever
+  the aliases beside it. A renamed grouping node is returned as a node, an alias equal to a grouping
+  name takes its new value, and `RETURN a AS y, a + count(*)` no longer returns null (rmp #3869, #3870,
+  #3871).
+- `ORDER BY` sorts by an expression over a variable that the projection renames (rmp #3868).
+- An expression is read from the variables it names, not from an older column with the same text:
+  `WITH 3 AS x WITH x + 1 AS x RETURN x + 1 AS x` returned 4 (rmp #3879).
+- A `COUNT { }` or `EXISTS { }` used as a grouping key is evaluated once, with its variables
+  (rmp #3880).
+- Pattern comprehensions that share a name with a column, and paths of comprehensions outside RETURN
+  and WITH, are no longer null or empty (rmp #3854).
+- The list of a FOREACH may read an outer variable that has the name of the loop variable (rmp #3876).
+- A variable that is not a grouping key is refused beside an aggregate wherever it is read: in a
+  subquery, a pattern, a comprehension, `reduce`, a subscript, a slice, a label test or a map
+  projection. A grouped property no longer allows the other properties of its variable (rmp #3881).
+- A join on a property of a relationship in the later MATCH could return no rows (rmp #3852).
+- A named path with fixed and variable-length hops holds them in pattern order; it had wrong nodes, a
+  wrong length, or was null (rmp #3841).
+- An undirected pattern matches an already bound relationship in both directions, and subqueries see
+  the relationships the outer query bound (rmp #3842).
+- A number returned by one branch of a CALL subquery's UNION, or by a procedure, is no longer returned
+  as a node, and CREATE, MERGE and FOREACH no longer attach relationships to the node whose id a number
+  equals (rmp #3843).
+- A property map in a pattern can read a variable bound anywhere in the same MATCH. CREATE and MERGE
+  also accept a reference to an element written later. A map that needs its own element is
+  `UndefinedVariable` (rmp #3849).
+- The property map of a relationship in `shortestPath()` and `allShortestPaths()` restricts the search;
+  it was ignored. Their predicates can read every variable of the query part (rmp #3849).
+- Functions of a registry given to `NewEngineWithRegistry` are accepted (rmp #3850).
+- A subquery in ORDER BY can introduce variables after DISTINCT or aggregation, and an aggregate there
+  must be one the clause projects: `RETURN a.k AS k, count(*) AS n ORDER BY max(a.k)` returned
+  unsorted rows and is now `InvalidAggregation` (rmp #3851).
+- A semantic error with several violations reports the message of the violation its name states, and
+  unwraps to it. An aggregate inside another is `SyntaxError.NestedAggregation` (rmp #3851).
+- A procedure receives a node, relationship or path argument as an entity with all its properties, not
+  as an Integer id, and any expression can be an argument; other expressions arrived as null. A
+  standalone CALL returns its rows inside a write or explicit transaction, and CALL works inside
+  COUNT, EXISTS and COLLECT subqueries (rmp #3857).
+- A variable shadowed by a FOREACH loop variable read as null after the loop (rmp #3853).
+- Building the physical plan of a statement with thousands of `UNWIND`, `MATCH`, `CREATE`, `SET` or
+  `REMOVE` clauses took time or memory quadratic in their number. It is now linear for these chains
+  (rmp #3828).
+- `search/centrality`: `Betweenness`, `WeightedBetweenness` and their context, parallel and store
+  forms returned NaN, or a finite score that was too low, without an error when the number of
+  shortest paths between two nodes exceeded the largest float64. They now return the correct
+  scores. Results that involved no such count are bit-identical (rmp #3799).
+- `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms panicked on a
+  graph with edges and no weight column; the parallel forms panicked in a library goroutine, which
+  ended the host process. They now return `ErrNonPositiveWeight` (rmp #3798).
+- `search/centrality`: `WeightedBetweenness` and its context, parallel and store forms returned
+  wrong scores without an error when adding a positive weight to a distance left the distance
+  unchanged (rmp #3815), and treated a node as unreachable when its distance exceeded the largest
+  float64 (rmp #3816). Both cases now give the correct scores; other results are bit-identical.
+- `search.YenKShortest` and `YenKShortestCtx` return no path instead of panicking when the target is
+  outside the id space of the graph (rmp #3812).
+- `flow.MinCostMaxFlow` and `MinCostMaxFlowCtx` return the exact answer for costs of any magnitude
+  when the minimum cost fits int64, and `ErrCapacityOverflow` otherwise. Costs near 2^62 were
+  silently reported as no flow or as a wrapped cost, and networks whose source capacity times
+  largest cost exceeded int64 were refused even when the answer fits (rmp #3813).
+- `flow.MaxFlowCtx` checks its context every 4096 steps across augmenting paths, so a phase of many
+  short paths can be cancelled (rmp #3814).
+
 [Unreleased]: https://github.com/FlavioCFOliveira/GoGraph/compare/v0.19.0...HEAD
 
 ## [0.19.0] — 2026-12-11

@@ -9,14 +9,14 @@ import (
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
-	"go.uber.org/goleak"
 	"pgregory.net/rapid"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
+func TestMain(m *testing.M) { testfw.Main(m) }
 
 // model is the reference: a plain map of node states.
 type model map[uint64]State

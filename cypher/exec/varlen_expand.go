@@ -639,11 +639,11 @@ func (op *VarLengthExpand) Next(out *Row) (bool, error) {
 }
 
 // appendExcludedFromValue extracts edge identifiers from v and appends
-// each to ids. Handles the three shapes a relationship-bearing
-// row column can carry: IntegerValue (raw edge position from Expand),
-// RelationshipValue (canonical projection form), and ListValue (the
-// alternating-flat representation a sibling VLE emits for the path's
-// edges). For the flat list the edge positions are the FORWARD positions
+// each to ids. Handles the shapes a relationship-bearing row column can
+// carry, the ones [relColHolds] tests: IntegerValue (raw edge position from
+// Expand), a relationship value (canonical projection form), and ListValue —
+// the relationship values of a projected list, or the alternating-flat
+// representation a sibling VLE emits for the path's edges. For the flat list the edge positions are the FORWARD positions
 // at the first slot of each hop triple (stride [VLEHopStride]); keying the
 // exclusion on the forward position is strictly stronger for the
 // no-repeated-relationships rule, because it rejects the same physical edge
@@ -655,7 +655,20 @@ func appendExcludedFromValue(ids []uint64, v expr.Value) []uint64 {
 		return append(ids, uint64(t))
 	case expr.RelationshipValue:
 		return append(ids, t.ID)
+	case *expr.LazyRelationshipValue:
+		return append(ids, t.ID())
 	case expr.ListValue:
+		if len(t) > 0 {
+			if _, relList := t[0].(expr.RelationshipValue); relList {
+				// A projected list: one value per relationship, no node cells.
+				for _, item := range t {
+					if rv, ok := item.(expr.RelationshipValue); ok {
+						ids = append(ids, rv.ID)
+					}
+				}
+				return ids
+			}
+		}
 		// VLE flat encoding:
 		// [srcNode, fwdPos0, dstNode0, dir0, fwdPos1, dstNode1, dir1, …].
 		// The forward edge position is at index 1+VLEHopStride*h.

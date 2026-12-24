@@ -1,8 +1,7 @@
 // Package clock provides a minimal, injectable wall-clock abstraction so that
 // time-dependent code paths — the checkpoint cadence ([store/checkpoint]) and
 // the Bolt session/connection deadlines ([bolt/server]) — can be driven by a
-// deterministic fake clock under test (notably the deterministic simulation
-// testing harness in internal/sim) instead of reading real wall time.
+// deterministic fake clock under test instead of reading real wall time.
 //
 // The interface is deliberately the smallest subset the injection sites need:
 // Now, Since, Until, After, NewTimer, and NewTicker. The production default,

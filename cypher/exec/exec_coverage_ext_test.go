@@ -12,6 +12,8 @@ package exec_test
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -21,6 +23,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -453,67 +456,29 @@ func TestCreateRelationship_PropBinding_TemporalTime(t *testing.T) {
 	}
 }
 
-// TestCreateRelationship_NullEndpointWithVar exercises the null-endpoint path
-// when a relationship variable is set: the row should be extended with a NULL
-// column for the relationship.
-func TestCreateRelationship_NullEndpointWithVar(t *testing.T) {
-	t.Parallel()
+// TestRelationship_NullEndpoint checks that CREATE and MERGE refuse a relationship at a
+// null node and name the node (rmp #3928).
+func TestRelationship_NullEndpoint(t *testing.T) {
+	testfw.Begin(t)
 	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "x")
-
+	id := expr.IntegerValue(int64(mustAddNode(t, mut, "x")))
 	schema := map[string]int{"a": 0, "b": 1}
-	// b column holds NULL — should trigger the nullRowWithRel path.
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.Null,
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("want 1 row (null endpoint), got %d", len(rows))
-	}
-	// The relVar column must be NULL.
-	if len(rows[0]) < 3 {
-		t.Fatalf("expected ≥ 3 columns, got %d", len(rows[0]))
-	}
-	if !expr.IsNull(rows[0][2]) {
-		t.Errorf("relVar column = %T %v, want NULL", rows[0][2], rows[0][2])
-	}
-}
-
-// TestCreateRelationship_NullStartEndpoint confirms null src → NULL relVar.
-func TestCreateRelationship_NullStartEndpoint(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.Null, // src is null
-		expr.IntegerValue(0),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	if len(rows) != 1 {
-		t.Fatalf("want 1 row (null start), got %d", len(rows))
-	}
-	if !expr.IsNull(rows[0][2]) {
-		t.Errorf("relVar column = %T, want NULL for null start", rows[0][2])
+	for _, tc := range []struct {
+		row  exec.Row
+		node string
+	}{{exec.Row{id, expr.Null}, "b"}, {exec.Row{expr.Null, id}, "a"}, {exec.Row{expr.Null, expr.Null}, "a"}} {
+		create, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema, newSliceOperator(tc.row), mut)
+		if err != nil {
+			t.Fatalf("NewCreateRelationship: %v", err)
+		}
+		merge := exec.NewMergeRelationship(newSliceOperator(tc.row), 0, 1, "T", mut).WithSchema(schema)
+		for clause, op := range map[string]exec.Operator{"CREATE": create, "MERGE": merge} {
+			_, err := exec.Drain(t.Context(), op)
+			want := fmt.Sprintf("ArgumentError: %s of a relationship whose node %q is null", clause, tc.node)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s over %v: error %v, want %q", clause, tc.row, err, want)
+			}
+		}
 	}
 }
 

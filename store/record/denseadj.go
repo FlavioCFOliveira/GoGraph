@@ -228,7 +228,9 @@ func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
 // transaction's own, or t is dense in the committed version an in-flight
 // writer replaced (dense never reverts to sparse, so committed-dense is
 // permanent). The node's newest record must be read into w.node.cur. A type
-// dense only in another transaction's in-flight version is a conflict.
+// dense only in another transaction's in-flight version is a conflict. It
+// returns errRetry when the in-flight write may have been rolled back while the
+// run of the version it replaced was read ([NodeStore.VersionBody]).
 func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord, body *NodeBody, t uint32) (bool, error) {
 	if !body.IsDenseType(t) {
 		return false, nil
@@ -266,9 +268,18 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 		if !img.Slot.Header.InUse() {
 			return false, blockedBy(w, node, stamp)
 		}
-		b, err := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
-		if err != nil {
-			return false, err
+		b, berr := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
+		if !img.HasBody {
+			stands, err := s.nodes.headStampedBy(ctx, node, stamp)
+			if err != nil {
+				return false, err
+			}
+			if !stands {
+				return false, errRetry
+			}
+		}
+		if berr != nil {
+			return false, berr
 		}
 		pb, err := ParseNodeBody(img.Slot.Desc, b, s.nodes.EntryBytes(), node)
 		if err != nil {
@@ -287,6 +298,17 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 // refuses a node that is free or delete-stamped (a delete stamp of another
 // in-flight writer is a conflict).
 func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
+	for {
+		dense, err := s.placementOnce(ctx, w, node, t, forAdd)
+		if !errors.Is(err, errRetry) {
+			return dense, err
+		}
+	}
+}
+
+// placementOnce is one attempt of [DenseStore.placement]; errRetry when the
+// node changed under it.
+func (s *DenseStore) placementOnce(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
 	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
 	if err != nil {
 		return false, err
@@ -382,13 +404,30 @@ func (s *DenseStore) insertEntry(ctx context.Context, w *AdjWrite, node uint64, 
 			// The sub-tree create is an SMO that takes its own credits:
 			// hold none meanwhile (FINDING 4652); the next attempt tops up.
 			s.wal.ReleaseCredits(&w.credits)
-			if cerr := s.forest.Create(ctx, node); cerr != nil && !errors.Is(cerr, btree.ErrTreeExists) {
+			if cerr := s.createSubtree(ctx, node); cerr != nil {
 				return cerr
 			}
 			continue
 		}
 		return err
 	}
+}
+
+// createSubtree creates node's sub-tree unless it exists. The record is
+// redo-only, so rollback does not undo it: purge drops a sub-tree that rollback
+// left empty ([DensePurger]), and rollback itself one without a logged entry
+// ([RollbackRouter]).
+func (s *DenseStore) createSubtree(ctx context.Context, node uint64) error {
+	switch err := s.forest.Create(ctx, node); {
+	case errors.Is(err, btree.ErrTreeExists):
+		return nil
+	case err != nil:
+		return err
+	}
+	if f := s.onCreateSubtree.Load(); f != nil {
+		(*f)(node) // test seam (rmp #3967); nil in production
+	}
+	return nil
 }
 
 // denseUpdate is the change [DenseStore.updateEntry] makes.
@@ -707,7 +746,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 // records the degree deltas.
 func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k DenseKey, weight uint64) error {
 	s.wal.ReleaseCredits(&w.credits) // the create SMO takes its own (FINDING 4652)
-	if err := s.forest.Create(ctx, node); err != nil && !errors.Is(err, btree.ErrTreeExists) {
+	if err := s.createSubtree(ctx, node); err != nil {
 		return err
 	}
 	for i := range w.moved {

@@ -804,7 +804,7 @@ func TestNeg_RedeclareViaUnwind(t *testing.T) {
 		},
 		nil, nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindVariableAlreadyBound)
 }
 
 func TestNeg_RedeclareViaYield(t *testing.T) {
@@ -821,7 +821,7 @@ func TestNeg_RedeclareViaYield(t *testing.T) {
 		},
 		nil, nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindVariableAlreadyBound)
 }
 
 func TestNeg_WithAliasShadowsExisting(t *testing.T) {
@@ -842,7 +842,7 @@ func TestNeg_WithAliasShadowsExisting(t *testing.T) {
 		},
 		nil, nil,
 	)
-	assertErrors(t, q, 1, sema.KindRedeclaration)
+	assertErrors(t, q, 1, sema.KindColumnNameConflict)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -933,11 +933,11 @@ func TestUnwind_VarNotVisibleBeforeUnwind(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestUnion_IndependentScopes(t *testing.T) {
-	// MATCH (n) RETURN n  UNION  MATCH (m) RETURN m — each branch is clean
+	// MATCH (n) RETURN n  UNION  MATCH (n) RETURN n — n is new in each branch
 	q := &ast.MultiQuery{
 		Parts: []*ast.SingleQuery{
 			singleNode([]ast.ReadingClause{matchNode("n")}, nil, nil, returnVar("n")),
-			singleNode([]ast.ReadingClause{matchNode("m")}, nil, nil, returnVar("m")),
+			singleNode([]ast.ReadingClause{matchNode("n")}, nil, nil, returnVar("n")),
 		},
 	}
 	assertClean(t, q)

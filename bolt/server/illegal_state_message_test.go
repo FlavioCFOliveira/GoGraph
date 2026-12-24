@@ -11,7 +11,7 @@ import (
 // TestFailTransition_ReportsOriginatingState is the regression gate for the
 // illegal-message diagnostic surfaced by the DST BoltAbuser (#1549): the FAILURE
 // for an illegal transition must name the state the message was illegal IN, not
-// the FAILED state the session lands in. Before the fix every illegal transition
+// the state the session lands in. Before the fix every illegal transition
 // reported "in state FAILED" regardless of where it occurred, which is
 // uninformative; a PULL sent in READY must read "in state READY" so the client
 // learns it needed a RUN first.
@@ -37,8 +37,9 @@ func TestFailTransition_ReportsOriginatingState(t *testing.T) {
 	if strings.Contains(f.Message, "in state FAILED") {
 		t.Errorf("illegal-transition message reports the post-transition FAILED state instead of the originating state: %q", f.Message)
 	}
-	// The behaviour is unchanged: the session still moves to FAILED.
-	if sess.state != StateFailed {
-		t.Fatalf("state after illegal message: got %v, want FAILED", sess.state)
+	// The illegal message is a protocol error: the session is DEFUNCT and the
+	// connection closes (rmp #3717).
+	if sess.state != StateDefunct {
+		t.Fatalf("state after illegal message: got %v, want DEFUNCT", sess.state)
 	}
 }

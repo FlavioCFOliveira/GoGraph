@@ -1,0 +1,23 @@
+-- MATCH (a:Person) RETURN a.id AS x UNION MATCH (c:City) RETURN c.id AS x
+-- ExplainTable
++-------------------------------------+----------+------+
+| Operator                            | Est.Rows | Vars |
++-------------------------------------+----------+------+
+| Union                               |        - | x    |
+| ├─ ProduceResults                   |        - | x    |
+| │  └─ Projection                    |        - | x    |
+| │     └─ NodeByLabelScan [a:Person] |       12 | a    |
+| └─ ProduceResults                   |        - | x    |
+|    └─ Projection                    |        - | x    |
+|       └─ NodeByLabelScan [c:City]   |        3 | c    |
++-------------------------------------+----------+------+
+
+-- ExplainLogical
+Union
+├─ ProduceResults
+│  └─ Projection
+│     └─ NodeByLabelScan [a:Person] (est. rows=12, exact)
+└─ ProduceResults
+   └─ Projection
+      └─ NodeByLabelScan [c:City] (est. rows=3, exact)
+

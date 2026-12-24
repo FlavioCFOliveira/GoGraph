@@ -35,7 +35,7 @@ import (
 //     indexed before it is registered (indexbuild.go), so the entries its
 //     bulk load takes from versions replaced meanwhile are purged too.
 //
-// Inserting an entry already present writes nothing (no IDXINS undo), so a
+// Inserting an entry already present writes an undo-only no-flip IDXINS record (rmp #3739), so a
 // rollback never removes an entry another version needs. Populating indexes
 // (store/index populate.go) are maintained like any other: their build
 // relies on it.
@@ -163,6 +163,13 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 		}
 	}
 	return false
+}
+
+// buildEntry is [Tx.insertEntry] as a write of its own: an index build inserts
+// the entry of a record written long before.
+func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (err error) {
+	defer t.endWrite(&err)
+	return t.insertEntry(ctx, p, v, id)
 }
 
 // insertEntry inserts (v, id) into p as a write of t: through the UNIQUE

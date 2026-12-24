@@ -33,8 +33,8 @@ func Open(dir string) (LoadedCSR, error) {
 // openWith is the filesystem-seam implementation behind [Open]: the
 // manifest and csr.bin reads route through fsys, so the OS backend
 // reproduces the historical behaviour exactly (csr.bin via a plain open
-// without O_NOFOLLOW, as before) while the simulator can supply an
-// in-memory disk.
+// without O_NOFOLLOW, as before) while a test can supply an in-memory
+// disk.
 func openWith(fsys fileSystem, dir string) (LoadedCSR, error) {
 	defer metrics.Time("store.snapshot.Open").Stop()
 	manifestPath := filepath.Join(dir, "manifest.json")

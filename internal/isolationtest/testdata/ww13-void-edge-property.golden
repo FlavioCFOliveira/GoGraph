@@ -14,7 +14,7 @@ step s1c: COMMIT
 step s2x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 2 RETURN r.w AS w
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
 -
@@ -31,7 +31,7 @@ step s2x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 2 RETU
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
 -
@@ -47,7 +47,7 @@ w
 step s2x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 2 RETURN r.w AS w
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
@@ -64,7 +64,7 @@ w
 step s1x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 1 RETURN r.w AS w
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
@@ -82,7 +82,7 @@ step s1x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 1 RETU
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
 -
@@ -99,7 +99,7 @@ step s2c: COMMIT
 step s1x: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) SET r.w = 1 RETURN r.w AS w
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (:Item {name:'a'})-[r:LINK]->(:Item {name:'b'}) RETURN r.w AS w
 w
 -

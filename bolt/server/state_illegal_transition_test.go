@@ -18,7 +18,8 @@ import (
 //     (The session layer uses "Neo.ClientError.Request.Invalid" for the Failure
 //     message it sends; the FailureCode function maps ErrInvalidTransition to
 //     "Neo.ClientError.Request.InvalidFormat". Both are tested here.)
-//  3. The session ends up in FAILED.
+//  3. The session ends up in DEFUNCT: a protocol error closes the connection
+//     (bolt/message.adoc §"Protocol errors", rmp #3717).
 //
 // Notes on the session.failTransition helper:
 // It hard-codes the code "Neo.ClientError.Request.Invalid" in the proto.Failure
@@ -258,9 +259,9 @@ func TestIllegalTransitions_AllDocumentedPairs(t *testing.T) {
 			if f.Code != tc.wantCode {
 				t.Errorf("failure code: got %q, want %q", f.Code, tc.wantCode)
 			}
-			// AC3: session ends in FAILED (DEFUNCT stays DEFUNCT for that sub-case).
-			if sess.state != StateFailed && sess.state != StateDefunct {
-				t.Errorf("state: got %v, want FAILED or DEFUNCT", sess.state)
+			// AC3: session ends in DEFUNCT (DEFUNCT stays DEFUNCT for that sub-case).
+			if sess.state != StateDefunct {
+				t.Errorf("state: got %v, want DEFUNCT", sess.state)
 			}
 		})
 	}

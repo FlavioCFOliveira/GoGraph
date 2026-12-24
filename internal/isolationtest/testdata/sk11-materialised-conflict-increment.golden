@@ -26,7 +26,7 @@ oncall
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -53,7 +53,7 @@ step s1c: COMMIT
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -80,7 +80,7 @@ step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Gua
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -106,7 +106,7 @@ oncall
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -134,7 +134,7 @@ step s1c: COMMIT
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -161,7 +161,7 @@ step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Gua
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -187,7 +187,7 @@ who    |guard
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -214,7 +214,7 @@ who  |guard
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -242,7 +242,7 @@ step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:G
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -269,7 +269,7 @@ step s2c: COMMIT
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -296,7 +296,7 @@ step s1c: COMMIT
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -323,7 +323,7 @@ step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Gua
 ERROR: serialization conflict
 step s1c: COMMIT
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -349,7 +349,7 @@ who    |guard
 step s2w: MATCH (d:Doctor {name:'bob'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s2c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s1c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -376,7 +376,7 @@ who  |guard
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -404,7 +404,7 @@ step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:G
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -431,7 +431,7 @@ step s2c: COMMIT
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -457,7 +457,7 @@ oncall
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s2c: COMMIT
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
@@ -485,7 +485,7 @@ step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:G
 ERROR: serialization conflict
 step s2c: COMMIT
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -512,7 +512,7 @@ step s2c: COMMIT
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----
@@ -539,7 +539,7 @@ oncall
 step s1w: MATCH (d:Doctor {name:'alice'}) SET d.oncall = false WITH d MATCH (g:Guard {name:'g'}) SET g.v = g.v + 1 RETURN d.name AS who, g.v AS guard
 ERROR: serialization conflict
 step s1c: COMMIT
-ERROR: cypher: transaction poisoned by a prior failed Exec statement — call Rollback
+ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (d:Doctor) WHERE d.oncall = true WITH count(d) AS oncall MATCH (g:Guard {name:'g'}) RETURN oncall, g.v AS guard
 oncall|guard
 ------+-----

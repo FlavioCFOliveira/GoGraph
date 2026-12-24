@@ -396,16 +396,12 @@ func BuildStore(ctx context.Context, r io.Reader, dir string, maxBytes int64) (i
 
 // readDocument is the element fold of [ReadWithPropsCappedCtx] feeding sink.
 func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.Sink) (int, error) {
-	if maxBytes > 0 {
-		r = newLimitReader(r, maxBytes)
-	}
-	dec := xml.NewDecoder(r)
 	var (
 		keyIndex  map[string]keyDecl
 		weightKey string
 		added     int
 	)
-	err := streamGraphMLFirstGraph(ctx, dec,
+	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
 		func(keys []keyDecl) error {
 			keyIndex = make(map[string]keyDecl, len(keys))
 			for _, k := range keys {

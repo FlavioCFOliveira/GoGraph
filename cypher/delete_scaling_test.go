@@ -109,6 +109,8 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"runtime/pprof"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -217,9 +219,10 @@ func processCPU(tb testing.TB) time.Duration {
 type cycleSample struct {
 	wall time.Duration
 	cpu  time.Duration
-	// alloc is the bytes allocated by the wipe. It is the GATED statistic since
-	// rmp #2589; wall and cpu are kept and logged as diagnostics.
-	alloc uint64
+	// alloc is the bytes the wipe itself allocated ([wipeAlloc]): the GATED
+	// statistic, 0 when deleteCycles was asked not to profile. process is what
+	// the whole process allocated meanwhile; it, wall and cpu are diagnostics.
+	alloc, process uint64
 }
 
 func wallOf(s []cycleSample) []time.Duration {
@@ -245,12 +248,21 @@ func ratio(d []time.Duration) float64 {
 // a workload that costs linearly more each cycle. That is not a model of the
 // pre-fix engine's mechanism (which raised the per-NODE cost); it is a
 // deliberately-degrading control used to prove that the gate can still fire.
-func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade bool) []cycleSample {
+//
+// When profile is true every allocation of each wipe is recorded, which slows
+// the wipe: a test that judges time leaves it false.
+func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade, profile bool) []cycleSample {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
+	if profile {
+		// Compiling the statements and filling the caches allocate only once: an
+		// unmeasured wipe takes them out of the first cycle.
+		seedTmp(ctx, t, eng, batch, batch)
+		wipeTmp(ctx, t, eng, batch, detach)
+	}
 	took := make([]cycleSample, 0, cycles)
 	for cycle := 1; cycle <= cycles; cycle++ {
 		want := perCycle
@@ -270,34 +282,70 @@ func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade boo
 		}
 		var memBefore, memAfter runtime.MemStats
 		runtime.GC()
+		var allocBefore, alloc uint64
+		rate := runtime.MemProfileRate
+		if profile {
+			allocBefore = wipeAlloc(t)
+			runtime.MemProfileRate = 1 // record every allocation
+		}
 		runtime.ReadMemStats(&memBefore)
 		cpu0 := processCPU(t)
 		wall := wipeTmp(ctx, t, eng, batch, detach)
 		cpu := processCPU(t) - cpu0
 		runtime.ReadMemStats(&memAfter)
+		if profile {
+			runtime.MemProfileRate = rate
+			runtime.GC() // publishes the allocations made before it
+			alloc = wipeAlloc(t) - allocBefore
+			if alloc == 0 {
+				t.Fatal("the allocation profile holds no allocation of the wipe")
+			}
+		}
 		took = append(took, cycleSample{
-			wall:  wall,
-			cpu:   cpu,
-			alloc: memAfter.TotalAlloc - memBefore.TotalAlloc,
+			wall:    wall,
+			cpu:     cpu,
+			alloc:   alloc,
+			process: memAfter.TotalAlloc - memBefore.TotalAlloc,
 		})
 	}
 	return took
 }
 
-// maxCycleRatio is the threshold separating the two measured regimes. On the
-// pre-fix build the sixth cycle cost about 5.2x the first (the growth is linear
-// in the nodes ever interned, so the ratio rises with the cycle count); on the
-// fixed build it is about 1.1x.
-//
-// 2.5 sits between them, and against the CPU instrument it has room on both
-// sides that it never had against wall clock: the measured worst-case noise is
-// 1.50x (see the file header), leaving 1.67x of headroom below the threshold
-// and 2.08x of margin above it before the defect's 5.2x. The equivalent figures
-// for wall clock were 35.9x of noise against 5.2x of signal — inverted.
-//
-// It is a THRESHOLD rather than a direction-only "must not grow", which noise
-// alone would trip.
-const maxCycleRatio = 2.5
+// wipeAlloc returns the bytes allocated so far, as of the last garbage
+// collection, by calls made from wipeTmp: the records of the allocation profile
+// whose stack holds it. The process total (runtime.MemStats.TotalAlloc) also
+// counts what the engine's own goroutines — the undo purge, page write-back —
+// allocate during the wipe, and how much of their work falls into which cycle is
+// up to the scheduler (rmp #3829).
+func wipeAlloc(t *testing.T) uint64 {
+	t.Helper()
+	var b strings.Builder
+	if err := pprof.Lookup("allocs").WriteTo(&b, 1); err != nil {
+		t.Fatalf("allocation profile: %v", err)
+	}
+	// The first line totals the whole process.
+	_, records, _ := strings.Cut(b.String(), "\n")
+	var total uint64
+	// A record is "live objects: live bytes [objects: bytes] @ addresses" and
+	// one line per frame; an empty line ends it.
+	for rec := range strings.SplitSeq(records, "\n\n") {
+		if !strings.Contains(rec, "cypher_test.wipeTmp+") {
+			continue
+		}
+		_, counts, ok := strings.Cut(rec, "[")
+		var objects, bytes uint64
+		if _, err := fmt.Sscanf(counts, "%d: %d]", &objects, &bytes); !ok || err != nil {
+			t.Fatalf("allocation profile record %q: %v", rec, err)
+		}
+		total += bytes
+	}
+	return total
+}
+
+// maxAllocRatio is the threshold of the allocation gates. The bytes a wipe
+// allocates ([wipeAlloc]) hardly depend on the scheduler, so it can be tighter:
+// TestDeleteCycleGateDetectsDegradation records both sides (rmp #3829).
+const maxAllocRatio = 1.5
 
 // singleStatementDeleteBudget bounds the one-statement delete below. The
 // assessment found that a single-statement delete of about 90 000 nodes

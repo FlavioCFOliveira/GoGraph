@@ -107,8 +107,8 @@ func TestHelloReady_BothOutcomes(t *testing.T) {
 		if _, ok := msgs[0].(*proto.Failure); !ok {
 			t.Fatalf("expected *proto.Failure, got %T", msgs[0])
 		}
-		if sess.state != StateFailed {
-			t.Fatalf("state after illegal HELLO: got %v, want FAILED", sess.state)
+		if sess.state != StateDefunct {
+			t.Fatalf("state after illegal HELLO: got %v, want DEFUNCT (protocol error, rmp #3717)", sess.state)
 		}
 	})
 }

@@ -28,7 +28,8 @@ import (
 func newWALStoreEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
 	t.Helper()
 	o, eng := portIOpenTemp(t, nil)
-	return eng, o.Graph(), o
+	g := o.Graph()
+	return eng, g, o
 }
 
 // drainOK runs query through eng.RunInTx, drains the result, and returns the

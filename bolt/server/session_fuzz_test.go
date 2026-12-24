@@ -307,7 +307,7 @@ func (l *fzWriteLedger) observe(msg any, prev, next State, ok, createRun bool) {
 	switch {
 	case createRun && prev == StateReady:
 		l.autoPending = true
-	case createRun && prev == StateTxReady:
+	case createRun && fzInTx(prev): // TX_STREAMING too: RUN opens a further stream (rmp #3716)
 		l.txCreates++
 	}
 	// An autocommit CREATE commits during its drain: a PULL/DISCARD that ends the

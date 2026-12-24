@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -19,16 +20,22 @@ import (
 // invariants (required properties) are checked at node finalisation by
 // [Tx.ValidateNode], as lpg.Graph.ValidateNode does.
 
-// validateProp runs the installed validator on one property value.
-func (t *Tx[N, W]) validateProp(key string, v value.PropertyValue) error {
+// validateProp checks one property value at the write boundary: a temporal,
+// also inside a list, must lie in the openCypher year range
+// (temporalbound.Check, rmp #3767) unless ctx carries temporalbound.KeepStored
+// (a migration copying an existing store); then the installed validator runs.
+func (t *Tx[N, W]) validateProp(ctx context.Context, key string, v value.PropertyValue) error {
+	if err := temporalbound.Check(key, v); err != nil && !temporalbound.Keeping(ctx) {
+		return err
+	}
 	return t.g.validateProperty(key, v)
 }
 
-// validateProps runs the installed validator on every property of props, in
-// order; the first refusal is returned.
-func (t *Tx[N, W]) validateProps(props []Property) error {
+// validateProps runs validateProp on every property of props, in order; the
+// first refusal is returned.
+func (t *Tx[N, W]) validateProps(ctx context.Context, props []Property) error {
 	for _, p := range props {
-		if err := t.validateProp(p.Key, p.Value); err != nil {
+		if err := t.validateProp(ctx, p.Key, p.Value); err != nil {
 			return err
 		}
 	}

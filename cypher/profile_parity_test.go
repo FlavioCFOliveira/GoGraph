@@ -299,6 +299,7 @@ var profileCorpus = []string{
 	"MATCH (a:P)-[:K]-(b:P) RETURN b.age",
 	"MATCH (a:P)-[:K*1..2]->(b:P) RETURN b.age",
 	"MATCH p = (a:P)-[:K*1..2]->(b:P) RETURN length(p)",
+	"MATCH (a:P)-[r:K]->(b:P) WITH [r] AS rs MATCH (x)-[rs*]-(y) RETURN x.age, y.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b:P) RETURN a.age, b.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b) RETURN a.age, b.age",
 	"MATCH (a:P) OPTIONAL MATCH (a)-[:K]->(b) RETURN a.age",
@@ -352,13 +353,16 @@ var profileCorpus = []string{
 
 	// Row sources that are not scans.
 	"UNWIND [1,2,3] AS x RETURN x",
+	// A pattern over a variable of unknown kind: EntityCheck (rmp #3843).
+	"MATCH (n:P) WHERE n.age = 3 WITH head([n, null]) AS m MATCH (m)-[:K]->(x) RETURN x.age",
+	"MATCH (n:P) WHERE n.age = 3 UNWIND [n, null] AS m MATCH (m)-[:K]->(x) RETURN x.age",
 	"RETURN 1 AS x",
 	"CALL db.labels() YIELD label RETURN label",
 
 	// Set operations — the plan ROOT here is built above buildOperator's
 	// recursion, which is how it stayed unmeasured until this gate was written.
-	"MATCH (n:P) RETURN n.age UNION MATCH (m:Q) RETURN m.age",
-	"MATCH (n:P) RETURN n.age UNION ALL MATCH (m:Q) RETURN m.age",
+	"MATCH (n:P) RETURN n.age AS age UNION MATCH (m:Q) RETURN m.age AS age",
+	"MATCH (n:P) RETURN n.age AS age UNION ALL MATCH (m:Q) RETURN m.age AS age",
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -122,7 +122,6 @@ type indexRangeConjunct struct {
 // gate, or when the child is not a label scan.
 func tryIndexIntersectionSeek(
 	sel *ir.Selection,
-	schema map[string]int,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
 	lblScan *ir.NodeByLabelScan,
@@ -246,7 +245,6 @@ func tryIndexIntersectionSeek(
 	if ps == nil {
 		op.RestrictToLabel(labelBitmapOf(g, lblScan.Label))
 	}
-	schema[nodeVar] = schemaWidth(schema)
 	indexIntersectBuildCount.Add(1)
 	return op, true
 }

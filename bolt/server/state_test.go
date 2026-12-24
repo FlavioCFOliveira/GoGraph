@@ -60,6 +60,21 @@ func TestTransition(t *testing.T) {
 			success:   true,
 			wantState: StateTxStreaming,
 		},
+		// RUN in TX_STREAMING opens a further stream (rmp #3716).
+		{
+			name:      "TX_STREAMING+Run+ok→TX_STREAMING",
+			current:   StateTxStreaming,
+			msg:       &proto.Run{},
+			success:   true,
+			wantState: StateTxStreaming,
+		},
+		{
+			name:      "TX_STREAMING+Run+fail→FAILED",
+			current:   StateTxStreaming,
+			msg:       &proto.Run{},
+			success:   false,
+			wantState: StateFailed,
+		},
 		{
 			name:      "TX_STREAMING+Pull+ok→TX_READY",
 			current:   StateTxStreaming,
@@ -96,21 +111,23 @@ func TestTransition(t *testing.T) {
 			success:   true,
 			wantState: StateReady,
 		},
-		// Pre-authentication RESET must not mint READY: it returns to NEGOTIATION
-		// so a HELLO is still required (task #1345).
+		// Pre-authentication RESET must not mint READY: it is illegal before
+		// READY and ends the connection (tasks #1345, #3713).
 		{
-			name:      "NEGOTIATION+Reset→NEGOTIATION",
+			name:      "NEGOTIATION+Reset→DEFUNCT",
 			current:   StateNegotiation,
 			msg:       &proto.Reset{},
 			success:   true,
-			wantState: StateNegotiation,
+			wantState: StateDefunct,
+			wantErr:   true,
 		},
 		{
-			name:      "CONNECTED+Reset→NEGOTIATION",
+			name:      "CONNECTED+Reset→DEFUNCT",
 			current:   StateConnected,
 			msg:       &proto.Reset{},
 			success:   true,
-			wantState: StateNegotiation,
+			wantState: StateDefunct,
+			wantErr:   true,
 		},
 		// ── GOODBYE from various states ──────────────────────────────────────
 		{
@@ -147,7 +164,7 @@ func TestTransition(t *testing.T) {
 			current:   StateConnected,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -155,7 +172,7 @@ func TestTransition(t *testing.T) {
 			current:   StateFailed,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -171,7 +188,7 @@ func TestTransition(t *testing.T) {
 			current:   StateReady,
 			msg:       &proto.Pull{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		// ── StateAuthentication (Bolt >= 5.1 pre-LOGON) (task #1470) ──────────
@@ -195,7 +212,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Logoff{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -210,7 +227,7 @@ func TestTransition(t *testing.T) {
 			current:   StateReady,
 			msg:       &proto.Logon{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -218,7 +235,7 @@ func TestTransition(t *testing.T) {
 			current:   StateTxReady,
 			msg:       &proto.Logon{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -226,7 +243,7 @@ func TestTransition(t *testing.T) {
 			current:   StateTxReady,
 			msg:       &proto.Logoff{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -234,7 +251,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Run{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -242,7 +259,7 @@ func TestTransition(t *testing.T) {
 			current:   StateAuthentication,
 			msg:       &proto.Begin{},
 			success:   true,
-			wantState: StateFailed,
+			wantState: StateDefunct,
 			wantErr:   true,
 		},
 		{
@@ -282,7 +299,7 @@ func TestStreamingTransition(t *testing.T) {
 		{"STREAMING+done→READY", StateStreaming, false, StateReady, false},
 		{"TX_STREAMING+hasMore→TX_STREAMING", StateTxStreaming, true, StateTxStreaming, false},
 		{"TX_STREAMING+done→TX_READY", StateTxStreaming, false, StateTxReady, false},
-		{"READY+hasMore→invalid", StateReady, true, StateFailed, true},
+		{"READY+hasMore→invalid", StateReady, true, StateDefunct, true},
 	}
 
 	for _, tc := range tests {
@@ -322,7 +339,7 @@ func TestHelloTransition(t *testing.T) {
 		{"NEGOTIATION+zero+ok→READY", StateNegotiation, proto.Version{}, true, StateReady, false},
 		{"NEGOTIATION+5.1+fail→FAILED", StateNegotiation, proto.Version{Major: 5, Minor: 1}, false, StateFailed, false},
 		// Out of state: delegates to Transition, which reports an illegal transition.
-		{"READY+5.1+ok→invalid", StateReady, proto.Version{Major: 5, Minor: 1}, true, StateFailed, true},
+		{"READY+5.1+ok→invalid", StateReady, proto.Version{Major: 5, Minor: 1}, true, StateDefunct, true},
 	}
 
 	for _, tc := range tests {

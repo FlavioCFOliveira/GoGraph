@@ -35,9 +35,12 @@ func parseSkip(v string) int64 {
 	return n
 }
 
-// Breakpoint checks whether GOGRAPH_CRASH_AT equals name; if so, it
-// sends SIGKILL to the current process to simulate an abrupt crash at
-// this exact execution point.
+// crashAt is the crash-injection check behind [Breakpoint]: it checks
+// whether GOGRAPH_CRASH_AT equals name; if so, it sends SIGKILL to the
+// current process to simulate an abrupt crash at this exact execution point.
+// [Breakpoint] calls it directly (crashpoint_crashonly.go) or after the
+// test-point hook when the build also carries the gograph_testpoint tag
+// (testpoint_enabled.go).
 //
 // # The countdown
 //
@@ -71,9 +74,9 @@ func parseSkip(v string) int64 {
 // callers cannot accidentally crash when the environment variable is
 // unset (where os.Getenv returns "").
 //
-// Breakpoint is safe for concurrent use: it reads an environment
+// crashAt is safe for concurrent use: it reads an environment
 // variable set once at process startup and decrements one atomic counter.
-func Breakpoint(name string) {
+func crashAt(name string) {
 	if name == "" {
 		return // guard: never match the empty env value
 	}
@@ -88,6 +91,6 @@ func Breakpoint(name string) {
 		// Self-kill via SIGKILL; cannot be caught or deferred.
 		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 		// Block until the signal is delivered (should be instant).
-		select {} //nolint:staticcheck // unreachable after SIGKILL; guards against fallthrough
+		select {} // unreachable after SIGKILL; guards against fallthrough
 	}
 }

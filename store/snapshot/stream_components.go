@@ -160,7 +160,7 @@ func (c *cursor) readInto(p []byte) error {
 func (c *cursor) skip(n uint64) error {
 	for n > 0 {
 		k := min(n, 1<<30)
-		d, err := c.br.Discard(int(k)) //nolint:gosec // G115: k <= 1<<30
+		d, err := c.br.Discard(int(k))
 		c.pos += int64(d)
 		if err != nil {
 			return unexpected(err)
@@ -400,6 +400,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 	if err != nil {
 		return nil, err
 	}
+	limit := uint64(max(bound, 0)) // bound is a size, never negative
 	var hdr [csrHeaderSize]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return nil, corrupt("header: %v", unexpected(err))
@@ -414,8 +415,8 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 	}
 	// The count bounds of readCSRLimited: every vertex and edge needs 8 bytes.
 	byteBudget := uint64(8 * maxCSRCount)
-	if bound > 0 && uint64(bound) < byteBudget {
-		byteBudget = uint64(bound)
+	if bound > 0 && limit < byteBudget {
+		byteBudget = limit
 	}
 	recordCap := min(byteBudget/8, maxCSRCount)
 	if nV > recordCap || nE > recordCap {
@@ -434,7 +435,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 			return nil, fail(err)
 		}
 		offLen = uint64(ol) //nolint:gosec // G115: non-negative int
-		if edgeEnd+offLen > uint64(bound) {
+		if edgeEnd+offLen > limit {
 			return nil, corrupt("codec weight offsets end %d past file size %d", edgeEnd+offLen, bound)
 		}
 		total, err := readUint64At(fsys, path, int64(edgeEnd+offLen-8)) //nolint:gosec // G115: < bound
@@ -444,7 +445,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 		if err != nil {
 			return nil, err
 		}
-		if total > byteBudget || total > maxInt || edgeEnd+offLen+total > uint64(bound) {
+		if total > byteBudget || total > maxInt || edgeEnd+offLen+total > limit {
 			return nil, corrupt("codec weights payload %d bytes exceeds file budget %d", total, bound)
 		}
 		r.codecTotal = total
@@ -460,7 +461,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 		r.info.Layout = snapstream.WeightsDense
 		r.info.WeightWidth = wsize
 	}
-	if weightsEnd > uint64(bound) {
+	if weightsEnd > limit {
 		return nil, corrupt("columns end %d past file size %d", weightsEnd, bound)
 	}
 
@@ -476,7 +477,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 			return nil, err
 		}
 	case snapstream.WeightsCodec:
-		if r.offs, err = r.cursorAt(fsys, path, edgeEnd, int64(offLen), 0); err != nil { //nolint:gosec // G115: <= bound
+		if r.offs, err = r.cursorAt(fsys, path, edgeEnd, int64(offLen), 0); err != nil {
 			return nil, err
 		}
 		if r.payload, err = r.cursorAt(fsys, path, edgeEnd+offLen, int64(r.codecTotal), 0); err != nil { //nolint:gosec // G115: <= bound
@@ -500,7 +501,7 @@ func openCSRStream(fsys fileSystem, path string, e *FileEntry) (*csrStream, erro
 		return nil, fmt.Errorf("snapshot: read %s: %w", CSRFile, err)
 	case flag == 1:
 		r.tail.pos++
-		if weightsEnd+1+8*nE > uint64(bound) {
+		if weightsEnd+1+8*nE > limit {
 			return nil, corrupt("handle block end %d past file size %d", weightsEnd+1+8*nE, bound)
 		}
 		r.handles = true
@@ -725,7 +726,7 @@ func (r *csrStream) readEdge(e *snapstream.CSREdge) error {
 	if r.info.Layout != snapstream.WeightsNone {
 		start := len(r.arena)
 		r.spans = append(r.spans, start)
-		r.arena = slices.Grow(r.arena, int(wl))[:start+int(wl)] //nolint:gosec // G115: wl <= payload total <= maxInt, bounded by the file size
+		r.arena = slices.Grow(r.arena, int(wl))[:start+int(wl)] // wl <= payload total <= maxInt, bounded by the file size
 		c := r.weights
 		if c == nil {
 			c = r.payload

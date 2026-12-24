@@ -211,8 +211,8 @@ var (
 	// ErrEntryTooLarge reports a key or entry above the format's maximum
 	// (MaxKeyBytes, MaxEntryBytes, or the FIXED widths). Nothing is changed.
 	ErrEntryTooLarge = errors.New("btree: entry too large")
-	// ErrInvalidKey reports a key of the wrong width for a FIXED tree, or a
-	// value of the wrong width.
+	// ErrInvalidKey reports a key of the wrong width for a FIXED tree, an
+	// empty key to store in a SLOTTED tree, or a value of the wrong width.
 	ErrInvalidKey = errors.New("btree: invalid key or value width")
 	// ErrKeyExists reports an insert of a key already present.
 	ErrKeyExists = errors.New("btree: key already present")
@@ -238,6 +238,11 @@ var (
 	ErrTooTall = errors.New("btree: tree height limit reached")
 	// ErrNotEmpty reports a bulk load into a tree that already has a root.
 	ErrNotEmpty = errors.New("btree: bulk load into a non-empty tree")
+	// ErrNoAnchorSlot reports a bulk load of an index.bin tree that found
+	// every bulk-load anchor slot lost to failed aborts whose pages still
+	// cannot be retired (anchor.go); it wraps the last retirement error.
+	// Nothing is changed; a reopen retires the pages and frees the slots.
+	ErrNoAnchorSlot = errors.New("btree: no bulk-load anchor slot")
 	// ErrUnsorted reports bulk-load input that is not strictly ascending.
 	ErrUnsorted = errors.New("btree: bulk-load keys not strictly ascending")
 	// ErrInvalidOp reports an op that does not apply to a B+tree page: a

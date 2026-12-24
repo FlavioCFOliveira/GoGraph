@@ -24,16 +24,15 @@ import (
 //             optionally filtered by the comprehension's WHERE predicate, and
 //             ending with a Projection of the comprehension's projection
 //             expression.
-//   - collectVar is the output variable that receives the collected list. When
-//             the comprehension is used inside a RETURN/WITH alias that is known
-//             to the caller, the caller passes that alias; otherwise the
-//             comprehension's String() representation is used as the name.
+//   - collectVar is a synthetic variable that receives the collected list. It is
+//             never the column's own name: the items of a projection do not see
+//             each other's columns, and a RollUpApply adds collectVar to the scope
+//             of the next item's comprehension (rmp #3854).
 
 // translatePatternComprehension builds the RollUpApply sub-tree for a
 // PatternComprehension expression found in a projection item.
 //
-// outer is the driving plan. outputVar is the name of the output variable
-// (usually the alias from the projection item).
+// outer is the driving plan. outputVar is the name of the output variable.
 func (t *translator) translatePatternComprehension(
 	pc *ast.PatternComprehension,
 	outer LogicalPlan,
@@ -41,19 +40,15 @@ func (t *translator) translatePatternComprehension(
 ) (LogicalPlan, error) {
 	// Collect outer variables for the Argument leaf. The leaf carries an
 	// explicit tag so the physical builder routes the matching
-	// exec.Argument instance allocated by RollUpApply. Use collectAllVars
-	// (recursive) rather than outer.Vars() (top-level only) so that
+	// exec.Argument instance allocated by RollUpApply. Use the variables in
+	// scope rather than outer.Vars() (top-level only) so that
 	// FromVar of an Expand outer — which Expand.Vars() omits — still ends
 	// up in the correlation set. Without this, matchPattern sees the
 	// leading node as unbound and falls back to a Cartesian Apply with a
 	// fresh AllNodesScan over the whole graph instead of correlating to
 	// the outer row.
-	var corrVars []string
-	if outer != nil {
-		corrVars = collectAllVars(outer)
-	}
 	tag := nextArgTag()
-	arg := NewArgumentWithTag(corrVars, tag)
+	arg := t.argument(t.facts(outer), false, tag)
 
 	// Translate the path pattern using the Argument leaf as the base.
 	// PatternComprehension.Pattern is a single *PathPattern; wrap it in a
@@ -72,7 +67,9 @@ func (t *translator) translatePatternComprehension(
 		}
 		pat := &ast.Pattern{Paths: []*ast.PathPattern{pp}}
 		var err error
-		inner, err = t.matchPattern(pat, arg, false)
+		leave := t.enterPerRow()
+		inner, err = t.matchPattern(pat, pc.Predicate, arg, false)
+		leave()
 		if err != nil {
 			return nil, err
 		}
@@ -106,10 +103,6 @@ func (t *translator) translatePatternComprehension(
 		}, inner)
 	}
 
-	if outputVar == "" {
-		outputVar = pc.String()
-	}
-
 	rua := NewRollUpApply(outer, inner, outputVar)
 	rua.ArgTag = tag
 	return rua, nil
@@ -121,12 +114,12 @@ func (t *translator) translatePatternComprehension(
 // on top of plan and substitutes a Variable reference to the synthetic
 // collected-list column. Non-comprehension items pass through unchanged.
 //
-// Top-level form (`RETURN [(n)-->(b) | b.name] AS list`): the surrounding
-// projection item collapses into a bare Variable reference to the
-// RollUpApply's output variable, mirroring the historical behaviour.
+// Top-level form (`RETURN [(n)-->(b) | b.name] AS list`): the comprehension is
+// extracted into a synthetic `__pc_<n>` column via RollUpApply, and the item
+// becomes a reference to it under the item's own column name.
 //
 // Nested form (`RETURN size([(n)-->(b) | 1]) AS deg`): the comprehension is
-// extracted into a synthetic `__pc_<n>` column via RollUpApply and the
+// extracted in the same way and the
 // surrounding expression (size(...)) is rewritten so the Variable reference
 // points at that column. The wrapping expression is preserved on the
 // projection item's Expr field so the physical projection still evaluates
@@ -136,9 +129,9 @@ func (t *translator) translatePatternComprehension(
 // comprehension lives inside an aggregate FunctionInvocation. The walker
 // rewrites the argument to reference the synthetic column, and the returned
 // rewrittenProj carries the same substitution so the caller's
-// detectAggregation sees count(__pc_<n>) rather than the raw comprehension.
+// [translator.aggregate] sees count(__pc_<n>) rather than the raw comprehension.
 //
-// This is called from translateReturn / translateWith BEFORE detectAggregation
+// This is called from translateReturn / translateWith BEFORE the aggregation
 // so the aggregation pipeline never observes a raw PatternComprehension.
 func (t *translator) projectionsWithComprehensions(
 	proj *ast.Projection,
@@ -152,29 +145,15 @@ func (t *translator) projectionsWithComprehensions(
 	rewrittenItems := make([]*ast.ProjectionItem, 0, len(proj.Items))
 	pcCounter := 0
 	for _, item := range proj.Items {
-		// Top-level PatternComprehension: keep the historical fast-path
-		// that collapses the projection item to a bare Variable.
-		if pc, ok := item.Expr.(*ast.PatternComprehension); ok {
-			outputVar := pc.String()
-			if item.Alias != nil {
-				outputVar = *item.Alias
-			}
-			var err error
-			plan, err = t.translatePatternComprehension(pc, plan, outputVar)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			regularItems = append(regularItems, ProjectionItem{
-				Name:       outputVar,
-				Expression: outputVar,
-			})
-			itemCopy := *item
-			itemCopy.Expr = &ast.Variable{Name: outputVar}
-			rewrittenItems = append(rewrittenItems, &itemCopy)
-			continue
+		if err := t.stopped(); err != nil {
+			return nil, nil, nil, err
+		}
+		column := projectionColumnName(item)
+		if pc, ok := item.Expr.(*ast.PatternComprehension); ok && item.Alias == nil {
+			column = pc.String()
 		}
 
-		// Walk the item expression for nested PatternComprehensions. Each
+		// Walk the item expression for PatternComprehensions. Each
 		// occurrence is hoisted into its own RollUpApply layer; the
 		// expression tree is rewritten to reference the synthetic
 		// column. The original expression survives only in the rewritten
@@ -186,12 +165,15 @@ func (t *translator) projectionsWithComprehensions(
 		}
 		plan = newPlan
 		regularItems = append(regularItems, ProjectionItem{
-			Name:       projectionColumnName(item),
+			Name:       column,
 			Expression: rewritten.String(),
 			Expr:       rewritten,
 		})
 		itemCopy := *item
 		itemCopy.Expr = rewritten
+		if _, ok := item.Expr.(*ast.PatternComprehension); ok {
+			itemCopy.Alias = &column // a reference to the synthetic column names none
+		}
 		rewrittenItems = append(rewrittenItems, &itemCopy)
 	}
 
@@ -201,8 +183,7 @@ func (t *translator) projectionsWithComprehensions(
 }
 
 // extractNestedPatternComprehensions walks e and replaces every
-// *ast.PatternComprehension found inside (but not at the top level —
-// callers handle the top-level case separately) with an
+// *ast.PatternComprehension, e itself included, with an
 // *ast.Variable reference to a synthetic `__pc_<n>` column produced by a
 // fresh RollUpApply layer over plan. counter is incremented per
 // extraction to keep synthetic names unique across an entire projection.

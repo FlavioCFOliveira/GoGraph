@@ -144,7 +144,9 @@ func TestLogoff_OutsideReady_FailsAndCloses(t *testing.T) {
 			c.run(t, "RETURN 1", nil)
 		}},
 		{"FAILED", func(t *testing.T, c *boltTestClient) {
-			c.sendRequest(t, &proto.Pull{N: -1, QID: -1}) // illegal in READY
+			// A failing query enters FAILED; an illegal message would close the
+			// connection instead (rmp #3717).
+			c.sendRequest(t, &proto.Run{Query: "THIS IS NOT CYPHER", Parameters: map[string]packstream.Value{}, Extra: map[string]packstream.Value{}})
 			c.recvFailure(t)
 		}},
 	} {

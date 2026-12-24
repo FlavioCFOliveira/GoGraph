@@ -22,6 +22,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
@@ -394,6 +395,26 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 	_, served, err := src.Aggregate(context.Background())
 	mustNoErr(t, err)
 	return served
+}
+
+// TestBSIIndex_MissingNamesDecline: for a label or a property key that was never created
+// the source declines, so the row path gives the aggregates of an empty set. It answered
+// null for sum (rmp #3925). Creating an index creates both names, so no statement is known
+// to come here.
+func TestBSIIndex_MissingNamesDecline(t *testing.T) {
+	testfw.Begin(t)
+	eng := NewEngine(lpgtest.StringFloat64(t))
+	riMust(t, eng, "CREATE (:L {p: 1})")
+	ps := pagedOf(portAView(t, eng.g))
+	for _, names := range [][2]string{{"Missing", "p"}, {"L", "missing"}, {"Missing", "missing"}} {
+		src := &pagedBSIAggSource{
+			shape: bsiAggShape{label: names[0], prop: names[1], kinds: []bsiAggKind{bsiAggSum, bsiAggCount}},
+			idx:   exec.NewPagedNodeIndex(ps, names[0], names[1], nil), cols: []int{0, 1}, width: 2,
+		}
+		if row, served, err := src.Aggregate(t.Context()); served || err != nil {
+			t.Errorf("%v: row %v, served %v, err %v; want the row path to answer", names, row, served, err)
+		}
+	}
 }
 
 // TestBSIIndex_SumOverflowErrorIsTheRowPaths checks the overflow case returns

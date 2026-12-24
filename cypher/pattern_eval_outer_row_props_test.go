@@ -246,16 +246,24 @@ func TestPatternPredicate_BoundVariableTypeConflict(t *testing.T) {
 			t.Errorf("%q: got %v, want a VariableTypeConflict", q, err)
 		}
 	}
-	// A binding whose static type is unknown — NULL, a parameter, a projected
-	// relationship or a list for a variable-length hop — compiles.
+	// A parameter has no static type: the statement compiles, and a value of the
+	// wrong kind is refused when it runs (rmp #3843), as Neo4j 5.26 refuses it.
+	for _, q := range []string{
+		`WITH $notRel AS r MATCH (a), (b) WHERE (a)-[r]->(b) RETURN a`,
+		`WITH $notRel AS n MATCH (b) WHERE (n)-->(b) RETURN b`,
+	} {
+		if err := run(q); err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
+			t.Errorf("%q: got %v, want an InvalidArgumentType", q, err)
+		}
+	}
+	// NULL, a projected relationship and a list for a variable-length hop compile
+	// and run.
 	for _, q := range []string{
 		`WITH null AS r MATCH (a), (b) WHERE (a)-[r]->(b) RETURN a`,
-		`WITH $notRel AS r MATCH (a), (b) WHERE (a)-[r]->(b) RETURN a`,
 		`MATCH ()-[r]->() WITH r MATCH (a), (b) WHERE (a)-[r]->(b) RETURN a`,
 		`MATCH ()-[r]->() WITH collect(r) AS rs MATCH (a), (b) WHERE (a)-[rs*]->(b) RETURN a`,
 		`WITH [] AS rs MATCH (a), (b) WHERE (a)-[rs*]->(b) RETURN a`,
 		`WITH null AS n MATCH (b) WHERE (n)-->(b) RETURN b`,
-		`WITH $notRel AS n MATCH (b) WHERE (n)-->(b) RETURN b`,
 		`MATCH (a)-[r]->(b) WHERE (a)-[r]->(b) RETURN a`,
 	} {
 		if err := run(q); err != nil {

@@ -13,6 +13,10 @@ import (
 // forward and reverse-edge adjacency lists (one slice per node) so
 // residual updates run in O(1) per edge.
 //
+// An edge added with an endpoint outside [0, N()) is not stored; the
+// network instead becomes invalid for good, and every flow entry point
+// over it reports [ErrInvalidEndpoints] (see [Network.AddEdge]).
+//
 // Concurrency: Network is not safe for concurrent mutation; AddEdge
 // and MaxFlow share the residual-capacity arrays without
 // synchronisation. Use a separate Network per goroutine, or
@@ -27,6 +31,9 @@ type Network struct {
 	heads  [][]int // edge indices per node (forward+reverse adjacency)
 	edgeTo []int   // destination of each edge
 	cap    []int   // remaining residual capacity per edge
+	// invalid is the sticky error set by the first AddEdge or
+	// AddCostEdge call with an endpoint outside [0, N()); nil otherwise.
+	invalid error
 }
 
 // NewNetwork returns an empty network with n nodes.
@@ -40,7 +47,17 @@ func (g *Network) N() int { return len(g.heads) }
 // AddEdge inserts a directed edge from src to dst with the given
 // capacity. Internally a reverse edge with zero capacity is added
 // so residuals are O(1) lookups.
+//
+// src and dst must lie in [0, N()). Otherwise AddEdge stores nothing
+// and marks the network invalid for good: [MaxFlowCtx],
+// [EdmondsKarpCtx] and [PushRelabelMaxFlowCtx] then return an error
+// wrapping [ErrInvalidEndpoints], and [MaxFlow], [EdmondsKarp] and
+// [PushRelabelMaxFlow] return 0. Capacity is validated by the
+// algorithm call (see [ErrCapacityOverflow]).
 func (g *Network) AddEdge(src, dst, capacity int) {
+	if !g.acceptEdge(src, dst) {
+		return
+	}
 	g.heads[src] = append(g.heads[src], len(g.edgeTo))
 	g.edgeTo = append(g.edgeTo, dst)
 	g.cap = append(g.cap, capacity)
@@ -64,7 +81,8 @@ func MaxFlow(g *Network, src, sink int) int {
 
 // MaxFlowCtx is the context-aware variant of [MaxFlow]. ctx.Err() is
 // checked at every BFS-level rebuild (the outer Dinic phase boundary)
-// AND inside the inner DFS augment at a 1<<12-step granularity, so
+// AND every 1<<12 steps of the inner DFS, counted across the
+// augmenting paths of the whole run, so
 // cancellation latency stays bounded even on a dense network whose
 // phases dominate the wall time. On cancellation returns
 // (totalSoFar, wrapped ctx.Err()).
@@ -74,7 +92,7 @@ func MaxFlow(g *Network, src, sink int) int {
 // they could; see [ErrCapacityOverflow] for the exact bound.
 func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 	defer metrics.Time("search.flow.MaxFlowCtx").Stop()
-	if err := validateEndpoints(g.N(), src, sink); err != nil {
+	if err := validateEndpoints(g, src, sink); err != nil {
 		metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
 		return 0, err
 	}
@@ -85,7 +103,7 @@ func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 	level := make([]int, g.N())
 	iter := make([]int, g.N())
 	stack := make([]int, 0, g.N())
-	total := 0
+	total, tick := 0, 0
 	for {
 		if err := ctx.Err(); err != nil {
 			metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
@@ -100,7 +118,7 @@ func MaxFlowCtx(ctx context.Context, g *Network, src, sink int) (int, error) {
 		for {
 			var f int
 			var aerr error
-			f, stack, aerr = augmentFlow(ctx, g, src, sink, capInf, level, iter, stack)
+			f, tick, stack, aerr = augmentFlow(ctx, g, src, sink, capInf, level, iter, stack, tick)
 			if aerr != nil {
 				metrics.IncCounter("search.flow.MaxFlowCtx.errors", 1)
 				return total, aerr
@@ -140,18 +158,21 @@ func buildLevel(g *Network, src, sink int, level []int) bool {
 // Iterative by design — recursion would blow up on deep layered
 // residual graphs at LDBC-SF10 scale (CLAUDE.md mandate).
 //
+// tick counts the steps of every call of one run: the caller passes the
+// returned count back, because a phase can consist of many paths shorter
+// than the poll stride.
+//
 // ctx cancellation is checked at a 1<<12-iteration granularity to
 // keep latency bounded on dense phases while not adding measurable
 // overhead to the inner loop (one and-mask + one ctx.Err() call per
 // 4096 stack ops).
-func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level, iter, stack []int) (pushed int, stackOut []int, err error) {
+func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level, iter, stack []int, tick int) (pushed, tickOut int, stackOut []int, err error) {
 	stack = append(stack[:0], src)
-	tick := 0
 	for len(stack) > 0 {
 		tick++
 		if tick&0xFFF == 0 {
 			if cerr := ctx.Err(); cerr != nil {
-				return 0, stack, cerr
+				return 0, tick, stack, cerr
 			}
 		}
 		v := stack[len(stack)-1]
@@ -172,7 +193,7 @@ func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level,
 				g.cap[e] -= push
 				g.cap[e^1] += push
 			}
-			return push, stack, nil
+			return push, tick, stack, nil
 		}
 		descended := false
 		for ; iter[v] < len(g.heads[v]); iter[v]++ {
@@ -193,5 +214,5 @@ func augmentFlow(ctx context.Context, g *Network, src, sink, pushLim int, level,
 			}
 		}
 	}
-	return 0, stack, nil
+	return 0, tick, stack, nil
 }

@@ -17,8 +17,9 @@ package exec
 //   - null: clear the node for `=` (replace); a no-op for `+=` (append);
 //   - any other kind (scalar, list): a runtime TypeError.
 //
-// The relationship whole-entity form on the MergeRelationship fast path is
-// unaffected (it has its own KVAction machinery).
+// The MergeRelationship fast path runs the literal-map form on its relationship
+// itself; every other whole-entity item of a relationship runs here, on
+// MergePattern.
 
 import (
 	"fmt"
@@ -120,21 +121,14 @@ func applyWholeEntityValueToNode(
 			}
 		}
 		return nil
-	case expr.NodeValue:
-		srcKey, ok := mut.ResolveNodeLabel(graph.NodeID(src.ID))
-		if !ok {
-			return nil // unresolvable source: no-op (null-source semantics)
+	case expr.NodeValue, expr.RelationshipValue:
+		props, ok, err := entitySourceProps(mut, src)
+		if err != nil || !ok {
+			return err
 		}
-		return copyPropsToNode(mut, mut.NodeProperties(srcKey), nodeKey, isReplace)
-	case expr.RelationshipValue:
-		s, ok1 := mut.ResolveNodeLabel(graph.NodeID(src.StartID))
-		d, ok2 := mut.ResolveNodeLabel(graph.NodeID(src.EndID))
-		if !ok1 || !ok2 {
-			return nil
-		}
-		return copyPropsToNode(mut, mut.EdgeProperties(s, d), nodeKey, isReplace)
+		return copyPropsToNode(mut, props, nodeKey, isReplace)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())}
 	}
 }
 
@@ -144,16 +138,11 @@ func applyWholeEntityValueToNode(
 // resolved, the stable per-instance handle.
 //
 // MergePattern needs this because it — not [MergeRelationship] — is the operator
-// that runs whenever a MERGE pattern has an unbound endpoint, and it used to skip
-// a whole-entity action on a chain relationship variable as "left to the
-// relationship machinery". That machinery is MergeRelationship's KVAction path,
-// which only ever sees the narrow both-endpoints-bound, all-literal-map shape, so
-// every other shape had no writer at all and was lost silently (rmp #2510).
+// that runs whenever a MERGE pattern has an unbound endpoint, or an item other than
+// a property or an all-literal map of the relationship (rmp #2510).
 //
-// Each write goes to the instance's own slot when a slot carries its handle,
-// and to the per-pair store otherwise ([setEdgeProp]), which is what reads
-// route through; each write counts one +properties. This is the rule
-// [MergePattern.applyRelAction] and [SetAllProperties.writeOne] already use.
+// Each write names the instance ([setEdgeProp]) and counts one +properties. This is
+// the rule [MergePattern.applyRelAction] and [SetAllProperties.writeOne] use.
 func applyWholeEntityValueToEdge(
 	mut GraphMutator,
 	targetVar, srcKey, dstKey string,
@@ -192,38 +181,53 @@ func applyWholeEntityValueToEdge(
 			}
 		}
 		return nil
-	case expr.NodeValue:
-		nodeKey, ok := mut.ResolveNodeLabel(graph.NodeID(src.ID))
-		if !ok {
-			return nil // unresolvable source: no-op (null-source semantics)
+	case expr.NodeValue, expr.RelationshipValue:
+		props, ok, err := entitySourceProps(mut, src)
+		if err != nil || !ok {
+			return err
 		}
-		return copyPropsToEdge(mut, mut.NodeProperties(nodeKey), srcKey, dstKey, handle, isReplace)
-	case expr.RelationshipValue:
-		s, ok1 := mut.ResolveNodeLabel(graph.NodeID(src.StartID))
-		d, ok2 := mut.ResolveNodeLabel(graph.NodeID(src.EndID))
-		if !ok1 || !ok2 {
-			return nil
-		}
-		return copyPropsToEdge(mut, relSourceProps(mut, s, d, src.ID), srcKey, dstKey, handle, isReplace)
+		return copyPropsToEdge(mut, props, srcKey, dstKey, handle, isReplace)
 	default:
-		return fmt.Errorf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())
+		return &expr.EvalError{Msg: fmt.Sprintf("TypeError: SET %s: expected a Map, Node or Relationship but was %s", targetVar, v.Kind())}
 	}
 }
 
-// relSourceProps reads the property map of the SOURCE relationship of a
-// whole-entity copy. Since rmp #2317 a [expr.RelationshipValue]'s ID is the
-// instance's stable handle, and reads route to the instance's own slot, so a
-// handle a slot carries reads that slot's cells; only a value no slot carries
-// falls back to the per-pair aggregate, which in a multigraph is the union over
-// parallel twins.
-//
-// [applyWholeEntityValueToNode]'s own relationship-source branch still reads the
-// aggregate unconditionally. Aligning it would change what `MERGE (n) ON CREATE
-// SET n = r` copies when r has parallel twins — a behaviour change on a path that
-// is correct for every non-parallel graph and outside rmp #2510's scope — so it is
-// deliberately left alone rather than altered in passing.
-func relSourceProps(mut GraphMutator, srcKey, dstKey string, handle uint64) map[string]lpg.PropertyValue {
-	return relInstanceProps(mut, srcKey, dstKey, handle)
+// nodeSourceProps returns the properties of the node nodeKey names, as the source of a
+// whole-entity copy (`SET a = b`). One this transaction has deleted has none to copy:
+// reading it is the error a property read of it is, as for a relationship
+// ([relSourceProps]).
+func nodeSourceProps(mut GraphMutator, nodeKey string) (map[string]lpg.PropertyValue, error) {
+	props := mut.NodeProperties(nodeKey)
+	if len(props) == 0 {
+		if id, ok := mut.ResolveNodeID(nodeKey); ok && mut.IsTombstoned(id) {
+			return nil, &expr.EvalError{Msg: "EntityNotFound: DeletedEntityAccess: cannot read properties of deleted node"}
+		}
+	}
+	return props, nil
+}
+
+// entitySourceProps returns the properties of src, the node or relationship a
+// whole-entity item copies. ok is false for an entity whose nodes do not resolve, which
+// is copied from as nothing.
+func entitySourceProps(mut GraphMutator, src expr.Value) (props map[string]lpg.PropertyValue, ok bool, err error) {
+	switch v := src.(type) {
+	case expr.NodeValue:
+		key, found := mut.ResolveNodeLabel(graph.NodeID(v.ID))
+		if !found {
+			return nil, false, nil
+		}
+		props, err = nodeSourceProps(mut, key)
+		return props, err == nil, err
+	case expr.RelationshipValue:
+		// The value's ID names the relationship; its nodes may hold others (rmp #3907).
+		ent, found := relValueEntity(mut, v)
+		if !found {
+			return nil, false, nil
+		}
+		props, err = relSourceProps(mut, ent)
+		return props, err == nil, err
+	}
+	return nil, false, nil
 }
 
 // copyPropsToEdge writes every entry of srcProps onto the edge with =/+=

@@ -439,28 +439,7 @@ func checkTreeLoose(src pageSource, k pagefile.FileKind, t *Tree, root, extent u
 // writable.
 func resumeFromShadow(ctx context.Context, t *testing.T, cut *shadow, t16 *Tree, n int) {
 	t.Helper()
-	h := newHarness(t, harnessOpts{frames: 2048, sub: deepFixed})
-	maxPage := map[pagefile.FileKind]uint64{}
-	for key, img := range cut.pages {
-		f, err := h.pager.NewPage(ctx, key.k, key.page)
-		if err != nil {
-			t.Fatal(err)
-		}
-		words := make([]uint64, PageSize/8)
-		for i := range words {
-			words[i] = le.Uint64(img[8*i:])
-		}
-		words[0] = 0 // page LSNs of the old log mean nothing to the new one
-		h.arena.StoreWords(f, 0, words)
-		h.frames.MarkDirty(f, uint64(max(h.wal.InsertPos(), 0)))
-		h.frames.ExclusiveRelease(f)
-		maxPage[key.k] = max(maxPage[key.k], key.page)
-	}
-	for k, p := range maxPage {
-		if err := h.allocs[k].Cover(p); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h := installShadow(ctx, t, cut, harnessOpts{frames: 2048, sub: deepFixed})
 	src := h.liveSource(ctx)
 	root, _, err := dirEntry(src, FirstUserTree+2)
 	if err != nil {
@@ -497,4 +476,33 @@ func resumeFromShadow(ctx context.Context, t *testing.T, cut *shadow, t16 *Tree,
 	if _, _, err := checkDirTree(src, tr, h.allocs[pagefile.FileKindIndex].Extent()); err != nil {
 		t.Fatalf("cut %d: T16 after resume: %v", n, err)
 	}
+}
+
+// installShadow installs a crash state into a fresh harness built with o, as
+// redo would leave the page cache, and returns the harness.
+func installShadow(ctx context.Context, t *testing.T, cut *shadow, o harnessOpts) *harness {
+	t.Helper()
+	h := newHarness(t, o)
+	maxPage := map[pagefile.FileKind]uint64{}
+	for key, img := range cut.pages {
+		f, err := h.pager.NewPage(ctx, key.k, key.page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		words := make([]uint64, PageSize/8)
+		for i := range words {
+			words[i] = le.Uint64(img[8*i:])
+		}
+		words[0] = 0 // page LSNs of the old log mean nothing to the new one
+		h.arena.StoreWords(f, 0, words)
+		h.frames.MarkDirty(f, uint64(max(h.wal.InsertPos(), 0)))
+		h.frames.ExclusiveRelease(f)
+		maxPage[key.k] = max(maxPage[key.k], key.page)
+	}
+	for k, p := range maxPage {
+		if err := h.allocs[k].Cover(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h
 }

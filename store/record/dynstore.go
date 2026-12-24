@@ -86,7 +86,35 @@ type DynStore struct {
 	restores sync.Pool
 	scan     atomic.Uint64
 	claims   [claimShards]claimShard
-	homes    [pagefile.MaxUndoStreams]atomic.Uint64
+	// onStep is a test seam (rmp #3942, export_test.go): when set, it is
+	// called at each [step]. Nil in production: one atomic load.
+	onStep atomic.Pointer[func(at step, id uint64)]
+	homes  [pagefile.MaxUndoStreams]atomic.Uint64
+}
+
+// step names a point of [DynStore.onStep]; the id it is called with is the node
+// or relationship concerned.
+type step uint8
+
+const (
+	// stepRestore: a slot restore of a rollback, after the undo record was
+	// copied out and before the first latch.
+	stepRestore step = iota
+	// stepPurge: a purge record, after purge chose what to free and before
+	// the first latch.
+	stepPurge
+	// stepRelRun: a read of a relationship's body run, before the copy.
+	stepRelRun
+	// stepChain: a read of an overflow chain, before its first page or head
+	// run; the id is the chain's owner.
+	stepChain
+)
+
+// at calls the test seam onStep, if set.
+func (s *DynStore) at(p step, id uint64) {
+	if f := s.onStep.Load(); f != nil {
+		(*f)(p, id)
+	}
 }
 
 // NewDynStore returns the dynamic-run store over cfg. It fails with an error
@@ -139,7 +167,8 @@ func (s *DynStore) isRunPage(page uint64) bool {
 func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes int,
 	head *[dynHeadWords]uint64, dst []uint64,
 ) (int, error) {
-	return s.readRunPrefix(ctx, r, ref, owner, kind, payloadBytes, payloadBytes, head, dst)
+	units, _, err := s.readRunPrefix(ctx, r, ref, owner, kind, payloadBytes, payloadBytes, head, dst)
+	return units, err
 }
 
 // readRunPrefix is [DynStore.readRun] copying only the first prefixBytes
@@ -148,38 +177,41 @@ func (s *DynStore) readRun(ctx context.Context, r *pagecache.Ring, ref PagePtr, 
 // kind and the whole payload length — and the bitmap span are validated as
 // readRun validates them; the payload beyond the prefix is neither copied nor
 // checked. It is the read of a test that needs one leading section of a body,
-// such as a node's labels ([Visibility.NodeLabels]).
+// such as a node's labels ([Visibility.NodeLabels]). It also returns the
+// section the run was copied in, a failed check included, for
+// [frameIO.unchangedSince].
 func (s *DynStore) readRunPrefix(ctx context.Context, r *pagecache.Ring, ref PagePtr, owner uint64, kind OwnerKind, payloadBytes, prefixBytes int,
 	head *[dynHeadWords]uint64, dst []uint64,
-) (int, error) {
+) (int, copySection, error) {
 	page, unit, ok := runLocation(ref)
 	if !ok {
-		return 0, corrupt("run reference malformed")
+		return 0, copySection{}, corrupt("run reference malformed")
 	}
 	if payloadBytes > MaxRunPayloadBytes || unit+RunUnits(payloadBytes) > DynUnitsPerPage {
-		return 0, dynCorrupt(page, "run does not fit its page")
+		return 0, copySection{}, dynCorrupt(page, "run does not fit its page")
 	}
 	if prefixBytes < 0 || prefixBytes > payloadBytes {
-		return 0, fmt.Errorf("%w: run prefix of %d bytes for a payload of %d", ErrInvalidConfig, prefixBytes, payloadBytes)
+		return 0, copySection{}, fmt.Errorf("%w: run prefix of %d bytes for a payload of %d", ErrInvalidConfig, prefixBytes, payloadBytes)
 	}
 	n := (DynRunHeaderBytes + prefixBytes + 7) / 8
 	if len(dst) < n {
-		return 0, fmt.Errorf("%w: run buffer of %d words for %d", ErrInvalidConfig, len(dst), n)
+		return 0, copySection{}, fmt.Errorf("%w: run buffer of %d words for %d", ErrInvalidConfig, len(dst), n)
 	}
 	if err := s.checkRunPage(page); err != nil {
-		return 0, err
+		return 0, copySection{}, err
 	}
-	if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindProps, page, head[:], runWord(unit), dst[:n]); err != nil {
-		return 0, err
+	sc, err := s.io.copyWordsSection(ctx, r, pagefile.FileKindProps, page, head[:], runWord(unit), dst[:n])
+	if err != nil {
+		return 0, copySection{}, err
 	}
 	h, err := checkRunHeader(head, page, unit, dst[0], dst[1])
 	if err != nil {
-		return 0, err
+		return 0, sc, err
 	}
 	if h.owner != owner || h.kind != kind || h.payload != payloadBytes {
-		return 0, dynCorrupt(page, "run does not belong to the record that references it")
+		return 0, sc, dynCorrupt(page, "run does not belong to the record that references it")
 	}
-	return h.units, nil
+	return h.units, sc, nil
 }
 
 // checkRun validates the page head and the run header at unit of page and

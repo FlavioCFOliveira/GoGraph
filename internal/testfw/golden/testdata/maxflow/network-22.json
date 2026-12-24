@@ -1,0 +1,1 @@
+{"schema":1,"family":"maxflow","name":"network-22","seed":"CB95EE4F3F7DAEDF","generator_sha256":"62ca027bd11156ac4890fc1ce448f4abd7a0f7a7cb7d9d23122eee91ba089fe4","networkx":"3.2.1","scipy":"1.13.1","numpy":"2.0.2","graph":{"n":2,"arcs":[[0,0],[1,1],[1,1],[1,1]],"caps":[14,9,2,11],"costs":[2,0,0,5],"source":1,"target":0},"params":{},"values":{"value":0}}

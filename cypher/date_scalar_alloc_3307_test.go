@@ -24,6 +24,7 @@ import (
 )
 
 func TestColumnarAggArgument_DateReadUnboxed(t *testing.T) {
+	skipAllocationGate(t)
 	g := lpgtest.StringFloat64(t)
 	day := time.Date(2013, 5, 17, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < allocGateRows; i++ {

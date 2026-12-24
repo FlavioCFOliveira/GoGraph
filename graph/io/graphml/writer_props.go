@@ -168,6 +168,9 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 	case lpg.PropTemporal:
 		// "<kind>:<canonical text>", e.g. "date:2024-02-29" (rmp #3186).
 		t, _ := v.Temporal()
+		if err := checkTemporalRange(t); err != nil {
+			return "", err
+		}
 		text, err := t.MarshalText()
 		if err != nil {
 			return "", err
@@ -251,6 +254,9 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 	case "temporal":
 		var t lpg.Temporal
 		if err := t.UnmarshalText([]byte(s)); err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
+		}
+		if err := checkTemporalRange(t); err != nil {
 			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse temporal %q: %w", s, err)
 		}
 		return lpg.TemporalValue(t), nil
@@ -453,18 +459,13 @@ func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*
 // it built (nil when the document has no <graph> element) even on error, so
 // the caller closes it.
 func readWithProps(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
-	if maxBytes > 0 {
-		r = newLimitReader(r, maxBytes)
-	}
-	dec := xml.NewDecoder(r)
-
 	var (
 		g         *lpg.Graph[string, int64]
 		keyIndex  map[string]keyDecl
 		weightKey string
 		added     int
 	)
-	err := streamGraphMLFirstGraph(ctx, dec,
+	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
 		func(keys []keyDecl) error {
 			// Index <key> declarations by id so data elements resolve in O(1);
 			// track the weight key separately. Keys precede <graph> per the

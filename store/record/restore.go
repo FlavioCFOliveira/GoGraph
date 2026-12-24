@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -41,6 +42,22 @@ type IndexRestorer interface {
 	UndoBit(ctx context.Context, rec *undo.Record, lg btree.Logger) (bool, error)
 }
 
+// UndoneIndexer is told of the rollback of a node or relationship version before
+// the version is replaced (store/index *Indexes implements it): it logs what purge
+// needs to remove the index entries that only the undone version justified
+// (rmp #3972). It is called holding no latch and before the step takes its WAL
+// credits; it must be repeatable, since a step that fails runs again.
+//
+// Implementations are safe for concurrent use by any number of goroutines.
+type UndoneIndexer interface {
+	LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error
+	// LogUndoneChain is told the same before the rollback of the CHAINALLOC record
+	// rec. A write that changes a version of its own statement in place (sprint
+	// decision D570) allocates its chain after the UPDATE record of the version, so
+	// rollback frees the chain first, while the version still names it.
+	LogUndoneChain(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error
+}
+
 // RollbackRouter implements [undo.Restorer]: it routes each undo record of a
 // rollback to the store that owns its target — node and relationship records,
 // dense entries, schema records, user keys, overflow chains, and the indexes.
@@ -57,6 +74,7 @@ type RollbackRouter struct {
 	UserKeys *UserKeyStore
 	Chains   *ChainStore
 	Index    IndexRestorer
+	Undone   UndoneIndexer // optional
 }
 
 var _ undo.Restorer = (*RollbackRouter)(nil)
@@ -81,6 +99,11 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 		if r.Chains == nil {
 			return fmt.Errorf("%w: rollback of CHAINALLOC without a chain store", ErrInvalidConfig)
 		}
+		if r.Undone != nil {
+			if err := r.Undone.LogUndoneChain(ctx, rec, lg); err != nil {
+				return err
+			}
+		}
 		if err := lg.TakeCredits(ctx); err != nil {
 			return err
 		}
@@ -88,6 +111,11 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 	case undo.KindUpdate:
 	default:
 		return corrupt("rollback met an undo record kind it cannot undo")
+	}
+	if r.Undone != nil && (rec.TargetKind == undo.TargetNode || rec.TargetKind == undo.TargetRel) {
+		if err := r.Undone.LogUndone(ctx, rec, lg); err != nil {
+			return err
+		}
 	}
 	switch rec.TargetKind {
 	case undo.TargetNode:
@@ -101,6 +129,9 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 	case undo.TargetRel:
 		if r.Rels == nil {
 			break
+		}
+		if err := r.dropUnusedSubtrees(ctx, rec); err != nil {
+			return err
 		}
 		if err := lg.TakeCredits(ctx); err != nil {
 			return err
@@ -128,6 +159,45 @@ func (r *RollbackRouter) Restore(ctx context.Context, rec *undo.Record, lg *undo
 		return corrupt("rollback met an UPDATE target kind it cannot undo")
 	}
 	return fmt.Errorf("%w: rollback of target kind %d without its store", ErrInvalidConfig, rec.TargetKind)
+}
+
+// dropUnusedSubtrees drops the empty dense sub-trees of the end nodes of the
+// relationship that rec, an INSERTED record, created, when it is the first such
+// record this rollback undoes: the last relationship of the transaction. The
+// transaction may have created a sub-tree for it and ended before it logged an
+// entry there, and no other undo record names the node then (rmp #3967). For
+// every earlier relationship the entries are logged, because a transaction whose
+// relationship change fails half-way must roll back ([ErrRelIncomplete]), and
+// purge drops the sub-trees those entries name ([DensePurger]).
+//
+// Rollback undoes the record of a relationship after everything the transaction
+// wrote for its adjacency, so its slot still names both nodes. The drop comes
+// before the CLR of the slot, and the transaction is remembered after the drop:
+// a rollback that stops in between, by a crash too, repeats it. The drop takes
+// WAL credits itself, so none are held here.
+func (r *RollbackRouter) dropUnusedSubtrees(ctx context.Context, rec *undo.Record) error {
+	if r.Dense == nil || rec.Flags&undo.FlagInserted == 0 || rec.TargetID > MaxRelID {
+		return nil
+	}
+	checked := &r.Dense.rolledBack[mvcc.TxIDStream(rec.TxID)%len(r.Dense.rolledBack)]
+	if checked.Load() == rec.TxID {
+		return nil
+	}
+	var w [RelSlotWords]uint64
+	rel, err := r.Rels.ReadSlot(ctx, rec.TargetID, &w)
+	if err != nil {
+		return err
+	}
+	if rel.Header.Stamp != rec.TxID {
+		return nil // not the version the record created: the restore reports it
+	}
+	for _, node := range [...]uint64{rel.Src, rel.Dst} {
+		if _, err := r.Dense.forest.DropEmpty(ctx, node); err != nil {
+			return fmt.Errorf("record: drop unused dense sub-tree of node %d: %w", node, err)
+		}
+	}
+	checked.Store(rec.TxID)
+	return nil
 }
 
 // takeCLRCredits takes the WAL credits of lg's record when lg is a rollback
@@ -164,6 +234,7 @@ func (s *DynStore) restoreScratch() *restoreScratch {
 // expected current words, the words to store, and the run work on the body's
 // dynamic page.
 type slotRestore struct {
+	rec         *undo.Record // the UPDATE record undone
 	rewriteBody []byte
 	kind        pagefile.FileKind
 	pageType    pagefile.PageType
@@ -186,9 +257,12 @@ func (e *errAfterChange) Unwrap() error { return e.err }
 // restoreSlot applies sp under its latches and logs it as one CLR through lg:
 // the record page (whose slot must still hold sc.cur), then the run's dynamic
 // page, then the space-map page when freeing the run changes the page's class.
+// The undo pointer it restores is the back-link the undo record holds under the
+// record page's latch, 0 when purge has cut it since the record was copied out.
 // It returns errRetry when the slot changed since sc.cur was copied, and an
 // *errAfterChange when logging failed after the frames changed.
 func (s *DynStore) restoreSlot(ctx context.Context, sp *slotRestore, sc *restoreScratch, lg *undo.CLRLogger) error {
+	s.at(stepRestore, sp.owner)
 	io := &s.io
 	run := sp.freeRun
 	if run.IsNull() {
@@ -249,6 +323,13 @@ func (s *DynStore) restoreSlot(ctx context.Context, sp *slotRestore, sc *restore
 	}
 	if !sp.rewriteRun.IsNull() && RunUnits(len(sp.rewriteBody)) > rh.units {
 		return dynCorrupt(run.Page(), "before-image body does not fit the run it was written in")
+	}
+	link, err := lg.CurrentBackLink(ctx, sp.rec)
+	if err != nil {
+		return err
+	}
+	if link.IsNull() {
+		sc.next[1] = 0 // the header's undo pointer (§7.1)
 	}
 	if !sp.freeRun.IsNull() {
 		want := SpaceClass(dh.bm.freeUnits() + rh.units)
@@ -380,7 +461,7 @@ func (s *NodeStore) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRL
 		curDyn := h.Flags&FlagHasDyn != 0
 		sp := slotRestore{
 			kind: pagefile.FileKindNodes, pageType: pagefile.PageTypeNodeRecords, page: page,
-			owner: id, ownerKind: OwnerNode, firstWord: slotWord(slot), words: NodeSlotWords,
+			rec: rec, owner: id, ownerKind: OwnerNode, firstWord: slotWord(slot), words: NodeSlotWords,
 		}
 		switch {
 		case rec.Flags&undo.FlagNewRun != 0:
@@ -480,7 +561,7 @@ func (s *RelStore) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRLo
 		}
 		sp := slotRestore{
 			kind: pagefile.FileKindRels, pageType: pagefile.PageTypeRelRecords, page: page,
-			owner: id, ownerKind: OwnerRel, firstWord: relSlotWord(slot), words: RelSlotWords,
+			rec: rec, owner: id, ownerKind: OwnerRel, firstWord: relSlotWord(slot), words: RelSlotWords,
 		}
 		if curDyn {
 			if !inserted && prev.Flags&FlagHasDyn != 0 && img.Slot.DynRef == sl.DynRef {

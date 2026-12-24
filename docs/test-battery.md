@@ -6,17 +6,15 @@ It is the single authoritative reference for anyone who wants to extend
 the suite, add a new shape, or integrate a new algorithm into the
 correctness pipeline.
 
+For the randomised test framework (`internal/testfw`: seeds and reproduction,
+crash and fault simulation, oracles, conformance suites, batteries), see
+[docs/test-framework.md](test-framework.md).
+
 For the three-layer test discipline and CI integration, see
-[docs/test-layers.md](test-layers.md). For the Deterministic Simulation Testing
-harness — the seed-reproducible, VOPR-modelled simulator that drives the engine
-through randomised operations and faults and checks it against a
-correct-by-construction oracle (including the `search/` algorithm battery) — see
-[docs/dst.md](dst.md). For the isolation harness — the scripted, EXHAUSTIVE,
-deterministic enumeration of a concurrent scenario's interleavings, modelled on
-PostgreSQL's `src/test/isolation` — see
-[docs/isolation-harness.md](isolation-harness.md). The two are complementary:
-DST samples a large space at random, while the isolation harness certifies a
-small one completely.
+[docs/test-layers.md](test-layers.md). For the isolation harness — the scripted,
+EXHAUSTIVE, deterministic enumeration of a concurrent scenario's interleavings,
+modelled on PostgreSQL's `src/test/isolation` — see
+[docs/isolation-harness.md](isolation-harness.md).
 
 ---
 
@@ -32,6 +30,7 @@ small one completely.
    - [`internal/crashpoint` and `internal/crashinject`](#internalcrashpoint-and-internalcrashinject)
    - [`internal/subproc`](#internalsubproc)
 7. [Golden-file helper (`internal/goldens`)](#golden-file-helper-internalgoldens)
+   - [Algorithm oracles and goldens](#algorithm-oracles-and-goldens)
    - [Isolation harness (`internal/isolationtest`)](#isolation-harness-internalisolationtest)
    - [Anomaly classifier (`internal/anomaly`)](#anomaly-classifier-internalanomaly)
 8. [Test layers quick-reference](#test-layers-quick-reference)
@@ -279,23 +278,32 @@ breakpoints by importing it directly:
 crashpoint.Breakpoint("checkpoint.p2-snapshot-published-pre-truncate")
 ```
 
-**`Breakpoint` is gated by the `gograph_crashinject` build tag, and the tag is
-what makes it live.** Two implementations are selected at compile time:
+**`Breakpoint` is gated by two build tags, `gograph_crashinject` (crash) and
+`gograph_testpoint` (test-point hook); without either it is inert.** The
+implementation is selected at compile time:
 
-- `crashpoint_disabled.go` (`//go:build !gograph_crashinject`) — the default,
-  and what every released binary links. `Breakpoint` is an empty function: it
-  does not read `GOGRAPH_CRASH_AT`, links no syscall, and the compiler elides
-  it. An inherited `GOGRAPH_CRASH_AT` therefore cannot kill a production
-  process, and the durability paths pay nothing per call.
-- `crashpoint_enabled.go` (`//go:build gograph_crashinject`) — the active hook.
-  `Breakpoint(name)` returns immediately when `GOGRAPH_CRASH_AT` is unset or
+- `crashpoint_disabled.go` (`//go:build !gograph_crashinject && !gograph_testpoint`)
+  — the default, and what every released binary links. `Breakpoint` is an empty
+  function: it does not read `GOGRAPH_CRASH_AT`, links no syscall, and the
+  compiler elides it. An inherited `GOGRAPH_CRASH_AT` therefore cannot kill a
+  production process, and the durability paths pay nothing per call.
+  `SetHook` is a no-op.
+- `crashpoint_enabled.go` (`//go:build gograph_crashinject`) — the crash check
+  `crashAt(name)`: it returns immediately when `GOGRAPH_CRASH_AT` is unset or
   does not equal `name`; on a match it sends itself SIGKILL, simulating an
   abrupt crash at that exact execution point. `GOGRAPH_CRASH_AFTER=n` lets the
   first `n` matching hits through and kills on the `(n+1)`th, so a breakpoint on
   a hot path can be moved past the degenerate first-commit window into the
-  steady state where several writers are in flight.
+  steady state where several writers are in flight. `crashpoint_crashonly.go`
+  (`gograph_crashinject && !gograph_testpoint`) makes `Breakpoint` call it.
+- `testpoint_enabled.go` (`//go:build gograph_testpoint`) — `Breakpoint(name)`
+  first calls the hook installed with `crashpoint.SetHook` (held in an
+  `atomic.Pointer`), then the crash check; `testpoint_nocrash.go` supplies an
+  inert crash check when `gograph_crashinject` is absent. The test actions built
+  on the hook (`Install`, `Yield`, `FailAt`, `Barrier`, `Record`) live in
+  `internal/testfw/tpoint`, whose files all carry the `gograph_testpoint` tag.
 
-The exported API is identical in both modes, so call sites never change. Run
+The exported API is identical in every mode, so call sites never change. Run
 the battery with `make test-crashinject`, or `go test -tags=gograph_crashinject`.
 Every crash test is itself headed `//go:build gograph_crashinject`, so without
 the tag those tests are not compiled at all: `go test -list '.*'
@@ -401,12 +409,32 @@ On mismatch, reports a unified diff. With `-update` or
 (temp file + rename) and continues. Call `goldens.UpdateRequested()`
 in `TestMain` to gate conditional generation logic.
 
+### Algorithm oracles and goldens
+
+`internal/testfw/oracle` judges the graph algorithms: seeded input domains, independent reference
+implementations, certificates, variant duels and error-contract harnesses. Its references read the
+generated arc list and call no production algorithm.
+
+`internal/testfw/golden` holds 710 results computed offline by networkx 3.2.1, scipy 1.13.1 and
+numpy 2.0.2. Tests read the JSON and never run Python. After changing
+`testdata/corpus/MANIFEST.json`, an oracle generator or `gen/nx_goldens.py`, regenerate from the
+module root:
+
+```bash
+python3 -m venv <dir>
+<dir>/bin/python -m pip install networkx==3.2.1 scipy==1.13.1 numpy==2.0.2
+make testfw-goldens TESTFW_PYTHON=<dir>/bin/python
+```
+
+`TestGoldenCorpusDrift` fails when a generator no longer reproduces a stored graph from its seed;
+`TestGoldens` fails when a golden is missing, malformed or written by another version of the script.
+
 ### Isolation harness (`internal/isolationtest`)
 
 Package: `github.com/FlavioCFOliveira/GoGraph/internal/isolationtest`
 
-The scripted, **exhaustive**, deterministic counterpart of the randomised DST
-battery, modelled on PostgreSQL's `src/test/isolation` (read at commit
+The scripted, **exhaustive**, deterministic enumeration of a concurrent
+scenario's interleavings, modelled on PostgreSQL's `src/test/isolation` (read at commit
 `0ec3f048`). A spec declares named sessions holding named steps; the harness runs
 **every** interleaving that preserves each session's own step order, and diffs the
 rendered transcript against `testdata/<spec>.golden`.
@@ -473,7 +501,7 @@ difference bites. The runtime helpers nest correctly:
 `testlayers.IsSoak` is true under any of `soak`, `nightly`, `soakfull` or
 `stress`, so `RequireSoak` passes under `-tags=nightly`. **Compile-time gating
 does not nest**: a file headed `//go:build soak` is not compiled by
-`-tags=nightly` alone, and 13 such soak-only files exist in the tree (plus two
+`-tags=nightly` alone, and 6 such soak-only files exist in the tree (plus one
 headed `//go:build soakfull`). That is why `make test-nightly` passes
 `-tags=soak,nightly,soakfull` rather than `-tags=nightly` — use the make
 target, not the bare tag, to get the whole superset.
@@ -483,7 +511,7 @@ it needs `-tags=gograph_crashinject` (`make test-crashinject`) and is inert
 without it. See
 [`internal/crashpoint` and `internal/crashinject`](#internalcrashpoint-and-internalcrashinject).
 
-The short-layer budget is enforced by `scripts/pkg_time_budget.sh`,
+The short-layer budget is reported, without failing the run, by `scripts/pkg_time_budget.sh`,
 which `make test-short` pipes its output through, so every `make ci` reads it.
 **The figures are deliberately not repeated here** — they live in one place, with
 the measurements and the exceptions that justify them, because three documents

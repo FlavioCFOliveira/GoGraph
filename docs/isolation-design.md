@@ -58,7 +58,10 @@ registers; it is not stored in versions.
   stream. A transaction holds one stream exclusively from its first write
   (`CommitStatus.Begin`, which mints the txid and stores ACTIVE before the
   first stamp reaches a page) until its commit is published or its rollback
-  ends. Its entry is `ring[stream][seq mod 256]`.
+  ends. Its entry is `ring[stream][seq mod 256]`. Purge removes the entry,
+  which it finds through the transaction's TXHDR; a transaction whose first
+  write fails before the TXHDR exists has stamped nothing and removes its own
+  entry when it ends (rmp #3973).
 - **Entry.** Two atomic words: a tag (the txid without flag bits; 0 = free)
   and a state word (kind ACTIVE, ABORTING, ABORTED(freeTS) or
   COMMITTED(ts); ACTIVE may carry the `stCommitting` bit).
@@ -146,6 +149,15 @@ after `Clock.AwaitVisible(c)` (decision D577). `Tx.CommitTS` does not wait;
 a caller that needs its next snapshot to include the commit uses
 `lpg.Session` (`Session.Observe`, `Session.Await`), as the Cypher session
 and each Bolt connection do.
+
+A caller that skips this wait and, in its next transaction, writes an item its
+previous commit wrote can be refused with `mvcc.ErrSerializationConflict`: while
+a concurrent writer's earlier commit holds the frontier back, the new snapshot
+precedes the caller's own commit, whose version of the item is then committed
+after the snapshot (first-committer-wins). `TestViewSnapshotIsolation` (task
+3728) met this on the user-key entry (`ID_BY_KEY`, attributed to
+`mvcc.StoreNodeExistence`) of a node the writer had created in its previous
+transaction, and waits with `Graph.AwaitVisible` after each commit.
 
 ## 5. Reading a record — undo-chain reads
 
@@ -317,6 +329,26 @@ stamp, and no other transaction's undo record carries it in a
 (§7.1). A rollback interrupted by its context finishes on the bounded pool;
 a rollback interrupted by `Close` resumes as a recovery loser (§11.5).
 
+### 8.1 A write that fails half-way
+
+A write of a transaction logs several changes: a relationship logs its record,
+the adjacency entries of both endpoints and its index entries. When it fails, or
+panics, after the first of them, the transaction holds a part of a write, and
+that part must not commit (rmp #3968).
+
+- Every exported write of `paged.Tx` ends in `Tx.endWrite`, which compares the
+  number of changes the transaction logged (`undo.Tx.Writes`) with the number at
+  the end of the last complete write. An error after a new change is kept.
+- Later writes are refused with `paged.ErrWriteFailed`, which wraps the first
+  error. `Tx.CommitTS` rolls the transaction back and returns it, whether or not
+  the caller handled the error of the write. It refuses in the same way when a
+  change was logged by a write that never ended.
+- A write refused before it logged anything (a missing node, a node that keeps
+  relationships, an ended context) leaves the transaction usable.
+- A refused UNIQUE value ends the transaction: the record that holds the value
+  is written before its index entry.
+- A transaction doomed by a conflict (§7.3) returns the conflict instead.
+
 ## 9. Purge safety
 
 `undo.Purger.pass` (`store/undo/purge.go`, format §15.6) samples
@@ -464,14 +496,21 @@ Hence: durable before acknowledged, and durable before visible.
   by recovery at the next open.
 - `Graph.stopIfFatal` fail-stops the store on `wal.ErrDurabilityFailed`,
   `pagefile.ErrStoreUnavailable` or `undo.ErrFailed` raised by any write
-  operation (decision D606).
+  operation (decision D606) and by the schema statements `Graph.CreateIndex`,
+  `Graph.PopulateIndex` and `Graph.CreateConstraint`, whose token creation and
+  index bulk build run outside a transaction operation (rmp #3743).
+- A page write-back that fails outside any transaction (eviction, checkpoint)
+  fail-stops the pager; `Graph.usable` reads `Pager.Err` and records it as the
+  graph's fail-stop cause, so `Begin`, `Update`, reads and `Tx.Commit` are
+  refused with `pagefile.ErrStoreUnavailable` (rmp #3742).
 - Bolt maps the class to a DatabaseError, which drivers do not retry
   (`bolt/server` `TestFailureCode_DurabilityFailureIsNotRetriedByTheRealDriver`).
 
 ### 11.4 WAL before data, and limits
 
 - `pagecache.Pager.WriteBack` calls `WALGate.EnsureDurable(page LSN)` before
-  `WriteAt`; a failure fail-stops the pager (`store/pagecache/pager.go`).
+  `WriteAt`, with the LSN of the replaced content for a page that a cancelled
+  allocation zeroed (rmp #3950); a failure fail-stops the pager (`store/pagecache/pager.go`).
   Uncommitted pages may be written back (steal, D1a); their undo is
   WAL-logged, so recovery can undo them.
 - A COMMIT record larger than half of the WAL buffer is refused before
@@ -513,6 +552,7 @@ healthy (§5, §9). Regression tests: `store/record`
 | Concurrent MERGE | `cypher/merge_race_test.go`: `TestMerge_ConcurrentSameKey_Unique`, `TestMerge_ConcurrentSameKey_NoConstraint`, `TestMerge_SerialSameKey` |
 | Writer place and wait budget (3550/3553) | `graph/lpg/paged/handoff_place_test.go`: `TestWokenWriterKeepsItsPlace`, `TestRefusedWriterKeepsItsPlace`, `TestImplicitWriteWaitBudgetExceeded` |
 | Visible on return (D577) | `graph/lpg/paged/visible_d577_test.go` `TestD577SequentialUpdatesSeeEachOther` |
+| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable` |
 | Panic settlement (D653) | `graph/lpg/paged/commit_panic_d653_test.go`: `TestCommitPanicAfterDurablePublishesTheCommit`, `TestCommitPanicBeforeTimestampRollsBack` |
 | Revocation | `store/undo/retention_engine_test.go` `TestRetention_ErrSnapshotTooOldAboveBudget` |
 | Group commit fail-all | `store/wal/syncgroup_test.go` `TestSyncGroup_FailAll` |

@@ -241,8 +241,24 @@ func (op *DetachDelete) Next(out *Row) (bool, error) {
 	// Tombstone the node so subsequent scans treat it as absent.
 	op.mutator.RemoveNode(nodeKey)
 
-	*out = childRow
+	*out = op.markRowDeleted(childRow, nodeID)
 	return true, nil
+}
+
+// markRowDeleted returns row with the target variable's column marked Deleted,
+// so a later property or label read raises EntityNotFound, as after DELETE
+// ([DeleteNode.markRowDeleted]), instead of answering from a node value an
+// earlier projection materialised (rmp #3782). The row is returned unchanged when
+// the target is not a variable of the row.
+func (op *DetachDelete) markRowDeleted(row Row, nodeID graph.NodeID) Row {
+	col, ok := op.schema[op.nodeVar]
+	if !ok || col >= len(row) {
+		return row
+	}
+	out := make(Row, len(row))
+	copy(out, row)
+	out[col] = expr.NodeValue{ID: uint64(nodeID), Deleted: true}
+	return out
 }
 
 // Close closes the child operator.

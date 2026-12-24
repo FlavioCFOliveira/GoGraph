@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -28,7 +30,10 @@ import (
 //     a crash, [Directory.ResumeReleases] completes every RELEASING entry;
 //   - a bulk load's replaced empty root is marked in the root-grow SMO record
 //     that publishes the new root; the pages of an aborted bulk load are
-//     marked in SYS PAGE_RETIRE records before they are handed over.
+//     marked in SYS PAGE_RETIRE records, and a load of an index.bin tree then
+//     clears its anchor slot, before they are handed over. After a crash,
+//     [Directory.ResumeReleases] retires the pages of every anchored load
+//     (anchor.go).
 //
 // The Reclaimer frees a RETIRED page (RETIRED → FREE) once no reader can hold
 // its number. After a crash every page still RETIRED is found by scanning the
@@ -188,6 +193,140 @@ func (e *env) markGroup(ctx context.Context, mp uint64, pages []uint64) error {
 	return e.commitRecord(s, wal.RecSys, wal.AppendSysMain(s.main[:0], wal.SysPageRetire, nil))
 }
 
+// Deletes against releases (rmp #3952). Release and drop unlink every page of a
+// tree while they latch few of them or none: a delete that read a parent page
+// before still validates it after the child was freed and reused, and then
+// reports a valid store as corrupt; a merge that runs during the release takes
+// a page out of the level the release walks. Purge waits for the transactions
+// older than the one that dropped the tree, not for background rollbacks: these
+// hold no horizon slot, and must not, because a store that closes waits for an
+// empty horizon before it stops them. They change releasable trees only through
+// Delete, whose leaf change and merge each pass a gate.
+//
+// A release holds the gate until the changes inside have left and the directory
+// entry is marked RELEASING. A later change reads the entry again, inside the
+// gate, and finds the tree dropped. A drop of a dense sub-tree holds the gate
+// until the sub-tree is gone, because nothing marks it before; it has at most
+// MaxDropPages pages.
+//
+// The split of an insert passes the gate too (rmp #3956). An index build and the
+// check of a constraint keep a tree's handle across transactions, and one that
+// starts after the DROP committed does not hold purge back: its split would add
+// a page to the tree that the release has walked past. Its other steps need no
+// gate. The transaction is registered in the horizon, so the reclaimer keeps
+// the pages it may still read, and a change of a leaf goes with the tree.
+//
+// Lock order: nothing waits for a gate while it holds a page latch or WAL
+// credits, or while it is inside a gate. A change that finds the gate open may
+// enter with its caller's credits.
+
+// releaseGates is the number of gates the releasable trees of one file share.
+// A change waits for the release or drop of any tree that shares its gate.
+const releaseGates = 64
+
+// releaseGate excludes changes of a tree (shared: enter, leave) from its
+// release (exclusive: lock, unlock). Every wait honours its context, which a
+// sync.RWMutex cannot. turn is passed on in arrival order (the order in which a
+// channel serves its blocked senders), so neither side starves the other: a
+// waiting release holds the turn and waits only for the changes already inside,
+// and the changes that arrived meanwhile enter before the next release.
+type releaseGate struct {
+	turn   chan struct{} // capacity 1: held to enter, and by a release until it unlocks
+	inside atomic.Int64  // changes inside
+	empty  chan struct{} // capacity 1: signalled when the last change leaves
+}
+
+func newReleaseGate() releaseGate {
+	return releaseGate{turn: make(chan struct{}, 1), empty: make(chan struct{}, 1)}
+}
+
+// takeTurn waits for g's turn.
+func (g *releaseGate) takeTurn(ctx context.Context) error {
+	select {
+	case g.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// enter admits a change; the caller calls leave.
+func (g *releaseGate) enter(ctx context.Context) error {
+	if err := g.takeTurn(ctx); err != nil {
+		return err
+	}
+	g.inside.Add(1)
+	<-g.turn
+	return nil
+}
+
+// tryEnter is enter that does not wait.
+func (g *releaseGate) tryEnter() bool {
+	select {
+	case g.turn <- struct{}{}:
+		g.inside.Add(1)
+		<-g.turn
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *releaseGate) leave() {
+	if g.inside.Add(-1) == 0 {
+		select {
+		case g.empty <- struct{}{}:
+		default: // a signal is pending already
+		}
+	}
+}
+
+// lock admits a release once no change is inside; the caller calls unlock.
+func (g *releaseGate) lock(ctx context.Context) error {
+	if err := g.takeTurn(ctx); err != nil {
+		return err
+	}
+	// The signal may be of an earlier change: the count decides.
+	for g.inside.Load() != 0 {
+		select {
+		case <-g.empty:
+		case <-ctx.Done():
+			<-g.turn
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (g *releaseGate) unlock() { <-g.turn }
+
+// releaseGate returns the gate of the tree with owner id owner.
+func (e *env) releaseGate(owner uint64) *releaseGate { return &e.gates[owner%releaseGates] }
+
+// excludeRelease enters t's gate and returns it for the caller to leave. It
+// returns nil for a tree that is never released while the store is open: a
+// system tree or the root layer. It waits while a release holds or awaits the
+// gate, and gives lg's caller credits back first, which the release may need
+// (lg may be nil).
+func (t *Tree) excludeRelease(ctx context.Context, lg Logger) (*releaseGate, error) {
+	if t.where != rootInLayer && (t.where != rootInDirectory || t.id < FirstUserTree) {
+		return nil, nil //nolint:nilnil // documented: no gate is needed
+	}
+	g := t.env.releaseGate(t.owner)
+	if g.tryEnter() {
+		return g, nil
+	}
+	c, n := t.yieldCredits(lg)
+	if err := g.enter(ctx); err != nil {
+		return nil, err
+	}
+	if err := t.retakeCredits(ctx, c, n); err != nil {
+		g.leave()
+		return nil, err
+	}
+	return g, nil
+}
+
 // walkPages calls fn with every page of the unreachable tree rooted at root,
 // in batches, level by level through the sibling links. Each page is copied
 // before fn sees it, so fn may retire it.
@@ -248,10 +387,13 @@ func (t *Tree) walkPages(ctx context.Context, root uint64, fn func(pages []uint6
 
 // ResumeReleases completes every release a crash interrupted: each
 // root-directory entry marked RELEASING is released again
-// ([Directory.Release] is idempotent on such an entry). The engine calls it
-// once after recovery and before the [Reclaimer] scans the space maps for
-// RETIRED pages, so no page of a tree still named by a RELEASING entry is
-// freed. It reads the five root-directory pages.
+// ([Directory.Release] is idempotent on such an entry). It then retires the
+// pages of every bulk load the crash interrupted: each bulk-load anchor slot
+// of the meta page still set (anchor.go). The engine calls it once after
+// recovery and before the [Reclaimer] scans the space maps for RETIRED pages,
+// so no page of a tree still named by a RELEASING entry or an anchor is
+// freed. It reads the five root-directory pages and the meta page, plus the
+// pages of the interrupted releases and loads.
 func (dir *Directory) ResumeReleases(ctx context.Context) error {
 	e := dir.env
 	pe, _ := e.edits.Get().(*pageEdit)
@@ -286,7 +428,7 @@ func (dir *Directory) ResumeReleases(ctx context.Context) error {
 			}
 		}
 	}
-	return nil
+	return dir.resumeBulkLoads(ctx)
 }
 
 // DropEmpty removes nodeID's sub-tree when every one of its leaves is empty
@@ -364,6 +506,15 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	e := f.env
 	key := nodeKey(nodeID)
 	sub := f.Subtree(nodeID)
+	// No delete is inside the sub-tree from here, before its root is read,
+	// until its pages are handed over: a merge may replace the root. The merge
+	// of the layer, last, runs after the gate is open again.
+	gate := e.releaseGate(nodeID)
+	if err := gate.lock(ctx); err != nil {
+		return false, err
+	}
+	unlock := sync.OnceFunc(gate.unlock)
+	defer unlock()
 	var vb [8]byte
 	v, _, found, err := f.layer.Get(ctx, key[:], vb[:0])
 	if err != nil {
@@ -522,6 +673,7 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	}
 	held = nil
 	e.retire(pages...)
+	unlock()
 	if uerr == nil && !isRoot && underfull(u) {
 		return true, f.layer.merge(ctx, key[:], 0)
 	}

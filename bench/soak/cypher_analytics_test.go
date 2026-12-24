@@ -9,7 +9,7 @@
 //
 // Verified invariants:
 //   - No panic under concurrent analytics + write pressure.
-//   - No goroutine leak at teardown (goleak.VerifyNone).
+//   - No goroutine leak at teardown (verifyNoLeak).
 //   - Heap alloc does not double between start and end.
 package main_test
 
@@ -26,8 +26,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
-
-	"go.uber.org/goleak"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -67,14 +65,6 @@ func TestCypherRW_Analytics_30m(t *testing.T) {
 func runCypherAnalytics(t *testing.T, dur time.Duration) {
 	t.Helper()
 
-	// ── Resource accounting ───────────────────────────────────────────────────
-	runtime.GC()
-	var msStart runtime.MemStats
-	runtime.ReadMemStats(&msStart)
-	goroutinesStart := runtime.NumGoroutine()
-	t.Logf("analytics_soak: start heap=%d goroutines=%d dur=%v",
-		msStart.HeapAlloc, goroutinesStart, dur)
-
 	// ── Build graph + engine ──────────────────────────────────────────────────
 	g := fixture.TestStringGraph(t)
 	eng := cypher.NewEngine(g)
@@ -113,6 +103,25 @@ func runCypherAnalytics(t *testing.T, dur time.Duration) {
 	}
 	var snapPtr atomic.Pointer[csr.CSR[float64]]
 	snapPtr.Store(csr.BuildFromAdjList(al))
+
+	// ── Resource accounting ───────────────────────────────────────────────────
+	// Measured with the graph open and read once: the memory an open graph holds
+	// is not growth.
+	res, err := eng.Run(context.Background(), "MATCH (n) RETURN n", nil)
+	if err != nil {
+		t.Fatalf("warm-up read: %v", err)
+	}
+	for res.Next() {
+	}
+	if err := res.Close(); err != nil {
+		t.Fatalf("warm-up close: %v", err)
+	}
+	runtime.GC()
+	var msStart runtime.MemStats
+	runtime.ReadMemStats(&msStart)
+	goroutinesStart := runtime.NumGoroutine()
+	t.Logf("analytics_soak: start heap=%d goroutines=%d dur=%v",
+		msStart.HeapAlloc, goroutinesStart, dur)
 
 	ctx, cancel := context.WithTimeout(context.Background(), dur)
 	defer cancel()
@@ -250,5 +259,5 @@ func runCypherAnalytics(t *testing.T, dur time.Duration) {
 		t.Errorf("analytics_soak: heap doubled start=%d end=%d", msStart.HeapAlloc, msEnd.HeapAlloc)
 	}
 
-	goleak.VerifyNone(t)
+	verifyNoLeak(t, g)
 }

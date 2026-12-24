@@ -126,6 +126,11 @@ func TestSubqueryConcurrentFirstExecution_2508(t *testing.T) {
 			query: `MATCH (n:Person) RETURN EXISTS { MATCH (n)-[:KNOWS]->()-[:KNOWS]->(z:Person) } AS c ORDER BY c`,
 		},
 		{
+			name:  "count_bound_list_anonymous_head",
+			path:  "ir.matchPathPatternWithArg — a head that is not bound, named to be read by the walk (rmp #3904)",
+			query: `MATCH (:Person {name:'A'})-[r]->() WITH r, [r] AS rs RETURN COUNT { MATCH ()-[rs*]-(:Person) } AS c, COUNT { MATCH ()-[rs*0..]-(:Company) } AS d ORDER BY c, d`,
+		},
+		{
 			name:  "count_with_orderby_in_body",
 			path:  "ir.orderByOverProjection — rewrites the sort keys of an aggregating WITH",
 			query: `MATCH (n:Person) RETURN COUNT { MATCH (n)-[:KNOWS]->(m:Person) WITH m.age AS a ORDER BY m.age RETURN a } AS c ORDER BY c`,
