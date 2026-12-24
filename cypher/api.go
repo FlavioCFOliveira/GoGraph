@@ -135,6 +135,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
+	"github.com/FlavioCFOliveira/GoGraph/internal/widthseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -7521,6 +7522,9 @@ func buildOperatorWrite(
 	// already, and [exec.Profiler.Wrap] returns a wrapped operator unchanged, so no
 	// node is measured twice. With no profiler — every unprofiled run — the
 	// operator is returned exactly as built.
+	if widthseam.Enabled && err == nil {
+		op = checkedWidth(op, schema, plan)
+	}
 	if err != nil || bopts == nil || bopts.profiler == nil {
 		return op, err
 	}
@@ -10105,6 +10109,9 @@ func buildOperator(
 	if err == nil && bopts != nil {
 		endScopeAt(plan, bopts)
 	}
+	if widthseam.Enabled && err == nil { // a constant false without the tag gograph_invariants
+		op = checkedWidth(op, schema, plan)
+	}
 	// ONE early-out for the ordinary query, which has neither an estimate collector
 	// nor a profiler. Keeping the common case on a single short-circuit chain is not
 	// cosmetic: this function runs once per operator of every query, and splitting
@@ -10128,6 +10135,16 @@ func buildOperator(
 		return op, err
 	}
 	return bopts.profiler.Wrap(op), nil
+}
+
+// checkedWidth returns op, built for plan, with a check that its rows have the columns
+// schema counts. It is reached only in a build with the tag gograph_invariants.
+func checkedWidth(op exec.Operator, schema map[string]int, plan ir.LogicalPlan) exec.Operator {
+	checked, ok := widthseam.Check(op, schemaWidth(schema), fmt.Sprintf("%T", plan)).(exec.Operator)
+	if !ok {
+		return op
+	}
+	return checked
 }
 
 // stopped returns the error of the statement's context once it is done. It is called
@@ -14396,30 +14413,17 @@ func buildProcedureCallOperator(
 		sourceNames = yieldVars
 	}
 
-	// Register output columns in the schema. ProcedureCallOp emits every
-	// row in the procedure's declared output order (entry.Sig.Outputs);
-	// YIELD may reorder, subset, or rename those columns. Map each yield
-	// variable to the declared output column with the matching SOURCE name
-	// so a downstream RETURN/WITH that references `a` reads the procedure's
-	// `a` column even when YIELD listed `b, a` (Call5 [3]) or `a AS x, b AS y`
-	// (Call5 [4]).
+	// ProcedureCallOp appends one cell for each yielded column, in the order of the
+	// YIELD list and looked up by its declared name, so the variable i is column i of
+	// what it appends, whatever its alias (Call5 [3], [4]) and however many columns of
+	// the procedure are left out (rmp #4023).
+	base := schemaWidth(schema)
+	for i, v := range yieldVars {
+		schema[v] = base + i
+	}
 	declaredIdx := make(map[string]int, len(entry.Sig.Outputs))
 	for i, out := range entry.Sig.Outputs {
 		declaredIdx[out.Name] = i
-	}
-	base := schemaWidth(schema)
-	emitSlots := make([]int, 0, len(entry.Sig.Outputs))
-	for i, v := range yieldVars {
-		src := sourceNames[i]
-		if di, ok := declaredIdx[src]; ok {
-			schema[v] = base + di
-			emitSlots = append(emitSlots, di)
-		} else {
-			// Fallback: source not declared. Allocate the next available
-			// slot so the schema still has unique indices, even though the
-			// procedure cannot supply a matching value.
-			schema[v] = schemaWidth(schema)
-		}
 	}
 	// A yielded number is a number: without the fact a reader takes it for the id of
 	// a node (rmp #3843).
@@ -14430,9 +14434,8 @@ func buildProcedureCallOperator(
 			}
 		}
 	}
-	_ = emitSlots // reserved for future column subsetting; today ProcedureCallOp emits all declared columns
 
-	return exec.NewProcedureCallOp(p.Namespace, p.Name, argEvals, yieldVars, child, effectiveProcReg), nil
+	return exec.NewProcedureCallOp(p.Namespace, p.Name, argEvals, sourceNames, child, effectiveProcReg), nil
 }
 
 // buildProcArgExpr returns the evaluator of the CALL argument e over the row schema

@@ -433,6 +433,13 @@ deprecated before.
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).
+- `CALL proc() YIELD` of some of the columns of a procedure gave the clause after it the wrong column, without an
+  error: `CALL db.indexes() YIELD name UNWIND [1, 2] AS x RETURN name, x` returned the type of the index for `x`,
+  and a `MATCH` after such a `CALL` failed or could match by the wrong value. A `RETURN` or `WITH` directly after the
+  `CALL`, and a `YIELD` of the last column, were correct. A procedure that returns a row of another width than it
+  declares had the same effect; missing cells are now null and further ones are dropped.
+  `cypher/exec.ProcedureCallOp` emits the columns named to `NewProcedureCallOp`, not all of them. Earlier versions
+  are affected (rmp #4023).
 - `<`, `<=`, `>` and `>=` between an integer above 2^53 and a float compare the two as numbers. The integer was
   rounded first, so `9007199254740993 > 9007199254740992.0` was false, a filter could return or delete a row too
   many or too few, and the answer changed with a range index. Earlier versions are affected (rmp #4020).

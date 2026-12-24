@@ -113,7 +113,7 @@ layers, their budgets and how a test selects one. The framework adds three thing
   assertions and runs with `GOGRAPH_TEST_AWAITSFIX`.
 
 Two build tags compile checks into production code for tests. `gograph_invariants` makes misuse of a kernel
-cursor panic; `gograph_testpoint` lets a test act at the named test points. `make test-fw-invariants` and
+cursor panic, and a Cypher statement fail when an operator emits rows of another width than its plan; `gograph_testpoint` lets a test act at the named test points. `make test-fw-invariants` and
 `make test-fw-testpoint` run the packages that need them.
 
 ## 5. Writing a test

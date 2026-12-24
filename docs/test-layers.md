@@ -41,13 +41,17 @@ real driver connection per check. It is excluded from the default run so
 each remaining check fails are recorded in the file's own header, which
 is the authoritative list.
 
-### Kernel cursor invariants (`gograph_invariants`)
+### Invariant build (`gograph_invariants`)
 
 `-tags=gograph_invariants` compiles the `store/kernel` cursor state machine
 (`store/kernel/invariants.go`): accessors of unpositioned, exhausted or closed
 cursors and a second `Close` panic with `kernel: <Cursor>.<Method> in state
 <State>`, closed cursors are not recycled, and bytes lent by `RelCursor.Weight`
 and `PropertyCursor.Text` are overwritten with 0xA5 when the cursor moves.
+It also compiles a check that every operator of a Cypher plan emits rows of as many
+columns as the planner counted for it (`internal/widthseam`): one column too many or too
+few puts the variables of the next clause on the wrong values. A row that differs ends
+the statement with `exec: invariant: …`.
 Default builds are unaffected. `make test-fw-invariants`, the last stage of `make ci`,
 runs the packages of the Makefile's `TESTFW_INVARIANTS_PKGS` under the tag.
 

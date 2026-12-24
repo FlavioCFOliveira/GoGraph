@@ -464,10 +464,13 @@ var profileCorpusExcluded = map[string]string{
 	"StaticRows":         "built only by the SHOW surface (cypher/show.go), which drives exec.Run directly and has no plan tree",
 
 	// Not plan nodes.
-	"ResultSet":        "the result driver, not an operator inside a plan tree",
-	"profiledOp":       "the profiling wrapper itself; PlanTree renders the operator it measures",
-	"profiledChunkOp":  "profiling wrapper variant for a ChunkProducer; PlanTree renders the operator it measures",
-	"profiledNodeIDOp": "profiling wrapper variant for a NodeIDColumnProducer; PlanTree renders the operator it measures",
+	"ResultSet":             "the result driver, not an operator inside a plan tree",
+	"profiledOp":            "the profiling wrapper itself; PlanTree renders the operator it measures",
+	"profiledChunkOp":       "profiling wrapper variant for a ChunkProducer; PlanTree renders the operator it measures",
+	"profiledNodeIDOp":      "profiling wrapper variant for a NodeIDColumnProducer; PlanTree renders the operator it measures",
+	"profiledWidthOp":       "profiledOp with the row width check of the gograph_invariants build (rmp #4023)",
+	"profiledWidthChunkOp":  "profiledChunkOp with the row width check of the gograph_invariants build",
+	"profiledWidthNodeIDOp": "profiledNodeIDOp with the row width check of the gograph_invariants build",
 
 	// Reachable in principle, unreached in practice — recorded rather than hidden.
 	"OptionalExpand": "no OPTIONAL MATCH form reached it: every shape tried lowers to OptionalApply over a plain Expand (rmp #2665 report). Candidate dead operator; if it becomes reachable this gate fails and the corpus must cover it",

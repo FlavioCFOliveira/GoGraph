@@ -20,9 +20,11 @@ package exec
 //
 // # YIELD filtering
 //
-// Column subsetting (YIELD col1, col2 from a wider procedure) is delegated to
-// a downstream Projection operator. ProcedureCallOp emits all columns returned
-// by the procedure implementation.
+// A row holds the driver row and then one cell for each yielded column, in the order of
+// the YIELD list, and nothing else: the planner numbers the next column of the row after
+// the last one yielded, so a cell too many or too few would put every later variable on
+// the wrong column (rmp #4023). A cell that a procedure leaves out of its row is null, and
+// one it adds beyond its declared outputs is dropped.
 //
 // # Concurrency
 //
@@ -31,6 +33,7 @@ package exec
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
@@ -49,6 +52,9 @@ type ProcedureCallOp struct {
 	argExprs  []func(Row) (expr.Value, error)
 	yieldVars []string
 	rows      [][]expr.Value
+	// slots holds, for each cell the operator appends, the index of its column in a
+	// result row, or -1 for a column the procedure does not declare.
+	slots []int
 
 	currentDriverRow Row // driver row whose result is currently buffered
 
@@ -63,7 +69,8 @@ type ProcedureCallOp struct {
 // NewProcedureCallOp creates a ProcedureCallOp.
 //
 // namespace and name identify the procedure. argExprs evaluate procedure
-// arguments against the current driver row. yieldVars names the output columns.
+// arguments against the current driver row. yieldVars names the declared output columns
+// to emit, in that order, not the aliases they are bound to; none means all of them.
 // child is the driving subplan; pass nil for a standalone CALL. reg is the
 // procedure registry used for lookup at runtime.
 func NewProcedureCallOp(
@@ -120,9 +127,16 @@ func (op *ProcedureCallOp) Next(out *Row) (bool, error) {
 		// YIELD label WITH count(*) AS c CALL … YIELD label` needs `c`
 		// to flow through to RETURN (Call6 [1]).
 		if op.rowIdx < len(op.rows) {
-			combined := make(Row, 0, len(op.currentDriverRow)+len(op.rows[op.rowIdx]))
+			result := op.rows[op.rowIdx]
+			combined := make(Row, 0, len(op.currentDriverRow)+len(op.slots))
 			combined = append(combined, op.currentDriverRow...)
-			combined = append(combined, op.rows[op.rowIdx]...)
+			for _, i := range op.slots {
+				v := expr.Value(expr.Null)
+				if i >= 0 && i < len(result) && result[i] != nil {
+					v = result[i]
+				}
+				combined = append(combined, v)
+			}
 			*out = combined
 			op.rowIdx++
 			return true, nil
@@ -180,7 +194,23 @@ func (op *ProcedureCallOp) Next(out *Row) (bool, error) {
 		op.rows = resultRows
 		op.rowIdx = 0
 		op.currentDriverRow = driverRow
+		op.slots = yieldSlots(op.slots[:0], op.yieldVars, entry.Sig.Outputs)
 	}
+}
+
+// yieldSlots appends to dst the index in outputs of each name of yield, or of every output
+// when yield is empty.
+func yieldSlots(dst []int, yield []string, outputs []procs.NamedType) []int {
+	if len(yield) == 0 {
+		for i := range outputs {
+			dst = append(dst, i)
+		}
+		return dst
+	}
+	for _, name := range yield {
+		dst = append(dst, slices.IndexFunc(outputs, func(o procs.NamedType) bool { return o.Name == name }))
+	}
+	return dst
 }
 
 // Close releases resources and closes the child operator.

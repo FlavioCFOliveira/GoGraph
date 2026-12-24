@@ -474,10 +474,11 @@ TESTFW_CONFORM_PKGS = \
 # The packages of the two diagnostic builds. Add a package here and nowhere else.
 # internal/scriptgate requires every package with a file that needs the tag.
 # graph/lpg/paged and store/txn/pagedcommit hold regression tests of cursor misuse
-# (rmp #3764) that can fail only under the tag.
+# (rmp #3764) that can fail only under the tag. cypher/exec and the scope battery run
+# statements with the check of row widths (internal/widthseam, rmp #4023).
 TESTFW_INVARIANTS_PKGS = \
 	./store/kernel/ ./internal/testfw/conform/kernelconf/ ./graph/lpg/paged/ \
-	./store/txn/pagedcommit/
+	./store/txn/pagedcommit/ ./cypher/exec/ ./internal/testfw/battery/cypherdiff/ ./internal/widthseam/
 TESTFW_TESTPOINT_PKGS = \
 	./internal/crashpoint/ ./internal/testfw/tpoint/ ./internal/testfw/battery/crash/ \
 	./internal/testfw/battery/lifecycle/ ./internal/testfw/faultfs/ \
@@ -498,7 +499,7 @@ test-fw-nightly: ## [layer: nightly] test-fw with -tags=soak,nightly (TESTFW_RAM
 # A stage of `ci`, so it does not require a RAM volume. It is the only run of the
 # gograph_invariants build.
 .PHONY: test-fw-invariants
-test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
+test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine and row widths: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
 	@source scripts/testfw-common.sh; testfw_seed; \
 	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
 	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)
