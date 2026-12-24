@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -163,9 +164,10 @@ func ReadIntoCtx(ctx context.Context, r io.Reader, opts Options) (*adjlist.AdjLi
 	// so it engages only for a single-byte (ASCII) delimiter — the norm; a
 	// multi-byte delimiter rune (application-chosen, never file-chosen) relies
 	// on the byte cap alone.
-	var src io.Reader = br
+	// Line ends of CR alone would make one record of the whole file.
+	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment)
 	if opts.Delimiter < utf8.RuneSelf {
-		src = newFieldGuardReader(br, byte(opts.Delimiter))
+		src = newFieldGuardReader(src, byte(opts.Delimiter))
 	}
 	c := csv.NewReader(src)
 	c.Comma = opts.Delimiter

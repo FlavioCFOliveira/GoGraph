@@ -3,6 +3,8 @@ package csv
 import (
 	"errors"
 	"io"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 )
 
 // maxFieldsPerRecord bounds the number of delimiter-separated fields the reader
@@ -28,6 +30,11 @@ const maxFieldsPerRecord = 65536
 // offending row) when a single CSV record exceeds [maxFieldsPerRecord]
 // delimiter-separated fields.
 var ErrTooManyFields = errors.New("csv: record exceeds maximum field count")
+
+// ErrBareCR is returned by [ReadInto], [ReadIntoCtx] and the store importers (wrapped with
+// the line) for a carriage return outside quotes that no line feed follows. A file with
+// such line ends was read as one line, without rows and without an error (rmp #4022).
+var ErrBareCR = csvguard.ErrBareCR
 
 // fieldGuardReader wraps an [io.Reader] and fails with [ErrTooManyFields] as
 // soon as any single record's field count would exceed [maxFieldsPerRecord],

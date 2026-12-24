@@ -130,6 +130,8 @@ properties. The rest is left out without an error:
 - **Exports** leave out relationship types and relationship properties; `Write`
   and `WriteStore`, CSV and DOT leave out labels and node properties too.
 - **CSV import** reads the first three columns of a row and ignores the others.
+- **CSV line ends** are LF or CR LF. A file with a CR outside quotes that no LF follows is refused with
+  `csv.ErrBareCR`; `gograph-import` refuses it too.
 - **GraphML import** ignores the `<data>` of an edge other than its weight, a
   `<data>` whose key has no `<key>` before the `<graph>`, the `<default>` of a
   key, and every `<graph>` after the first. An unknown `attr.type` is read as a

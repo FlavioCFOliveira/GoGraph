@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -121,7 +122,7 @@ func openCSV(path string) (*csvFile, error) {
 	if bom, _ := br.Peek(3); string(bom) == "\xEF\xBB\xBF" {
 		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
 	}
-	r := csv.NewReader(br)
+	r := csv.NewReader(csvguard.New(br, ',', 0))
 	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
 	header, err := r.Read()
 	if err != nil {

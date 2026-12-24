@@ -14,6 +14,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -266,9 +267,10 @@ func readEdges(ctx context.Context, r io.Reader, opts Options, sink storeio.Sink
 	if bom, _ := br.Peek(3); len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
 		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
 	}
-	var src io.Reader = br
+	// Line ends of CR alone would make one record of the whole file.
+	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment)
 	if opts.Delimiter < utf8.RuneSelf {
-		src = newFieldGuardReader(br, byte(opts.Delimiter))
+		src = newFieldGuardReader(src, byte(opts.Delimiter))
 	}
 	c := csv.NewReader(src)
 	c.Comma = opts.Delimiter

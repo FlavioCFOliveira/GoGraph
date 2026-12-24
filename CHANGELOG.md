@@ -430,6 +430,9 @@ deprecated before.
 
 ### Fixed
 
+- `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
+  `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
+  versions are affected (rmp #4022).
 - `<`, `<=`, `>` and `>=` between an integer above 2^53 and a float compare the two as numbers. The integer was
   rounded first, so `9007199254740993 > 9007199254740992.0` was false, a filter could return or delete a row too
   many or too few, and the answer changed with a range index. Earlier versions are affected (rmp #4020).
