@@ -9,8 +9,8 @@ package migrate_test
 // TestMigrateUpgradeGate: every legacy fixture is refused by
 // store.OpenPagedCtx with ErrLegacyFormat before its migration, the directory
 // byte-identical afterwards; it then migrates and matches its model modulo
-// ids (D550) with multi-typed relationships split (D551). A legacy WAL without
-// a control file and a version-1 control file are refused the same way.
+// ids (D550) with multi-typed relationships split (D551). A version-1 control file
+// is refused the same way; WAL segments without a control file are damage.
 //
 // TestPagedOpenRefusesUnknownVersions: a paged store whose WAL control file or
 // data-file header carries a version this build does not know is refused with
@@ -127,7 +127,14 @@ func TestMigrateUpgradeGate(t *testing.T) {
 		if err := os.Remove(controlPath(dir)); err != nil {
 			t.Fatal(err)
 		}
-		openLegacyRefused(t, dir, 0)
+		// The segments hold data of a committed store, whichever engine wrote it:
+		// damage, not a store to migrate (rmp #3995).
+		before := treeDigest(t, dir)
+		_, err := store.OpenPagedCtx(context.Background(), dir, gateOpts(), pagedOptions())
+		if !errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrLegacyFormat) {
+			t.Fatalf("open: %v, want store.ErrCorruption", err)
+		}
+		assertSameTree(t, "the store after the refused open", dir, before)
 	})
 }
 
