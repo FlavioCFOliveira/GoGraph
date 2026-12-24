@@ -2366,6 +2366,33 @@ func (s *Session) failWith(code, message string) []any {
 	return []any{&proto.Failure{Code: code, Message: message}}
 }
 
+// refuse returns the answer to a request that was refused before it could be
+// dispatched: too large, no memory for it, or not decodable. What it asked for is
+// not known.
+//
+// On an authenticated connection it is a request that failed: f, and FAILED, so
+// that the requests the driver sent behind it, a PULL behind a RUN, are IGNORED
+// until RESET and an open transaction can only be rolled back (rmp #4051). In
+// FAILED, and ahead of a RESET that jumped the queue, it is IGNORED like any other.
+// Before a login f changes no state: there is nothing to ignore.
+func (s *Session) refuse(f *proto.Failure) any {
+	if !s.authenticated {
+		return f
+	}
+	if s.interrupt.pending.Load() > 0 {
+		return &proto.Ignored{}
+	}
+	if s.state == StateFailed {
+		if t := s.pendingTermErr; t != nil { // why the transaction ended, told once (#1784)
+			s.pendingTermErr = nil
+			return t
+		}
+		return &proto.Ignored{}
+	}
+	s.enterFailed()
+	return f
+}
+
 // authErrorCode maps an auth error to a Neo4j-compatible error code string.
 func authErrorCode(err error) string {
 	switch {

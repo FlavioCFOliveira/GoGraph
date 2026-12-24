@@ -470,6 +470,10 @@ deprecated before.
   longer keeps its parameters until `COMMIT`. A message of several chunks needs about twice its size from this
   limit; one configured below that refuses it. A message refused while it arrives is answered with the same
   error; the connection was closed without one (rmp #4051).
+- `bolt/server`: after the refusal of a message that is too large, does not fit in the memory limit, is nested too
+  deeply or cannot be decoded, the session is `FAILED`: the messages sent behind it are `IGNORED` until `RESET`, and
+  an open transaction is rolled back. Before, the `PULL` that drivers send with a `RUN` was a protocol error, and
+  each refusal cost the connection; a message over `MaxMessageBytes` closed it without an answer (rmp #4051).
 - `bolt/server.Server.Shutdown` closes the connections that remain when its context ends, or after 30 s;
   it left them open. `Serve` does the same 30 s after its own context ends (rmp #3990).
 - `stDev()` of one value is 0.0 instead of null, and `stDevP()` of one NaN or infinity is 0.0 instead of

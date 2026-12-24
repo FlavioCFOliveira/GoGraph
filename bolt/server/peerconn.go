@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bufio"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -204,6 +206,29 @@ type messageReader struct {
 	cr    *proto.ChunkedReader // the one reading the current message
 	limit time.Time            // the Options.ConnTimeout deadline of this message; zero for none
 	stall time.Duration
+	// skipping reports that the rest of a message over the limit is being read,
+	// which cr knows nothing of.
+	skipping bool
+}
+
+// skipMessage discards the rest of a message that cr refused for its size, from in,
+// the buffer cr reads through. cr stopped between two chunks.
+func (r *messageReader) skipMessage(in *bufio.Reader) error {
+	r.skipping = true
+	defer func() { r.skipping = false }()
+	var hdr [2]byte
+	for {
+		if _, err := io.ReadFull(in, hdr[:]); err != nil {
+			return err
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n == 0 {
+			return nil
+		}
+		if _, err := in.Discard(n); err != nil {
+			return err
+		}
+	}
 }
 
 // startMessage installs the deadline of the next message.
@@ -214,7 +239,7 @@ func (r *messageReader) startMessage(connTimeout time.Duration) error {
 
 // Read implements [io.Reader].
 func (r *messageReader) Read(p []byte) (int, error) {
-	if r.stall > 0 && r.cr.InMessage() {
+	if r.stall > 0 && (r.skipping || r.cr.InMessage()) {
 		if err := r.conn.SetReadDeadline(earlier(r.limit, readDeadlineAt(r.stall))); err != nil {
 			return 0, err
 		}

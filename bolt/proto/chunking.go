@@ -274,7 +274,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 				filled, seg = nil, nil
 				cr.budget.Release(charged)
 				charged = 0
-				if err := cr.skipMessage(size, chunkLen); err != nil {
+				if err := cr.skipMessage(chunkLen); err != nil {
 					unfinished = true
 					return nil, fmt.Errorf("%w: discard the rest: %w", refused, err)
 				}
@@ -343,13 +343,10 @@ func (cr *ChunkedReader) reserve(n int, charged *int64) bool {
 	return true
 }
 
-// skipMessage discards the rest of a message of which size bytes were read and
-// whose next chunk has chunkLen bytes, up to the message cap.
-func (cr *ChunkedReader) skipMessage(size, chunkLen int) error {
+// skipMessage discards the rest of a message whose next chunk has chunkLen bytes.
+// The message cap does not apply: it bounds memory, and this takes none.
+func (cr *ChunkedReader) skipMessage(chunkLen int) error {
 	for chunkLen > 0 {
-		if size += chunkLen; size > cr.maxMessageBytes {
-			return fmt.Errorf("%w: cap=%d", ErrMessageTooLarge, cr.maxMessageBytes)
-		}
 		if _, err := io.CopyN(io.Discard, cr.r, int64(chunkLen)); err != nil {
 			return midMessageEOF(err)
 		}

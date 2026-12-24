@@ -136,7 +136,7 @@ func TestTelemetry_InFailed_IsIgnored(t *testing.T) {
 
 // TestTelemetry_BeforeBolt54_IsUnknown sends TELEMETRY at 4.4, 5.0 and 5.3 and,
 // on the same connection, a request with the unassigned tag 0x55: both draw
-// the same FAILURE, and the connection stays in READY.
+// the same FAILURE, and the connection is FAILED until RESET (rmp #4051).
 func TestTelemetry_BeforeBolt54_IsUnknown(t *testing.T) {
 	testfw.Begin(t)
 	addr := startTestServer(t, server.Options{})
@@ -146,12 +146,22 @@ func TestTelemetry_BeforeBolt54_IsUnknown(t *testing.T) {
 			defer c.close(t)
 			c.sendRequest(t, &proto.Telemetry{API: 1})
 			telemetry := c.recvFailure(t)
-			assertReady(t, c)
+			recovered := func() {
+				t.Helper()
+				c.sendRequest(t, &proto.Begin{Extra: map[string]any{}})
+				if r, ok := c.recvResponse(t).(*proto.Ignored); !ok {
+					t.Fatalf("BEGIN after the refusal: %T, want IGNORED", r)
+				}
+				c.sendRequest(t, &proto.Reset{})
+				c.recvSuccess(t)
+				assertReady(t, c)
+			}
+			recovered()
 			if err := c.cw.WriteMessage([]byte{0xB1, 0x55, 0x01}); err != nil {
 				t.Fatal(err)
 			}
 			unknown := c.recvFailure(t)
-			assertReady(t, c)
+			recovered()
 			if *telemetry != *unknown {
 				t.Fatalf("TELEMETRY at %d.%d: FAILURE %+v; an unknown tag draws %+v", v.Major, v.Minor, *telemetry, *unknown)
 			}

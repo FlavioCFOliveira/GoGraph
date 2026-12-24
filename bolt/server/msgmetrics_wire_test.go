@@ -145,6 +145,8 @@ func TestBoltMessageHistograms_MalformedMessageMintsNoSeries(t *testing.T) {
 	// The connection must still be usable, and the next real message must still
 	// be attributed correctly — the failure path leaving the table untouched is
 	// only interesting if the server is still serving.
+	c.sendRequest(t, &proto.Reset{}) // the refusal left the session FAILED (rmp #4051)
+	c.recvSuccess(t)
 	c.run(t, "RETURN 1 AS n", nil)
 	c.pullAll(t)
 	if n := seriesCount(t, msgScrapeText(t, reg), msgSeries("run")); n == 0 {

@@ -143,17 +143,18 @@ func bigString(n int) map[string]packstream.Value {
 	return map[string]packstream.Value{"s": strings.Repeat("x", n)}
 }
 
-// limitMaxMessageBytes: a message over the cap ends the connection; one just
-// under it is served.
+// limitMaxMessageBytes: a message over the cap is refused and leaves the session
+// FAILED until RESET; one just under it is served.
 func limitMaxMessageBytes(t *testing.T, _ *fixture, srv *boltServer, ver proto.Version) {
 	c := login(t, srv.addr, ver)
 	c.expect("RUN under MaxMessageBytes", runMsg("RETURN size($s) AS n", bigString(3000)), kSuccess)
 	if rep := c.expect("PULL", pullAll, kSuccess); rep.records[0][0] != int64(3000) {
 		t.Fatalf("size of a 3000-byte string: %v", rep.records)
 	}
-	if rep := c.do(runMsg("RETURN size($s) AS n", bigString(8192))); rep.kind != kClosed {
-		t.Fatalf("a message over MaxMessageBytes: %s, want the connection closed", rep)
-	}
+	c.expectFailure("a message over MaxMessageBytes", runMsg("RETURN size($s) AS n", bigString(8192)), codeInvalid)
+	c.expect("RUN behind it", runMsg("RETURN 1", nil), kIgnored)
+	c.expect("RESET", &proto.Reset{}, kSuccess)
+	c.alive("the session after RESET")
 }
 
 // intList returns a list parameter of n integers.
@@ -166,13 +167,14 @@ func intList(n int) map[string]packstream.Value {
 }
 
 // limitInboundDecode: a message whose decoded collections exceed the
-// engine-wide pool is refused with a retryable transient FAILURE and the
-// session stays READY; the pool returns to full after repeated refusals; an
+// engine-wide pool is refused with a retryable transient FAILURE and the session
+// is FAILED until RESET; the pool returns to full after repeated refusals; an
 // unlimited pool decodes the same message.
 func limitInboundDecode(t *testing.T, f *fixture, srv *boltServer, ver proto.Version) {
 	c := login(t, srv.addr, ver)
 	for i := range 3 {
 		c.expectFailure(fmt.Sprintf("decode %d over the inbound pool", i), runMsg("RETURN size($l) AS n", intList(1000)), codeInboundOOM)
+		c.expect("RESET", &proto.Reset{}, kSuccess)
 		c.alive("the session after an inbound-pool refusal")
 	}
 	c.expect("RUN within the pool", runMsg("RETURN size($l) AS n", intList(50)), kSuccess)
@@ -575,6 +577,7 @@ func nestedRunBytes(depth int) []byte {
 // capOutcome is how the server answered one decode-cap vector.
 type capOutcome struct {
 	code   string // FAILURE code, "" when there was none
+	text   string // FAILURE message
 	closed bool   // the connection ended
 	after  string // the reply kind of RUN RETURN 1 that follows, "" when closed
 }
@@ -583,25 +586,25 @@ type capOutcome struct {
 // against one server — the per-message MaxMessageBytes, the engine-wide
 // MaxInboundDecodeBytes pool, the PackStream nesting cap (128 levels) and the
 // parameter bind-depth cap (32 levels) — and requires each documented
-// outcome, all four distinct: only the pool is retryable, only the message
-// cap ends the connection, only the bind cap leaves the session FAILED
-// (rmp #2487, absorbed by rmp #3675).
+// outcome, all four distinct: only the pool is retryable, and the texts tell the
+// others apart. Every one leaves the session FAILED (rmp #2487, absorbed by rmp
+// #3675; rmp #4051).
 func TestDecodeCapsAnswerDistinctly(t *testing.T) {
 	env := testfw.Begin(t)
 	f := newFixture(t, env)
 	ver := testfw.Pick(env.Rand(), modernVersions())
 	env.AddNote(fmt.Sprintf("bolt=%d.%d", ver.Major, ver.Minor))
-	srv := startServer(t, f.eng, &server.Options{MaxMessageBytes: 64 << 10, MaxInboundDecodeBytes: 32 << 10})
+	srv := startServer(t, f.eng, &server.Options{MaxMessageBytes: 64 << 10, MaxInboundDecodeBytes: 128 << 10})
 	by := login(t, srv.addr, ver)
 	vectors := []struct {
 		name string
 		msg  any
 		want capOutcome
 	}{
-		{"MaxMessageBytes", runMsg("RETURN size($s) AS n", bigString(80<<10)), capOutcome{closed: true}},
-		{"MaxInboundDecodeBytes", runMsg("RETURN size($l) AS n", intList(5000)), capOutcome{code: codeInboundOOM, after: kSuccess}},
-		{"PackStream nesting", nestedRunBytes(140), capOutcome{code: codeInvalid, after: kSuccess}},
-		{"parameter bind depth", runMsg("RETURN $p AS p", map[string]packstream.Value{"p": nestedList(33)}), capOutcome{code: codeArgument, after: kIgnored}},
+		{"MaxMessageBytes", runMsg("RETURN size($s) AS n", bigString(80<<10)), capOutcome{code: codeInvalid, text: "message exceeds the limit of 65536 bytes", after: kIgnored}},
+		{"MaxInboundDecodeBytes", runMsg("RETURN size($l) AS n", intList(5000)), capOutcome{code: codeInboundOOM, text: "server inbound decode memory limit reached; retry later", after: kIgnored}},
+		{"PackStream nesting", nestedRunBytes(140), capOutcome{code: codeInvalid, text: "malformed Bolt message", after: kIgnored}},
+		{"parameter bind depth", runMsg("RETURN $p AS p", map[string]packstream.Value{"p": nestedList(33)}), capOutcome{code: codeArgument, text: "cypher: ArgumentError.ParameterNestedTooDeep: parameter \"p\" is nested deeper than the supported limit of 32 levels", after: kIgnored}},
 	}
 	seen := map[capOutcome]string{}
 	for _, v := range vectors {
@@ -612,7 +615,7 @@ func TestDecodeCapsAnswerDistinctly(t *testing.T) {
 		case kClosed:
 			got.closed = true
 		case kFailure:
-			got.code = rep.code
+			got.code, got.text = rep.code, rep.message
 			if after := c.do(runMsg("RETURN 1", nil)); after.kind == kClosed {
 				got.closed = true
 			} else {

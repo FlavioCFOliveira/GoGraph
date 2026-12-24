@@ -519,7 +519,9 @@ type Options struct {
 	// Bolt's wire format limits each chunk to 65535 bytes but the
 	// chunk count is unbounded; this cap closes the Slowloris-style
 	// DoS vector in which a malicious client streams non-zero chunks
-	// indefinitely until the server OOMs.
+	// indefinitely until the server OOMs. A larger message is discarded and
+	// answered with Neo.ClientError.Request.Invalid; before the login the
+	// connection is closed.
 	MaxMessageBytes int
 
 	// MaxUnauthenticatedMessageBytes is the limit that replaces MaxMessageBytes
@@ -1657,8 +1659,18 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			}
 			mr.cr = cr
 			raw, err := cr.ReadMessage()
-			overBudget := errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage()
-			if err != nil && !overBudget {
+			// A message refused for its size or for lack of memory, and read to its
+			// end, is answered like any other; it does not end a login.
+			var refused error
+			switch {
+			case errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage():
+				refused = packstream.ErrInboundBudgetExceeded
+			case authenticated && errors.Is(err, proto.ErrMessageTooLarge) && !isDeadline(err):
+				if err = mr.skipMessage(in); err == nil {
+					refused = proto.ErrMessageTooLarge
+				}
+			}
+			if err != nil && refused == nil {
 				peer.note(mr.closeReasonOf(err))
 				if !authenticated && errors.Is(err, proto.ErrMessageTooLarge) &&
 					s.opts.MaxUnauthenticatedMessageBytes < s.opts.MaxMessageBytes {
@@ -1679,8 +1691,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// counted and interrupts the running work here, before the
 			// hand-off can block behind the message executing (rmp #3718).
 			jumped := sess.interrupt.observe(raw)
-			res := readResultT{overBudget: true} // read to its end and discarded
-			if !overBudget {
+			res := readResultT{refused: refused}
+			if refused == nil {
 				res = s.chargeWaiting(raw)
 			}
 			res.jumpedReset = jumped
@@ -1917,43 +1929,14 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				msg, decErr = nil, errTelemetryBeforeV54
 			}
 			if decErr != nil {
-				if errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
-					// The engine-wide inbound-decode memory ceiling was reached:
-					// the server is under aggregate memory pressure. This is
-					// transient backpressure, not a malformed message — reject with
-					// a retryable status and keep the connection alive (framing is
-					// intact; nothing was allocated). #1845 (CWE-770).
-					s.log.Warn("bolt: inbound decode memory budget exceeded",
-						slog.String("remote", remote))
-					if !s.writeResponse(cw, rb, peer, &proto.Failure{
-						Code:    codeInboundMemory,
-						Message: inboundMemoryMessage,
-					}, remote) {
-						return
-					}
-					continue
-				}
-				// A message that fails to decode is a CLIENT fault (a malformed or
-				// truncated PackStream frame). The status code already says so
-				// (Neo.ClientError.Request.Invalid); the message must match that
-				// classification rather than the generic internal-error text the
-				// sanitiser produces for unrecognised errors — the raw decode error
-				// would leak internal framing detail, but the generic
-				// internal-error text wrongly implies a server bug. A fixed,
-				// non-sensitive string ("malformed Bolt message") is honest about
-				// the fault and discloses nothing internal (task #1435). The real
-				// decode error is logged server-side for correlation. The
-				// connection is not torn down: the client may send a fresh message
-				// or RESET.
-				s.log.Warn("bolt: decode error",
-					slog.String("remote", remote),
-					slog.String("err", decErr.Error()))
-				if !s.writeResponse(cw, rb, peer, &proto.Failure{
-					Code:    "Neo.ClientError.Request.Invalid",
-					Message: "malformed Bolt message",
-				}, remote) {
+				// The request was refused before the session saw it. The client
+				// learns a fixed text: the decode error names framing internals
+				// (task #1435). The connection stays open.
+				if !s.writeResponse(cw, rb, peer, sess.refuse(s.refusal(decErr, remote)), remote) {
 					return
 				}
+				// The refusal may have ended a transaction.
+				syncTxTimer()
 				continue
 			}
 
@@ -2060,17 +2043,38 @@ var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not define
 // loop: a framed message (raw, err == nil) or the terminal read error (err).
 // jumpedReset marks a RESET that resetInterrupt.observe counted.
 //
-// charged is what raw holds of the inbound budget until it is decoded. overBudget
-// marks a message the budget had no room for: raw is dropped and the message is
-// refused. awaited asks the loop to signal the reader once it has dealt with the
+// charged is what raw holds of the inbound budget until it is decoded. refused is
+// why a message was dropped before it was decoded: the loop answers it in its
+// place. awaited asks the loop to signal the reader once it has dealt with the
 // message.
 type readResultT struct {
 	err         error
+	refused     error
 	raw         []byte
 	charged     int64
 	jumpedReset bool
-	overBudget  bool
 	awaited     bool
+}
+
+// refusal logs why a request was refused before the session saw it and returns the
+// FAILURE that says so.
+func (s *Server) refusal(err error, remote string) *proto.Failure {
+	switch {
+	case errors.Is(err, packstream.ErrInboundBudgetExceeded):
+		// Aggregate memory pressure, not a malformed message: a driver retries
+		// (#1845, CWE-770).
+		s.log.Warn("bolt: inbound decode memory budget exceeded", slog.String("remote", remote))
+		return &proto.Failure{Code: codeInboundMemory, Message: inboundMemoryMessage}
+	case errors.Is(err, proto.ErrMessageTooLarge):
+		s.log.Warn("bolt: message exceeds Options.MaxMessageBytes", slog.String("remote", remote))
+		return &proto.Failure{
+			Code:    "Neo.ClientError.Request.Invalid",
+			Message: fmt.Sprintf("message exceeds the limit of %d bytes", s.opts.MaxMessageBytes),
+		}
+	default:
+		s.log.Warn("bolt: decode error", slog.String("remote", remote), slog.String("err", err.Error()))
+		return &proto.Failure{Code: "Neo.ClientError.Request.Invalid", Message: "malformed Bolt message"}
+	}
 }
 
 // errUnauthenticatedTooLarge ends a connection that sent a message larger than
@@ -2092,7 +2096,7 @@ func (s *Server) chargeWaiting(raw []byte) readResultT {
 	case n < minInboundCharge:
 		return readResultT{raw: raw}
 	case !s.inbound.TryReserve(n):
-		return readResultT{overBudget: true}
+		return readResultT{refused: packstream.ErrInboundBudgetExceeded}
 	default:
 		return readResultT{raw: raw, charged: n}
 	}
@@ -2102,8 +2106,8 @@ func (s *Server) chargeWaiting(raw []byte) readResultT {
 // whatever the outcome.
 func (s *Server) decodeWaiting(dec *reqDecoder, res readResultT) (any, error) {
 	defer s.inbound.Release(res.charged)
-	if res.overBudget {
-		return nil, packstream.ErrInboundBudgetExceeded
+	if res.refused != nil {
+		return nil, res.refused
 	}
 	return dec.decodeRequestBudgeted(res.raw, s.inbound)
 }

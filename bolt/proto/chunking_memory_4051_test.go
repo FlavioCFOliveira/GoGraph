@@ -133,8 +133,8 @@ func TestReadMessage_RandomChunksRoundTrip(t *testing.T) {
 
 // TestReadMessage_BudgetRefusalKeepsTheFraming: a message the budget has no room
 // for, while it arrives or when it is joined, is refused with the typed error,
-// leaves no charge, and the message after it is read. A refused message that is
-// cut, or that passes the message cap, says that its end was not reached.
+// leaves no charge, and the message after it is read, also when the refused one
+// goes on past the message cap. One that is cut says that its end was not reached.
 func TestReadMessage_BudgetRefusalKeepsTheFraming(t *testing.T) {
 	testfw.Begin(t)
 	const limit = 200_000
@@ -149,7 +149,7 @@ func TestReadMessage_BudgetRefusalKeepsTheFraming(t *testing.T) {
 		{"at the join", append(append(chunks(make([]byte, 2*65535), full), 0, 0), next...), true, nil},
 		{"while it arrives", append(append(chunks(make([]byte, 7*65535), full), 0, 0), next...), true, nil},
 		{"cut", chunks(make([]byte, 7*65535), full), false, io.ErrUnexpectedEOF},
-		{"over the cap", append(chunks(make([]byte, 9*65535), full), next...), false, proto.ErrMessageTooLarge},
+		{"over the cap", append(append(chunks(make([]byte, 9*65535), full), 0, 0), next...), true, nil},
 	} {
 		budget := packstream.NewInboundBudget(limit)
 		cr := proto.NewChunkedReaderWithLimit(bytes.NewReader(tc.wire), 8*65535)
