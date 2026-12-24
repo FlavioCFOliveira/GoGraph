@@ -81,6 +81,12 @@ func (b *builder) open(ctx context.Context) error {
 	if err := b.fs.data.MkdirAll(b.staging); err != nil {
 		return fmt.Errorf("bulk: create staging directory: %w", err)
 	}
+	// The staging directory marks a creation that has not committed: the open takes data
+	// files without it and without a control file for a store that lost its control file
+	// (§3.3). So it is durable before the first data file gets its name (rmp #4044).
+	if err := b.fs.data.SyncDir(b.dir); err != nil {
+		return fmt.Errorf("bulk: sync store directory: %w", err)
+	}
 	if err := b.fs.data.MkdirAll(b.scratch.dir); err != nil {
 		return fmt.Errorf("bulk: create scratch directory: %w", err)
 	}

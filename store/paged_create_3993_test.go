@@ -207,6 +207,8 @@ func TestLostControlFileIsDamage(t *testing.T) {
 		remove []string
 	}{
 		{"control file", []string{"wal.control"}},
+		// The store had the staging directory of its creation when it was opened.
+		{"control file and segments, staging left", []string{"wal.control", "wal.d"}},
 		{"control file and pages", []string{"wal.control", pagefile.PagesDir}},
 		{"control file and segments", []string{"wal.control", "wal.d"}},
 		{"pages", []string{pagefile.PagesDir}},
@@ -217,6 +219,14 @@ func TestLostControlFileIsDamage(t *testing.T) {
 			o, err := open3993(t, dir, nil)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if strings.HasSuffix(tc.name, "staging left") {
+				if err := errors.Join(o.Close(), os.MkdirAll(filepath.Join(dir, bulk.StagingDirName, "scratch"), 0o700)); err != nil {
+					t.Fatal(err)
+				}
+				if o, err = open3993(t, dir, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			commit3993(t, o, "a")
 			if err := o.Close(); err != nil {

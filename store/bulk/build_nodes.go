@@ -47,6 +47,7 @@ type builder struct {
 	scratch   *scratchSpace
 	dir       string
 	staging   string
+	published bool // the control file has been moved out of staging
 	spoolPath string
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal

@@ -19,6 +19,10 @@ const (
 	// PagesTmpDir is the directory the data files are created in before the
 	// rename to [PagesDir] (§3.2 step 1).
 	PagesTmpDir = "pages.tmp"
+	// StagingDir is the directory in which the bulk builder keeps the log of a store until
+	// the creation commits. Without a WAL control file beside it, it marks a creation that
+	// never did (§3.2, §3.3).
+	StagingDir = ".bulk-build"
 )
 
 // FileKinds lists the six data-file kinds in §3.1 order. It is a fresh array
@@ -323,10 +327,17 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 	return d, nil
 }
 
-// RemoveLeftover removes the PagesTmpDir that a creation may have left.
+// RemoveLeftover removes the PagesTmpDir and the StagingDir that a creation may have left
+// when it was cut behind its commit. The caller has made the WAL control file durable: a
+// store that loses that file later must not look like a creation that never committed.
 func (d *DataFiles) RemoveLeftover() error {
 	if err := removeDataDir(d.fsys, filepath.Join(d.store, PagesTmpDir)); err != nil {
 		return fmt.Errorf("pagefile: open: remove leftover %s: %w", PagesTmpDir, err)
+	}
+	if dirs, ok := d.fsys.(DirFS); ok {
+		if err := dirs.RemoveAll(filepath.Join(d.store, StagingDir)); err != nil {
+			return fmt.Errorf("pagefile: open: remove leftover %s: %w", StagingDir, err)
+		}
 	}
 	return nil
 }

@@ -175,10 +175,12 @@ Files are opened with `O_NOFOLLOW` (`store/pagefile/nofollow_unix.go`), mode 060
 
 ### 3.2 Creation commit point [c4279]
 A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input. The builder takes the lock of the store, `<store>/wal.lock`, before it checks that the directory is empty, and holds it until the creation has ended; when the creation fails it removes only the files it made [rmp #3993].
-1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 4, `wal.d/`, `wal.lock`); the control file mints the store id and the lineage.
+1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 4, `wal.d/`, `wal.lock`); the control file mints the store id and the lineage. `fsync(<store>)` right after the staging directory is created: **it is the mark of a creation that has not committed**, and must be durable before any data file gets its name in step 2 [rmp #4044].
 2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1, with the stamp of checkpoint 1, §5.5) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
 3. Build and checkpoint the store through the staging WAL.
-4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`.
+4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`; when a crash prevents that, the next open does it.
+
+A creation that fails cleans up in an order that keeps the mark until the end: it moves a control file already published back into `.bulk-build/` and syncs, removes `wal.d/`, `pages/` and `pages.tmp/`, syncs `<store>`, and removes `.bulk-build/` last. When a step fails, `.bulk-build/` stays [rmp #4044].
 
 An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary directory: the WAL is created first, then the data files (`pagefile.Create`); nothing is fsynced, and the directory is deleted at Close.
 
@@ -187,10 +189,10 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 | State found | Meaning | Action |
 |---|---|---|
-| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` is removed once every check has passed |
+| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/` or `.bulk-build/` is removed once every check has passed |
 | control v3, or `formatMajor` 1 in page 0 | store of a development build before format 2.0; no released version wrote one [rmp #3996] | refused with `*store.LegacyFormatError`, which says that no conversion exists |
 | control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
-| control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last | refused with an error wrapping `store.ErrCorruption` that says what is missing |
+| control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last, and `.bulk-build/` is durable before `pages/` exists | refused with an error wrapping `store.ErrCorruption` that says what is missing |
 | control v4 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
 | control v1/v2, or the single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
 | none of the above | no store | an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |

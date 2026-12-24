@@ -71,7 +71,9 @@ import (
 // wal.control into the store directory. Until it is durable the directory
 // holds data files without a control file — an uncommitted creation that the
 // open gate (§3.3) refuses — so a crash at any step leaves an unopenable
-// directory, never a half-built store. A failed build removes everything it
+// directory, never a half-built store. The staging directory tells the gate that
+// a creation has not committed, so it is durable before the first data file is
+// named and is the last thing removed. A failed build removes everything it
 // created.
 //
 // # Resources
@@ -388,8 +390,9 @@ type BuildStats struct {
 // Build creates a paged store in dir from in. dir must be absent (it is
 // created, mode 0700, its parent must exist) or an empty directory. On
 // success dir holds a committed paged store with an empty redo tail; on error
-// nothing Build created remains. See the file comment for the steps,
-// atomicity and resource rules.
+// nothing Build created remains, unless the clean-up fails too: the error then
+// says so, and an open refuses dir as an uncommitted creation. See the file
+// comment for the steps, atomicity and resource rules.
 //
 // Build holds the lock of the store directory while it runs: a build into a
 // directory where another build runs, or whose store is open, fails with
@@ -511,7 +514,7 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 // build's WAL until the commit rename and its scratch files. A target that
 // holds it without a WAL control file is a creation that never committed: the
 // store open refuses it (store.ErrUncommittedStore, sprint decision D572).
-const StagingDirName = ".bulk-build"
+const StagingDirName = pagefile.StagingDir
 
 // Names inside the target directory.
 const (
@@ -600,11 +603,12 @@ func (b *builder) publish() error {
 	if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(finalWAL)); err != nil {
 		return fmt.Errorf("bulk: publish WAL control file: %w", err)
 	}
+	b.published = true
 	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
 	// Committed. The staging directory holds only the lock file and empty
-	// scratch space now; failing to remove it leaves a harmless leftover.
+	// scratch space now. When it stays, the next open removes it.
 	if err := b.fs.dirs.RemoveAll(b.staging); err != nil {
 		b.log.Warn("bulk build: staging directory not removed", slog.String("dir", b.staging), slog.Any("error", err))
 	}
@@ -612,16 +616,34 @@ func (b *builder) publish() error {
 }
 
 // discard removes everything the failed build created in b.dir, and b.dir
-// itself when the build created it and nobody else has put anything there. The build
+// itself when the build created it and nobody else has put anything there. When something
+// cannot be removed, the staging directory stays too, and the store opens refuse the
+// directory as an uncommitted creation. The build
 // still holds the lock, and the directory was empty when it took it.
 func (b *builder) discard(tgt *target) error {
 	walPath := filepath.Join(b.dir, walBaseName)
 	var errs []error
-	for _, path := range []string{filepath.Join(b.dir, stagingDirName), filepath.Join(b.dir, pagefile.PagesDir),
-		filepath.Join(b.dir, pagefile.PagesTmpDir), wal.SegmentDir(walPath), wal.ControlPath(walPath)} {
-		if err := b.fs.dirs.RemoveAll(path); err != nil {
+	keep := func(err error) {
+		if err != nil {
 			errs = append(errs, err)
 		}
+	}
+	// A crash may cut this short, and an open must then still see a creation that never
+	// committed (§3.3). So the staging directory, which says so, goes last, when the rest is
+	// durably gone; and a control file that was already moved out goes back into it first
+	// (rmp #4044).
+	if b.published {
+		if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(filepath.Join(b.staging, walBaseName))); err != nil {
+			keep(b.fs.dirs.RemoveAll(wal.ControlPath(walPath))) // the build has failed: the store must not open
+		}
+		keep(b.fs.syncWALDir(b.dir))
+	}
+	for _, path := range []string{wal.SegmentDir(walPath), filepath.Join(b.dir, pagefile.PagesDir), filepath.Join(b.dir, pagefile.PagesTmpDir)} {
+		keep(b.fs.dirs.RemoveAll(path))
+	}
+	keep(b.fs.data.SyncDir(b.dir))
+	if len(errs) == 0 {
+		keep(b.fs.dirs.RemoveAll(b.staging))
 	}
 	if tgt.madeLock {
 		if err := b.fs.data.Remove(wal.LockPath(walPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {

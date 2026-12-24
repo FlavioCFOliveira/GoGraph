@@ -648,6 +648,9 @@ deprecated before.
   commit with `file exists`. On Linux an `fdatasync` that a signal interrupts is repeated (rmp #3994).
 - An open of a store that lost only `wal.control` reports damage (`store.ErrCorruption`) and says what is
   missing. It used to advise to remove the directory, which held all the data (rmp #3995).
+- A creation of a store that a power failure cuts at the first sync of its directory is recognised as one that was never
+  committed (`store.ErrUncommittedStore`). It could be reported as a damaged store without `wal.control`, with the advice
+  to restore a backup. No commit was concerned (rmp #4044).
 - A page that is newer than the end of the write-ahead log stops the store with an error that says so
   (rmp #3992).
 - **Security:** one statement below 1 MiB no longer ends the host process with a stack overflow. Chains of
