@@ -72,6 +72,11 @@ type Budget struct {
 	mu       sync.Mutex
 	accounts []*Account // guarded by mu; append-only, at most MaxAccounts
 
+	// changes keeps the accounts and the pool in step for [Budget.QueryUsed], which
+	// takes it exclusively; an account holds it shared while it changes both. The
+	// statements, whose admission is the hot path, take no part (rmp #3976).
+	changes sync.RWMutex
+
 	pubMu        sync.Mutex // serialises Publish
 	lastQueryRef uint64     // guarded by pubMu: Pool.Refused published last
 }
@@ -167,11 +172,21 @@ func (b *Budget) MetadataUsed() int64 {
 	return n
 }
 
-// QueryUsed returns the bytes query statements currently hold. Statements count
-// them as they take and return them, so a metadata account that changes meanwhile
-// never shows in the result: with no statement open it is 0 (rmp #3953). One
-// atomic load.
-func (b *Budget) QueryUsed() int64 { return b.pool.query.Load() }
+// QueryUsed returns the bytes query statements currently hold: what the pool holds
+// without what the metadata accounts hold. No account changes while it reads, so one
+// halfway through a change never shows in the result: with no statement open it is 0
+// (rmp #3953). It holds up the accounts for one load of each, and no statement.
+func (b *Budget) QueryUsed() int64 {
+	b.changes.Lock()
+	defer b.changes.Unlock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	used := b.pool.Used()
+	for _, a := range b.accounts {
+		used -= a.used.Load()
+	}
+	return used
+}
 
 // Publish emits the budget metrics through the current internal/metrics
 // backend: the memtrack.budget.total_bytes, memtrack.budget.shared_bytes and
@@ -213,8 +228,8 @@ func (b *Budget) Publish() {
 // structure's operation fails with the error, and nothing is allocated.
 //
 // Account is safe for concurrent use by any number of goroutines; Reserve and
-// Release touch the shared pool's padded counter and the account's own counter
-// with atomics only.
+// Release change the shared pool's counter and the account's own with atomics, and
+// exclude only [Budget.QueryUsed].
 type Account struct {
 	b       *Budget
 	name    string
@@ -241,6 +256,8 @@ func (a *Account) Reserve(n int64) error {
 	if n <= 0 {
 		return nil
 	}
+	a.b.changes.RLock()
+	defer a.b.changes.RUnlock()
 	if !a.b.pool.tryReserve(n) {
 		a.refused.Add(1)
 		return fmt.Errorf("memtrack: %s: reserve %d bytes: %w", a.name, n, ErrPoolExhausted)
@@ -257,6 +274,8 @@ func (a *Account) Release(n int64) {
 	if n <= 0 {
 		return
 	}
+	a.b.changes.RLock()
+	defer a.b.changes.RUnlock()
 	for {
 		u := a.used.Load()
 		r := min(n, u)

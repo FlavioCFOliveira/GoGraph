@@ -19,10 +19,13 @@
 //     optional per-statement limit, reserves from the Pool only what exceeds its
 //     current reservation, and returns everything when it closes.
 //   - [Local] is one operator, or one worker of a parallel operator. It counts in
-//     plain integers and draws from its Stmt in CHUNKS — 256 KiB, doubling to
-//     8 MiB — so no shared atomic is touched per row. Its first [LocalSlack] bytes
-//     are not reported at all, so an operator that stays small (a point lookup's
-//     result, a one-group aggregation) never touches the Stmt or the Pool.
+//     plain integers and draws from its Stmt in CHUNKS, so no shared atomic is
+//     touched per row. Its first [LocalSlack] bytes are not reported at all, so an
+//     operator that stays small (a point lookup's result, a one-group aggregation)
+//     never touches the Stmt or the Pool. The first chunk is what the Local then
+//     holds; every later one doubles the grant, up to 8 MiB at a time. A statement
+//     of thousands of small operators is so charged for what they hold, not for a
+//     chunk each (rmp #4008).
 //
 // The design follows Neo4j's LocalMemoryTracker / MemoryPoolImpl split (insight
 // only: GPLv3) and ClickHouse's untracked-memory batching
@@ -48,8 +51,8 @@
 // # Precision
 //
 // The bound is approximate by design: each Local may hold up to [LocalSlack]
-// unreported bytes and up to one chunk of granted-but-unused bytes. Both are
-// bounded per Local, so the overshoot of a Pool is bounded by
+// unreported bytes and, as granted but unused, as much as it holds, up to MaxChunk.
+// Both are bounded per Local, so the overshoot of a Pool is bounded by
 // (LocalSlack + MaxChunk) per live Local.
 package memtrack
 
@@ -74,9 +77,6 @@ var ErrPoolExhausted = errors.New("cypher: memory pool exhausted")
 var ErrStatementExceeded = errors.New("cypher: statement memory limit exceeded")
 
 const (
-	// MinChunk is the first grant a Local draws from its Stmt once it outgrows
-	// LocalSlack.
-	MinChunk int64 = 256 << 10
 	// MaxChunk caps the doubling of a Local's grants.
 	MaxChunk int64 = 8 << 20
 	// LocalSlack is the number of bytes a Local counts without reporting them.
@@ -94,11 +94,7 @@ const (
 // its reservation, or closes — never per row.
 type Pool struct {
 	used atomic.Int64
-	// query is the part of used that statements hold; the rest is held by the
-	// metadata accounts of a [Budget]. It changes only with used, at the same
-	// rare points, so it shares its cache line.
-	query atomic.Int64
-	_     [48]byte // keep used and query alone on their cache line
+	_    [56]byte // keep used alone on its cache line
 
 	limit int64 // > 0 enforced; <= 0 tracks without refusing
 
@@ -160,25 +156,6 @@ func (p *Pool) tryReserve(n int64) bool {
 	}
 }
 
-// tryReserveQuery is tryReserve for a statement: the bytes count as query
-// memory ([Budget.QueryUsed]) until releaseQuery returns them.
-func (p *Pool) tryReserveQuery(n int64) bool {
-	if !p.tryReserve(n) {
-		return false
-	}
-	p.query.Add(n)
-	return true
-}
-
-// releaseQuery is release for bytes tryReserveQuery reserved.
-func (p *Pool) releaseQuery(n int64) {
-	if n <= 0 {
-		return
-	}
-	p.query.Add(-n)
-	p.release(n)
-}
-
 // release returns n bytes and admits queued statements that now fit.
 func (p *Pool) release(n int64) {
 	if n <= 0 {
@@ -202,7 +179,7 @@ func (p *Pool) release(n int64) {
 func (p *Pool) dispatchLocked() {
 	for len(p.queue) > 0 {
 		w := p.queue[0]
-		if !p.tryReserveQuery(w.n) {
+		if !p.tryReserve(w.n) {
 			return
 		}
 		w.granted = true
@@ -216,7 +193,7 @@ func (p *Pool) dispatchLocked() {
 // admit reserves n bytes for a statement, waiting in FIFO order up to wait (a
 // negative wait does not wait at all) or until ctx is done.
 func (p *Pool) admit(ctx context.Context, n int64, wait time.Duration) error {
-	if p.waiting.Load() == 0 && p.tryReserveQuery(n) {
+	if p.waiting.Load() == 0 && p.tryReserve(n) {
 		return nil
 	}
 	if wait < 0 {
@@ -250,7 +227,7 @@ func (p *Pool) admit(ctx context.Context, n int64, wait time.Duration) error {
 		// Granted between the wake-up and the lock: give the bytes back, which
 		// also admits whoever now fits.
 		p.mu.Unlock()
-		p.releaseQuery(n)
+		p.release(n)
 		return err
 	}
 	for i, q := range p.queue {
@@ -388,7 +365,7 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 			continue
 		}
 		if nu > s.reserved {
-			if !s.pool.tryReserveQuery(nu - s.reserved) {
+			if !s.pool.tryReserve(nu - s.reserved) {
 				poolShort = true
 				continue
 			}
@@ -420,7 +397,7 @@ func (s *Stmt) giveBack(n int64) {
 	s.used -= n
 	keep := max(s.used, s.floor)
 	if s.reserved > keep {
-		s.pool.releaseQuery(s.reserved - keep)
+		s.pool.release(s.reserved - keep)
 		s.reserved = keep
 	}
 }
@@ -434,7 +411,7 @@ func (s *Stmt) Close() {
 		return
 	}
 	s.closed = true
-	s.pool.releaseQuery(s.reserved)
+	s.pool.release(s.reserved)
 	s.reserved, s.used = 0, 0
 }
 
@@ -445,7 +422,7 @@ func (s *Stmt) Finish() (peak int64, refused error) {
 	defer s.mu.Unlock()
 	if !s.closed {
 		s.closed = true
-		s.pool.releaseQuery(s.reserved)
+		s.pool.release(s.reserved)
 		s.reserved, s.used = 0, 0
 	}
 	return s.peak, s.refused
@@ -521,9 +498,10 @@ func (l *Local) draw() error {
 		return nil
 	}
 	need := l.used - l.granted
-	// Chunks run 256 KiB, 512 KiB, 1 MiB, … up to MaxChunk: each one is the grant
-	// so far plus MinChunk, so the grant doubles without a field of its own.
-	chunk := max(min(l.granted+MinChunk, MaxChunk), need)
+	// The first chunk is need, more than LocalSlack; each later one is the grant so
+	// far, up to MaxChunk. The draws grow with the logarithm of the bytes, then with
+	// their number divided by MaxChunk.
+	chunk := max(min(l.granted, MaxChunk), need)
 	got, err := l.s.grab(need, chunk)
 	if err != nil {
 		return err

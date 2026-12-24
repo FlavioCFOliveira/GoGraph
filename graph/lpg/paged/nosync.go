@@ -109,6 +109,14 @@ func removeTempDir(dir string) error {
 	if dir == "" {
 		return nil
 	}
+	// The lock file goes last: when the process is killed here, the next in-memory store
+	// finishes the removal (memdir.go).
+	entries, _ := os.ReadDir(dir) // an error shows again in the removal below
+	for _, e := range entries {
+		if e.Name() != memLockName {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name())) // as above
+		}
+	}
 	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

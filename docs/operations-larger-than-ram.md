@@ -19,7 +19,8 @@ Out-of-range values are refused at open with an error wrapping
 
 An `lpg.New` graph is also paged: its data files live in a private directory
 `gograph-mem-*` under the process's temporary directory (`$TMPDIR`), without
-fsync, deleted at `Close`. Its size on disk follows the graph, not the cache.
+fsync, deleted at `Close`, or after a kill by the next `lpg.New`
+([persistence §4](persistence.md#4-in-memory-graphs)). Its size on disk follows the graph, not the cache.
 
 ## Memory model
 

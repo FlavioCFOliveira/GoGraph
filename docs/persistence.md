@@ -189,6 +189,18 @@ Measured on the 2025 Portal BASE store (2.31 GB of data pages, RAM drive, task 3
 
 `lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. `lpg.Config` sets `Weightless`, `PageCacheBytes` (0: 64 MiB, not store-sized), `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
 
+**A process that is killed leaves its directory, `gograph-mem-*` in the temporary directory (`$TMPDIR`).** The next `lpg.New` of the same user on the same host removes it. The owner of a directory holds a lock (`flock(2)`) on the file `memory.lock` in it, which the operating system releases when the process ends; a directory is removed only by a process that got this lock. One call looks into at most 16 directories. The metrics `paged.inmemory.abandoned.removed` and `.errors` count the result.
+
+These directories are not removed:
+
+| Directory | Why |
+|---|---|
+| without `memory.lock` | An earlier version made it, or its file system has no locks: nothing proves that its owner is gone. |
+| made on another host, for example by an earlier container on a shared volume | The host of the lock is not known to share its locks. |
+| on Windows, Solaris, AIX and other systems without `flock(2)` in the Go standard library | No lock ends with its process. |
+
+To remove them by hand, stop every program that uses GoGraph with this temporary directory, then delete the `gograph-mem-*` directories in it.
+
 ## 5. Write transactions
 
 ### 5.1 Entry points

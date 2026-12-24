@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -162,6 +163,9 @@ type Components struct {
 	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
+	// tempLock is the lock that says tempDir is in use (memdir.go), nil without one;
+	// Close releases it after it deleted tempDir.
+	tempLock *os.File
 	// walLog is the read view of [Options.WALFS]; nil reads the WAL from the
 	// operating-system filesystem.
 	walLog wal.LogFS
@@ -1243,6 +1247,7 @@ func (c *Components) doClose(ctx context.Context) error {
 	if err := removeTempDir(c.tempDir); err != nil {
 		errs = append(errs, fmt.Errorf("paged: remove in-memory directory: %w", err))
 	}
+	_ = c.tempLock.Close() // releases a lock; nil on a store without one
 	return errors.Join(errs...)
 }
 

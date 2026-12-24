@@ -469,6 +469,7 @@ func createPaged(ctx context.Context, dir string, weight pagefile.WeightEncoding
 		Codecs:         names,
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,
+		WALBufferBytes: wal.MinBufferBytes, // it logs an empty store
 		FS:             data,
 		WALFS:          walFS,
 	}); err != nil {

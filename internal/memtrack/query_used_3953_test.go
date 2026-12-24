@@ -9,50 +9,52 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestQueryUsedDuringAccountChange: query memory is what open statements hold.
-// It was computed as the pool's usage less the metadata accounts', so an
-// account halfway through a reservation or a release showed up as query memory
-// (rmp #3953: a transaction buffer whose charge a GC cleanup was returning).
-// The test stops between the two steps of [Account.Reserve] and
-// [Account.Release] by making them itself.
+// TestQueryUsedDuringAccountChange: query memory is what open statements hold, whatever
+// a metadata account does meanwhile. It was computed as the pool's usage less the
+// accounts', read in steps, so an account halfway through a reservation or a release
+// showed up as query memory (rmp #3953: a transaction buffer whose charge a GC cleanup
+// was returning). Accounts change here without pause while one statement stays open.
 func TestQueryUsedDuringAccountChange(t *testing.T) {
 	testfw.Begin(t)
-	const buffer, reserved = 32680, 1 << 20
+	const buffer, reserved, accounts, reads = 32680, 1 << 20, 3, 20_000
 	b, err := NewBudget(8<<20, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := b.Account("a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	check := func(when string, want int64) {
-		t.Helper()
-		if got := b.QueryUsed(); got != want {
-			t.Errorf("%s: query memory %d bytes, want %d", when, got, want)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range accounts {
+		a, err := b.Account(string(rune('a' + i)))
+		if err != nil {
+			t.Fatal(err)
 		}
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if err := a.Reserve(buffer); err != nil {
+					t.Error(err)
+					return
+				}
+				a.Release(buffer)
+			}
+		})
 	}
-	halves := func(state string, want int64) {
-		t.Helper()
-		if !b.pool.tryReserve(buffer) { // Reserve, first step
-			t.Fatal("the pool refused the reservation")
-		}
-		check(state+", in the middle of Account.Reserve", want)
-		a.used.Add(buffer)
-		check(state+", account charged", want)
-		a.used.Add(-buffer) // Release, first step
-		check(state+", in the middle of Account.Release", want)
-		b.pool.release(buffer)
-		check(state+", account released", want)
-	}
-	halves("no statement", 0)
+	defer wg.Wait()
+	defer close(stop)
 	_, s, err := b.Pool().Begin(context.Background(), reserved, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	halves("one statement", reserved)
-	s.Close()
-	halves("statement closed", 0)
+	defer s.Close()
+	for range reads {
+		if got := b.QueryUsed(); got != reserved {
+			t.Fatalf("query memory %d bytes, want %d", got, reserved)
+		}
+	}
 }
 
 // TestQueryUsedCountsStatements: query memory follows every way a statement

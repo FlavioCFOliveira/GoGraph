@@ -310,10 +310,11 @@ implementation is selected at compile time:
 
 The exported API is identical in every mode, so call sites never change. Run
 the battery with `make test-crashinject`, or `go test -tags=gograph_crashinject`.
-Every crash test is itself headed `//go:build gograph_crashinject`, so without
-the tag those tests are not compiled at all: `go test -list '.*'
-./internal/crashinject/` lists only the unit tests of the harness. A green
-`go test ./...` therefore says nothing about crash safety.
+Every test that kills a process is headed `//go:build gograph_crashinject`, so
+without the tag those tests are not compiled at all: `go test -list '.*'
+./internal/crashinject/` lists only the unit tests of the harness and the
+[host crashes](#host-crashes). A green `go test ./...` therefore says nothing
+about the crash of a process at a breakpoint.
 
 `make test-crashinject` runs all tests of `internal/crashinject`,
 `internal/crashpoint` and `store/recovery`, and the crash tests of `cypher`,
@@ -378,8 +379,26 @@ that `GOGRAPH_CRASH_AT` names (`cmd/crashinject-helper/paged.go`; tests in
 The parent opens the directory and checks it against the lines the helper printed:
 every acknowledged transaction is there in full, no transaction is there in part,
 none that never committed is there, and the counts agree with a scan. A loss of
-unsynced writes is a different fault, which SIGKILL cannot cause; `internal/testfw/simdisk`
-simulates it ([test-framework.md](test-framework.md)).
+unsynced writes is a different fault, which SIGKILL cannot cause:
+
+##### Host crashes
+
+`TestHostCrash` (`internal/crashinject/hostcrash_test.go`, no build tag) takes the power
+away. The store runs in the test process on `internal/testfw/simdisk`, which forgets
+every byte and every name that no completed fsync covers. Each scenario stops the store
+before one operation takes effect, and fails when it does not reach it, or lets the
+step end and then takes the power away:
+
+| Path | Operations |
+|---|---|
+| Commit | the log write; the log fsync |
+| Switch to a new log segment | the fsync of the full segment; the fsync of the name of the new one; its first frame and the fsync of that |
+| Checkpoint | the first page write; the page fsync; the fsync of the checkpoint record; the rename of the control file and the fsync of its name; the removal of a segment and its fsync |
+
+After the recovery every acknowledged commit is there, and no commit is there in part.
+`TestHostCrashDetectsALostCommit` proves that the check sees a loss: with a log whose
+fsyncs lie it must fail. `internal/testfw/battery/crash` crashes the host at random
+operations ([test-framework.md](test-framework.md)).
 
 ### `internal/subproc`
 

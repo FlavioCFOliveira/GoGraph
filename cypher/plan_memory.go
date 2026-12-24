@@ -68,6 +68,10 @@ func (c *planCost) visit(p ir.LogicalPlan, arg int) int {
 	case *ir.VarLengthExpand:
 		width = c.visit(n.Child, arg) + 4
 		c.bytes += planRelCursorBytes + 16*int64(len(n.ExcludedRelVars))
+	case *ir.Eager:
+		// It charges the rows it keeps itself, however few they are.
+		width = c.visit(n.Child, arg)
+		rows = 0
 	case *ir.Projection:
 		c.visit(n.Child, arg)
 		width = len(n.Items)
@@ -103,7 +107,7 @@ func (c *planCost) visit(p ir.LogicalPlan, arg int) int {
 	case *ir.ProcedureCall:
 		width = c.visit(n.Child, arg) + len(n.YieldVars)
 	case *ir.MergePattern:
-		// Two rows of its own, and one of the Eager below it.
+		// Two rows of its own; the Eager below it charges its own.
 		width = c.visit(n.Child, arg) + len(n.Hops)
 		for i := range n.Nodes {
 			if !n.Nodes[i].Bound {
@@ -133,7 +137,7 @@ func (c *planCost) visit(p ir.LogicalPlan, arg int) int {
 // as wide as its input; any other adds one variable to them.
 func keepsWidth(p ir.LogicalPlan) bool {
 	switch p.(type) {
-	case *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck,
+	case *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.EntityCheck,
 		*ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach, *ir.ProduceResults,
 		*ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels, *ir.RemoveProperty, *ir.RemoveLabels,
 		*ir.DeleteNode, *ir.DeleteRelationship, *ir.DetachDelete:

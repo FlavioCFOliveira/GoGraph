@@ -455,6 +455,14 @@ deprecated before.
   that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
   `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
   nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
+- A process that is killed with an in-memory graph no longer leaves its directory `gograph-mem-*` in the temporary
+  directory for good. The next `lpg.New` of the same user and host removes it, when a lock proves that its process is
+  gone. Directories of earlier versions have no lock and stay; see section 4 of `docs/persistence.md` (rmp #4006).
+- A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
+  least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
+  were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
+- The creation of a store takes 12 MiB less memory: it had the log buffer of a large bulk load, whatever the caller
+  asked for. `store/bulk.BuildOptions.WALBufferBytes` sets the size of that buffer (rmp #3622).
 - `bolt/server`: clients that finished the Bolt handshake and stayed silent could hold every connection
   slot for ever, without credentials (rmp #3989).
 - `bolt/server`: a client that stopped reading held its connection for ever, and `Serve` never returned

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -221,6 +220,10 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 // weight encoding, and invalid options are refused before any file is
 // created), started, and deleted when the graph is closed. Nothing in it
 // survives a crash or Close.
+//
+// A process that is killed leaves its directory. OpenInMemory first removes the ones
+// whose owner is proven gone by a lock the owner held (memdir.go): at most 16 for one
+// call, of the same user and host. What it cannot remove is counted, not returned.
 func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], opts *Options) (*Graph[N, W], error) {
 	var enc record.WeightEncoder[W]
 	if cfg.WeightCodec != nil {
@@ -237,15 +240,18 @@ func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], op
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	dir, err := os.MkdirTemp("", "gograph-mem-*")
+	sweepMemDirs(ctx)
+	dir, lock, err := newMemDir()
 	if err != nil {
 		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
 	}
 	c, err := createAndAssemble(ctx, dir, weight, codecNames(cfg.Codec, cfg.WeightCodec), opts)
 	if err != nil {
-		return nil, errors.Join(err, removeTempDir(dir))
+		err = errors.Join(err, removeTempDir(dir))
+		_ = lock.Close() // releases a lock; nil where there is none
+		return nil, err
 	}
-	c.tempDir = dir
+	c.tempDir, c.tempLock = dir, lock
 	if err := c.Start(ctx); err != nil {
 		return nil, errors.Join(err, c.Close(context.WithoutCancel(ctx)))
 	}

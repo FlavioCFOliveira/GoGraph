@@ -85,7 +85,9 @@ func (b *builder) open(ctx context.Context) error {
 	}
 	e := &env{weight: b.cfg.weight, horizon: &mvcc.Horizon{}, clock: &mvcc.Clock{}}
 	b.env = e
-	w, err := b.fs.openWAL(filepath.Join(b.staging, walBaseName), wal.Options{FrameVersion: wal.PagedVersion})
+	w, err := b.fs.openWAL(filepath.Join(b.staging, walBaseName), wal.Options{
+		FrameVersion: wal.PagedVersion, BufferBytes: b.cfg.walBuffer,
+	})
 	if err != nil {
 		return fmt.Errorf("bulk: open WAL: %w", err)
 	}

@@ -334,6 +334,9 @@ type BuildOptions struct {
 	// pagefile.PageSize of at least MinBuildPageCacheBytes; 0 selects half
 	// of MemoryBytes.
 	PageCacheBytes int64
+	// WALBufferBytes is the buffer of the build's WAL, outside MemoryBytes, in
+	// [wal.MinBufferBytes, wal.MaxBufferBytes]; 0 selects wal.DefaultBufferBytes.
+	WALBufferBytes int64
 	// StatsSampleNodes is the size of the statistics sample; 0 selects
 	// DefaultStatsSampleNodes.
 	StatsSampleNodes int
@@ -420,6 +423,7 @@ type buildConfig struct {
 	codecs      pagefile.CodecNames
 	memory      int64
 	cache       int64
+	walBuffer   int64
 	sortChunk   int
 	aggEntries  int
 	adjEntries  int
@@ -432,7 +436,7 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c := &buildConfig{
 		logger: opts.Logger, statistics: opts.Statistics, weight: opts.Weight, codecs: opts.Codecs,
 		memory: opts.MemoryBytes, cache: opts.PageCacheBytes, sample: opts.StatsSampleNodes,
-		preserveIDs: opts.PreserveIDs,
+		preserveIDs: opts.PreserveIDs, walBuffer: opts.WALBufferBytes,
 	}
 	if c.logger == nil {
 		c.logger = slog.New(slog.DiscardHandler)

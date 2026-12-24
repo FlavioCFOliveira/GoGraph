@@ -511,6 +511,8 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.admission.waiting` | gauge | Writers queued for a slot. |
 | `paged.admission.blocked` | counter | Acquisitions that had to queue, counted when they queue. |
 | `paged.admission.wait` | latency | Time a queued acquisition waited, admitted or ended by its context. |
+| `paged.inmemory.abandoned.removed` | counter | Source: `graph/lpg/paged/memdir.go`. Directories of killed processes that the creation of an in-memory graph removed. |
+| `paged.inmemory.abandoned.errors` | counter | Failures to lock, list or remove an in-memory directory. The creation of the graph continues. |
 | `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
 | `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
 | `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |

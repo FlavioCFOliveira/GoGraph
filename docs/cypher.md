@@ -1791,8 +1791,9 @@ exact heap accounting.
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.
   The bound is also approximate: each operator, and each worker of a parallel
-  operator, may hold up to 32 KiB unreported plus up to one 8 MiB granted but
-  unused chunk (`internal/memtrack`).
+  operator, may hold up to 32 KiB unreported. It may also be charged for up to
+  twice what it holds, but never for more than 8 MiB beyond it
+  (`internal/memtrack`).
 
 `ErrMemoryPoolExhausted` is transient (the same statement can succeed once others
 release memory); `ErrStatementMemoryExceeded` is deterministic for the same
