@@ -664,6 +664,35 @@ func (p *Purger) runContained(ctx context.Context) {
 	p.run(ctx)
 }
 
+// Drain purges on the caller's goroutine until nothing is left that may be purged now,
+// or ctx ends, or a pass fails; what it leaves, the next open purges. It stops the
+// worker first. The store calls it at its close, when no reader or writer is left.
+// While they write, purge often meets a latch they hold and waits, so a short session
+// ends with most of its history; without the drain a store that is opened, written and
+// closed again and again grew without bound (rmp #3998).
+func (p *Purger) Drain(ctx context.Context) {
+	p.lifeMu.Lock()
+	started, cancel, done := p.started && !p.closed, p.cancel, p.done
+	p.lifeMu.Unlock()
+	if !started {
+		return
+	}
+	cancel()
+	<-done
+	for ctx.Err() == nil && p.Err() == nil {
+		progress, more, err := p.pass(ctx)
+		switch {
+		case errors.Is(err, pagecache.ErrWouldBlock): // a page being written back
+			select {
+			case <-ctx.Done():
+			case <-time.After(purgeMinBackoff):
+			}
+		case err != nil || !progress && !more:
+			return // an error stops nothing here: the next open purges the rest
+		}
+	}
+}
+
 // Close stops the worker and waits for it to exit (format §15.8: purge stops
 // before the final checkpoint), closes the ring, releases the memory charge and
 // unregisters from the store. A transaction purge was working on is resumed

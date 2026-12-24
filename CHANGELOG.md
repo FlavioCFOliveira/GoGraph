@@ -140,6 +140,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   took the end of the log, and the names of the log segments, as durable although the killed process had not
   synced them. The next open was then refused, or the store lost commits that this open had acknowledged, or
   showed parts of a transaction. An open now syncs both first, which costs two fsyncs (rmp #3992).
+- A store that is opened, written and closed again and again no longer grows without bound. `Close` lets purge
+  finish the history that the session left, for at most one second (rmp #3998).
 - One failed page read no longer stops purge for good, after which the undo space filled up and every write
   failed with `undo.ErrUndoSpace`. Purge and the page reclaimer repeat a step that fails for a reason that may
   pass. An error that cannot pass stops the store at once, with its cause. The gauge `undo.space.live_bytes`

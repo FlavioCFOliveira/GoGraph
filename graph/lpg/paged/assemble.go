@@ -1131,10 +1131,16 @@ func openSystemTree(ctx context.Context, dir *btree.Directory, id uint32) (*btre
 // Closing reports whether Close has begun; the graph refuses new work then.
 func (c *Components) Closing() bool { return c.closing.Load() }
 
+// closeDrainTime bounds the purge at the close of a store. A session shorter than this
+// leaves less history than that much purge removes; in a longer one the purge worker
+// has had time for the most of it.
+const closeDrainTime = time.Second
+
 // Close shuts the store down in the order of format §15.8: refuse new work;
 // wait, bounded by ctx — or by [DefaultCloseQuiesceWait] when ctx has no
 // deadline — until no reader or writer remains registered; stop the
-// metrics publisher, the prefetcher, purge and the rollback pool (pending
+// metrics publisher and the prefetcher; let purge finish, for at most
+// [closeDrainTime]; stop purge and the rollback pool (pending
 // rollbacks stay ABORTING for the next open); return the id allocators'
 // unused extents; stop the page reclaimer; run the final checkpoint; then
 // stop the evictor and close the pager, the arena, the data files and the
@@ -1168,6 +1174,11 @@ func (c *Components) doClose(ctx context.Context) error {
 	if c.started.Load() {
 		c.Publisher.Close()
 		c.Prefetch.Close()
+		if c.tempDir == "" { // the files of an in-memory store are deleted
+			dctx, cancel := context.WithTimeout(ctx, closeDrainTime)
+			c.Purger.Drain(dctx)
+			cancel()
+		}
 		c.Purger.Close()
 		c.Rollback.Close()
 		for _, a := range [2]*pagefile.IDAllocator{c.NodeIDs, c.RelIDs} {

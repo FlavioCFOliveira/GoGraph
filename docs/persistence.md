@@ -181,7 +181,7 @@ An index or constraint definition left POPULATING by a CREATE that never returne
 
 ## 8. Close
 
-`DB.CloseCtx` runs format §15.8: refuse new work; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher, prefetcher, purge and rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
+`DB.CloseCtx` runs format §15.8: refuse new work; wait, bounded by `ctx` (or `paged.DefaultCloseQuiesceWait` when `ctx` has no deadline), until no reader or writer remains registered; stop the metrics publisher and the prefetcher; let purge finish, for at most 1 s and within `ctx` (what it leaves is purged after the next open); stop purge and the rollback pool (pending rollbacks stay ABORTING for the next open); return unused id extents; stop the page reclaimer; run a final checkpoint; stop the evictor; close the pager, arena, data files and WAL. Close is idempotent.
 
 ## 9. Errors
 
