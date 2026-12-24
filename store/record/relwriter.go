@@ -52,6 +52,10 @@ type RelChange struct {
 	NodeClaim NodeClaim
 	// Degrees receives the dense degree counter changes; required.
 	Degrees DegreeDeltas
+	// StartTS is the snapshot the transaction reads at ([AdjWrite.StartTS]).
+	StartTS uint64
+	// Seen is kept by the transaction ([AdjWrite.Seen]); optional.
+	Seen *DenseSeen
 	// CID is the write sequence of the change inside the transaction; every
 	// record of one change carries it.
 	CID uint32
@@ -67,6 +71,7 @@ func (c *RelChange) check() error {
 	}
 	c.rel.Tx, c.rel.CID = c.Tx, c.CID
 	c.adj.Tx, c.adj.Claim, c.adj.Degrees, c.adj.CID = c.Tx, c.NodeClaim, c.Degrees, c.CID
+	c.adj.StartTS, c.adj.Seen = c.StartTS, c.Seen
 	return nil
 }
 

@@ -258,6 +258,22 @@ does not claim the node header, so a node delete also rules on its dense
 entries (`Claims.CheckDenseDelete`). A relationship record is claimed by its
 writer before its adjacency entries (`record.RelWriter`).
 
+The relationships of one type at one node move from the node record to the
+dense tree once in their life, when they pass the limit of the inline block
+(storage format §8.6). The move is a write of the node record, so it conflicts
+like any other. A transaction that began before the move committed and writes a
+relationship of that type at that node is refused with the serialization
+conflict (`DenseStore.denseHere`, `store/record/denseadj.go`; rmp #4033): the
+entry would go to the tree, while its reads take the form of the adjacency from
+the node version of its snapshot, which is inline. An autocommit statement runs
+again. The write is refused in the same way when the node was deleted after the
+snapshot and created again under its key: it keeps its id and its dense types,
+and the relationship would belong to the new node. The check walks the node's
+versions from the newest to the one the snapshot sees, and after the insert it
+looks at those written meanwhile (`DenseStore.recheckNode`). When the type is
+dense at the snapshot and the node was not deleted, writers of different
+relationships of the node never conflict, whatever else changed the node.
+
 ### 7.3 Doom
 
 The first refusal is stored by CAS (`Claimant.Doom`); every later write of
@@ -428,6 +444,9 @@ reached through `paged.Tx.InsertUnique` after the entity's record write):
 
 Because step 3 reads the present state, not the snapshot, two transactions
 can never both commit one value: write skew on a UNIQUE value is excluded.
+A transaction can see two holders of a UNIQUE value until it ends, when another
+transaction deleted the first holder after its snapshot and it then wrote the
+value itself; the committed state is right.
 
 **Committing holder (D651).** A blocker whose entry is ACTIVE with the
 committing bit (`CommitStatus.Committing`) runs no client code. The

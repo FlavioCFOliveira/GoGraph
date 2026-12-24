@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -289,6 +290,11 @@ type DenseStore struct {
 	wal        *wal.Writer
 	weightCopy bool
 
+	// vis resolves the node version a writer's snapshot sees ([DenseStore.denseHere]);
+	// visBufs holds *VisBuffer.
+	vis     *Visibility
+	visBufs sync.Pool
+
 	// rolledBack holds, by undo stream, the transaction whose last relationship
 	// its rollback has dealt with ([RollbackRouter.dropUnusedSubtrees]). A stream
 	// has one transaction at a time; one that shares its place with another only
@@ -312,7 +318,12 @@ func NewDenseStore(cfg DenseStoreConfig) (*DenseStore, error) {
 	if sub.Descriptor() != btree.DenseDescriptor(wc) {
 		return nil, fmt.Errorf("%w: dense sub-tree shape does not match the weight option", ErrInvalidConfig)
 	}
+	vis, err := NewVisibility(VisibilityConfig{Status: cfg.Status, Undo: cfg.Undo, Nodes: cfg.Nodes})
+	if err != nil {
+		return nil, err
+	}
 	return &DenseStore{
+		vis:        vis,
 		forest:     cfg.Forest,
 		nodes:      cfg.Nodes,
 		undo:       cfg.Undo,

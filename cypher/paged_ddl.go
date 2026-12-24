@@ -268,14 +268,14 @@ func pagedKindOfExec(k exec.ConstraintKind) pagedindex.ConstraintKind {
 // (syncPagedSchema) passes invalidate false: every plan-cache decision that
 // depends on the catalogue is filed under the [index.Manager.CatalogEpoch] it
 // was derived at and re-derived once the epoch advances (rmp #3099, #3329), so
-// a cached plan stays valid across that change, as it did when engines shared
-// one catalogue. A schema statement of this engine passes true.
+// a cached plan stays valid across that change. A schema statement of this engine
+// passes true.
 func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex, invalidate bool) error {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(p.Name); err == nil {
-		// The graph's index manager is shared by every engine over the
-		// graph: another engine registered the descriptor. Record the
-		// definition in this engine's registry, which is its own.
+		// The descriptor is in this engine's index manager already. Every engine
+		// has a manager and a definition registry of its own; here they are made
+		// to agree when the registry lacks the definition.
 		if _, recorded := e.indexDefReg.get(p.Name); !recorded {
 			e.recordPagedIndexDef(p)
 			e.invalidatePlansIf(invalidate)
@@ -361,8 +361,8 @@ func indexDefOf(p *ir.CreateIndex) indexDefEntry {
 func (e *Engine) unregisterPagedIndexCatalogue(name string, invalidate bool) bool {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(name); err != nil {
-		// Another engine over the graph dropped the shared descriptor: only
-		// this engine's own definition remains to forget.
+		// This engine's index manager has no descriptor of that name: only a
+		// definition in its registry can remain to forget.
 		if _, recorded := e.indexDefReg.get(name); !recorded {
 			return false
 		}
@@ -388,9 +388,8 @@ func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind
 	if kind == exec.ConstraintUnique {
 		backing := exec.UniqueIndexName(label, prop)
 		if _, err := e.idxMgr.GetIndex(backing); err == nil {
-			// The backing descriptor is in the graph's shared index manager
-			// (another engine over the graph registered it): register this
-			// engine's own constraint entry only.
+			// The backing descriptor is in this engine's index manager already:
+			// only the constraint entry can be missing.
 			if !e.constraintReg.HasUnique(label, prop) {
 				e.constraintReg.RegisterUnique(label, prop, backing)
 				e.constraintReg.SetConstraintName(true, label, prop, name)

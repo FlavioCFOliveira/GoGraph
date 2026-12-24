@@ -303,7 +303,18 @@ func (v *Visibility) Sees(h Header, s mvcc.Snapshot) (bool, error) {
 // fail (task 3560); ctx's errors and an already failed undo store are returned
 // as they are.
 func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer) (Version, error) {
-	ver, err := v.resolve(ctx, h, t, s, b)
+	return v.resolveVisit(ctx, h, t, s, b, nil)
+}
+
+// errVisited ends a walk whose visitor has seen enough.
+var errVisited = errors.New("record: version walk ended by its visitor")
+
+// resolveVisit is [Visibility.Resolve] that calls visit, when it is not nil, with the header
+// of each version newer than the visible one, the newest first. The walk ends with
+// errVisited when visit returns false. A walk with a visitor reads every version: it
+// neither uses nor changes the memo of b.
+func (v *Visibility) resolveVisit(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer, visit func(Header) bool) (Version, error) {
+	ver, err := v.resolve(ctx, h, t, s, b, visit)
 	if err != nil && v.horizon != nil && !errors.Is(err, mvcc.ErrSnapshotTooOld) && !errors.Is(err, undo.ErrFailed) &&
 		ctx.Err() == nil && v.horizon.SnapshotRevoked(s) {
 		return Version{}, mvcc.ErrSnapshotTooOld
@@ -312,7 +323,7 @@ func (v *Visibility) Resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 }
 
 // resolve is [Visibility.Resolve] without the revoked-reader translation.
-func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer) (Version, error) {
+func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Snapshot, b *VisBuffer, visit func(Header) bool) (Version, error) {
 	var (
 		older        bool
 		prevTS       uint64
@@ -361,11 +372,14 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 				ver.Image = b.rec.Image
 				if prevTS >= mvcc.TxIDBase {
 					ver.revertibleBy = prevStamp
-				} else if steps >= walkMemoMinSteps && ver.Exists && t.Key == nil {
+				} else if steps >= walkMemoMinSteps && ver.Exists && t.Key == nil && visit == nil {
 					b.remember(t, s, &ver)
 				}
 			}
 			return ver, nil
+		}
+		if visit != nil && !visit(h) {
+			return Version{}, errVisited
 		}
 		if h.Has(FlagInserted) {
 			return Version{Older: older}, nil // the predecessor is absent
@@ -376,7 +390,7 @@ func (v *Visibility) resolve(ctx context.Context, h Header, t Target, s mvcc.Sna
 		if err := ctx.Err(); err != nil {
 			return Version{}, err
 		}
-		if steps == 0 {
+		if steps == 0 && visit == nil {
 			if ver, ok := b.recall(t, s); ok {
 				if v.horizon != nil && v.horizon.SnapshotRevoked(s) {
 					return Version{}, mvcc.ErrSnapshotTooOld // as the walk would report it
@@ -481,12 +495,18 @@ func (v *Visibility) Node(ctx context.Context, id uint64, s mvcc.Snapshot, b *Vi
 // version may have been rolled back while its run was read, NodeVersion reads
 // the node's newest version into b and walks again.
 func (v *Visibility) NodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
+	return v.nodeVersion(ctx, rec, s, b, nil)
+}
+
+// nodeVersion is [Visibility.NodeVersion] with a visitor ([Visibility.resolveVisit]), which
+// sees the versions again when the walk begins again.
+func (v *Visibility) nodeVersion(ctx context.Context, rec *NodeRecord, s mvcc.Snapshot, b *VisBuffer, visit func(Header) bool) (*NodeView, bool, error) {
 	if v.nodes == nil {
 		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
 	view := &b.view
 	for {
-		ver, err := v.Resolve(ctx, rec.Slot.Header, Target{Kind: undo.TargetNode, ID: rec.ID}, s, b)
+		ver, err := v.resolveVisit(ctx, rec.Slot.Header, Target{Kind: undo.TargetNode, ID: rec.ID}, s, b, visit)
 		if err != nil || !ver.Exists {
 			return nil, false, err
 		}

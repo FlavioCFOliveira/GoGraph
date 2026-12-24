@@ -442,6 +442,14 @@ deprecated before.
 
 ### Fixed
 
+- A transaction could stop seeing its own changes to the relationships of a node, without an error, when another
+  transaction made that node pass about 170 relationships of a type (255 without a weight) after the first one had
+  begun. A `MERGE` from the node could then create a duplicate, and a `DELETE` or `SET` could do nothing, also within
+  one autocommit statement. The first transaction is now refused with a serialization conflict, as for every other
+  change of such a node; an autocommit statement runs again. `DETACH DELETE` of the node reports that conflict and no
+  longer "node still has relationships". The same conflict refuses a relationship to such a node when another
+  transaction deleted the node and created it again under its key meanwhile; it was added to the new node. v0.19.0 is
+  not affected (rmp #4033).
 - A panic in the clauses before or after a `CALL { … } IN TRANSACTIONS`, in a procedure or function of the host for
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the

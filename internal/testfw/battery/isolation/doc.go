@@ -25,6 +25,10 @@
 //     is classified. A failing round dumps its history under testfw.Env.TempDir.
 //     The detector row shows the checker reporting a reader that reads the
 //     newest committed value instead of its snapshot's.
+//   - Hubs (TestHubReads, rmp #4033): overlapping transactions add and delete the
+//     relationships of a few nodes around the number at which they leave the record of the
+//     node; every read inside a transaction equals a model of its snapshot and its writes.
+//     One goroutine runs them all, so the seed alone decides the order.
 //   - Serial replay: on workloads where every writer writes every key it reads
 //     (so snapshot isolation equals serializability), the committed writers
 //     replayed in commit-timestamp order into the reference model

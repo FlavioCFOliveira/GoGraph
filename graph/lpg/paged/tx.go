@@ -63,7 +63,9 @@ type Tx[N comparable, W any] struct {
 
 	claimant mvcc.Claimant
 	claims   *record.Claims
-	deltas   count.TxDeltas
+	// denseSeen is what the transaction knows of the nodes with a dense adjacency it wrote to.
+	denseSeen record.DenseSeen
+	deltas    count.TxDeltas
 	// creads is the read set of the count deltas, re-checked at commit
 	// (countreads.go, D593).
 	creads   countReads
@@ -111,6 +113,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.g.c.Horizon.Publish(t.slot, t.startTS)
 	t.claimant.Reset(t.g.c.Status, t.startTS)
 	t.claims.Reset(&t.claimant)
+	t.denseSeen.Reset()
 	t.txid.Store(0)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared = nil, nil, false
@@ -416,13 +419,14 @@ func (t *Tx[N, W]) setCID() {
 // transaction's current statement, for one operation; putRelChange ends it.
 func (t *Tx[N, W]) getRelChange() (*record.RelChange, bool) {
 	rc, charged := t.g.work.relChanges.get()
-	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees, rc.CID = t.utx, t.claims.RelClaim(), t.claims.NodeClaim(), t, t.cid.Load()
+	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees = t.utx, t.claims.RelClaim(), t.claims.NodeClaim(), t
+	rc.StartTS, rc.Seen, rc.CID = t.claimant.StartTS(), &t.denseSeen, t.cid.Load()
 	return rc, charged
 }
 
 // putRelChange returns rc, taken by getRelChange, to the pool.
 func (t *Tx[N, W]) putRelChange(rc *record.RelChange, charged bool) {
-	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees = nil, nil, nil, nil
+	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees, rc.Seen = nil, nil, nil, nil, nil
 	t.g.work.relChanges.put(rc, charged)
 }
 
