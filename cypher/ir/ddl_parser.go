@@ -17,6 +17,7 @@ package ir
 // can bypass the ANTLR parser. The check reads the first two or three words.
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"unicode"
@@ -206,16 +207,32 @@ func IsShow(query string) bool {
 // recognise and for one followed by text that belongs to no clause of it, the plan is
 // nil. One ';' may end the statement, as in the query grammar.
 func ParseDDL(query string) (LogicalPlan, error) {
+	return ParseDDLReserved(context.Background(), query, nil)
+}
+
+// ddlTokenBytes is the most memory the words of a DDL statement take for each byte of its
+// text: a string of one byte and its header, in a slice that grows by copying.
+const ddlTokenBytes = 64
+
+// ParseDDLReserved is [ParseDDL] that calls reserve once, when it is not nil, before it
+// takes the memory it needs, as [parser.Options] describes. ctx ends the parse of a
+// SHOW statement.
+func ParseDDLReserved(ctx context.Context, query string, reserve func(ctx context.Context, bytes int64) error) (LogicalPlan, error) {
 	kind, rest := classifyDDL(query)
 	r := &tokenReader{kind: kind}
 	if kind != ddlShow {
+		if reserve != nil {
+			if err := reserve(ctx, ddlTokenBytes*int64(len(rest))); err != nil {
+				return nil, err
+			}
+		}
 		r.tokens = tokenise(rest)
 	}
 	var plan LogicalPlan
 	var err error
 	switch kind {
 	case ddlShow:
-		return parseShow(rest)
+		return parseShow(ctx, rest, reserve)
 	case ddlCreateIndex:
 		plan, err = parseCreateIndex(r)
 	case ddlCreateLookupIndex:
@@ -258,7 +275,7 @@ func ParseDDL(query string) (LogicalPlan, error) {
 // suffixes — and any other unrecognised trailing clause — are rejected with a
 // specific error rather than silently ignored. The parser is case-insensitive on
 // keywords, matching the rest of the DDL parser.
-func parseShow(query string) (LogicalPlan, error) {
+func parseShow(ctx context.Context, query string, reserve func(context.Context, int64) error) (LogicalPlan, error) {
 	target, tail := ddlWord(query)
 	isConstraints := foldsTo(target, "CONSTRAINT") || foldsTo(target, "CONSTRAINTS")
 	columns := ShowIndexColumns
@@ -280,7 +297,7 @@ func parseShow(query string) (LogicalPlan, error) {
 	var proj *ShowProjection
 	if tail != "" {
 		var err error
-		if proj, err = parseShowProjection(tail, columns); err != nil {
+		if proj, err = parseShowProjection(ctx, tail, columns, reserve); err != nil {
 			return nil, err
 		}
 	}
@@ -298,13 +315,13 @@ func parseShow(query string) (LogicalPlan, error) {
 // The tail is re-parsed with the existing ANTLR expression grammar WITHOUT
 // modifying that grammar: it is spliced onto a synthetic "CALL __g.s() …" clause
 // — whose "CALL proc() YIELD items [WHERE pred] [RETURN …]" shape the grammar
-// already accepts — and parsed with [parser.Parse]. The unknown procedure name
+// already accepts — and parsed with [parser.ParseStatementOptions]. The unknown procedure name
 // never fails at parse time (procedure resolution is a later engine step this
 // path does not reach), so the parse yields exactly the YIELD items, the WHERE
 // predicate, and the RETURN projection. The WHERE-without-YIELD form is
 // normalised by injecting an explicit YIELD of every default column, so its
 // scope is the full column set and the shared extraction path handles it too.
-func parseShowProjection(tail string, columns []string) (*ShowProjection, error) {
+func parseShowProjection(ctx context.Context, tail string, columns []string, reserve func(context.Context, int64) error) (*ShowProjection, error) {
 	clause, _ := ddlWord(tail)
 	var synthetic string
 	explicitYield := false
@@ -322,7 +339,7 @@ func parseShowProjection(tail string, columns []string) (*ShowProjection, error)
 			"(BRIEF and VERBOSE are not supported)", firstToken(tail))
 	}
 
-	q, perr := parser.Parse(synthetic)
+	q, _, perr := parser.ParseStatementOptions(ctx, synthetic, parser.Options{Reserve: reserve})
 	if perr != nil {
 		return nil, fmt.Errorf("ir: SHOW: unsupported YIELD form: %w", perr)
 	}

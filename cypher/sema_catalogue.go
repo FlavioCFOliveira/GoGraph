@@ -13,12 +13,20 @@ import (
 )
 
 // parse parses query under the limits of the engine and for its registry: exists() is a
-// function of the host when the registry replaces it.
-func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, error) {
-	return parser.ParseStatementOptions(ctx, query, parser.Options{
+// function of the host when the registry replaces it. The caller releases the memory it
+// returns when it no longer uses the tree; with an error there is none to release.
+func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, *parseMemory, error) {
+	mem := e.parseMemoryOf(query)
+	q, mode, err := parser.ParseStatementOptions(ctx, query, parser.Options{
 		Limits:     e.limits,
 		HostExists: !resolvesBuiltins(e.reg) && e.isHostFunction("exists"),
+		Reserve:    mem.hook(),
 	})
+	if err != nil {
+		mem.release()
+		return nil, mode, nil, err
+	}
+	return q, mode, mem, nil
 }
 
 // analyse marks the calls of the host's functions in q and returns the semantic errors

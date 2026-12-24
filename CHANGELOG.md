@@ -568,6 +568,14 @@ deprecated before.
   context. `max()` and `min()` over nested lists took time that doubled with each level, so 60 levels did
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
+- **Security:** the memory of parsing counts for `MaxStatementMemory` and `MemoryBudget`. It was outside every limit:
+  a list of 450,000 numbers, a text of 900 KB, took 1.4 GB, and the statements of several clients added up. A text of
+  more than 2 KiB now reserves the estimate of its parse first, and waits for room like any statement. One that can
+  never fit is refused with `ErrStatementMemoryExceeded`, so **a long statement that ran under a small limit can now be
+  refused**: a list of numbers needs about 1.4 KB for each byte of its text. A chain of names and subscripts that is too
+  deep is refused before its tree is built, and a text with an error is read only up to the error. The plan cache keeps
+  at most 256 MiB of plans of long texts. `cypher/ir.ParseDDLReserved` and `cypher/parser.Options.Reserve` are new
+  (rmp #4031).
 - **Security:** `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
   `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
   limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build

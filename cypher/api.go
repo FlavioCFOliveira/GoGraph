@@ -43,7 +43,8 @@
 // so texts executed once do not displace the plans a workload repeats. The
 // entry dropped at capacity is chosen by the queues of the shard the new key
 // hashes to alone, never by another shard's. The declared capacity remains an
-// exact bound on the TOTAL number of entries.
+// exact bound on the TOTAL number of entries. The plans of texts longer than 2 KiB also
+// share 256 MiB, and one estimated above a sixteenth of that is not cached.
 // Eviction emits the cypher.plan_cache.evictions counter on the global metrics
 // surface; hits and misses are reported under cypher.plan_cache.hits and
 // cypher.plan_cache.misses.
@@ -993,6 +994,10 @@ type EngineOptions struct {
 	// back completely. Statements whose plans retain nothing (index point
 	// lookups, plain projections) are never admitted, accounted or refused.
 	//
+	// The parse of a text longer than 2 KiB reserves an estimate of its own memory in the
+	// same way, whatever the plan, and returns it before the statement is admitted. An
+	// estimate over the whole pool reports [ErrStatementMemoryExceeded] at once.
+	//
 	// The value is interpreted as follows:
 	//
 	//   - Zero (the default) tracks usage without ever refusing or waiting.
@@ -1012,7 +1017,8 @@ type EngineOptions struct {
 	// MaxStatementMemory bounds, in bytes, the memory a single statement may
 	// retain, measured as [MemoryBudget] measures it. A statement that needs more
 	// fails with [ErrStatementMemoryExceeded], and a failed write is rolled back
-	// completely. Zero or a negative value sets no per-statement bound. It is
+	// completely. The parse of a text longer than 2 KiB is measured on its own. Zero
+	// or a negative value sets no per-statement bound. It is
 	// enforced whenever tracking is on, including when MemoryBudget is zero.
 	//
 	// When the graph's store has a finite memory budget,
@@ -3827,7 +3833,9 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	if err := guardDDLLength(query); err != nil {
 		return nil, err
 	}
-	ddlPlan, err := ir.ParseDDL(query)
+	mem := e.parseMemoryOf(query)
+	ddlPlan, err := ir.ParseDDLReserved(ctx, query, mem.hook())
+	mem.release() // before the change itself, which can take long
 	if err != nil {
 		return nil, fmt.Errorf("cypher: DDL parse: %w", err)
 	}
@@ -4267,7 +4275,8 @@ var ErrGlobalMemoryExceeded = errors.New("cypher: global result memory budget ex
 var ErrMemoryPoolExhausted = memtrack.ErrPoolExhausted
 
 // ErrStatementMemoryExceeded is returned when one statement needs more memory
-// than [EngineOptions.MaxStatementMemory] allows. The same statement over the
+// than [EngineOptions.MaxStatementMemory] allows, or its text more than the whole pool
+// to be parsed. The same statement over the
 // same data fails the same way, so it is a client error: the Bolt server reports
 // it as Neo.ClientError.General.TransactionOutOfMemoryError. A write that fails
 // with it is rolled back completely. Matchable with [errors.Is].
@@ -4777,6 +4786,9 @@ type planCacheEntry struct {
 	// compilation of its own key text, which is what a caller whose query IS that
 	// text gets. Written before publication and never again.
 	literalSensitive bool
+	// cacheBytes is an upper bound on the memory the entry of a long text keeps, its key
+	// apart, and 0 for a short one (parse_memory.go).
+	cacheBytes int64
 	// compileErr is the error compiling the key text produced, on a
 	// literalSensitive entry stored because the rewrite did not compile. plan is
 	// nil on such an entry, and it is never returned as an entry.
@@ -5165,10 +5177,11 @@ func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEn
 	if err != nil || entry.semaErr == nil {
 		return entry, autoParams, err
 	}
-	tree, _, err := e.parse(ctx, query)
+	tree, _, mem, err := e.parse(ctx, query)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cypher: parse: %w", err)
 	}
+	defer mem.release()
 	e.markHostCalls(tree)
 	plan, err := ir.FromASTContext(ctx, tree)
 	if err != nil {
@@ -5225,7 +5238,9 @@ func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*pla
 			gen := e.cache.generation()
 			entry, err := e.buildPlanCacheEntryContext(ctx, stripped)
 			if err != nil {
-				if ctx.Err() != nil {
+				// A pool without room says nothing about the rewrite, and the statement
+				// has waited for it once.
+				if ctx.Err() != nil || errors.Is(err, ErrMemoryPoolExhausted) {
 					e.cache.recordMiss()
 					return nil, nil, err
 				}
@@ -5291,7 +5306,7 @@ func (e *Engine) buildPlanCacheEntry(query string) (*planCacheEntry, error) {
 // leader's cancellation: [planBuildGroup.do] makes it compile again under its
 // own context.
 func (e *Engine) buildPlanCacheEntryContext(ctx context.Context, query string) (*planCacheEntry, error) {
-	return e.planBuilds.do(query, e.cache.generation(), func(q string) (*planCacheEntry, error) {
+	return e.planBuilds.doContext(ctx, query, e.cache.generation(), func(q string) (*planCacheEntry, error) {
 		return e.compilePlanCacheEntryContext(ctx, q)
 	})
 }
@@ -5308,10 +5323,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	// Read before anything below reads the index catalog: the entry is
 	// published only if no DDL has cleared the cache since (rmp #2854).
 	gen := e.cache.generation()
-	astNode, planMode, err := e.parse(ctx, query)
+	astNode, planMode, mem, err := e.parse(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("cypher: parse: %w", err)
 	}
+	defer mem.release()
 	semaErr := sema.MapToBolt(e.analyse(astNode))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
@@ -5321,9 +5337,12 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	if semaErr != nil {
 		// The statement is refused whatever its plan would be, so it gets none;
 		// EXPLAIN, which renders one all the same, builds it ([Engine.entryToExplain]).
-		entry := &planCacheEntry{semaErr: semaErr, paramRefs: paramRefs, planMode: planMode, literalSensitive: literalSensitive}
+		entry := &planCacheEntry{
+			semaErr: semaErr, paramRefs: paramRefs, planMode: planMode, literalSensitive: literalSensitive,
+			cacheBytes: mem.cachedPlanBytes(nil),
+		}
 		actual, _ := e.cache.loadOrStoreAt(query, entry, gen)
-		return actual, nil //nolint:nilerr // the entry carries the refusal to every execution of the text
+		return actual, nil // the entry carries the refusal to every execution of the text
 	}
 	plan, err := ir.FromASTContext(ctx, astNode)
 	if err != nil {
@@ -5418,6 +5437,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 		inTx:             ir.FindInTransactions(plan),
 		memRetains:       len(query) > memLongStatementBytes || planRetainsMemory(plan),
 		literalSensitive: literalSensitive,
+		cacheBytes:       mem.cachedPlanBytes(plan),
 	}
 	if bytes := planMemory(plan, 0); bytes >= planMemoryAccounted {
 		entry.planBytes = bytes

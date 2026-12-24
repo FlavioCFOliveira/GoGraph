@@ -8,7 +8,6 @@ import (
 	"github.com/antlr4-go/antlr/v4"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 )
 
 // This file implements the pre-parse input guard. A Cypher query is parsed by
@@ -173,12 +172,17 @@ func (l Limits) check(q ast.Query) error {
 	c := ast.Measure(q, l.MaxSteps, l.MaxExpressionDepth)
 	switch {
 	case c.Depth > l.MaxExpressionDepth:
-		return tooComplex("expression too deep: more than " + itoa(l.MaxExpressionDepth) + " levels")
+		return tooDeep(l.MaxExpressionDepth)
 	case c.Steps > l.MaxSteps:
 		return tooComplex("statement too long: more than " + itoa(l.MaxSteps) +
 			" clauses, pattern parts, relationships and updated items")
 	}
 	return nil
+}
+
+// tooDeep returns the error of an expression of more than levels levels.
+func tooDeep(levels int) *ParseError {
+	return tooComplex("expression too deep: more than " + itoa(levels) + " levels")
 }
 
 // tooComplex returns the error of a statement over a limit.
@@ -293,29 +297,14 @@ func checkClosed(query string) *ParseError {
 // guardTokens is the part of [guardInput] that keeps the parser from recursing without
 // a bound, counted on the tokens it is about to read. The byte scan refuses the same
 // statements before they are lexed; a statement that only this check refuses is one the
-// scan read otherwise than the lexer.
-func guardTokens(stream *antlr.CommonTokenStream) *ParseError {
-	depth, deepest, cases := 0, 0, 0
+// scan read otherwise than the lexer, or one with a chain of subscripts and names deeper
+// than l allows.
+func guardTokens(stream *antlr.CommonTokenStream, l Limits) *ParseError {
+	var m tokenMeter
 	for _, tok := range stream.GetAllTokens() {
-		switch tok.GetTokenType() {
-		case gen.CypherLexerLPAREN, gen.CypherLexerLBRACK, gen.CypherLexerLBRACE:
-			depth++
-			deepest = max(deepest, depth)
-		case gen.CypherLexerRPAREN, gen.CypherLexerRBRACK, gen.CypherLexerRBRACE:
-			depth = max(depth-1, 0)
-		case gen.CypherLexerCASE:
-			cases++
-		}
+		m.add(tok.GetTokenType(), tok.GetChannel())
 	}
-	switch {
-	case deepest > maxNestingDepth:
-		return tooComplex("query nesting too deep: bracket depth " + itoa(deepest) +
-			" exceeds the limit of " + itoa(maxNestingDepth))
-	case cases > maxCASEKeywords:
-		return tooComplex("query nesting too deep: CASE keyword count " + itoa(cases) +
-			" exceeds the limit of " + itoa(maxCASEKeywords))
-	}
-	return nil
+	return m.check(l)
 }
 
 // scanState enumerates the lexical contexts the bracket scanner tracks. Brackets

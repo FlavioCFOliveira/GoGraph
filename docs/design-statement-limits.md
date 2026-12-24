@@ -65,6 +65,48 @@ must lower the options in proportion.
 * **Counting tokens before the parse.** It cannot tell a comma of a list from a comma of
   a pattern without a grammar.
 
+## Memory of a parse
+
+The token stream, the parse tree and the AST are alive together when the tree has been
+walked. Bytes held, with 1,000 repetitions of each part (`TestParseMemoryEstimate`):
+
+| Part that repeats | Tokens | Token stream | Parse tree | AST | For each byte of text |
+|---|---|---|---|---|---|
+| `,1` in a list | 2 | 240 | 2,274 | 57 | 1,277 |
+| `,1` in `RETURN` | 2 | 240 | 2,413 | 127 | 1,386 |
+| `[0]` of a chain | 3 | 357 | 2,323 | 109 | 924 |
+| `.a` of a chain | 2 | 240 | 403 | 81 | 359 |
+| `a:1,` in a map | 4 | 480 | 2,813 | 98 | 847 |
+| `-->()` | 5 | 580 | 693 | 216 | 297 |
+| `MATCH (a) ` | 6 | 720 | 1,220 | 352 | 229 |
+| `/**/` | 1 | 129 | 4 | 12 | 36 |
+| one byte of a long string | 0 | | | | 30 |
+
+An expression opens 15 rules down to its atom, some 150 bytes each, so a token that can
+begin one costs 2,560 bytes and any other from 96 to 640, plus 136 for the token itself.
+`tokenMeter` (`cypher/parser/parse_memory.go`) adds them up over the tokens of the lexer,
+which it reads once more and does not keep. The estimate is at least what is held for
+every repeating rule of the grammar and for the statements of the TCK; it is 1.1 to 1.3
+times that for lists and items, about twice over the statements of the TCK, and up to 5 times for
+labels, names and types. For a text with an error the estimate is that of the whole text, while the
+parse stops at the error.
+
+The engine reserves the estimate in the pool of the statements in one step
+(`cypher/parse_memory.go`), and holds nothing of the pool while it waits. The reservation
+covers the semantic analysis and the plan too, whose memory is below the tree's, and
+ends before the statement is admitted to run.
+
+Options rejected:
+
+* **Two reservations**, one for the tokens and one for the tree. Two parses that each hold
+  the first and wait for the second stop each other until both give up.
+* **An estimate from the length of the text alone.** It would charge a string of 1 MiB as a
+  list of 1 MiB, 40 times what it holds.
+* **A scan of the bytes instead of the lexer.** It is faster, and it is a second reading of
+  the grammar of tokens, which has disagreed with the lexer before.
+* **Counting every statement.** A short text would touch the pool at every compilation, for
+  at most 3 MiB.
+
 ## Memory of a plan
 
 An operator keeps the row it emits until the next one, and a row has a column for every

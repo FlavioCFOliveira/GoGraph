@@ -1778,6 +1778,17 @@ exact heap accounting.
   refused with `ErrStatementMemoryExceeded` before it runs, also with tracking off;
   from 8 MiB the amount is charged to the statement. 1 GiB is about 5,500 `MATCH`
   of one node, or 11,000 `CREATE` of one node, in one statement.
+- **Long texts.** A parse holds the tokens, the syntax tree and the AST of its text at
+  once, up to about 1,400 bytes for each byte of the text. A text of more than 2 KiB
+  is read once for an estimate, and the statement reserves that before the parse takes
+  it. It waits for room as an admission does, and gives the memory back before its
+  plan is admitted to run. An estimate over `MaxStatementMemory`, or over the whole
+  pool, is refused at once with `ErrStatementMemoryExceeded`. The estimate is an upper
+  bound: 1.1 to 1.3 times what a list of values holds, and up to 5 times what other
+  texts do. A limit of 64 MiB admits a list of about 23,000 numbers written in the text; a
+  parameter has no such cost. A parse of a shorter text holds at most about 3 MiB and
+  is not counted. This applies to every way to run or explain a statement, and to
+  those of the schema.
 - **Growth never waits.** A statement that grows past what the pool or its
   per-statement bound can supply during execution fails at once.
 - **Atomicity.** A write that fails with either error is rolled back completely.
@@ -1808,6 +1819,10 @@ exact heap accounting.
   operator, may hold up to 32 KiB unreported. It may also be charged for up to
   twice what it holds, but never for more than 8 MiB beyond it
   (`internal/memtrack`).
+
+The plan cache is not part of the budget. It keeps at most `PlanCacheCapacity` plans, and
+at most 256 MiB of those of texts longer than 2 KiB, in 16 equal parts. A plan estimated
+above a part, 16 MiB, is not cached: its statement is compiled at every run.
 
 `ErrMemoryPoolExhausted` is transient (the same statement can succeed once others
 release memory); `ErrStatementMemoryExceeded` is deterministic for the same

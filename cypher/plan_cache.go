@@ -3,6 +3,7 @@ package cypher
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/maphash"
 	"sync"
 	"sync/atomic"
@@ -48,12 +49,19 @@ const DefaultPlanCacheCapacity = 1024
 // the decision.
 const planCacheShards = 16
 
+// planCacheMaxBytes bounds the memory the entries of long texts keep, by the upper bound
+// each one states ([planCacheEntry]); those of short ones count their text only. Every
+// shard has an equal part, and an entry over it is not cached: it is compiled again for
+// each execution.
+const planCacheMaxBytes = 256 << 20
+
 // planCacheSlot is one cached entry of a [planCacheShard]. The slots of a shard
 // are allocated once, at construction, and reused for its whole life, so
 // installing an entry allocates nothing beyond what the key map itself needs.
 type planCacheSlot struct {
 	key   string
 	value *planCacheEntry
+	bytes int64  // what the slot adds to the shard's bytes
 	hash  uint64 // the key's shard hash, which the ghost queue remembers
 	freq  uint8  // S3-FIFO access frequency, saturating at planCacheMaxFreq
 }
@@ -143,7 +151,7 @@ func (g *planCacheGhost) reset() {
 
 // planCacheShardState is the state of one shard; [planCacheShard] pads it.
 type planCacheShardState struct {
-	mu    sync.Mutex // guards every other field; cap and sCap are written only at construction
+	mu    sync.Mutex // guards every other field; cap, sCap and maxBytes are written only at construction
 	by    map[string]int32
 	slots []planCacheSlot
 	free  []int32 // unused slot indices, a stack within a fixed backing array
@@ -152,6 +160,9 @@ type planCacheShardState struct {
 	ghost planCacheGhost
 	cap   int32 // this shard's entry bound
 	sCap  int32 // small-queue target: cap/10, at least 1
+
+	bytes    int64 // the memory of the entries, at most maxBytes
+	maxBytes int64 // written only at construction
 }
 
 // planCacheShardPadBytes pads [planCacheShard] out to a whole number of
@@ -235,6 +246,9 @@ type planCacheShard struct {
 // The shard count is clamped to the largest power of two not exceeding the
 // capacity, so no shard is ever given a bound of zero — a zero-bound shard
 // would silently make every key hashing to it permanently uncacheable.
+//
+// The memory of the entries has a bound of its own, [planCacheMaxBytes], in equal parts
+// for the shards. Only plans of long statements reach it.
 //
 // # Metrics
 //
@@ -338,6 +352,7 @@ func newPlanCacheWithShards(capacity, shards int) *planCache {
 		}
 		s.cap = int32(sc)
 		s.sCap = max(1, s.cap/10)
+		s.maxBytes = planCacheMaxBytes / int64(n)
 		s.by = make(map[string]int32, sc)
 		s.slots = make([]planCacheSlot, sc)
 		s.free = make([]int32, sc)
@@ -418,9 +433,11 @@ func (s *planCacheShard) touch(i int32) *planCacheEntry {
 // semantics: true when a previously-installed entry was returned, false when
 // the supplied entry was installed.
 //
-// When installing forces eviction, exactly one entry OF THAT SHARD is dropped by
-// the S3-FIFO rule and metrics.cypher.plan_cache.evictions is incremented. See
-// the eviction contract on [planCache].
+// When installing exceeds the number of entries OF THAT SHARD, exactly one of them is
+// dropped by the S3-FIFO rule; when it exceeds the shard's bytes, as many as it needs.
+// metrics.cypher.plan_cache.evictions counts them. An entry of more bytes than a whole
+// shard may keep is not installed: the call returns (entry, false). See the eviction
+// contract on [planCache].
 func (c *planCache) loadOrStore(key string, entry *planCacheEntry) (*planCacheEntry, bool) {
 	return c.loadOrStoreAt(key, entry, c.generation())
 }
@@ -448,29 +465,30 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 		s.mu.Unlock()
 		return entry, false
 	}
-	evicted := false
-	if int32(len(s.by)) >= s.cap {
-		s.evict()
-		evicted = true
+	bytes := entry.cacheBytes + int64(len(key))
+	if bytes > s.maxBytes {
+		s.mu.Unlock()
+		return entry, false
 	}
+	before := len(s.by)
+	for int32(len(s.by)) >= s.cap || s.bytes+bytes > s.maxBytes {
+		s.evict()
+	}
+	evicted := before - len(s.by)
+	s.bytes += bytes
 	i := s.free[len(s.free)-1]
 	s.free = s.free[:len(s.free)-1]
-	s.slots[i] = planCacheSlot{key: key, value: entry, hash: h}
+	s.slots[i] = planCacheSlot{key: key, value: entry, bytes: bytes, hash: h}
 	s.by[key] = i
 	if s.ghost.take(h) {
 		s.main.push(i)
 	} else {
 		s.small.push(i)
 	}
-	var size int64
-	if evicted {
-		size = c.size.Load() // one out, one in
-	} else {
-		size = c.size.Add(1)
-	}
+	size := c.size.Add(int64(1 - evicted))
 	s.mu.Unlock()
-	if evicted {
-		metrics.IncCounter("cypher.plan_cache.evictions", 1)
+	if evicted > 0 {
+		metrics.IncCounter("cypher.plan_cache.evictions", uint64(evicted))
 	}
 	c.publishSize(size)
 	return entry, false
@@ -479,9 +497,10 @@ func (c *planCache) loadOrStoreAt(key string, entry *planCacheEntry, gen uint64)
 // evict drops exactly one entry from a full shard: from the small queue while it
 // holds at least its target share, from the main queue otherwise. A full shard
 // with fewer than sCap small entries holds at least one main entry, so the
-// chosen queue is never empty.
+// chosen queue is never empty. In a shard that is not full, and holds an entry, it can
+// instead move the whole small queue to the main one, from which the next call drops.
 func (s *planCacheShard) evict() {
-	if s.small.n >= s.sCap {
+	if s.small.n >= s.sCap || s.main.n == 0 {
 		s.evictSmall()
 		return
 	}
@@ -527,6 +546,7 @@ func (s *planCacheShard) evictMain() {
 
 // drop removes slot i from the map and frees it, releasing its key and entry.
 func (s *planCacheShard) drop(i int32) {
+	s.bytes -= s.slots[i].bytes
 	delete(s.by, s.slots[i].key)
 	s.slots[i] = planCacheSlot{}
 	s.free = append(s.free, i)
@@ -572,6 +592,7 @@ func (c *planCache) clear() {
 		removed += len(s.by)
 		clear(s.by)
 		clear(s.slots)
+		s.bytes = 0
 		s.resetFree()
 		s.small.head, s.small.n = 0, 0
 		s.main.head, s.main.n = 0, 0
@@ -750,13 +771,23 @@ func newPlanBuildGroup() *planBuildGroup {
 // that pair is unambiguous as a signal. The panic itself is not recovered:
 // panics indicate programmer error and must surface.
 func (g *planBuildGroup) do(key string, gen uint64, build func(string) (*planCacheEntry, error)) (*planCacheEntry, error) {
+	return g.doContext(context.Background(), key, gen, build)
+}
+
+// doContext is [planBuildGroup.do] whose wait for the build of another caller ends with
+// ctx: that build can itself wait for memory (parse_memory.go).
+func (g *planBuildGroup) doContext(ctx context.Context, key string, gen uint64, build func(string) (*planCacheEntry, error)) (*planCacheEntry, error) {
 	g.mu.Lock()
 	if b, ok := g.inflight[key]; ok {
 		g.mu.Unlock()
 		if b.gen != gen {
 			return build(key)
 		}
-		<-b.done
+		select {
+		case <-b.done:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("cypher: parse: %w", ctx.Err())
+		}
 		if b.entry == nil && b.err == nil {
 			return build(key) // leader panicked; do not inherit its silence
 		}
