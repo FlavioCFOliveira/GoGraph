@@ -126,7 +126,7 @@ func checkInvokingStates(t *testing.T, query string) int {
 	if len(lexErrs.errs) > 0 {
 		t.Fatalf("%q: lex error: %v", query, lexErrs.errs[0])
 	}
-	p, _ := newParser(context.Background(), stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	errs := &errorListener{}
 	p.AddErrorListener(errs)

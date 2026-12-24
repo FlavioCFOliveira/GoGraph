@@ -17,7 +17,7 @@ func freshStreamDiagnostic(normalized string) (tree string, err error) {
 		return "", lexErrListener.errs[0]
 	}
 	parseErrListener := &errorListener{}
-	p, _ := newParser(context.Background(), stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

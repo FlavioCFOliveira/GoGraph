@@ -81,7 +81,7 @@ func fullContextTokens(text string) int {
 	counted := &fullContext{}
 	for stage := range 2 {
 		stream.Seek(0)
-		p, _ := newParser(context.Background(), stream)
+		p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 		p.RemoveErrorListeners()
 		p.AddErrorListener(counted)
 		handler := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
@@ -173,7 +173,7 @@ func TestEagerKeywordsGiveTheSameTree(t *testing.T) {
 	for range testfw.AtLeast(r, 1500) {
 		text := "MATCH (a) RETURN " + expression(4) + " AS x"
 		stream, _ := lexNormalized(applyNormalizers(text))
-		predicted, _ := newParser(context.Background(), stream)
+		predicted, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 		predicted.RemoveErrorListeners()
 		errs := &errorListener{}
 		predicted.AddErrorListener(errs)

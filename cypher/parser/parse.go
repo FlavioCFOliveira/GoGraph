@@ -377,11 +377,11 @@ type parseAbort struct{ err error }
 // examples corpus that is the whole of the −6.46% this change buys
 // (docs/benchmarks/cypher-parse-lab-2026-09-16-spike2846/sll.benchstat.txt).
 //
-// The prediction mode is deliberately NOT changed. [antlr.PredictionModeSLL]
-// was measured in the same spike at −0.49% (p=0.529, n=10), below the 1.05%
-// noise floor, and was refuted: LL is full-power prediction, so the second
-// stage below only ever has to reproduce a MESSAGE, never to rescue a valid
-// statement the first stage wrongly rejected.
+// The first stage runs with [antlr.PredictionModeSLL], the second with
+// [antlr.PredictionModeLL], which also accepts what SLL refuses wrongly. No statement of
+// the TCK, of the documentation or of the generators of the tests is such a one. SLL saves
+// nothing on an ordinary statement (−0.49%, p=0.529, n=10, in the same spike); on nested
+// comprehensions, which are ambiguous, LL took 30 times as long (rmp #4043).
 //
 // # What "bail" means in antlr4-go v4.13.1, and why bailed is a field
 //
@@ -575,7 +575,10 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 		return nil, nil, err
 	}
 
-	p, reads := newParser(ctx, stream)
+	// Prediction without the rules around a decision (SLL) is what the tables remember. It
+	// gives the tree full prediction (LL) gives, or an error, which sends the statement to
+	// the second stage and its full prediction.
+	p, reads := newParser(ctx, stream, antlr.PredictionModeSLL)
 	// No parse-error listener is attached: the first stage's diagnostics are
 	// discarded in every case, and RemoveErrorListeners is still required to
 	// drop the runtime's own console listener.
@@ -585,16 +588,19 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limit
 	handler := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
 	p.SetErrorHandler(handler)
 
-	// The recovered panic VALUE is deliberately discarded: its text cannot tell
-	// an antlr abort from a genuine antlr4-go v4.13.1 panic (see
-	// [bailErrorStrategy]), and the first stage does not need to know. Both mean
-	// the same thing and take the same action — [parseDiagnostic] reproduces
+	// The recovered panic VALUE is deliberately discarded, but for the two errors that end
+	// the parse for good: its text cannot tell an antlr abort from a genuine antlr4-go
+	// v4.13.1 panic (see [bailErrorStrategy]), and the first stage does not need to know.
+	// Both mean the same thing and take the same action — [parseDiagnostic] reproduces
 	// whichever it was, because it is the unchanged pre-change parse running over
 	// the same tokens.
 	tree, panicErr := recoverParseScript(p)
 	reads.done()
 	if ctxErr := ctx.Err(); ctxErr != nil && (panicErr == nil || errors.Is(panicErr, ctxErr)) {
 		return nil, nil, ctxErr
+	}
+	if errors.Is(panicErr, ErrTooComplex) {
+		return nil, nil, panicErr
 	}
 	if panicErr != nil || handler.bailed {
 		return nil, stream, errParserBailed
@@ -640,7 +646,7 @@ func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream
 	stream.Seek(0)
 
 	parseErrListener := &errorListener{stop: true}
-	p, reads := newParser(ctx, stream)
+	p, reads := newParser(ctx, stream, antlr.PredictionModeLL)
 	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
@@ -894,7 +900,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
-	p, reads := newParser(context.Background(), stream)
+	p, reads := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	limitPrediction(p, stream)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)

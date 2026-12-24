@@ -96,7 +96,7 @@ func lexStage(q string) *antlr.CommonTokenStream {
 // filled token stream.
 func parseStage(stream *antlr.CommonTokenStream) gen.IScriptContext {
 	parseErrListener := &errorListener{}
-	p, _ := newParser(context.Background(), stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

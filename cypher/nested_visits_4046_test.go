@@ -29,9 +29,8 @@ var nestedConstructs = [][2]string{
 	{"a{.b, c:", "}"}, {"{a:", "}"}, {"[", "]"}, {"a[", "]"}, {"a[..", "]"}, {"coalesce(", ")"}, {"NOT (", ")"}, {"(", " + 1)"},
 }
 
-// deepestNesting is the deepest nesting the tests compile. The parser itself takes time with
-// the cube of the depth for some of them (rmp #4043).
-const deepestNesting = 32
+// deepestNesting is the deepest nesting the tests compile: below the limit of the parser.
+const deepestNesting = 250
 
 // compileWork compiles q and returns what it allocated, in objects: a count that is the
 // same on every host, and that a second visit of a part doubles.

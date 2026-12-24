@@ -467,7 +467,7 @@ func fullStrategyTree(normalized string) (tree string, accepted bool) {
 		return "", false
 	}
 	parseErrListener := &errorListener{}
-	p, _ := newParser(context.Background(), stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true

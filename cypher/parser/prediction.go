@@ -36,8 +36,10 @@ const (
 	// maxPredictionStates is the number of states at which the tables are replaced.
 	maxPredictionStates = maxPredictionBytes / predictionStateBytes
 
-	// predictionStep is the number of operations on the tokens after which a parse looks
-	// at its context and at the tables, a power of two.
+	// contextStep is the number of operations on the tokens after which a parse looks at
+	// its context, and predictionStep the number after which it looks at the tables too,
+	// both powers of two. An operation that makes a new state takes up to a millisecond.
+	contextStep    = 8
 	predictionStep = 64
 	// predictionCount is the number of operations of all parses after which the states are
 	// counted, a multiple of predictionStep. An operation adds at most one state, so the
@@ -161,32 +163,93 @@ func (c *predictions) warm(t *predictionTables) {
 		stream, _ := lexNormalized(applyNormalizers(text))
 		p := gen.NewCypherParser(stream)
 		p.Interpreter = antlr.NewParserATNSimulator(p, c.atn, t.decisions, t.contexts)
+		p.Interpreter.SetPredictionMode(antlr.PredictionModeSLL)
 		p.RemoveErrorListeners()
 		_, _ = recoverParseScript(p) // the tables are the result
 	}
 }
 
+// A prediction reads ahead to the end of a bracket when only what follows it tells two
+// rules apart, as in `[x IN …`, a comprehension or a list with one element. Brackets
+// inside one another are read again at each level, and nearly every token read below
+// several levels is a new state, of some 60 µs: a statement of 1.7 KB took 6 s (rmp
+// #4043). So the parser counts the tokens it reads ahead more than freeAheadLevels
+// brackets below where it began, and refuses a statement with too many of them.
+//
+// The count depends on the text alone, never on the states the tables hold: a prediction
+// reads the same tokens whether or not its states are known. A long list or a long pattern
+// does not count, however long it is.
+const (
+	freeAheadLevels = 4
+	// maxDeepAhead is more than 20 times what the statements of the TCK, of the documentation,
+	// of the benchmarks and of the generator of the tests need at most
+	// (docs/design-statement-limits.md).
+	maxDeepAhead = 1200
+	// deepAheadShare gives a long statement one token more for each of these it has, so
+	// that many expressions side by side are not refused for their number.
+	deepAheadShare = 8
+)
+
+// bracketLevels returns the number of brackets, and of CASE, open at each token of stream,
+// or nil when there are never more than freeAheadLevels.
+func bracketLevels(stream *antlr.CommonTokenStream) []uint16 {
+	tokens := stream.GetAllTokens()
+	level, deepest := 0, 0
+	step := func(kind int) {
+		switch kind {
+		case gen.CypherLexerLPAREN, gen.CypherLexerLBRACK, gen.CypherLexerLBRACE, gen.CypherLexerCASE:
+			level++
+		case gen.CypherLexerRPAREN, gen.CypherLexerRBRACK, gen.CypherLexerRBRACE, gen.CypherLexerEND:
+			level = max(level-1, 0)
+		}
+	}
+	for _, tok := range tokens {
+		step(tok.GetTokenType())
+		deepest = max(deepest, level)
+	}
+	if deepest <= freeAheadLevels {
+		return nil
+	}
+	levels := make([]uint16, len(tokens))
+	level = 0
+	for i, tok := range tokens {
+		step(tok.GetTokenType())
+		levels[i] = uint16(level) // at most maxNestingDepth and maxCASEKeywords
+	}
+	return levels
+}
+
 // predictStream is the token stream of a parser. Every token the parser consumes and every
 // rewind of a prediction passes through Consume or Seek, the only calls the generated
 // parser makes back, so they check the context (rmp #3205) and the prediction tables once
-// every predictionStep operations. A done context unwinds the parse with a [parseAbort].
+// every predictionStep operations, and count what is read deep ahead. A done context unwinds the parse with a [parseAbort].
 type predictStream struct {
 	*antlr.CommonTokenStream
 	ctx    context.Context //nolint:containedctx // the stream is the only object the generated parser calls back into on every token
 	shared *predictions
 	tables *predictionTables
 	parser *gen.CypherParser
+	mode   int // antlr.PredictionModeSLL or antlr.PredictionModeLL
 	n      uint32
+
+	levels []uint16 // of brackets, by token; nil when no token counts
+	from   int      // the token the last rewind went to, where a prediction began
+	ahead  int      // tokens read deep ahead
+	most   int      // the limit of ahead
 }
 
-// newParser returns a parser over stream that stops when ctx is done. The caller calls
-// done on its stream when it has parsed.
-func newParser(ctx context.Context, stream *antlr.CommonTokenStream) (*gen.CypherParser, *predictStream) {
-	return sharedPredictions().newParser(ctx, stream)
+// newParser returns a parser over stream, already filled, with the prediction of mode. It
+// stops when ctx is done. The caller calls done on its stream when it has parsed.
+func newParser(ctx context.Context, stream *antlr.CommonTokenStream, mode int) (*gen.CypherParser, *predictStream) {
+	return sharedPredictions().newParser(ctx, stream, mode)
 }
 
-func (c *predictions) newParser(ctx context.Context, stream *antlr.CommonTokenStream) (*gen.CypherParser, *predictStream) {
-	s := &predictStream{CommonTokenStream: stream, ctx: ctx, shared: c}
+func (c *predictions) newParser(ctx context.Context, stream *antlr.CommonTokenStream, mode int) (*gen.CypherParser, *predictStream) {
+	s := &predictStream{
+		CommonTokenStream: stream, ctx: ctx, shared: c, mode: mode,
+		levels: bracketLevels(stream), from: stream.Index(),
+		most: maxDeepAhead + len(stream.GetAllTokens())/deepAheadShare,
+	}
 	s.parser = gen.NewCypherParser(s)
 	s.adopt(c.current.Load())
 	return s.parser, s
@@ -196,15 +259,19 @@ func (c *predictions) newParser(ctx context.Context, stream *antlr.CommonTokenSt
 func (s *predictStream) adopt(t *predictionTables) {
 	s.tables = t
 	s.parser.Interpreter = antlr.NewParserATNSimulator(s.parser, s.shared.atn, t.decisions, t.contexts)
+	s.parser.Interpreter.SetPredictionMode(s.mode)
 }
 
 func (s *predictStream) check() {
 	s.n++
-	if s.n%predictionStep != 0 {
+	if s.n%contextStep != 0 {
 		return
 	}
 	if err := s.ctx.Err(); err != nil {
 		panic(parseAbort{err: err})
+	}
+	if s.n%predictionStep != 0 {
+		return
 	}
 	s.shared.used(s.tables, predictionStep)
 	if t := s.shared.current.Load(); t != s.tables {
@@ -219,9 +286,21 @@ func (s *predictStream) done() {
 	}
 }
 
-// Consume checks the context and the tables, then consumes the current token.
+// Consume checks the context and the tables, counts a token read deep ahead, then consumes
+// the current token.
 func (s *predictStream) Consume() {
 	s.check()
+	if len(s.levels) > 0 && int(s.levels[s.Index()]) > int(s.levels[s.from])+freeAheadLevels {
+		s.ahead++
+		if s.ahead > s.most {
+			panic(parseAbort{err: tooComplex("nested brackets too complex: more than " + itoa(s.most) +
+				" tokens to read ahead below " + itoa(freeAheadLevels) + " levels of them")})
+		}
+		// Such a token can take most of a millisecond, too long to wait for the next check.
+		if err := s.ctx.Err(); err != nil {
+			panic(parseAbort{err: err})
+		}
+	}
 	s.CommonTokenStream.Consume()
 }
 
@@ -229,4 +308,5 @@ func (s *predictStream) Consume() {
 func (s *predictStream) Seek(index int) {
 	s.check()
 	s.CommonTokenStream.Seek(index)
+	s.from = s.Index()
 }

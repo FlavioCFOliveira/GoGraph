@@ -157,6 +157,48 @@ Options rejected:
   40,000 states after a million statements.
 * **A change of the generated code.** The interpreter of a parser is a field its user can set.
 
+## Time of a parse
+
+One decision of the grammar, the alternatives of `atom`, reads ahead to the end of a bracket
+to tell a comprehension from a list, or a pattern from an expression. It does so at each
+level, so depth d costs d reads, and below a few levels nearly every token makes a new state
+of some 60 to 100 µs. A statement of 1,717 bytes took 6.5 s of processor time.
+
+* **The first stage predicts without the rules around the decision (SLL).** Full prediction
+  keeps nothing of what it computes; 120 comprehensions around one another took 2,214 ms with
+  it and take 75 ms without. A statement the first stage refuses is read again with full
+  prediction. The trees and the errors are the same for the TCK, the documentation, generated
+  statements, random nestings and damaged statements.
+* **A statement is refused when it reads more than 1,200 tokens ahead, and one more for each 8
+  tokens it has, more than 4 brackets below the start of their prediction**
+  (`maxDeepAhead`, `cypher/parser/prediction.go`). The share lets many nested expressions
+  stand side by side: those tried need at most 7 %. The count depends on
+  the text alone: a prediction reads the same tokens whether or not the tables know their
+  states. Tokens are counted, not states, for that reason.
+
+| Statements | Number | None | 99.9 % | Most |
+|---|---|---|---|---|
+| TCK | 3,897 | 3,884 | 12 | 36 |
+| Documentation | 923 | 923 | 0 | 0 |
+| Benchmarks, examples and commands | 580 | 580 | 0 | 0 |
+| Generated, valid (`cyphergen`, Full) | 20,000 | 19,945 | 24 | 56 |
+| Generated, extreme (Adversarial) | 1,000 | 909 | 146 | 146 |
+
+Among 1,141 accepted statements of up to 1 KB with random nestings, the slowest took 0.24 s of
+processor time with new tables, and 0.26 s among those refused. A longer text can take more,
+in proportion to its length: 100 KB of random expressions 4 constructs deep took 0.8 s, and a
+list of 500,000 numbers takes 3.3 s.
+The parse looks at its context every 8 operations on tokens, and at each token read deep
+ahead.
+
+Options rejected:
+
+* **A limit of time.** The same statement would be accepted on one host and refused on another.
+* **A limit of all tokens read ahead.** It would have to grow with the text, and a long list
+  would then pay for a deep nesting beside it.
+* **Deciding `atom` from the tokens, without prediction.** It removes the cause, but it is a
+  second reading of the grammar inside the generated parser.
+
 ## Memory of a plan
 
 An operator keeps the row it emits until the next one, and a row has a column for every

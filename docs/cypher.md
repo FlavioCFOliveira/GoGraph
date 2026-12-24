@@ -1710,6 +1710,7 @@ on as after a syntax error.
 | Text | 1 MiB | Fixed |
 | Nested brackets; `CASE` keywords | 256 each | Fixed |
 | Infix operators: in the text; nested | 512; 1,000 | Fixed |
+| Tokens the parser reads ahead more than 4 brackets deep, to tell two rules apart | 1,200, and 1 more for each 8 tokens of the text | Fixed |
 | Steps: queries, clauses (two for `WITH`) and their `WHERE`, `DISTINCT`, `ORDER BY`, `SKIP` and `LIMIT`, pattern parts, relationships, items of `SET`, `REMOVE` and `DELETE`, and levels of lists and maps a projection builds | 20,000 | `MaxStatementSteps`, at most 30,000 |
 | Levels of an expression: each `.name` and `[index]` of a chain is one | 2,000 | `MaxExpressionDepth`, at most 10,000 |
 
@@ -1718,6 +1719,12 @@ maximum: neither limit can be switched off. The elements of a list, the entries 
 and the items of a `RETURN` are not steps, so a script that creates many nodes is better
 written as `UNWIND $rows AS row CREATE …`. `SHOW` commands use the defaults. The nested
 operators are refused by the semantic analysis, with a `*sema.SemanticError`.
+
+A `[`, a `(` or a `{` whose meaning only its end decides makes the parser read ahead, and
+brackets inside one another are read again at each level, so the tokens it reads ahead bound
+the time of a parse. A list comprehension inside another, `[x IN [x IN [x IN …]]]`, is
+refused from 29 levels on. Plain lists, maps and parentheses nest to 256, and the length of a
+list or a pattern does not count.
 The measurements behind the numbers are in [design-statement-limits.md](design-statement-limits.md).
 
 ### Regular expressions

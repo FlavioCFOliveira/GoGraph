@@ -12,7 +12,8 @@ import (
 )
 
 // TestNestedCallsPlanWithinTheirParse pins the time to plan a CALL inside a CALL against
-// the time to parse it, which any load of the machine changes alike. The names each body
+// the time to parse its levels one by one, which any load of the machine changes alike. The
+// parser refuses so many levels in one text (rmp #4043), so the test puts the tree together. The names each body
 // reads were collected again for every body around it, at every level: the work grew with
 // the fourth power of the depth, and took a hundred times the parse at 120 levels.
 func TestNestedCallsPlanWithinTheirParse(t *testing.T) {
@@ -22,14 +23,10 @@ func TestNestedCallsPlanWithinTheirParse(t *testing.T) {
 		"write": {"CALL { ", "CREATE (a) RETURN a", " } WITH a RETURN a"},
 	} {
 		const depth = 120
-		text := strings.Repeat(c[0], depth) + c[1] + strings.Repeat(c[2], depth)
 		parse, plan := time.Hour, time.Hour
 		for range 3 {
 			start := time.Now()
-			q, err := parser.Parse(text)
-			if err != nil {
-				t.Fatal(err)
-			}
+			q := nestedCalls(t, depth, c)
 			parse = min(parse, time.Since(start))
 			start = time.Now()
 			if _, err := FromAST(q); err != nil {
@@ -42,6 +39,28 @@ func TestNestedCallsPlanWithinTheirParse(t *testing.T) {
 			t.Errorf("%s: %d levels take %v to plan and %v to parse", name, depth, plan, parse)
 		}
 	}
+}
+
+// nestedCalls returns the tree of c[1] in depth calls, each c[0] before and c[2] after it.
+func nestedCalls(t *testing.T, depth int, c [3]string) ast.Query {
+	t.Helper()
+	var q ast.Query
+	for range depth {
+		outer, err := parser.Parse(c[0] + c[1] + c[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if q != nil {
+			for n := range ast.Walk(outer) {
+				if call, ok := n.(*ast.CallSubquery); ok {
+					call.Query = q
+					break
+				}
+			}
+		}
+		q = outer
+	}
+	return q
 }
 
 // boundInByBody is [boundIn] before rmp #4007: it collects the names of each body on its

@@ -132,7 +132,7 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 		if len(errs.errs) > 0 {
 			return
 		}
-		p, _ := newParser(context.Background(), stream)
+		p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 		p.RemoveErrorListeners()
 		p.BuildParseTrees = true
 		first := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
@@ -141,7 +141,7 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 		if first.bailed || err != nil {
 			// The first tree is garbage by now, and the second stage holds another one.
 			stream.Seek(0)
-			p, _ = newParser(context.Background(), stream)
+			p, _ = newParser(context.Background(), stream, antlr.PredictionModeLL)
 			limitPrediction(p, stream)
 			p.RemoveErrorListeners()
 			errs.stop = true
