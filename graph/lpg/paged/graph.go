@@ -135,8 +135,9 @@ type Graph[N comparable, W any] struct {
 	// schemaGen counts the committed transactions that changed a schema
 	// definition ([Graph.SchemaGeneration]).
 	schemaGen atomic.Uint64
-	// unacked lists the unacknowledged POPULATING definitions the open found,
-	// until [Graph.DropUnacknowledgedSchema] drops them; guarded by unackedMu.
+	// unacked lists the POPULATING definitions of a CREATE that was never
+	// acknowledged: those the open found, and those a failed CREATE could not
+	// drop. [Graph.DropUnacknowledgedSchema] drops them; guarded by unackedMu.
 	unackedMu sync.Mutex
 	unacked   []populatingDef
 	// statsAcct is the store's one planner-statistics memory account

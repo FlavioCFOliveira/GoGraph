@@ -82,6 +82,10 @@ type Tx[N comparable, W any] struct {
 	// admitted reports that the transaction holds a slot of the write
 	// admission ([admission]), returned when it ends.
 	admitted bool
+	// pastLimit exempts the undo of the transaction from the space limit
+	// (undo.Store.BeginPastLimit); set by the function of [Graph.Update] before
+	// its first write, for a transaction that takes back a failed CREATE.
+	pastLimit bool
 
 	// The record working buffers (NodeBuffer, NodeWrite, RelChange, …) are
 	// not held here: each record operation takes them from the graph's
@@ -115,7 +119,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.claims.Reset(&t.claimant)
 	t.txid.Store(0)
 	t.cid.Store(1)
-	t.info, t.utx, t.prepared = nil, nil, false
+	t.info, t.utx, t.prepared, t.pastLimit = nil, nil, false, false
 	t.readErr.Store(nil)
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
@@ -390,7 +394,11 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 			_ = t.abortEmpty(txid)
 		}
 	}()
-	utx, err := g.c.Undo.Begin(ctx, txid)
+	begin := g.c.Undo.Begin
+	if t.pastLimit {
+		begin = g.c.Undo.BeginPastLimit
+	}
+	utx, err := begin(ctx, txid)
 	begun = true
 	if err != nil {
 		aerr := t.abortEmpty(txid)

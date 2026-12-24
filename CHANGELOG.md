@@ -454,6 +454,12 @@ deprecated before.
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the
   statement and apply those batches twice (rmp #4034).
+- A `CREATE INDEX` or `CREATE CONSTRAINT` that fails while it reads the existing data no longer leaves its
+  definition behind when the undo space is full: a UNIQUE constraint stayed in force until the next open, and the same
+  `CREATE` was refused because the name existed. A drop that fails for another reason is made up for by the next schema
+  statement (rmp #4038).
+  - A `DROP` that meets a step of a build waits for that step. It failed with `record.ErrSchemaConflict`, also with
+    `IF EXISTS`.
 - A transaction rolled back while `CREATE INDEX` or `CREATE CONSTRAINT` ran could remove an index entry that committed
   data needs, for good and without an error: reads by that index missed the node or relationship, and a UNIQUE
   constraint accepted a second holder of the value. It took a transaction that wrote the value the entity already had,

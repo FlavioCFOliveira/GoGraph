@@ -38,6 +38,7 @@ var boltV51 = proto.Version{Major: 5, Minor: 1}
 func new51DeferredSession(t *testing.T) *Session {
 	t.Helper()
 	s := newSession(newTestEngine(t), acceptAdminAuthHandler(), "")
+	t.Cleanup(s.Close) // ends a stream that the test leaves open, before the engine closes
 	s.setBoltVersion(boltV51)
 	if s.state != StateNegotiation {
 		t.Fatalf("pre-condition: state = %v, want NEGOTIATION", s.state)

@@ -46,6 +46,7 @@ type Tx struct {
 
 	pinned    bool
 	purgeWork bool // an UPDATE carried FlagPurgeAction
+	pastLimit bool // not refused for undo space ([Store.BeginPastLimit])
 	committed bool
 
 	pend       pending
@@ -77,6 +78,18 @@ type Tx struct {
 // allocator's errors, and the store's fail-stop error. On failure nothing was
 // appended and the stream is free again.
 func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
+	return s.beginTx(ctx, txid, false)
+}
+
+// BeginPastLimit is [Store.Begin] for a transaction that takes back what a failed one
+// left: it is not refused for undo space, neither here nor when it needs another page,
+// as a rollback is not ([CLRLogger.Tx]). The caller writes a few records at most.
+func (s *Store) BeginPastLimit(ctx context.Context, txid uint64) (*Tx, error) {
+	return s.beginTx(ctx, txid, true)
+}
+
+// beginTx is the body of [Store.Begin] and [Store.BeginPastLimit].
+func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit bool) (*Tx, error) {
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
@@ -87,8 +100,10 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 	if si >= len(s.streams) {
 		return nil, fmt.Errorf("%w: %#x names stream %d of %d", ErrInvalidTxID, txid, si, len(s.streams))
 	}
-	if err := s.admit(ctx); err != nil {
-		return nil, err
+	if !pastLimit {
+		if err := s.admit(ctx); err != nil {
+			return nil, err
+		}
 	}
 	st := &s.streams[si]
 	if !st.owner.CompareAndSwap(0, txid) {
@@ -99,6 +114,7 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 		tx = new(Tx)
 	}
 	tx.s, tx.st, tx.txid, tx.stream = s, st, txid, uint16(si) //nolint:gosec // G115: si < len(streams) <= MaxStreams.
+	tx.pastLimit = pastLimit
 	begun := false
 	defer func() {
 		if !begun {
@@ -288,7 +304,7 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 	if !tx.needsLink(n) {
 		return nil
 	}
-	if tx.s.overSpace() && tx.undoNxt.IsNull() {
+	if tx.s.overSpace() && tx.undoNxt.IsNull() && !tx.pastLimit {
 		// An in-flight writer that needs a new undo page past the limit is
 		// refused; it rolls back, which is not refused the little it needs
 		// ([CLRLogger.Tx]).
@@ -855,7 +871,7 @@ func (tx *Tx) Release() {
 	tx.prec = pagecache.PageRecord{}
 	tx.s, tx.st = nil, nil
 	tx.txid, tx.txHdr, tx.last, tx.undoNxt, tx.bytes, tx.reserved = 0, 0, 0, 0, 0, 0
-	tx.stream, tx.purgeWork, tx.committed = 0, false, false
+	tx.stream, tx.purgeWork, tx.committed, tx.pastLimit = 0, false, false, false
 	s.txPool.Put(tx)
 }
 

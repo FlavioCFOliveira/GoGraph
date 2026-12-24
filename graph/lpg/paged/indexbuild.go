@@ -110,7 +110,14 @@ import (
 // Graph.Update, which then re-runs the batch), NOT NULL and PROPERTY TYPE by
 // index.Constraints.CheckEntity. The definition then becomes ONLINE. A
 // violation, or any failure, drops the definition: a failed CREATE leaves no
-// constraint and no index.
+// constraint and no index. When even the drop fails, the next schema statement or
+// open drops it (resume.go).
+//
+// # A DROP during a build
+//
+// A build holds no transaction while it reads and waits, so another one can drop the
+// definition. The DROP waits for a step of the build that is being committed and then
+// commits; the build fails at its next step.
 //
 // # Bounds and blocking
 //
@@ -212,6 +219,7 @@ type ConstraintSpec struct {
 // transaction of g.
 func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32, err error) {
 	defer func() { err = g.stopIfFatal(err) }() // token creation, the bulk build and its registration run outside a Tx operation
+	g.dropLeftovers(ctx)
 	def, err := g.indexDef(ctx, &spec)
 	if err != nil {
 		return 0, err
@@ -228,7 +236,7 @@ func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32
 		return id, nil
 	}
 	if err := g.PopulateIndex(ctx, id); err != nil {
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
 }
@@ -658,6 +666,11 @@ func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDe
 	if err != nil {
 		return err
 	}
+	mem, release, err := g.asideMemory(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	var aside []uint64
 	for from := uint64(0); from < hw; {
 		var next uint64
@@ -672,6 +685,9 @@ func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDe
 			return err
 		}
 		from = next
+		if err := chargeAside(mem, cap(aside)); err != nil {
+			return err
+		}
 		if len(aside) >= maxAside {
 			if aside, err = g.settleAside(ctx, id, pd, p, aside); err != nil {
 				return err
@@ -680,6 +696,34 @@ func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDe
 	}
 	_, err = g.settleAside(ctx, id, pd, p, aside)
 	return err
+}
+
+// asideMemory returns the account of the entities a build puts aside, and what closes it. It
+// reserves nothing: a build without such entities is not held up.
+func (g *Graph[N, W]) asideMemory(ctx context.Context) (*memtrack.Local, func(), error) {
+	mem := new(memtrack.Local)
+	if g.c.Budget == nil {
+		return mem, func() {}, nil
+	}
+	_, stmt, err := g.c.Budget.Pool().Begin(ctx, 0, buildAdmissionWait, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("paged: index build memory: %w", err)
+	}
+	mem.Bind(stmt)
+	return mem, func() { mem.Close(); stmt.Close() }, nil
+}
+
+// chargeAside charges mem for a list with room for n ids, and for as much again:
+// settleAside makes a second list, of the entities another round is left for.
+func chargeAside(mem *memtrack.Local, n int) error {
+	need := 2 * 8 * int64(n)
+	if need <= mem.Used() {
+		return nil
+	}
+	if err := mem.Grow(need - mem.Used()); err != nil {
+		return fmt.Errorf("paged: index build memory: %w", err)
+	}
+	return nil
 }
 
 // entryVisitor receives the value of an entity a build reads.
@@ -818,6 +862,7 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 		Name: spec.Name, TypeText: spec.TypeText, Kind: record.SchemaConstraint, Entity: spec.Entity,
 		SubKind: uint8(spec.Kind), State: record.SchemaPopulating, PropKeyID: record.NoPropKey,
 	}
+	g.dropLeftovers(ctx)
 	if err := g.schemaTokens(ctx, &def, spec.Token, spec.PropKey); err != nil {
 		return 0, err
 	}
@@ -832,10 +877,10 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 			return 0, err
 		}
 		// Committed, but not put in force: drop it.
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	if err := g.validateConstraint(ctx, id); err != nil {
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
 }
@@ -917,12 +962,43 @@ func (g *Graph[N, W]) checkExisting(ctx context.Context, k *index.Constraint) er
 	return cur.Err()
 }
 
-// dropFailed drops definition id after a failed build or validation, whatever
-// ctx's state: a failed CREATE leaves nothing.
-func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
-	ctx = context.WithoutCancel(ctx)
-	if err := g.Update(ctx, func(tx *Tx[N, W]) error { return tx.DropSchema(ctx, id) }); err != nil {
-		return fmt.Errorf("paged: drop failed schema definition %d: %w", id, err)
+// endFailedBuild drops definition id, named name, whose build or validation failed with
+// err, and returns err, joined with the drop's error when that fails too.
+func (g *Graph[N, W]) endFailedBuild(ctx context.Context, id uint32, name string, err error) error {
+	ctx = context.WithoutCancel(ctx) // a failed CREATE leaves nothing, whatever ctx's state
+	if derr := g.dropFailed(ctx, id); derr != nil {
+		return errors.Join(err, fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, derr))
 	}
-	return nil
+	return err
+}
+
+// dropFailed drops definition id after a failed build or validation, unless another
+// transaction has dropped it. The drop is not refused for undo space
+// ([Tx.pastLimit]): what filled the space is often what failed the build. When it fails for
+// another reason, such as commit-status rings that an open snapshot keeps full, the
+// definition joins those that [Graph.DropUnacknowledgedSchema] drops (rmp #4038).
+func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
+	if _, live, err := g.c.Schema.Committed(ctx, id); err == nil && !live {
+		return nil
+	}
+	err := g.Update(ctx, func(tx *Tx[N, W]) error {
+		if _, live, err := g.c.Schema.Committed(ctx, id); err != nil || !live {
+			return err
+		}
+		tx.pastLimit = true
+		return tx.DropSchema(ctx, id)
+	})
+	if err != nil {
+		g.unackedMu.Lock()
+		g.unacked = append(g.unacked, populatingDef{id: id})
+		g.unackedMu.Unlock()
+	}
+	return err
+}
+
+// dropLeftovers drops the definitions whose own CREATE failed and could not drop them. A
+// failure leaves them listed for the next schema statement; the one that calls goes on, as
+// it does not need them gone.
+func (g *Graph[N, W]) dropLeftovers(ctx context.Context) {
+	_ = g.DropUnacknowledgedSchema(ctx) // they stay listed
 }

@@ -486,6 +486,11 @@ func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float6
 		return nil, err
 	}
 	defer release()
+	// The definition of a CREATE that failed and could not take it back would refuse the
+	// same CREATE now (rmp #4038).
+	if err := pg.DropUnacknowledgedSchema(ctx); err != nil {
+		slog.Default().Warn("cypher: the definition of a failed CREATE is still there", slog.String("error", err.Error()))
+	}
 	if err := e.catchUpPagedSchema(ctx, pg); err != nil {
 		switch plan.(type) {
 		case *ir.DropIndex, *ir.DropConstraint:

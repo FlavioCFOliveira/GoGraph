@@ -61,6 +61,10 @@ import (
 // faster than purge, whose passes end at each page latch the writer holds: the rings
 // then filled although no reader was open, and the writer was refused (rmp #3959).
 //
+// A transaction that takes back what a failed one left ([Store.BeginPastLimit]) is not
+// refused, as a rollback is not: refused, it would leave the definition of a failed
+// CREATE in force (rmp #4038).
+//
 // The limit is soft by at most one page per stream: a writer admitted below
 // the limit may still link pages until its own MaxTxUndoBytes, but each new
 // page is refused once the limit is reached.
