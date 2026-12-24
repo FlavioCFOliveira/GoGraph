@@ -143,9 +143,11 @@ type AdjWrite struct {
 	CID uint32
 	// Seen is what the transaction has learnt about the nodes it writes to; nil keeps nothing.
 	Seen *DenseSeen
+	// Bufs lends the buffer a walk of the versions of a node needs; nil allocates one.
+	Bufs VisBuffers
 
 	node       NodeWrite
-	placed     undo.Ptr // see denseHere
+	placed     versionID // see denseHere
 	credits    wal.Credits
 	log        denseLog
 	adjAlt     []byte
@@ -228,20 +230,24 @@ func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
 	return 0, fmt.Errorf("%w: node %d", mvcc.NewConflict(mvcc.StoreAdjacency, stamp, 0, own), node)
 }
 
+// VisBuffers lends version buffers for one walk each. Return takes back what Lend gave. It
+// is safe for concurrent use.
+type VisBuffers interface {
+	Lend() (b *VisBuffer, charged bool)
+	Return(b *VisBuffer, charged bool)
+}
+
 // DenseSeen is what one transaction has learnt about the dense types it wrote to: for a type
 // at a node, the node version down from which the walk of [DenseStore.denseHere] was good. A
 // later write walks the versions above it only, so each is read once, however many
 // relationships the transaction adds to a node that others keep changing. The zero value is
 // empty.
 //
-// A version is named by its undo pointer. That is exact because only a committed version
-// newer than the transaction's snapshot is kept: the horizon retains its undo record until
-// the transaction ends, where the page of a version rolled back can be used again. And a
-// delete stamp always has an undo record of its own ([NodeStore] merges none).
-//
 // A DenseSeen belongs to its transaction, and is not safe for concurrent use.
 type DenseSeen struct {
-	at map[denseSeenKey]undo.Ptr
+	// most is the largest number of entries at has held.
+	most int
+	at   map[denseSeenKey]versionID
 }
 
 type denseSeenKey struct {
@@ -249,29 +255,61 @@ type denseSeenKey struct {
 	t    uint32
 }
 
-// maxDenseSeen bounds a [DenseSeen], some 100 KiB; past it the transaction forgets and walks again.
-const maxDenseSeen = 2048
+// versionID names one version of a node newer than the snapshot of the transaction that
+// keeps it. The zero value names none.
+//
+// The undo pointer alone names a version that was committed: the horizon retains its undo
+// record until the transaction ends. The undo page of a version that was in flight can be
+// used again after its rollback, so its writer's stamp belongs to the name. Txids are never
+// used again, and a transaction in flight takes no write back but by its rollback, so it
+// never uses an undo pointer twice. Several writes of one statement can share a version and
+// its pointer, but never a delete stamp, which has an undo record of its own
+// ([NodeStore] merges none).
+type versionID struct {
+	ptr   undo.Ptr
+	stamp uint64 // the raw stamp of a version in flight, 0 for a committed one
+}
 
-// Reset empties d for another transaction.
-func (d *DenseSeen) Reset() { clear(d.at) }
+// is reports whether h is the header of the version v names. A version that was in flight
+// and whose stamp was rewritten since is not recognised.
+func (v versionID) is(h Header) bool {
+	return !v.ptr.IsNull() && h.UndoPtr == v.ptr && (v.stamp == 0 || h.Stamp == v.stamp)
+}
 
-func (d *DenseSeen) get(node uint64, t uint32) undo.Ptr {
+const (
+	// maxDenseSeen bounds a [DenseSeen], some 150 KiB; past it the transaction forgets and walks again.
+	maxDenseSeen = 2048
+	// keptDenseSeen is the number of entries, some 4 KiB, up to which Reset keeps the memory.
+	keptDenseSeen = 64
+)
+
+// Reset empties d for another transaction, and gives back what a large one has used.
+func (d *DenseSeen) Reset() {
+	if d.most > keptDenseSeen {
+		d.at = nil
+	}
+	clear(d.at)
+	d.most = 0
+}
+
+func (d *DenseSeen) get(node uint64, t uint32) versionID {
 	if d == nil {
-		return 0
+		return versionID{}
 	}
 	return d.at[denseSeenKey{node, t}]
 }
 
-func (d *DenseSeen) put(node uint64, t uint32, p undo.Ptr) {
-	if d == nil || p.IsNull() {
+func (d *DenseSeen) put(node uint64, t uint32, v versionID) {
+	if d == nil || v.ptr.IsNull() {
 		return
 	}
 	if d.at == nil {
-		d.at = make(map[denseSeenKey]undo.Ptr)
+		d.at = make(map[denseSeenKey]versionID)
 	} else if len(d.at) >= maxDenseSeen {
 		clear(d.at)
 	}
-	d.at[denseSeenKey{node, t}] = p
+	d.at[denseSeenKey{node, t}] = v
+	d.most = max(d.most, len(d.at))
 }
 
 // denseHere reports whether type t of node is dense for w's transaction. It is when the newest
@@ -295,9 +333,9 @@ func (d *DenseSeen) put(node uint64, t uint32, p undo.Ptr) {
 //
 // The common cases, an inline type and a newest version the snapshot sees, are decided from
 // what the caller has read. It leaves in w.placed the version down from which the walk was
-// good, as in [DenseSeen], or 0 ([DenseStore.recheckNode]).
+// good, as in [DenseSeen], or none ([DenseStore.recheckNode]).
 func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord, body *NodeBody, t uint32) (bool, error) {
-	w.placed = 0
+	w.placed = versionID{}
 	if !body.IsDenseType(t) {
 		return false, nil
 	}
@@ -320,16 +358,17 @@ func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord
 }
 
 // unbroken walks the versions of the node from its newest, rec, which the snapshot of w does
-// not see, down to the one it sees, or to the one whose undo pointer is known, which an
-// earlier walk found good. It reports whether none of them is a delete stamp and type t is
-// dense in the version the snapshot sees, and returns the undo pointer of the newest
-// committed one, 0 for none.
-func (s *DenseStore) unbroken(ctx context.Context, w *AdjWrite, rec *NodeRecord, t uint32, known undo.Ptr) (good bool, from undo.Ptr, err error) {
-	vb, _ := s.visBufs.Get().(*VisBuffer)
-	if vb == nil {
+// not see, down to the one it sees, or to known, which an earlier walk found good. It
+// reports whether none of them is a delete stamp and type t is dense in the version the
+// snapshot sees, and returns the name of the newest one.
+func (s *DenseStore) unbroken(ctx context.Context, w *AdjWrite, rec *NodeRecord, t uint32, known versionID) (good bool, from versionID, err error) {
+	vb, charged := (*VisBuffer)(nil), false
+	if w.Bufs != nil {
+		vb, charged = w.Bufs.Lend()
+		defer func() { w.Bufs.Return(vb, charged) }()
+	} else {
 		vb = new(VisBuffer)
 	}
-	defer s.visBufs.Put(vb)
 	var (
 		deleted   bool
 		statusErr error
@@ -338,21 +377,24 @@ func (s *DenseStore) unbroken(ctx context.Context, w *AdjWrite, rec *NodeRecord,
 		if deleted = h.Has(FlagDeleted); deleted {
 			return false
 		}
-		if from.IsNull() {
+		if from.ptr.IsNull() {
 			var committed bool
-			if committed, statusErr = s.settled(h.Stamp, w.Tx.TxID()); committed {
-				from = h.UndoPtr
+			if committed, statusErr = s.settled(h.Stamp, w.Tx.TxID()); statusErr != nil {
+				return false
+			}
+			if from = (versionID{ptr: h.UndoPtr}); !committed {
+				from.stamp = h.Stamp
 			}
 		}
-		return statusErr == nil && (known.IsNull() || h.UndoPtr != known)
+		return !known.is(h)
 	})
 	switch {
 	case statusErr != nil:
-		return false, 0, statusErr
+		return false, versionID{}, statusErr
 	case errors.Is(err, errVisited):
 		return !deleted, from, nil
 	case err != nil || !exists:
-		return false, 0, err
+		return false, versionID{}, err
 	}
 	seen, err := node.Parse(s.nodes.EntryBytes())
 	return err == nil && seen.IsDenseType(t), from, err
@@ -863,7 +905,7 @@ func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64, 
 		return nil
 	}
 	if !h.Has(FlagDeleted) {
-		if !w.placed.IsNull() && h.UndoPtr == w.placed {
+		if w.placed.is(h) {
 			return nil // as the placement read it
 		}
 		good, _, err := s.unbroken(ctx, w, rec, t, w.placed)

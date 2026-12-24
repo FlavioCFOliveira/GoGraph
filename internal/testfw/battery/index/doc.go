@@ -41,6 +41,9 @@
 //   - Reads beside builds (TestIndexLife_4035): writers with models of their own nodes
 //     read them by value in and after their transactions, half of which roll back,
 //     while the indexes on those values are created and dropped without pause.
+//   - Several engines over one schema (TestEnginesShareOneSchema_4040): three engines
+//     create and drop the same definitions beside writers; no write fails for an index
+//     that is gone, a constraint in force holds, and reads by value equal a scan.
 //   - Dropping an index (TestDropSchemaFreesPages): once purge has run, the
 //     dropped tree's pages are free again, so rebuilding the same index does
 //     not grow index.bin.

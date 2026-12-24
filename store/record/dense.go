@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -290,10 +289,8 @@ type DenseStore struct {
 	wal        *wal.Writer
 	weightCopy bool
 
-	// vis resolves the node version a writer's snapshot sees ([DenseStore.denseHere]);
-	// visBufs holds *VisBuffer.
-	vis     *Visibility
-	visBufs sync.Pool
+	// vis resolves the node version a writer's snapshot sees ([DenseStore.denseHere]).
+	vis *Visibility
 
 	// rolledBack holds, by undo stream, the transaction whose last relationship
 	// its rollback has dealt with ([RollbackRouter.dropUnusedSubtrees]). A stream

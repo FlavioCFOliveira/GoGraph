@@ -56,6 +56,8 @@ type RelChange struct {
 	StartTS uint64
 	// Seen is kept by the transaction ([AdjWrite.Seen]); optional.
 	Seen *DenseSeen
+	// Bufs lends the buffers of the walks ([AdjWrite.Bufs]); optional.
+	Bufs VisBuffers
 	// CID is the write sequence of the change inside the transaction; every
 	// record of one change carries it.
 	CID uint32
@@ -71,7 +73,7 @@ func (c *RelChange) check() error {
 	}
 	c.rel.Tx, c.rel.CID = c.Tx, c.CID
 	c.adj.Tx, c.adj.Claim, c.adj.Degrees, c.adj.CID = c.Tx, c.NodeClaim, c.Degrees, c.CID
-	c.adj.StartTS, c.adj.Seen = c.StartTS, c.Seen
+	c.adj.StartTS, c.adj.Seen, c.adj.Bufs = c.StartTS, c.Seen, c.Bufs
 	return nil
 }
 

@@ -400,7 +400,7 @@ func (c *captureTB) Errorf(format string, args ...any) {
 // awaitRollbacks waits until the rollback pool of g has ended every rollback
 // it was given since the open (recovery losers and runtime hand-offs), and
 // fails tb when one fail-stopped the store or the wait exceeds a minute.
-func awaitRollbacks(ctx context.Context, tb testing.TB, g *paged.Graph[string, int64]) {
+func awaitRollbacks[W any](ctx context.Context, tb testing.TB, g *paged.Graph[string, W]) {
 	tb.Helper()
 	pool := g.Components().Rollback
 	deadline := time.Now().Add(time.Minute)

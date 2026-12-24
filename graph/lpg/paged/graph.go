@@ -125,6 +125,13 @@ type Graph[N comparable, W any] struct {
 	building atomic.Pointer[[]index.PropDef]
 	buildMu  sync.Mutex
 
+	// entering holds the ids of the definitions on their way into the registries:
+	// noted before anybody else can drop them ([Graph.enter]), taken out when they are
+	// registered ([Graph.register]) or dropped ([Graph.unregister]). It has an entry per
+	// CREATE in progress. enterMu guards it, and orders the registrations and removals.
+	enterMu  sync.Mutex
+	entering map[uint32]struct{}
+
 	// schemaGen counts the committed transactions that changed a schema
 	// definition ([Graph.SchemaGeneration]).
 	schemaGen atomic.Uint64

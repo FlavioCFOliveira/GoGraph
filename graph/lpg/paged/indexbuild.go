@@ -41,7 +41,7 @@ import (
 //     nbtsort.c).
 //  3. The index is registered as populating (index.Indexes.RegisterPopulating):
 //     every writer whose maintenance runs after this maintains it
-//     (indexmaint.go); no reader seeks it (store/kernel FindIndex). S stays
+//     (indexmaint.go), unless the definition was dropped meanwhile; no reader seeks it (store/kernel FindIndex). S stays
 //     pinned until the registration returns, then the index leaves the
 //     building set.
 //  4. A state transaction (POPULATING → POPULATING) commits at ts B; the
@@ -303,10 +303,15 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 		return fmt.Errorf("%w: schema id %d", ErrNotPopulating, id)
 	}
 	p, registered := c.Indexes.Property(pd.TreeID)
-	if !registered {
+	switch {
+	case !registered:
 		if p, err = g.buildAndRegister(ctx, id, pd); err != nil {
 			return err
 		}
+	case p.Def() != pd:
+		// A tree id is used again once its tree is released, so the id alone does not say
+		// that the registered index is this one (rmp #4040).
+		return fmt.Errorf("%w: tree %d is registered as %+v, definition %d is %+v", index.ErrInvalidConfig, pd.TreeID, p.Def(), id, pd)
 	}
 	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
@@ -332,6 +337,9 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 		return nil, fmt.Errorf("%w: schema id %d", err, id)
 	}
 	defer g.removeBuilding(pd.TreeID)
+	// Before the fence, which fails when the definition is dropped already.
+	g.enter(id)
+	defer g.leave(id)
 	fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
 	})
@@ -348,7 +356,15 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 	if err := g.bulkPhase(ctx, pd, snap); err != nil {
 		return nil, err
 	}
-	return g.c.Indexes.RegisterPopulating(ctx, pd)
+	var p *index.PropIndex
+	registered, err := g.register(id, func() (err error) {
+		p, err = g.c.Indexes.RegisterPopulating(ctx, pd)
+		return err
+	})
+	if err == nil && !registered {
+		err = fmt.Errorf("%w: schema id %d was dropped during its build", record.ErrSchemaNotFound, id)
+	}
+	return p, err
 }
 
 // addBuilding adds pd to the building set; it fails with ErrBuildInProgress

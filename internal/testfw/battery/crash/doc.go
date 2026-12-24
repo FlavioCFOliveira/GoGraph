@@ -30,7 +30,11 @@
 //     the id of every acknowledged commit; the parent sends SIGKILL after a
 //     drawn delay, reopens the store, requires every acknowledged commit and
 //     no partial transaction, and checks the store with storecheck at
-//     level 3.
+//     level 3;
+//   - kills beside schema changes (TestKillBesideSchemaChanges): the child also
+//     builds and drops indexes and a UNIQUE constraint, rolls back, and moves
+//     the relationships of nodes to the dense tree; the parent kills it again
+//     and again on one store and compares reads by an index with scans.
 //
 // It holds test files only (and this documentation): no exported API.
 // The named-crashpoint battery of internal/crashinject (make

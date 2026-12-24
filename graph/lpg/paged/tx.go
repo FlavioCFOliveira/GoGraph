@@ -113,7 +113,6 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.g.c.Horizon.Publish(t.slot, t.startTS)
 	t.claimant.Reset(t.g.c.Status, t.startTS)
 	t.claims.Reset(&t.claimant)
-	t.denseSeen.Reset()
 	t.txid.Store(0)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared = nil, nil, false
@@ -420,13 +419,13 @@ func (t *Tx[N, W]) setCID() {
 func (t *Tx[N, W]) getRelChange() (*record.RelChange, bool) {
 	rc, charged := t.g.work.relChanges.get()
 	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees = t.utx, t.claims.RelClaim(), t.claims.NodeClaim(), t
-	rc.StartTS, rc.Seen, rc.CID = t.claimant.StartTS(), &t.denseSeen, t.cid.Load()
+	rc.StartTS, rc.Seen, rc.Bufs, rc.CID = t.claimant.StartTS(), &t.denseSeen, lentVisBufs{t.g.work.visBufs}, t.cid.Load()
 	return rc, charged
 }
 
 // putRelChange returns rc, taken by getRelChange, to the pool.
 func (t *Tx[N, W]) putRelChange(rc *record.RelChange, charged bool) {
-	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees, rc.Seen = nil, nil, nil, nil, nil
+	rc.Tx, rc.RelClaim, rc.NodeClaim, rc.Degrees, rc.Seen, rc.Bufs = nil, nil, nil, nil, nil, nil
 	t.g.work.relChanges.put(rc, charged)
 }
 
@@ -646,6 +645,7 @@ func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 // ([Tx.unapplyDrops]).
 func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	g := t.g
+	t.enterCreated()
 	t.unapplyDrops()
 	if err := g.c.Status.Commit(txid, ts); err != nil {
 		return g.failStop(fmt.Errorf("publish commit: %w", err))
@@ -819,6 +819,7 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	t.denseSeen.Reset()
 	t.spill = record.ChainTx{}
 	t.g.txPool.Put(t)
 }
