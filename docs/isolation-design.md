@@ -58,7 +58,10 @@ registers; it is not stored in versions.
   stream. A transaction holds one stream exclusively from its first write
   (`CommitStatus.Begin`, which mints the txid and stores ACTIVE before the
   first stamp reaches a page) until its commit is published or its rollback
-  ends. Its entry is `ring[stream][seq mod 256]`.
+  ends. Its entry is `ring[stream][seq mod 256]`. Purge removes the entry,
+  which it finds through the transaction's TXHDR; a transaction whose first
+  write fails before the TXHDR exists has stamped nothing and removes its own
+  entry when it ends (rmp #3973).
 - **Entry.** Two atomic words: a tag (the txid without flag bits; 0 = free)
   and a state word (kind ACTIVE, ABORTING, ABORTED(freeTS) or
   COMMITTED(ts); ACTIVE may carry the `stCommitting` bit).

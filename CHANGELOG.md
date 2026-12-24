@@ -123,6 +123,10 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A first write that is refused no longer costs the store a part of its write capacity until it is reopened.
+  When a transaction failed at its first write, because of the undo space limit, a full disk, a context that
+  ended or a panic of the metrics backend, one of its undo streams stopped working some 255 transactions
+  later. With all streams lost, every write failed with `mvcc.ErrNoUndoStream` (rmp #3973).
 - An index entry no longer stays for good after a write that failed or was cut off by a crash. It did when
   the write gave a node or relationship a label, value or deleted key back whose old index entry was still
   there, stopped before its own index records, and purge ran meanwhile. Queries were not affected: they

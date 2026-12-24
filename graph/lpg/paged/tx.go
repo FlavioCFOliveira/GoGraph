@@ -304,13 +304,20 @@ func (t *Tx[N, W]) checkUsable(ctx context.Context) error {
 
 // abortEmpty ends txid, whose undo begin failed so that nothing was stamped,
 // as an empty abort: the commit-status entry becomes ABORTED, which gives its
-// stream back, and the transaction leaves the wait table.
+// stream back, and is removed; then the transaction leaves the wait table.
+//
+// Purge removes the entry of every other transaction, which it finds through the
+// undo header (TXHDR). This one has none, so its entry would stay and block the
+// stream for good once the stream came round to it (rmp #3973). No reader can miss
+// the entry: no record and no index carries txid.
 func (t *Tx[N, W]) abortEmpty(txid uint64) error {
 	g := t.g
-	aerr := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
-	g.c.Clock.Tick() // later readers do not pin the entry (mvcc.Clock.Tick)
+	err := g.c.Status.Abort(txid, g.c.Clock.ReadTS())
+	if err == nil {
+		err = g.c.Status.Forget(txid)
+	}
 	t.leaveRefused(txid)
-	return aerr
+	return err
 }
 
 // ensureWriter makes the transaction a writer at its first write: it mints

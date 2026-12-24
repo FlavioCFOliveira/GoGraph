@@ -293,8 +293,9 @@ type CommitStatusStats struct {
 // [CommitStatus.Stats] take no lock and write nothing. Each entry has one writer
 // at a time: its transaction ([CommitStatus.Commit], [CommitStatus.MarkAborting],
 // [CommitStatus.Abort], [CommitStatus.Release]; the rollback pool for a
-// recovery loser), then purge ([CommitStatus.Forget]). [CommitStatus.RestoreFloor]
-// and [CommitStatus.RegisterLoser] are recovery operations, called during open
+// recovery loser), then purge ([CommitStatus.Forget]; the transaction itself
+// when it ends before it has an undo header). [CommitStatus.RestoreFloor] and
+// [CommitStatus.RegisterLoser] are recovery operations, called during open
 // before any reader or writer runs.
 type CommitStatus struct {
 	nstreams int
@@ -856,8 +857,10 @@ func (t *CommitStatus) release(key uint64) bool {
 
 // Forget removes txid's entry. Purge calls it for a COMMITTED entry once the
 // transaction is purged — its commit timestamp is at or below the horizon —
-// and for an ABORTED entry once [AbortedEntryReclaimable] holds. Afterwards
-// the txid resolves as [StatusAbsent]. Stamps need not be rewritten first: an
+// and for an ABORTED entry once [AbortedEntryReclaimable] holds. A transaction
+// that ends before it has an undo header, which purge would find it by, removes
+// its own ABORTED entry at once: it stamped nothing (rmp #3973). Afterwards the
+// txid resolves as [StatusAbsent]. Stamps need not be rewritten first: an
 // absent txid resolves as committed and visible to every snapshot (the
 // resolution rule above), which is exact once the commit timestamp is at or
 // below the horizon; the rewrite stays an optional hint (format §7.4). The

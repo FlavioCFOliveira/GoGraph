@@ -242,10 +242,7 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 			testfw.Begin(t)
 			ctx := t.Context()
 			opts := smallPaged()
-			// The fill counts are for one stream. The second takes over when the first
-			// is lost: a transaction whose first write is refused for undo space never
-			// frees its entry in the commit-status ring, which is another defect.
-			opts.Streams, opts.MaxTxUndoBytes, opts.UndoSpaceLimit = 2, tc.txBytes, tc.space
+			opts.Streams, opts.MaxTxUndoBytes, opts.UndoSpaceLimit = 1, tc.txBytes, tc.space
 			g, err := paged.OpenInMemory(ctx, paged.Config[int, float64]{Codec: codec.Int(), WeightCodec: codec.Float64Weight()}, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -262,6 +259,7 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 			refused := 0
 			for n := tc.fillFrom; n < tc.fillEnd && refused == 0; n++ {
 				if refusedReAdd3972(ctx, t, g, defs, n, tc.want) {
+					t.Logf("refused after %d creates", n)
 					refused++
 				}
 			}
@@ -284,6 +282,8 @@ func refusedReAdd3972(ctx context.Context, t *testing.T, g *graph3972, defs map[
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The undo space in use must not depend on how far purge has come.
+	settle3972(t, "create", fill, g)
 	hold := g.BeginRead()
 	if err := g.Update(ctx, func(tx *tx3972) error { _, err := tx.RemoveLabel(ctx, e.node, "L"); return err }); err != nil {
 		t.Fatal(err)
