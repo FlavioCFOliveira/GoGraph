@@ -94,7 +94,7 @@ func TestParallelScanProject_BatchedRowOvershootStructural(t *testing.T) {
 		t.Fatalf("Drain: %v", err)
 	}
 
-	w := int64(len(op.results)) // the worker count Init actually settled on
+	w := max(1, int64(len(op.results))) // the workers of Init; with one processor the operator is its own
 	fr := op.flushRows          // the batch Init actually sized
 	got := int64(len(rows))
 
@@ -147,7 +147,7 @@ func TestParallelScanProject_BatchedByteOvershootStructural(t *testing.T) {
 		t.Fatalf("Drain: %v", err)
 	}
 
-	w := int64(len(op.results))
+	w := max(1, int64(len(op.results)))
 	fb := op.flushBytes
 	gotBytes := int64(len(rows)) * bytesPerRow
 
