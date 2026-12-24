@@ -2312,6 +2312,8 @@ The two are syntactically identical and differ in **execution**:
   graph untouched; the prefix diverts before any transaction is opened.
 - **`PROFILE` executes the statement.** It returns the query's real rows, plus
   each operator's measured rows, db-hits, rows removed by its filter, and time.
+  Inside an explicit transaction it reads what the transaction reads, its own
+  uncommitted writes included.
 
 #### Where the plan comes back
 

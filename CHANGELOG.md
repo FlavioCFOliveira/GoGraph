@@ -514,6 +514,9 @@ deprecated before.
   versions are affected (rmp #4022).
 - `ORDER BY` a list or a map with a `LIMIT` ends at the deadline also while it keeps the best rows and sorts them for
   the result, and grouping by a list looks at the deadline for each row in every plan (rmp #3987).
+- `PROFILE` of a reading statement inside an explicit write transaction returned the rows of the last committed state,
+  without the writes of the transaction and without an error. It runs inside the transaction now, as the statement
+  without the prefix does (rmp #4047).
 - `CALL proc() YIELD` of some of the columns of a procedure gave the clause after it the wrong column, without an
   error: `CALL db.indexes() YIELD name UNWIND [1, 2] AS x RETURN name, x` returned the type of the index for `x`,
   and a `MATCH` after such a `CALL` failed or could match by the wrong value. A `RETURN` or `WITH` directly after the

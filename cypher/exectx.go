@@ -537,19 +537,17 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// and before the statement takes the schema gate, so an EXPLAIN inside an
 	// open write transaction still executes nothing.
 	//
-	// The plan is built — and, for PROFILE, executed — against its OWN read
-	// snapshot rather than this transaction's uncommitted state, exactly as
-	// [Engine.Explain] and [Engine.Profile] do when called on the same engine. A
-	// prefixed statement therefore does not observe writes this transaction has
-	// not committed. That is a diagnostic reading the committed graph, not a
-	// statement of the transaction.
-	// A PROFILE of a WRITING statement executes inside THIS transaction, exactly
-	// as the unprefixed statement would, with the measuring wrapper installed by
-	// the write builder (rmp #2790); every other prefixed statement is diverted.
+	// An EXPLAIN plans on a read snapshot of its own, as [Engine.Explain] does.
+	// A PROFILE returns the rows of its statement, so it runs inside THIS transaction,
+	// exactly as the statement without the prefix, with the measuring wrapper installed
+	// by the write builder (rmp #2790). A reading one ran on a snapshot of its own and
+	// did not see what the transaction had written (rmp #4047).
 	var prof *exec.Profiler
-	if entry.planMode == parser.PlanModeProfile && entry.containsWrite {
+	switch entry.planMode {
+	case parser.PlanModeNone:
+	case parser.PlanModeProfile:
 		prof = exec.NewProfiler()
-	} else if entry.planMode != parser.PlanModeNone {
+	default:
 		return tx.eng.runPlanPrefixed(tx.ctx, entry, params, nil)
 	}
 

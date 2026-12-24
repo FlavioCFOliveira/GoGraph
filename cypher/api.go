@@ -20594,6 +20594,11 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	if entry.planMode == parser.PlanModeProfile && entry.containsWrite {
 		profile = true
 	} else if entry.planMode != parser.PlanModeNone {
+		if sess != nil { // a PROFILE returns rows: it reads what the session has committed
+			if err := sess.Await(ctx); err != nil {
+				return nil, err
+			}
+		}
 		return e.runPlanPrefixed(ctx, entry, params, nil)
 	}
 	var prof *exec.Profiler
