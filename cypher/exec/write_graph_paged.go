@@ -15,7 +15,10 @@ package exec
 // offers it and the old route otherwise, so the in-memory engine's behaviour
 // is unchanged (D16a).
 
-import "github.com/FlavioCFOliveira/GoGraph/graph"
+import (
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+)
 
 // TypedRelCreator is the optional mutator capability of a storage engine whose
 // relationship type is fixed at creation (the paged engine's mutator).
@@ -54,6 +57,77 @@ type NodeCreator interface {
 	// value — with their validation, constraint enforcement and effect
 	// counting.
 	AddNodeWith(key string, labels []string, props []PropEntry) (graph.NodeID, error)
+}
+
+// ListWriter is the optional mutator capability of a storage engine that writes several
+// labels or properties of one entity as one record version (the paged engine's mutator).
+// One write for each of n items stores the list of the entity n times (rmp #4048).
+//
+// Implementations follow [GraphMutator]'s concurrency contract: one operator
+// tree owns one instance.
+type ListWriter interface {
+	// SetNodeLabels has the effect of SetNodeLabel for each label, in order.
+	SetNodeLabels(n string, labels []string) error
+	// SetNodeProperties has the effect of SetNodeProperty for each entry, in order.
+	SetNodeProperties(n string, props []PropEntry) error
+	// SetEdgePropertiesByHandle has the effect of SetEdgePropertyByHandle for each entry,
+	// in order.
+	SetEdgePropertiesByHandle(src, dst string, handle uint64, props []PropEntry) error
+}
+
+// setNodeLabels adds labels to the node keyed key: in one write when mut can.
+func setNodeLabels(mut GraphMutator, key string, labels []string) error {
+	if w, ok := mut.(ListWriter); ok && len(labels) > 1 {
+		return w.SetNodeLabels(key, labels)
+	}
+	for _, l := range labels {
+		if err := mut.SetNodeLabel(key, l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setProps sets props on ent: in one write when mut can. A relationship is written under
+// the rule of [setRelPropByHandleOrPair].
+func setProps(mut GraphMutator, ent *entityBinding, props []PropEntry) error {
+	if w, ok := mut.(ListWriter); ok && len(props) > 1 {
+		switch {
+		case !ent.isRel:
+			return w.SetNodeProperties(ent.nodeKey, props)
+		case ent.relHandle != 0:
+			if !relHasSlot(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle) {
+				return nil
+			}
+			return w.SetEdgePropertiesByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, props)
+		}
+	}
+	for i := range props {
+		if err := setProp(mut, ent, props[i].Key, props[i].Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setNewRelProps sets props on the relationship handle, which the caller has just created.
+func setNewRelProps(mut GraphMutator, src, dst string, handle uint64, props []propLiteral) error {
+	if w, ok := mut.(ListWriter); ok && len(props) > 1 {
+		return w.SetEdgePropertiesByHandle(src, dst, handle, propEntries(props, new([]PropEntry)))
+	}
+	for _, p := range props {
+		if err := mut.SetEdgePropertyByHandle(src, dst, handle, p.key, p.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setProp(mut GraphMutator, ent *entityBinding, key string, v lpg.PropertyValue) error {
+	if ent.isRel {
+		return setRelPropByHandleOrPair(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle, key, v)
+	}
+	return mut.SetNodeProperty(ent.nodeKey, key, v)
 }
 
 // addEdgeTyped creates the relationship (src, dst) of type relType through mut:

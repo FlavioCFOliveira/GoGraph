@@ -1267,10 +1267,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 				return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
 			}
 		}
-		for _, lbl := range n.labels {
-			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {
-				return nil, fmt.Errorf("SetNodeLabel %q: %w", n.varName, err)
-			}
+		if err := setNodeLabels(op.mutator, key, n.labels); err != nil {
+			return nil, fmt.Errorf("SetNodeLabel %q: %w", n.varName, err)
 		}
 		id, ok := op.mutator.ResolveNodeID(key)
 		if !ok {
@@ -1320,10 +1318,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			hopProps = hp
 		}
 		// Written to the new relationship's own slot only (rmp #3137).
-		for _, p := range hopProps {
-			if err := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); err != nil {
-				return nil, fmt.Errorf("SetEdgePropertyByHandle %s: %w", p.key, err)
-			}
+		if err := setNewRelProps(op.mutator, srcKey, dstKey, handle, hopProps); err != nil {
+			return nil, fmt.Errorf("SetEdgePropertyByHandle: %w", err)
 		}
 	}
 	return b, nil
@@ -1352,16 +1348,18 @@ func (op *MergePattern) setNodeProps(childRow Row, b binding, keys []string) err
 				return err
 			}
 		}
-		for _, p := range props {
-			// Reserved inside SetNodeProperty (rmp #2358); the labels are attached
-			// before this loop, so the reservation sees the full label set.
-			if err := op.mutator.SetNodeProperty(keys[i], p.key, p.value); err != nil {
-				if isConstraintViolation(err) {
-					// Marked when it is the concurrent-MERGE creation race (rmp #2987).
-					return classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
-				}
-				return fmt.Errorf("SetNodeProperty %q.%s: %w", n.varName, p.key, err)
+		// Reserved inside the property write (rmp #2358); the labels are attached
+		// before it, so the reservation sees the full label set.
+		err := setProps(op.mutator, &entityBinding{nodeKey: keys[i]}, propEntries(props, new([]PropEntry)))
+		if isConstraintViolation(err) {
+			// Marked when it is the concurrent-MERGE creation race (rmp #2987).
+			for _, p := range props {
+				err = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, nil, n.labels, p, err)
 			}
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("SetNodeProperty %q: %w", n.varName, err)
 		}
 		return nil
 	}
@@ -1630,14 +1628,12 @@ func (op *MergePattern) applyNodeAction(key string, act *mergeAction, evalRow Ro
 		// distinct label-write site from both the SetLabels operator and the
 		// single-node MERGE action, and all three need the same enforcement or the
 		// duplicate simply commits through whichever one was left out (rmp #2352).
-		for _, lbl := range act.setLabels {
-			// Reserved inside SetNodeLabel, at the mutator choke point (rmp #2358).
-			if err := op.mutator.SetNodeLabel(key, lbl); err != nil {
-				if isConstraintViolation(err) {
-					return err
-				}
-				return fmt.Errorf("exec: MergePattern: SetNodeLabel: %w", err)
+		// Reserved inside the label write, at the mutator choke point (rmp #2358).
+		if err := setNodeLabels(op.mutator, key, act.setLabels); err != nil {
+			if isConstraintViolation(err) {
+				return err
 			}
+			return fmt.Errorf("exec: MergePattern: SetNodeLabel: %w", err)
 		}
 		return nil
 	}

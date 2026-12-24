@@ -149,8 +149,9 @@ func (op *PagedNodeScan) advance() (uint64, bool, error) {
 		if op.nc.Next() {
 			return op.nc.ID(), true, nil
 		}
-		op.done = true
-		if err := op.nc.Err(); err != nil {
+		err := op.nc.Err()
+		op.release()
+		if err != nil {
 			return 0, false, fmt.Errorf("exec: paged node scan: %w", err)
 		}
 		return 0, false, nil
@@ -158,8 +159,9 @@ func (op *PagedNodeScan) advance() (uint64, bool, error) {
 	if op.lc.Next() {
 		return op.lc.ID(), true, nil
 	}
-	op.done = true
-	if err := op.lc.Err(); err != nil {
+	err := op.lc.Err()
+	op.release()
+	if err != nil {
 		return 0, false, fmt.Errorf("exec: paged label scan: %w", err)
 	}
 	return 0, false, nil
@@ -242,6 +244,14 @@ func (op *PagedNodeScan) storageAccesses() int64 { return int64(op.rows) }
 // Close returns the cursors to the kernel's pools. The operator may be
 // initialised again afterwards; it then takes fresh cursors.
 func (op *PagedNodeScan) Close() error {
+	op.release()
+	return nil
+}
+
+// release ends the scan and gives its cursors, with their page buffers, back. The end of
+// the rows does it too: a plan can hold thousands of scans, one for each pattern of the
+// statement, of which one works at a time (rmp #4048).
+func (op *PagedNodeScan) release() {
 	op.done = true
 	if op.nc != nil {
 		op.nc.Close()
@@ -251,7 +261,6 @@ func (op *PagedNodeScan) Close() error {
 		op.lc.Close()
 		op.lc = nil
 	}
-	return nil
 }
 
 // PagedNodeCount is a Volcano leaf operator that emits one row holding the

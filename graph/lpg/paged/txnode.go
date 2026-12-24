@@ -106,6 +106,11 @@ type nodeEdit struct {
 	propVal     value.PropertyValue
 	setProp     bool
 	removeProp  bool
+	// addLabels and setProps are the lists of an edit of several labels or properties,
+	// strictly ascending: one version carries them all, where one for each item would
+	// write the lists of the node as many times as they have items (rmp #4048).
+	addLabels []uint32
+	setProps  []record.Prop
 }
 
 // writeNode applies e to node id as one record version (format §8, §15.1).
@@ -302,6 +307,15 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			labelsChanged = true
 		}
 	}
+	for _, l := range e.addLabels {
+		if _, found := slices.BinarySearch(sc.oldLbl, l); !found {
+			sc.newLbl = append(sc.newLbl, l)
+			labelsChanged = true
+		}
+	}
+	if len(e.addLabels) > 0 {
+		slices.Sort(sc.newLbl)
+	}
 	if e.removeLabel != 0 {
 		if i, found := slices.BinarySearch(sc.newLbl, e.removeLabel); found {
 			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
@@ -334,7 +348,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			spec.Props, spec.PropsChain = e.props, record.ChainRef{}
 		}
 	}
-	if e.setProp || e.removeProp {
+	if e.setProp || e.removeProp || len(e.setProps) > 0 {
 		block, err := t.currentBlock(ctx, id, spec)
 		if err != nil {
 			return false, false, err
@@ -350,7 +364,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			}
 			// The entry of a replaced or removed indexed value is purge's
 			// (indexmaint.go).
-			if replaced && t.keyIndexed(index.EntityNode, sc.oldLbl, e.propKey) {
+			if replaced && t.editIndexed(index.EntityNode, sc.oldLbl, e.propKey, e.setProps) {
 				purge = true
 			}
 			if record.NeedsBlockChain(len(nb)) {
@@ -390,6 +404,9 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
 func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
+	if len(e.setProps) > 0 {
+		return spliceProps(ctx, t.scratch.block[:0], old, e.setProps, t.spiller(owner, old), &t.scratch.block)
+	}
 	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner, old), &t.scratch.block)
 }
 
@@ -431,6 +448,44 @@ func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v value.Prope
 	}
 	*keep = dst[:0]
 	return dst, changed, replaced, dropped, nil
+}
+
+// spliceProps is [spliceBlock] that sets every property of set, strictly ascending by
+// key, in one pass over old.
+func spliceProps(ctx context.Context, dst, old []byte, set []record.Prop, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
+	it := record.NewPropIter(old)
+	for it.Next() {
+		ent := it.Entry()
+		n := 0
+		for n < len(set) && set[n].Key < ent.Key {
+			n++
+		}
+		same := n < len(set) && set[n].Key == ent.Key
+		if same {
+			n++ // in the place of ent
+			replaced = true
+			dropped = dropped || ent.OutOfLine
+		}
+		if n > 0 {
+			if dst, err = record.EncodeProps(ctx, dst, set[:n], sp); err != nil {
+				return nil, false, false, false, err
+			}
+			set = set[n:]
+		}
+		if !same {
+			dst = appendRawEntry(dst, ent)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return nil, false, false, false, err
+	}
+	if len(set) > 0 {
+		if dst, err = record.EncodeProps(ctx, dst, set, sp); err != nil {
+			return nil, false, false, false, err
+		}
+	}
+	*keep = dst[:0]
+	return dst, !bytes.Equal(dst, old), replaced, dropped, nil
 }
 
 // outOfLineBit marks a VE1 kind byte whose value lives in a chain (§8.4).
@@ -647,6 +702,43 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 	return true, t.indexLabelAdded(ctx, id, tok)
 }
 
+// AddLabels adds labels to node id as one record version and returns the number of them
+// the node did not carry. Its effect is that of [Tx.AddLabel] for each.
+func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
+	defer t.endWrite(&err)
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	toks, err := t.labelTokens(ctx, labels)
+	if err != nil {
+		return 0, err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, addLabels: toks})
+	if err != nil || !changed {
+		return 0, err
+	}
+	// The steps below use the scratch toks and the old labels are in.
+	added := slices.DeleteFunc(slices.Clone(toks), func(l uint32) bool {
+		_, had := slices.BinarySearch(t.scratch.oldLbl, l)
+		return had
+	})
+	for _, l := range added {
+		t.deltas.Add(count.NodesByLabelKey(l), 1)
+	}
+	if err := t.relabelCounts(ctx, id); err != nil {
+		return len(added), err
+	}
+	for _, l := range added {
+		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
+			return len(added), err
+		}
+		if err := t.indexLabelAdded(ctx, id, l); err != nil {
+			return len(added), err
+		}
+	}
+	return len(added), nil
+}
+
 // RemoveLabel removes label from node id; it reports false when the node does
 // not carry it.
 func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
@@ -677,6 +769,28 @@ func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v
 		return err
 	}
 	return t.setNodeProperty(ctx, id, key, v)
+}
+
+// SetNodeProperties sets props on node id as one record version. Its effect is that of
+// [Tx.SetNodeProperty] for each, in order: a repeated key keeps its last value.
+func (t *Tx[N, W]) SetNodeProperties(ctx context.Context, id uint64, props []Property) (err error) {
+	defer t.endWrite(&err)
+	if err := t.validateProps(ctx, props); err != nil {
+		return err
+	}
+	if err := t.ensureWriter(ctx); err != nil {
+		return err
+	}
+	set, err := t.sortedProps(ctx, props)
+	if err != nil {
+		return err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, setProps: set})
+	if err != nil || !changed {
+		return err
+	}
+	// writeNode left the node's labels in the newLbl scratch, and set in its own.
+	return t.indexEntity(ctx, index.EntityNode, id, t.scratch.newLbl, set)
 }
 
 // setNodeProperty is SetNodeProperty after validation; it still refuses a

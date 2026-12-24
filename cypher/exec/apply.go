@@ -105,8 +105,15 @@ func (op *Apply) Next(out *Row) (bool, error) {
 				op.buildRow(out, op.outerRow, innerRow)
 				return true, nil
 			}
-			// Inner exhausted for this outer row; move to the next outer row.
+			// Inner exhausted for this outer row; move to the next outer row. A wide
+			// row is not kept until Close: a plan can hold as many of these as it has
+			// columns, and only one works at a time.
+			n := len(op.outerRow)
 			op.outerRow = nil
+			if n > wideRow {
+				op.outBuf = nil
+				op.arg.SetOuterRow(nil)
+			}
 		}
 
 		if op.outerEOS {
@@ -135,6 +142,10 @@ func (op *Apply) Next(out *Row) (bool, error) {
 		op.outerRow = cp
 	}
 }
+
+// wideRow is the number of columns from which an operator gives a row buffer back as soon
+// as it can: making a new one costs little beside filling it.
+const wideRow = 1 << 10
 
 // buildRow writes (outerRow... || innerRow...) into out.
 func (op *Apply) buildRow(out *Row, outer, inner Row) {

@@ -915,6 +915,35 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	return nil
 }
 
+// SetNodeLabels implements [exec.ListWriter]; see SetNodeLabel.
+func (a *pagedMutatorAdapter) SetNodeLabels(n string, labels []string) error {
+	for _, l := range labels {
+		if err := lpg.CheckToken("node label", l); err != nil {
+			return err
+		}
+	}
+	id, err := a.ensureNode(n)
+	if err != nil {
+		return err
+	}
+	added, err := a.tx.AddLabels(a.ctx, id, labels)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	if added == 0 {
+		return nil
+	}
+	for range added {
+		a.countLabelAdded()
+	}
+	a.st.ops += added
+	a.changedNode(id)
+	return nil
+}
+
 // RemoveNodeLabel implements [exec.GraphMutator]. During a DELETE's teardown
 // (counting suppressed) it writes nothing: the node's delete stamp, written
 // next by RemoveNode, retires its labels with it.
@@ -998,6 +1027,47 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	a.changedNode(id)
 	if tracked {
 		a.recordStatsWrite(st, id, hadPrev)
+	}
+	return nil
+}
+
+// SetNodeProperties implements [exec.ListWriter]; see SetNodeProperty.
+func (a *pagedMutatorAdapter) SetNodeProperties(n string, props []exec.PropEntry) error {
+	for i := range props {
+		if err := lpg.CheckToken("node property key", props[i].Key); err != nil {
+			return err
+		}
+	}
+	id, err := a.ensureNode(n)
+	if err != nil {
+		return err
+	}
+	type write struct {
+		st      pagedStatsTarget
+		hadPrev bool
+	}
+	var tracked []write
+	for i := range props {
+		if st, ok := a.statsTarget(props[i].Key); ok {
+			tracked = append(tracked, write{st, a.hadValue(st, id)})
+		}
+	}
+	ps := a.storageProps(props)
+	err = a.tx.SetNodeProperties(a.ctx, id, ps)
+	clear(ps)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	a.st.ops += len(props)
+	for range props {
+		a.countPropertySet()
+	}
+	a.changedNode(id)
+	for i := range tracked {
+		a.recordStatsWrite(tracked[i].st, id, tracked[i].hadPrev)
 	}
 	return nil
 }
@@ -1595,6 +1665,27 @@ func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 // SetEdgePropertyByHandle implements [exec.GraphMutator].
 func (a *pagedMutatorAdapter) SetEdgePropertyByHandle(_, _ string, handle uint64, key string, value lpg.PropertyValue) error {
 	return a.setRelProp(handle, key, value)
+}
+
+// SetEdgePropertiesByHandle implements [exec.ListWriter]; see setRelProp.
+func (a *pagedMutatorAdapter) SetEdgePropertiesByHandle(_, _ string, handle uint64, props []exec.PropEntry) error {
+	for i := range props {
+		if err := lpg.CheckToken("edge property key", props[i].Key); err != nil {
+			return err
+		}
+	}
+	ps := a.storageProps(props)
+	err := a.tx.SetRelProperties(a.ctx, handle, ps)
+	clear(ps)
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	a.st.ops += len(props)
+	for range props {
+		a.countPropertySet()
+	}
+	a.changedRel(handle)
+	return nil
 }
 
 // DelEdgePropertyByHandle implements [exec.GraphMutator].

@@ -65,6 +65,11 @@ type RollUpApply struct {
 	mem       memtrack.Local
 	listBytes int64
 
+	// appends reports that outer is a RollUpApply too, and chain is the number of them
+	// over the lowest one, which they share.
+	appends bool
+	chain   *int
+
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
@@ -89,7 +94,15 @@ func NewRollUpApply(outer, inner Operator, arg *Argument, listEval func(Row) (ex
 // and a positive value is used verbatim. The encoding is resolved once here so
 // the drain loop compares against a single non-negative ceiling.
 func NewRollUpApplyN(outer, inner Operator, arg *Argument, listEval func(Row) (expr.Value, error), maxItems int) *RollUpApply {
+	lower, appends := outer.(*RollUpApply)
+	chain := new(int)
+	if appends {
+		chain = lower.chain
+		*chain++
+	}
 	return &RollUpApply{
+		appends:  appends,
+		chain:    chain,
 		outer:    outer,
 		inner:    inner,
 		arg:      arg,
@@ -146,12 +159,17 @@ func (op *RollUpApply) Next(out *Row) (bool, error) {
 
 	// The output row, outerRow... || list, is also the stable snapshot the inner plan
 	// reads: a statement can hold as many of these operators as it has columns.
+	// The operators of a chain append to one row, in which the lowest left room.
 	n := len(outerRow)
-	if cap(op.outBuf) < n+1 {
-		op.outBuf = make([]expr.Value, n+1)
+	if op.appends && cap(outerRow) > n {
+		op.outBuf = outerRow[:n+1]
+	} else {
+		if cap(op.outBuf) < n+1+*op.chain {
+			op.outBuf = make([]expr.Value, n+1, n+1+*op.chain)
+		}
+		op.outBuf = op.outBuf[:n+1]
+		copy(op.outBuf, outerRow)
 	}
-	op.outBuf = op.outBuf[:n+1]
-	copy(op.outBuf, outerRow)
 
 	// Seed and re-init the inner plan.
 	op.arg.SetOuterRow(op.outBuf[:n:n])

@@ -445,10 +445,8 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	}
 	// Written to the new relationship's own slot only (rmp #3137): AddEdgeH
 	// returned a handle its slot carries.
-	for _, p := range effectiveProps {
-		if setErr := op.mutator.SetEdgePropertyByHandle(srcKey, dstKey, handle, p.key, p.value); setErr != nil {
-			return false, fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle %q: %w", p.key, setErr)
-		}
+	if setErr := setNewRelProps(op.mutator, srcKey, dstKey, handle, effectiveProps); setErr != nil {
+		return false, fmt.Errorf("exec: MergeRelationship: SetEdgePropertyByHandle: %w", setErr)
 	}
 	// ON CREATE actions target the edge just allocated above, so pass its known
 	// handle directly — in a multigraph FirstEdgeHandle could resolve a

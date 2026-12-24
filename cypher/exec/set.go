@@ -88,6 +88,7 @@ type SetProperty struct {
 	valueExpr   string        // opaque literal string from IR
 	parsedMap   []propLiteral // cached parse of valueExpr when it is a literal map
 	merge       bool          // true when mode is SET n += {…}
+	list        *setList      // the items of a run of SET n.k = …, of which this is the first; nil for one
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -197,6 +198,14 @@ func (op *SetProperty) Next(out *Row) (bool, error) {
 			return true, nil
 		}
 		return false, fmt.Errorf("exec: SetProperty %q: %w", op.entityVar, err)
+	}
+
+	if op.list != nil {
+		if err := op.applyList(&ent, childRow); err != nil {
+			return false, err
+		}
+		*out = childRow
+		return true, nil
 	}
 
 	if ent.isRel {
@@ -477,12 +486,7 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 	if op.merge {
 		// SET n += {…}: each SetNodeProperty releases this node's own old value for
 		// its key and reserves the new one, at the mutator choke point (rmp #2358).
-		for _, p := range op.parsedMap {
-			if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-				return serr
-			}
-		}
-		return nil
+		return setProps(op.mutator, &entityBinding{nodeKey: nodeKey}, propEntries(op.parsedMap, new([]PropEntry)))
 	}
 	// SET n = {…}: replace all properties. Every existing value is released by the
 	// DelNodeProperty sweep below, which runs BEFORE any SetNodeProperty, so an
@@ -495,12 +499,7 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 			return err
 		}
 	}
-	for _, p := range op.parsedMap {
-		if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-			return serr
-		}
-	}
-	return nil
+	return setProps(op.mutator, &entityBinding{nodeKey: nodeKey}, propEntries(op.parsedMap, new([]PropEntry)))
 }
 
 // applyToRelationship applies the configured property mutation to the bound
@@ -544,12 +543,7 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 	if op.merge {
 		// SET r += {…}: mutate — add/overwrite the listed keys, leave keys
 		// absent from the map untouched.
-		for _, p := range op.parsedMap {
-			if serr := op.setRelProp(ent, p.key, p.value); serr != nil {
-				return serr
-			}
-		}
-		return nil
+		return setProps(op.mutator, &ent, propEntries(op.parsedMap, new([]PropEntry)))
 	}
 	// SET r = {…}: true openCypher REPLACE (#1687). Drop every existing
 	// property on the edge that is absent from the map before writing the
@@ -575,12 +569,7 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 			return err
 		}
 	}
-	for _, p := range op.parsedMap {
-		if serr := op.setRelProp(ent, p.key, p.value); serr != nil {
-			return serr
-		}
-	}
-	return nil
+	return setProps(op.mutator, &ent, propEntries(op.parsedMap, new([]PropEntry)))
 }
 
 // setRelProp writes key=value to the bound relationship alone: the cell of its
@@ -599,6 +588,137 @@ func (op *SetProperty) delRelProp(ent entityBinding, key string) error {
 // Close closes the child operator.
 func (op *SetProperty) Close() error {
 	return op.child.Close()
+}
+
+// setList is a run of SET items n.k1 = …, n.k2 = … on one variable, applied by one
+// operator: the values are written together, so a list of n items does not write, and
+// read back, the properties of the entity n times (rmp #4048).
+//
+// Its effect is that of the items one after the other. An item whose value could read
+// what an earlier one wrote is evaluated after that write.
+type setList struct {
+	items []setItem
+	// props are the values evaluated and not yet written, and keys their names.
+	props []PropEntry
+	keys  map[string]struct{}
+}
+
+type setItem struct {
+	key         string
+	valueExpr   string
+	valueEvalFn ValueEvalFn
+	// independent reports whether the value, over a row, is the same before and after
+	// the properties pending are written. nil says it is not.
+	independent SetIndependence
+}
+
+// SetIndependence reports whether the value of a SET item, evaluated over row, is the same
+// before and after a write of the properties named by pending to any entity.
+type SetIndependence func(row Row, pending map[string]struct{}) bool
+
+// Append makes next, an operator for SET n.k = … over the rows of op, a part of op, which
+// then does the work of both. It reports false, and changes nothing, when the two do not
+// set single properties of the same variable. independent may be nil.
+func (op *SetProperty) Append(next *SetProperty, independent SetIndependence) bool {
+	if op.propertyKey == "" || next.propertyKey == "" || op.entityVar != next.entityVar {
+		return false
+	}
+	if op.list == nil {
+		op.list = &setList{
+			items: []setItem{{key: op.propertyKey, valueExpr: op.valueExpr, valueEvalFn: op.valueEvalFn}},
+			keys:  map[string]struct{}{},
+		}
+	}
+	op.list.items = append(op.list.items, setItem{
+		key: next.propertyKey, valueExpr: next.valueExpr, valueEvalFn: next.valueEvalFn, independent: independent,
+	})
+	return true
+}
+
+// applyList applies the items of op.list to ent, the entity of row.
+func (op *SetProperty) applyList(ent *entityBinding, row Row) error {
+	l := op.list
+	l.props = l.props[:0]
+	clear(l.keys)
+	for i := range l.items {
+		it := &l.items[i]
+		if err := op.ctx.Err(); err != nil {
+			return err // the list can be as long as the statement
+		}
+		_, again := l.keys[it.key]
+		if len(l.props) > 0 && (again || it.independent == nil || !it.independent(row, l.keys)) {
+			if err := op.writeList(ent, row); err != nil {
+				return err
+			}
+		}
+		pv, isNull, ok, err := op.itemValue(it, row)
+		if err != nil || isNull {
+			// The items before it are done first: their error is the one of the statement.
+			if werr := op.writeList(ent, row); werr != nil {
+				return werr
+			}
+		}
+		switch {
+		case err != nil:
+			return err
+		case isNull: // SET n.k = null is a removal
+			if err := op.delProp(ent, it.key); err != nil {
+				return err
+			}
+			op.refreshCells(ent, row)
+		case ok:
+			l.props = append(l.props, PropEntry{Key: it.key, Value: pv})
+			l.keys[it.key] = struct{}{}
+		}
+	}
+	return op.writeList(ent, row)
+}
+
+// itemValue evaluates it as applyToNode and applyToRelationship evaluate the only item of
+// an operator.
+func (op *SetProperty) itemValue(it *setItem, row Row) (pv lpg.PropertyValue, isNull, ok bool, err error) {
+	if it.valueEvalFn != nil {
+		return it.valueEvalFn(row)
+	}
+	pv, err = parsePropValueWithParams(it.valueExpr, op.params)
+	if errors.Is(err, ErrPropertyValueIsNull) {
+		return pv, true, false, nil
+	}
+	return pv, false, err == nil, nil // a non-literal expression is a no-op for the current IR
+}
+
+// writeList writes the values evaluated so far, and refreshes the cells of row.
+func (op *SetProperty) writeList(ent *entityBinding, row Row) error {
+	l := op.list
+	if len(l.props) == 0 {
+		return nil
+	}
+	err := setProps(op.mutator, ent, l.props)
+	clear(l.props) // the values belong to the store now
+	l.props = l.props[:0]
+	clear(l.keys)
+	if err != nil {
+		return err
+	}
+	op.refreshCells(ent, row)
+	return nil
+}
+
+func (op *SetProperty) delProp(ent *entityBinding, key string) error {
+	if ent.isRel {
+		return op.delRelProp(*ent, key)
+	}
+	return op.mutator.DelNodeProperty(ent.nodeKey, key)
+}
+
+// refreshCells gives the cells of row that hold ent its properties as they now are.
+func (op *SetProperty) refreshCells(ent *entityBinding, row Row) {
+	if ent.isRel {
+		op.refreshRelRowProperties(row, *ent)
+		refreshRelCells(row, op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle)
+		return
+	}
+	refreshNodeCells(row, op.mutator, ent.nodeKey)
 }
 
 // refreshNodeRowProperties updates the row's NodeValue slot (when present)
@@ -778,17 +898,15 @@ func (op *SetLabels) Next(out *Row) (bool, error) {
 		return false, fmt.Errorf("exec: SetLabels: cannot resolve NodeID %d", nodeID)
 	}
 
-	for _, lbl := range op.labels {
-		// UNIQUE is reserved inside SetNodeLabel, at the mutator choke point
-		// (rmp #2358). The violation is returned UNWRAPPED so errors.Is / errors.As
-		// reach the typed *ConstraintViolationError, exactly as the property path
-		// does; only a genuine write failure is wrapped.
-		if err := op.mutator.SetNodeLabel(nodeKey, lbl); err != nil {
-			if isConstraintViolation(err) {
-				return false, err
-			}
-			return false, fmt.Errorf("exec: SetLabels SetNodeLabel: %w", err)
+	// UNIQUE is reserved inside the label write, at the mutator choke point
+	// (rmp #2358). The violation is returned UNWRAPPED so errors.Is / errors.As
+	// reach the typed *ConstraintViolationError, exactly as the property path
+	// does; only a genuine write failure is wrapped.
+	if err := setNodeLabels(op.mutator, nodeKey, op.labels); err != nil {
+		if isConstraintViolation(err) {
+			return false, err
 		}
+		return false, fmt.Errorf("exec: SetLabels SetNodeLabel: %w", err)
 	}
 	refreshNodeCells(childRow, op.mutator, nodeKey)
 

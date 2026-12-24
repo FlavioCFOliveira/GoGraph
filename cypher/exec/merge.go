@@ -90,6 +90,7 @@ type Merge struct {
 
 	labels          []string
 	props           []propLiteral
+	propScratch     []PropEntry // the buffer of addNodeWith
 	onCreateActions []mergeAction
 	onMatchActions  []mergeAction
 	// onCreateSetAll / onMatchSetAll carry whole-entity ON CREATE / ON MATCH
@@ -362,6 +363,9 @@ func (op *Merge) resolveActionRel(targetVar string, row Row) (entityBinding, boo
 func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction, row Row) error {
 	return applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
+			if err := op.ctx.Err(); err != nil {
+				return err // the list can be as long as the statement
+			}
 			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
 				return err
 			}
@@ -607,22 +611,14 @@ func (op *Merge) runOnCreatePathWithProps(childRow Row, props []propLiteral) err
 	// Reserved inside SetNodeProperty (rmp #2358); the labels are attached before
 	// any property is written, below, so the reservation sees the full label set.
 	nodeKey := op.freshNodeKey()
-	nodeID, err := op.mutator.AddNode(nodeKey)
+	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)
 	if err != nil {
-		return fmt.Errorf("exec: Merge: ON CREATE AddNode: %w", err)
-	}
-	for _, lbl := range op.labels {
-		if serr := op.mutator.SetNodeLabel(nodeKey, lbl); serr != nil {
-			return fmt.Errorf("exec: Merge: ON CREATE SetNodeLabel: %w", serr)
+		// A refusal of the pattern's own key by a holder this snapshot cannot
+		// see is the concurrent-MERGE creation race, not a violation (rmp #2987).
+		for _, p := range props {
+			err = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, op.probe, op.labels, p, err)
 		}
-	}
-	for _, p := range props {
-		if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-			// A refusal of the pattern's own key by a holder this snapshot cannot
-			// see is the concurrent-MERGE creation race, not a violation (rmp #2987).
-			serr = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, op.probe, op.labels, p, serr)
-			return fmt.Errorf("exec: Merge: ON CREATE SetNodeProperty: %w", serr)
-		}
+		return fmt.Errorf("exec: Merge: ON CREATE: %w", err)
 	}
 
 	createdRow := op.combineRows(childRow, Row{expr.IntegerValue(int64(nodeID))})
@@ -759,13 +755,11 @@ func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row R
 		// (rmp #2358) — this was one of the three label-write sites that had to be
 		// found and fixed one by one when enforcement lived in the operators
 		// (rmp #2352), which is the reason it no longer lives here.
-		for _, lbl := range a.setLabels {
-			if serr := op.mutator.SetNodeLabel(nodeKey, lbl); serr != nil {
-				if isConstraintViolation(serr) {
-					return serr
-				}
-				return fmt.Errorf("exec: Merge: action SetNodeLabel %q: %w", lbl, serr)
+		if serr := setNodeLabels(op.mutator, nodeKey, a.setLabels); serr != nil {
+			if isConstraintViolation(serr) {
+				return serr
 			}
+			return fmt.Errorf("exec: Merge: action SetNodeLabel %q: %w", a.setLabels, serr)
 		}
 		return nil
 	}
@@ -881,7 +875,7 @@ func (op *Merge) applyRelAction(ent entityBinding, a *mergeAction, evals map[str
 	if !ok {
 		return nil
 	}
-	return setEdgeProp(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, a.key, pv)
+	return setEdgeProps(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, []PropEntry{{Key: a.key, Value: pv}})
 }
 
 // actionEvalRow returns a row for a per-row RHS evaluator: a copy of row with

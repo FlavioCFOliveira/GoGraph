@@ -557,12 +557,7 @@ func (op *SetAllProperties) applyMapValue(target entityBinding, mv expr.MapValue
 			return err
 		}
 	}
-	for _, p := range props {
-		if err := op.writeOne(target, p.key, p.value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return setProps(op.mutator, &target, propEntries(props, new([]PropEntry)))
 }
 
 // effectiveMap returns the (entries, nullKeys) to apply for the current row:
@@ -647,12 +642,11 @@ func (op *SetAllProperties) copyProps(target entityBinding, sourceProps map[stri
 		}
 	}
 
+	props := make([]PropEntry, 0, len(sourceProps))
 	for k, v := range sourceProps {
-		if err := op.writeOne(target, k, v); err != nil {
-			return err
-		}
+		props = append(props, PropEntry{Key: k, Value: v})
 	}
-	return nil
+	return setProps(op.mutator, &target, props)
 }
 
 // applyMap writes the source map to the target for the given row: the static
@@ -675,12 +669,7 @@ func (op *SetAllProperties) applyMap(target entityBinding, row Row) error {
 			return err
 		}
 	}
-	for _, p := range parsedMap {
-		if err := op.writeOne(target, p.key, p.value); err != nil {
-			return err
-		}
-	}
-	return nil
+	return setProps(op.mutator, &target, propEntries(parsedMap, new([]PropEntry)))
 }
 
 // clearTarget removes every property from the target entity. Used to
@@ -776,32 +765,9 @@ func relClearKeys(mut GraphMutator, srcKey, dstKey string, handle uint64) map[st
 	return keys
 }
 
-// writeOne writes a single (key, value) pair to the target, dispatching to the
-// node or relationship mutator method. For node writes with a constraint
-// registry attached, the node's own prior value for key is released before the
-// uniqueness check (so an idempotent self-set — SET n = {pk: <same>} — is not
-// rejected as its own duplicate) and a genuine violation is returned as an
-// error so the enclosing statement rolls back atomically rather than being
-// silently skipped (a partial-commit / silent-data-loss defect). This mirrors
-// setNodePropConstrained in merge_setall.go and the per-property SET path in
-// set.go. A relationship write goes to its own slot when a slot carries its
-// handle, and to the per-pair store otherwise ([setRelPropByHandleOrPair]).
-func (op *SetAllProperties) writeOne(target entityBinding, key string, value lpg.PropertyValue) error {
-	if target.isRel {
-		return setRelPropByHandleOrPair(op.mutator, target.relSrcKey, target.relDstKey, target.relHandle, key, value)
-	}
-	// Released-then-reserved inside SetNodeProperty, at the mutator choke point,
-	// which is also what returns a genuine violation as an error so the enclosing
-	// statement rolls back atomically rather than silently skipping (rmp #2358).
-	if serr := op.mutator.SetNodeProperty(target.nodeKey, key, value); serr != nil {
-		return serr
-	}
-	return nil
-}
-
 // deleteOne removes a single property from the target, dispatching to the
 // node or relationship mutator method. A relationship removal follows the rule
-// of [SetAllProperties.writeOne] ([delRelPropByHandleOrPair]). For node writes
+// of [setProps] ([delRelPropByHandleOrPair]). For node writes
 // with a constraint registry attached, the removed value's UNIQUE reservation
 // is released so the registry stays in sync with the graph.
 func (op *SetAllProperties) deleteOne(target entityBinding, key string) error {

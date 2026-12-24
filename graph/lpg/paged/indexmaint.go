@@ -171,6 +171,15 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 	return false
 }
 
+// editIndexed is [Tx.keyIndexed] for the keys of an edit: those of set, or key when set
+// is empty.
+func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, set []record.Prop) bool {
+	if len(set) == 0 {
+		return t.keyIndexed(e, tokens, key)
+	}
+	return slices.ContainsFunc(set, func(p record.Prop) bool { return t.keyIndexed(e, tokens, p.Key) })
+}
+
 // buildEntry is [Tx.insertEntry] as a write of its own for an index build, which adds
 // the entry of a version another transaction wrote. settled is false, and nothing is
 // written, when the entry is there but a transaction in flight may still take it away

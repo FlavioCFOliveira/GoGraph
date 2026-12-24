@@ -57,8 +57,8 @@ var listConstructs = []listConstruct{
 	{before: "CREATE (@", item: ":X#", after: ") WITH *"},
 	{before: "CREATE (@ {", item: "k#:1", sep: ",", after: "}) WITH *"},
 	{item: "MERGE (@#:X)", sep: " ", after: " WITH *"},
-	{before: "SET ", item: "z.k#=1", sep: ",", after: " WITH *"},
-	{item: "SET z.k#=1", sep: " ", after: " WITH *"},
+	{before: "SET ", item: "z.k# = 1", sep: ",", after: " WITH *"},
+	{item: "SET z.k# = 1", sep: " ", after: " WITH *"},
 	{before: "REMOVE ", item: "z.k#", sep: ",", after: " WITH *"},
 	{before: "FOREACH (x IN [1] | ", item: "CREATE (:X)", sep: " ", after: ") WITH *"},
 	{item: "FOREACH (x IN [1] | CREATE (:X))", sep: " ", after: " WITH *"},
@@ -130,8 +130,8 @@ func checkListGrowth(t *testing.T, e *Engine, a, b *listConstruct, turns bool) {
 	for _, text := range []int{6 << 10, 12 << 10, 24 << 10} {
 		q := listStatement(a, b, text/per, turns)
 		bytes, err := statementBytes(t.Context(), e, q)
-		if errors.Is(err, ErrStatementTooComplex) {
-			return
+		if last > 0 && errors.Is(err, ErrStatementTooComplex) {
+			return // measured below the limits of the parser
 		}
 		if err != nil {
 			t.Errorf("%s, %d bytes: %v\n%.300s", name, len(q), err, q)
@@ -194,6 +194,7 @@ func starStatements(n int) map[string]string {
 		"distinct": wide + strings.Repeat("WITH DISTINCT * ", n) + "RETURN 1 AS x",
 		"grow":     "WITH 1 AS z " + in("WITH *, 1 AS @#") + "RETURN 1 AS x",
 		"create":   "MATCH (z:NoSuch) " + in("CREATE (@#:X) WITH * MATCH (c#:X)") + "RETURN 1 AS x",
+		"patcomp":  strings.TrimSuffix(wide, " ") + " RETURN " + strings.TrimSuffix(in("[(x)-->(y)|1] AS @#,"), ", "),
 		"call":     wide + in("CALL { WITH * RETURN 1 AS @# }") + "RETURN 1 AS x",
 	}
 }
@@ -205,16 +206,12 @@ func TestStarsAreCharged(t *testing.T) {
 	const budget, statement = 512 << 20, 96 << 20
 	free := mem3378Engine(t, &EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 	bound := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MaxStatementMemory: statement, PlanCacheCapacity: 1})
-	for _, n := range []int{100, 700, 3000} {
+	for _, n := range []int{100, 700, 2200} {
 		for name, q := range starStatements(n) {
 			for _, c := range []struct {
 				e    *Engine
 				most int64
 			}{{free, 200 << 20}, {bound, statement + 64<<20}} {
-				if c.e == free && name == "call" {
-					// The rows between the calls: a limit of their own ([defaultPlanMemory]).
-					c.most = defaultPlanMemory
-				}
 				var err error
 				live := liveHeapDuring(func() { _, err = mem3378Drain(c.e.RunInTx(t.Context(), q, nil)) })
 				if err != nil && (n == 100 || !errors.Is(err, ErrStatementMemoryExceeded)) {

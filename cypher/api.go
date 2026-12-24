@@ -7662,7 +7662,9 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
+		if below, ok := p.Child.(*ir.SetProperty); !ok || below.EntityVar != p.EntityVar {
+			child = guardWriteTarget(child, p.EntityVar, schema, bopts) // else it is there
+		}
 		bopts.keepWidth(p)
 		var schemaCopy map[string]int
 		if p.ValueExpr != nil {
@@ -7702,7 +7704,9 @@ func buildOperatorWriteRec(
 			if lw, ok := walker.(*lpgNodeWalker); ok {
 				capturedG = lw.g
 			}
-			setValuePlan := newRowBindPlan(schemaSnap, capturedBopts, capturedG, nil)
+			// Only what the value reads is loaded: the entity itself was, whole, for
+			// every item of a long SET.
+			setValuePlan := newRefsRowBindPlan(nil, schemaSnap, capturedBopts, capturedG, nodeRefsUseFor(capturedBopts, capturedExpr))
 			sp.WithValueEvalFn(func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
 				rowCtx := buildRowCtx(row, setValuePlan)
 				v, evalErr := evalRow(capturedBopts, capturedExpr, rowCtx, capturedParams, capturedReg)
@@ -7755,6 +7759,9 @@ func buildOperatorWriteRec(
 				}
 				return pv, false, true, nil
 			})
+		}
+		if first, ok := child.(*exec.SetProperty); ok && first.Append(sp, setIndependence(p.ValueExpr, schema, bopts)) {
+			return first, nil
 		}
 		return sp, nil
 

@@ -318,6 +318,13 @@ deprecated before.
   keys, of relationship types and of projected items over many variables no longer take memory with the square of
   their length, and a `RETURN` of 300,000 items no longer runs 30 s past its deadline. `cypher/ir.FromASTReserved`
   and `cypher/ir.IsWrite` are new, for the engine (rmp #4048).
+- A long list of writes no longer takes time and memory with the square of its length. `SET n.a = 1, n.b = 2, …`,
+  `SET n:A:B:…`, `SET n += {…}` and the pattern of a `MERGE` write the labels and the properties of an entity once for
+  the list, not once for each item: a `SET` of 100 KB allocated 3.9 GB. The result is that of the items in their order.
+  Pattern comprehensions and `CALL` subqueries over many variables hold one row, not one for each of them, and a scan
+  that has ended gives its page buffers back: 100 KB of either took 777 MB and 298 MB. `paged.Tx.AddLabels`,
+  `SetNodeProperties` and `SetRelProperties`, `exec.ListWriter`, `exec.SetProperty.Append` and `exec.SetIndependence`
+  are new, for the engine (rmp #4048).
 - The text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
   statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
   `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
