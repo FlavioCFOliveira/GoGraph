@@ -544,6 +544,9 @@ deprecated before.
   that many clauses or a `reduce()` nested did. Such a statement is refused before it runs, with
   `cypher.ErrStatementTooComplex`; see "Statement size" in `docs/cypher.md` for the limits. A parameter that
   nests more than 1,000 levels is refused with `cypher.ErrParamNestedTooDeep` (rmp #3984).
+- An unterminated escaped name, string or comment no longer hides nesting from the limits of the parser: one open
+  backtick followed by some hundred thousand parentheses ended the process with a stack overflow. The text is refused,
+  with the place of the opener, and brackets and `CASE` are counted again on the tokens the parser reads (rmp #4027).
 - A process that is killed with an in-memory graph no longer leaves its directory `gograph-mem-*` in the temporary
   directory for good. The next `lpg.New` of the same user and host removes it, when a lock proves that its process is
   gone. Directories of earlier versions have no lock and stay; see section 4 of `docs/persistence.md` (rmp #4006).

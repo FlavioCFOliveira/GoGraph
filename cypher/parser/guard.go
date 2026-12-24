@@ -2,8 +2,13 @@ package parser
 
 import (
 	"errors"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/antlr4-go/antlr/v4"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 )
 
 // This file implements the pre-parse input guard. A Cypher query is parsed by
@@ -193,10 +198,19 @@ func tooComplex(msg string) *ParseError {
 // comments so that a legitimate query such as RETURN '(((' AS s is never
 // rejected.
 //
+// It refuses a string, an escaped name or a comment that never ends first: the scanners
+// take the rest of the text for its content, while the lexer reads that rest as code. One
+// open backtick hid 400,000 parentheses from them, on which the parser overflowed the
+// stack (rmp #4027). [guardTokens] repeats the two counts that bound a recursion over the
+// tokens the lexer produced, so that no other disagreement can pass them.
+//
 // guardInput runs in O(n) time over the query bytes and allocates nothing on
 // the success path beyond the returned error value on rejection.
 func guardInput(query string) *ParseError {
 	if err := CheckQueryLength(query); err != nil {
+		return err
+	}
+	if err := checkClosed(query); err != nil {
 		return err
 	}
 	if depth := maxBracketDepth(query); depth > maxNestingDepth {
@@ -210,6 +224,96 @@ func guardInput(query string) *ParseError {
 	if count := countBinaryOpTokens(query); count > maxBinaryOpTokens {
 		return tooComplex("query expression too complex: binary operator count " + itoa(count) +
 			" exceeds the limit of " + itoa(maxBinaryOpTokens))
+	}
+	return nil
+}
+
+// checkClosed returns the error of a query with a string, an escaped name or a block
+// comment that never ends, and nil for any other.
+func checkClosed(query string) *ParseError {
+	state, start := stateNormal, 0
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		switch state {
+		case stateNormal:
+			start = i
+			switch {
+			case c == '\'':
+				state = stateSingle
+			case c == '"':
+				state = stateDouble
+			case c == '`':
+				state = stateBacktick
+			case c == '/' && i+1 < len(query) && query[i+1] == '/':
+				state = stateLineComment
+				i++
+			case c == '/' && i+1 < len(query) && query[i+1] == '*':
+				state = stateBlockComment
+				i++
+			}
+		case stateSingle, stateDouble:
+			switch c {
+			case '\\':
+				i++ // skip the escaped byte
+			case query[start]:
+				state = stateNormal
+			}
+		case stateBacktick:
+			if c == '`' {
+				state = stateNormal
+			}
+		case stateLineComment:
+			if c == '\n' || c == '\r' {
+				state = stateNormal
+			}
+		case stateBlockComment:
+			if c == '*' && i+1 < len(query) && query[i+1] == '/' {
+				state = stateNormal
+				i++
+			}
+		}
+	}
+	e := &ParseError{OffendingToken: query[start:min(start+1, len(query))]}
+	switch state {
+	case stateSingle, stateDouble:
+		e.Message = "unterminated string literal"
+	case stateBacktick:
+		e.Message = "unterminated escaped name"
+	case stateBlockComment:
+		e.OffendingToken, e.Message = "/*", "unterminated comment"
+	default:
+		return nil
+	}
+	before := query[:start]
+	e.Line = 1 + strings.Count(before, "\n")
+	e.Column = utf8.RuneCountInString(before[strings.LastIndexByte(before, '\n')+1:])
+	return e
+}
+
+// guardTokens is the part of [guardInput] that keeps the parser from recursing without
+// a bound, counted on the tokens it is about to read. The byte scan refuses the same
+// statements before they are lexed; a statement that only this check refuses is one the
+// scan read otherwise than the lexer.
+func guardTokens(stream *antlr.CommonTokenStream) *ParseError {
+	depth, deepest, cases := 0, 0, 0
+	for _, tok := range stream.GetAllTokens() {
+		switch tok.GetTokenType() {
+		case gen.CypherLexerLPAREN, gen.CypherLexerLBRACK, gen.CypherLexerLBRACE:
+			depth++
+			deepest = max(deepest, depth)
+		case gen.CypherLexerRPAREN, gen.CypherLexerRBRACK, gen.CypherLexerRBRACE:
+			depth = max(depth-1, 0)
+		case gen.CypherLexerCASE:
+			cases++
+		}
+	}
+	switch {
+	case deepest > maxNestingDepth:
+		return tooComplex("query nesting too deep: bracket depth " + itoa(deepest) +
+			" exceeds the limit of " + itoa(maxNestingDepth))
+	case cases > maxCASEKeywords:
+		return tooComplex("query nesting too deep: CASE keyword count " + itoa(cases) +
+			" exceeds the limit of " + itoa(maxCASEKeywords))
 	}
 	return nil
 }

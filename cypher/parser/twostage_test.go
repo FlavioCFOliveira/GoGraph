@@ -156,14 +156,14 @@ var parseErrorGoldens = []parseErrorGolden{
 		query: "MATCH (n:`Lab RETURN n",
 		want: ParseError{
 			OffendingToken: "`",
-			Message:        "no viable alternative at input 'MATCH (n:`'",
+			Message:        "unterminated escaped name",
 			// rmp #3218: a no-viable-alternative error reports no set: the
 			// one it had belongs to the decision that failed, not to this position.
 			Expected: nil,
 			Line:     1,
 			Column:   9,
 		},
-		text: "unexpected \"`\" at 1:9: no viable alternative at input 'MATCH (n:`'",
+		text: "unexpected \"`\" at 1:9: unterminated escaped name",
 	},
 	{
 		name:  "parse_missing_projection",

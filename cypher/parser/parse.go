@@ -601,6 +601,9 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string) (gen.IS
 	if len(lexErrListener.errs) > 0 {
 		return nil, nil, lexErrListener.errs[0]
 	}
+	if err := guardTokens(stream); err != nil {
+		return nil, nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -902,6 +905,9 @@ func ParseStrict(query string) (ast.Query, []error) {
 	// been recorded rather than short-circuiting on the first one.
 	stream.Fill()
 	collectErrCharErrors(lexErrListener, stream)
+	if err := guardTokens(stream); err != nil {
+		return nil, []error{err}
+	}
 
 	p := gen.NewCypherParser(stream)
 	limitPrediction(p, stream)
