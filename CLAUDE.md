@@ -149,11 +149,12 @@ fewest iterations.
 * **Bugs.** Fix small in-scope defects immediately; record large or risky ones as
   tasks and decide. Every fix carries a regression test that fails on the old
   behaviour.
-* **Wrong data comes first.** A defect (error or bug) that produces or returns wrong
-  data — missing, extra, or incorrect rows or values, whether computed, stored, or
-  returned, with or without an error — has the highest priority and the highest
-  severity: its task gets priority 9 and severity 9, and it is fixed before any other
-  open work.
+* **Wrong data comes first.** Every defect (error or bug) that stores, updates,
+  produces, projects, or returns wrong data is a bug of the highest severity and the
+  highest priority. Wrong data is missing, extra, duplicated, stale, or incorrect rows
+  or values, with or without an error, permanent or for a moment, however rare. Its
+  task has type `BUG`, priority 9 and severity 9, and it is fixed before any other open
+  work.
 * **Production standard.** Every change is production-grade, never a prototype.
 
 ### Testing
