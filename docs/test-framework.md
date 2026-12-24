@@ -365,6 +365,28 @@ The other batteries cover storage and the graph surfaces: `internal/testfw/batte
 `internal/testfw/battery/projection`, `internal/testfw/battery/memory`, `internal/testfw/battery/metrics`,
 `internal/testfw/battery/concurrency`, `internal/testfw/battery/lpg` and `internal/testfw/battery/io`.
 
+### Endurance
+
+`internal/testfw/battery/endurance` runs mixed load on a persistent store with fsync on: writers and readers
+through Cypher and `store/txn`, UNIQUE and property indexes, long values, write conflicts, cancelled contexts
+and long read transactions, over a working set of fixed size. The store is closed and opened again, and its
+process killed with SIGKILL, many times. After each open the whole content is compared with the one that the
+acknowledged operations give, and `storecheck` checks the closed files at level 3. Samples of memory,
+goroutines, files, undo, store and WAL size go to a CSV file; the run fails when one of them grows after the
+warm-up.
+
+It takes a few seconds in the short layer and two minutes in the soak layer. For hours:
+
+```bash
+GOGRAPH_ENDURANCE=4h GOGRAPH_ENDURANCE_MIX=write GOGRAPH_ENDURANCE_DIR=/data/endurance \
+  go test -count=1 -timeout=6h -v -run '^TestEndurance$' ./internal/testfw/battery/endurance
+```
+
+The mixes are `write`, `read`, `smallcache` and `balanced`; without one the seed draws it. The directory must
+be empty or absent. It keeps the store, `samples.csv`, `lives.log` and `verdict.txt`.
+`TestChecksDetectDefects` injects a lost write, a torn write, a snapshot that stays open and leaks of
+goroutines, files and memory, and requires each to be reported.
+
 ## 13. Self-tests
 
 A detector that never fires looks like a system without defects. `TestDetectors` runs each detector of the
