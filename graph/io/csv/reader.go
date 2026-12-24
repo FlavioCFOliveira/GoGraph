@@ -30,13 +30,12 @@ import (
 //
 // # Peak memory
 //
-// Two independent bounds shape the reader's peak transient RAM:
+// Besides the total, two independent bounds shape the reader's peak transient RAM:
 //
-//   - The byte cap (this value) bounds the total bytes drawn from the
-//     reader. [encoding/csv] does not bound the size of a single field, so a
-//     hostile input such as an unterminated quoted field is buffered up to
-//     MaxBytes and the working set (raw buffer plus the parsed field)
-//     amplifies that to roughly 4–5× the cap.
+//   - The record cap ([Options.MaxRecordBytes]) bounds the bytes of one record.
+//     [encoding/csv] holds a whole record (raw buffer plus the parsed field) in
+//     roughly 4–5× its size, and an unterminated quoted field makes a record of
+//     the rest of the input, so without this cap MaxBytes alone would bound it.
 //   - A per-record field-count guard (see the internal fieldGuardReader) caps
 //     the delimiter-separated fields in any one record. [encoding/csv]
 //     allocates ~40 bytes of metadata per field, so without this guard a
@@ -45,20 +44,21 @@ import (
 //     MiB regardless of MaxBytes.
 //
 // DefaultMaxBytes is set to 128 MiB; with both bounds in force the worst-case
-// transient stays a small multiple of MaxBytes (dominated by field content,
-// not by per-field metadata), so raising MaxBytes for a trusted large input
-// scales peak RAM proportionally rather than pathologically. Callers parsing
+// transient of the parser stays a small multiple of MaxRecordBytes, whatever
+// MaxBytes is. Callers parsing
 // untrusted input should keep the default or lower it further.
 const DefaultMaxBytes int64 = 128 << 20 // 128 MiB
 
 // ErrInputTooLarge is returned by [ReadInto] and [ReadIntoCtx] when the
 // input stream exceeds the configured [Options.MaxBytes] ceiling. The
 // reader stops drawing bytes from the input as soon as the limit is
-// crossed; note, however, that a single oversized field may already have
-// been buffered by [encoding/csv] up to the cap before the limit trips,
-// so the decoder's peak working set is a multiple of MaxBytes (see
-// [DefaultMaxBytes]).
+// crossed. The memory of a single record is bounded by
+// [Options.MaxRecordBytes] (see [DefaultMaxBytes]).
 var ErrInputTooLarge = errors.New("csv: input exceeds maximum size")
+
+// DefaultMaxRecordBytes is the size of one record that a reader accepts when
+// [Options.MaxRecordBytes] is 0: 16 MiB.
+const DefaultMaxRecordBytes = csvguard.DefaultRecordBytes
 
 // Options controls Reader / Writer behaviour.
 //
@@ -81,6 +81,10 @@ type Options struct {
 	// explicit positive MaxBytes. Leave the cap disabled only for input you
 	// fully trust.
 	MaxBytes int64
+	// MaxRecordBytes caps the bytes of one record, which may span lines within
+	// quotes; a longer one fails with [ErrRecordTooLarge]. 0 selects
+	// [DefaultMaxRecordBytes], a negative value disables the cap.
+	MaxRecordBytes int64
 	// Delimiter is the column separator; defaults to ','.
 	Delimiter rune
 	// Comment is the comment character; defaults to '#'.
@@ -108,6 +112,17 @@ type Options struct {
 	SanitizeFormulae bool
 }
 
+// limits returns the bounds of one record.
+func (o *Options) limits() csvguard.Limits {
+	switch {
+	case o.MaxRecordBytes == 0:
+		return csvguard.Limits{RecordBytes: DefaultMaxRecordBytes}
+	case o.MaxRecordBytes < 0:
+		return csvguard.Limits{}
+	}
+	return csvguard.Limits{RecordBytes: o.MaxRecordBytes}
+}
+
 // DefaultOptions returns the minimal config: comma delimiter, '#'
 // comments, no header, and the [DefaultMaxBytes]
 // input-size ceiling.
@@ -131,7 +146,7 @@ func ReadInto(r io.Reader, opts Options) (*adjlist.AdjList[string, int64], int, 
 // is checked every 4096 rows.
 //
 // On any error — a parse error, context cancellation, or the
-// [ErrInputTooLarge] cap — the returned graph is nil; the import is
+// [ErrInputTooLarge] and [ErrRecordTooLarge] caps — the returned graph is nil; the import is
 // all-or-nothing at the in-memory level, so a caller cannot accidentally
 // commit a half-built graph. The typed error (parse error, ctx.Err(), or
 // [ErrInputTooLarge]) is returned unchanged; only the graph value is
@@ -165,7 +180,7 @@ func ReadIntoCtx(ctx context.Context, r io.Reader, opts Options) (*adjlist.AdjLi
 	// multi-byte delimiter rune (application-chosen, never file-chosen) relies
 	// on the byte cap alone.
 	// Line ends of CR alone would make one record of the whole file.
-	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment)
+	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment, opts.limits())
 	if opts.Delimiter < utf8.RuneSelf {
 		src = newFieldGuardReader(src, byte(opts.Delimiter))
 	}

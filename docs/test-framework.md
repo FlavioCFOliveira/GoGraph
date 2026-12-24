@@ -387,6 +387,7 @@ The mixes are `write`, `read`, `smallcache` and `balanced`; without one the seed
 be empty or absent. It keeps the store, `samples.csv`, `lives.log` and `verdict.txt`.
 `GOGRAPH_ENDURANCE_MAXWRITE` limits what the run may write, in GiB: the writers slow down to spread it over the
 duration, and the run ends when it is reached. Without it a run with small caches writes hundreds of GB.
+It counts the writes of the test itself; the disk sees 14 to 19% more, so set it about 20% below the real limit.
 `TestChecksDetectDefects` injects a lost write, a torn write, a snapshot that stays open and leaks of
 goroutines, files and memory, and requires each to be reported.
 

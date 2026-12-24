@@ -35,13 +35,13 @@ func TestReader(t *testing.T) {
 		"empty":                    {"", false},
 	} {
 		for _, r := range []io.Reader{strings.NewReader(c.text), iotest.OneByteReader(strings.NewReader(c.text))} {
-			_, err := io.ReadAll(csvguard.New(r, ',', '#'))
+			_, err := io.ReadAll(csvguard.New(r, ',', '#', csvguard.Limits{}))
 			if errors.Is(err, csvguard.ErrBareCR) != c.bad || !c.bad && err != nil {
 				t.Errorf("%s: %v, want refused %t", name, err, c.bad)
 			}
 		}
 	}
-	if _, err := io.ReadAll(csvguard.New(strings.NewReader("a\nb\nc\rd"), ',', 0)); err == nil || !strings.Contains(err.Error(), "line 3:") {
+	if _, err := io.ReadAll(csvguard.New(strings.NewReader("a\nb\nc\rd"), ',', 0, csvguard.Limits{})); err == nil || !strings.Contains(err.Error(), "line 3:") {
 		t.Errorf("%v, want the line of the CR, 3", err)
 	}
 }
@@ -83,7 +83,7 @@ func TestReaderAgreesWithTheParser(t *testing.T) {
 				}
 			}
 		}
-		out, err := io.ReadAll(csvguard.New(iotest.HalfReader(strings.NewReader(text)), delim, comment))
+		out, err := io.ReadAll(csvguard.New(iotest.HalfReader(strings.NewReader(text)), delim, comment, csvguard.Limits{}))
 		if errors.Is(err, csvguard.ErrBareCR) != (bare > 0) {
 			t.Fatalf("%q, delimiter %q, comment %q: %v, but %d bare CR outside quotes", text, delim, comment, err, bare)
 		}

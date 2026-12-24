@@ -185,8 +185,8 @@ func (rw *rowWriter) flush() error {
 }
 
 // ImportStore reads a CSV edge list from r — the format and every guard of
-// [ReadIntoCtx]: the opts.MaxBytes cap, the BOM strip, the per-record field
-// guard and the ctx check every 4096 rows — and imports it into the open
+// [ReadIntoCtx]: the opts.MaxBytes and opts.MaxRecordBytes caps, the BOM strip, the
+// per-record field guard and the ctx check every 4096 rows — and imports it into the open
 // paged store g: each row creates its missing endpoints and one relationship
 // of type paged.DefaultRelType with the row's weight.
 //
@@ -268,7 +268,7 @@ func readEdges(ctx context.Context, r io.Reader, opts Options, sink storeio.Sink
 		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
 	}
 	// Line ends of CR alone would make one record of the whole file.
-	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment)
+	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment, opts.limits())
 	if opts.Delimiter < utf8.RuneSelf {
 		src = newFieldGuardReader(src, byte(opts.Delimiter))
 	}

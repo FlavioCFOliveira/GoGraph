@@ -1,7 +1,6 @@
 package csv
 
 import (
-	"errors"
 	"io"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
@@ -29,7 +28,12 @@ const maxFieldsPerRecord = 65536
 // ErrTooManyFields is returned by [ReadInto] / [ReadIntoCtx] (wrapped with the
 // offending row) when a single CSV record exceeds [maxFieldsPerRecord]
 // delimiter-separated fields.
-var ErrTooManyFields = errors.New("csv: record exceeds maximum field count")
+var ErrTooManyFields = csvguard.ErrTooManyFields
+
+// ErrRecordTooLarge is returned by [ReadInto], [ReadIntoCtx] and the store importers
+// (wrapped with the line) for a record of more than [Options.MaxRecordBytes] bytes. For a
+// quoted field that does not end, the line is that of its opening quote (rmp #4030).
+var ErrRecordTooLarge = csvguard.ErrRecordTooLarge
 
 // ErrBareCR is returned by [ReadInto], [ReadIntoCtx] and the store importers (wrapped with
 // the line) for a carriage return outside quotes that no line feed follows. A file with
@@ -44,8 +48,7 @@ var ErrBareCR = csvguard.ErrBareCR
 // field count as literal content — they neither open a new field nor end the
 // record — matching [encoding/csv]'s non-lazy-quote semantics closely enough to
 // never miscount a well-formed record. A single large quoted field (few
-// delimiters) is therefore unaffected; its size is already bounded by the byte
-// cap ([DefaultMaxBytes]).
+// delimiters) is therefore unaffected; [Options.MaxRecordBytes] bounds its size.
 //
 // The guard is byte-oriented, so the caller engages it only for a single-byte
 // (ASCII) delimiter — which covers ',', '\t', ';', '|' and ' '. For a

@@ -62,7 +62,10 @@
 // to node ids by external sorts and merge-joins over scratch files, so the
 // memory of the import is bounded independently of the graph's size: at most
 // two 64 MiB sort buffers plus the bulk builder's own budget
-// (bulk.DefaultBuildMemoryBytes). The scratch files live in a private (0700)
+// (bulk.DefaultBuildMemoryBytes). One CSV record is held in memory, with about
+// four times its size: a record of more than 16 MiB (-max-record) or 262,144
+// cells is refused, so a quote that is never closed ends the import early, with
+// an error that names its line. The scratch files live in a private (0700)
 // directory created beside the store directory and are removed when the
 // command ends.
 //
@@ -73,7 +76,7 @@
 // the build; until then the directory holds data files without a control file,
 // which every open refuses as an uncommitted creation. A failed import removes
 // everything it wrote, and so does one interrupted by SIGINT (Ctrl-C) or
-// SIGTERM, which cancels it; a crash or SIGKILL leaves a directory to delete
+// SIGTERM, which cancels it, also within a long row; a crash or SIGKILL leaves a directory to delete
 // before importing again. No reader can ever observe a partial import.
 //
 // What this is NOT: a transaction. There is no transaction id, no isolation level
@@ -99,6 +102,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -124,6 +128,7 @@ type config struct {
 	weightCol   string
 	labelCols   []string
 	stringProps bool
+	maxRecord   int64 // bytes of one CSV record; 0 for no limit
 }
 
 // run is main's testable body: it writes progress to out and returns an error
@@ -262,6 +267,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.typeCol, "type", "type", "edges column holding the relationship type")
 	fs.StringVar(&cfg.weightCol, "weight", "weight", "edges column holding an integer weight")
 	fs.BoolVar(&cfg.stringProps, "string-props", false, "store every property as a string, with no type inference")
+	fs.Int64Var(&cfg.maxRecord, "max-record", csvguard.DefaultRecordBytes, "largest CSV record accepted, in bytes; 0 for no limit")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -270,6 +276,9 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.nodesPath == "" {
 		return cfg, errors.New("-nodes is required")
+	}
+	if cfg.maxRecord < 0 {
+		return cfg, fmt.Errorf("-max-record is %d; it must not be negative", cfg.maxRecord)
 	}
 	for _, l := range strings.Split(labels, ",") {
 		if l = strings.TrimSpace(l); l != "" {

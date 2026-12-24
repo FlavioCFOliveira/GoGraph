@@ -427,23 +427,24 @@ func TestRun_RequiredFlags(t *testing.T) {
 
 // TestParseFlags_SameFlagsAsBefore pins the command line of the importer
 // before its switch to the paged store (task 3510): every flag and default,
-// and the -h listing.
+// and the -h listing. -max-record came later (rmp #4030).
 func TestParseFlags_SameFlagsAsBefore(t *testing.T) {
 	t.Parallel()
 	cfg, err := parseFlags([]string{"-store", "S", "-nodes", "N"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (config{store: "S", nodesPath: "N", keyCol: "id", srcCol: "src", dstCol: "dst", typeCol: "type", weightCol: "weight"}); fmt.Sprint(cfg) != fmt.Sprint(want) {
+	if want := (config{store: "S", nodesPath: "N", keyCol: "id", srcCol: "src", dstCol: "dst", typeCol: "type", weightCol: "weight",
+		maxRecord: 16 << 20}); fmt.Sprint(cfg) != fmt.Sprint(want) {
 		t.Fatalf("defaults = %+v, want %+v", cfg, want)
 	}
 	cfg, err = parseFlags([]string{"-store", "S", "-nodes", "N", "-edges", "E", "-key", "K", "-node-labels", " a, ,b ",
-		"-src", "s", "-dst", "d", "-type", "t", "-weight", "w", "-string-props"})
+		"-src", "s", "-dst", "d", "-type", "t", "-weight", "w", "-string-props", "-max-record", "5"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := (config{store: "S", nodesPath: "N", edgesPath: "E", keyCol: "K", labelCols: []string{"a", "b"},
-		srcCol: "s", dstCol: "d", typeCol: "t", weightCol: "w", stringProps: true}); fmt.Sprint(cfg) != fmt.Sprint(want) {
+		srcCol: "s", dstCol: "d", typeCol: "t", weightCol: "w", stringProps: true, maxRecord: 5}); fmt.Sprint(cfg) != fmt.Sprint(want) {
 		t.Fatalf("parsed = %+v, want %+v", cfg, want)
 	}
 	if _, err := parseFlags([]string{"-h"}); !errors.Is(err, flag.ErrHelp) {

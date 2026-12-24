@@ -434,6 +434,13 @@ deprecated before.
   engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
   existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of
   a definition that another one dropped and created again under the same name (rmp #4029).
+- A small hostile CSV file no longer costs `gograph-import` minutes, or it and `graph/io/csv` a multiple of the file
+  in memory (rmp #4030):
+  - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.
+  - An interrupt takes effect within a row, also while the header is read.
+  - A CSV record of more than 16 MiB is refused with `csv.ErrRecordTooLarge` and its line; for a quote that is never
+    closed, that is the line of the quote. Such a file of 300 MB took 1.3 GB of memory. `gograph-import -max-record` and
+    `csv.Options.MaxRecordBytes` set another limit. `gograph-import` also refuses a row of more than 262,144 cells.
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).

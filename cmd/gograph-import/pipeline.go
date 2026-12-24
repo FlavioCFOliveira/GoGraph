@@ -111,18 +111,38 @@ type csvFile struct {
 	header []string
 }
 
-// openCSV opens path and reads its header row.
-func openCSV(path string) (*csvFile, error) {
+// maxColumns bounds the cells of a row. encoding/csv needs some 40 bytes for each,
+// whatever it holds, so the limit on the size of a record does not bound them.
+const maxColumns = 1 << 18
+
+// ctxReader fails with the error of ctx once it is done, so that an interrupt takes
+// effect within a row, however long.
+type ctxReader struct {
+	ctx context.Context //nolint:containedctx // it lives as long as the import that owns it
+	r   io.Reader
+}
+
+// Read implements [io.Reader].
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// openCSV opens path and reads its header row. A record of more than maxRecord bytes
+// (0: no limit) or maxColumns cells is refused.
+func openCSV(ctx context.Context, path string, maxRecord int64) (*csvFile, error) {
 	f, err := os.Open(path) //nolint:gosec // path is an operator-supplied CLI argument
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", path, err)
 	}
-	br := bufio.NewReaderSize(f, runBufBytes)
+	br := bufio.NewReaderSize(ctxReader{ctx, f}, runBufBytes)
 	// A byte order mark is no part of the first column's name.
 	if bom, _ := br.Peek(3); string(bom) == "\xEF\xBB\xBF" {
 		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
 	}
-	r := csv.NewReader(csvguard.New(br, ',', 0))
+	r := csv.NewReader(csvguard.New(br, ',', 0, csvguard.Limits{RecordBytes: maxRecord, Fields: maxColumns}))
 	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
 	header, err := r.Read()
 	if err != nil {
@@ -130,7 +150,7 @@ func openCSV(path string) (*csvFile, error) {
 		if errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("%q is empty; a header row is required", path)
 		}
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, readError(path, err)
 	}
 	r.ReuseRecord = true // rows are copied into sort records; the header was read before
 	return &csvFile{f: f, r: r, path: path, header: header}, nil
@@ -144,9 +164,17 @@ func (c *csvFile) row() (row []string, ok bool, err error) {
 	case errors.Is(err, io.EOF):
 		return nil, false, nil
 	case err != nil:
-		return nil, false, fmt.Errorf("read %q: %w", c.path, err)
+		return nil, false, readError(c.path, err)
 	}
 	return row, true, nil
+}
+
+// readError wraps an error of reading path. It names the flag that lifts the limit.
+func readError(path string, err error) error {
+	if errors.Is(err, csvguard.ErrRecordTooLarge) {
+		return fmt.Errorf("read %q: %w (-max-record sets the limit)", path, err)
+	}
+	return fmt.Errorf("read %q: %w", path, err)
 }
 
 // close closes the file.
@@ -168,16 +196,12 @@ type propNames struct {
 // newPropNames builds the name ids of header.
 func newPropNames(header []string) *propNames {
 	p := &propNames{ids: make([]int, len(header))}
+	known := make(map[string]int, len(header))
 	for i, h := range header {
-		id := -1
-		for j, n := range p.names {
-			if n == h {
-				id = j
-				break
-			}
-		}
-		if id < 0 {
+		id, ok := known[h]
+		if !ok {
 			id = len(p.names)
+			known[h] = id
 			p.names = append(p.names, h)
 		}
 		p.ids[i] = id
@@ -268,7 +292,7 @@ func (p *pipeline) finishSort(ctx context.Context, s *extSorter) (*sortCursor, e
 // sortNodes streams the nodes file into an external sort by key.
 func (p *pipeline) sortNodes(ctx context.Context) (*sortCursor, error) {
 	cfg := p.cfg
-	in, err := openCSV(cfg.nodesPath)
+	in, err := openCSV(ctx, cfg.nodesPath, cfg.maxRecord)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +362,7 @@ func (p *pipeline) sortEdges(ctx context.Context) (*sortCursor, error) {
 	if cfg.edgesPath == "" {
 		return nil, nil
 	}
-	in, err := openCSV(cfg.edgesPath)
+	in, err := openCSV(ctx, cfg.edgesPath, cfg.maxRecord)
 	if err != nil {
 		return nil, err
 	}
