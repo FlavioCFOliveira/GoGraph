@@ -14,6 +14,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // Errors of the tail step.
@@ -24,9 +25,16 @@ var (
 	// ErrTailNotClean reports an old WAL tail that the previous engine's
 	// recovery would classify as not clean ([recovery.Result.IsClean] false):
 	// genuine corruption, a committed transaction with an undecodable op, an
-	// over-cap transaction, or a snapshot that does not reach the log. It
+	// over-cap transaction, or a snapshot that does not reach the log; also a read
+	// error, and an end that may lack records ([ErrTornTail]). It
 	// wraps the stop reason. Nothing is migrated from such a store.
 	ErrTailNotClean = errors.New("migrate: the old WAL tail is not clean")
+	// ErrTornTail reports a log that ends inside a record, inside a transaction, or
+	// without the segment that the previous engine always kept behind the last one. A
+	// crash leaves such an end, and so does the loss of acknowledged commits: nothing on
+	// disk tells them apart. Config.AcceptTornTail migrates what is before the end. It is
+	// always returned under [ErrTailNotClean].
+	ErrTornTail = errors.New("migrate: the old WAL may lack its last records")
 	// ErrTailNeedsOldRecovery reports a tail holding a committed transaction
 	// whose old semantics only the previous engine's in-memory recovery
 	// implements: a legacy undirected or simple-graph store, a history written
@@ -92,6 +100,8 @@ type TailConfig[N comparable, W any] struct {
 	Indexes     []legacylog.IndexRecord
 	MaxTxnOps   int
 	Legacy      snapshot.LegacyShape
+	// AcceptTornTail accepts the log that [ErrTornTail] refuses.
+	AcceptTornTail bool
 }
 
 // TailReport is what a scan or replay of the tail found.
@@ -105,6 +115,9 @@ type TailConfig[N comparable, W any] struct {
 // build must create; the replay applies no schema DDL. ConstraintDDL counts
 // the CREATE/DROP CONSTRAINT ops of the committed transactions.
 //
+// Torn says where the log ends when it may lack records and TailConfig.AcceptTornTail
+// accepted that; otherwise it is nil.
+//
 // Refs is filled by [ScanTail]: one entry per old edge handle that a committed
 // transaction names by handle without an earlier transaction of the tail
 // having created it — the snapshot relationships the tail references, bounded
@@ -117,6 +130,7 @@ type TailConfig[N comparable, W any] struct {
 // A TailReport is a plain value; Refs is not safe for concurrent mutation.
 type TailReport struct {
 	Refs             map[uint64][]RelRef
+	Torn             *legacylog.Tear
 	Constraints      []legacylog.ConstraintRecord
 	Indexes          []legacylog.IndexRecord
 	End              int64
@@ -137,7 +151,9 @@ func (r *TailReport) Floor() uint64 { return max(r.SnapshotCommitTS, r.MaxCommit
 // and every committed transaction (CRC, magic and version checked by the WAL
 // reader, op records by store/recovery), and applies nothing. It returns
 // [ErrTailNotClean] wrapping the stop reason when the previous engine's
-// recovery would report the tail not clean, and [ErrTailNeedsOldRecovery] when
+// recovery would report the tail not clean, or when the log may lack its last records
+// ([ErrTornTail], unless accepted), [ErrSourceIncomplete] when a part of it is certainly
+// missing, and [ErrTailNeedsOldRecovery] when
 // the tail holds a committed transaction this package cannot replay. The
 // source is never written.
 //
@@ -276,6 +292,9 @@ func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn fu
 			errors.Is(err, legacylog.ErrMissingSnapshot) {
 			return TailReport{}, fmt.Errorf("%w: %w", ErrTailNotClean, err)
 		}
+		if errors.Is(err, wal.ErrSegmentGap) || errors.Is(err, wal.ErrMissingControl) || errors.Is(err, wal.ErrLegacyNotSealed) {
+			return TailReport{}, fmt.Errorf("%w: %w", ErrSourceIncomplete, err)
+		}
 		return TailReport{}, fmt.Errorf("migrate: open old WAL: %w", err)
 	}
 	defer func() { _ = src.Close() }() // read-only source; nothing to flush
@@ -311,10 +330,27 @@ func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn fu
 	if err != nil {
 		return rep, err
 	}
-	if !res.IsClean() {
+	if res.TailErr != nil && !errors.Is(res.TailErr, wal.ErrTornFrame) {
 		return rep, fmt.Errorf("%w: %w", ErrTailNotClean, res.TailErr)
 	}
+	if res.Tear != nil && !cfg.AcceptTornTail {
+		return rep, fmt.Errorf("%w: %w: %s; if a crash left it so, open and close the store once with GoGraph v0.19.0, which recovers it, then migrate; see docs/migration-v1.md",
+			ErrTailNotClean, ErrTornTail, describeTear(res.Tear))
+	}
+	rep.Torn = res.Tear
 	return rep, nil
+}
+
+// describeTear says where the log ends and what is left out.
+func describeTear(t *legacylog.Tear) string {
+	s := fmt.Sprintf("%s: %s (offset %d, after %d whole records)", t.File, t.Reason, t.Offset, t.Frames)
+	if t.Bytes > 0 {
+		s += fmt.Sprintf("; %d bytes after it cannot be read", t.Bytes)
+	}
+	if t.Ops > 0 {
+		s += fmt.Sprintf("; %d operations of an unfinished transaction precede it", t.Ops)
+	}
+	return s
 }
 
 // replayer is the apply side of one [ReplayTail]; it is owned by the

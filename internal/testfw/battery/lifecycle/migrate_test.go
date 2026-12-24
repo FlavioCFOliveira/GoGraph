@@ -287,7 +287,7 @@ var legacySentinels = []error{
 	migrate.ErrBudget, migrate.ErrSourceInvalid, migrate.ErrScratchCorrupt, migrate.ErrStoreLocked,
 	migrate.ErrNotFound, migrate.ErrAlreadyMigrated, migrate.ErrBackupExists, migrate.ErrInconsistentLayout,
 	migrate.ErrInsufficientSpace, migrate.ErrInvalidConfig, migrate.ErrTailNotClean, migrate.ErrTailNeedsOldRecovery,
-	migrate.ErrTailChanged, migrate.ErrLegacyMirrorConflict,
+	migrate.ErrTailChanged, migrate.ErrLegacyMirrorConflict, migrate.ErrSourceIncomplete, migrate.ErrTornTail,
 	snapshot.ErrCSRCorrupted, snapshot.ErrConstraintsCorrupted, snapshot.ErrCorrupted, snapshot.ErrEdgeHandlesCorrupted,
 	snapshot.ErrFieldTooLong, snapshot.ErrIndexDefsCorrupted, snapshot.ErrLabelsCorrupted, snapshot.ErrManifestCorrupted,
 	snapshot.ErrManifestTooLarge, snapshot.ErrManifestUnsupported, snapshot.ErrMapperApply, snapshot.ErrMapperCorrupted,

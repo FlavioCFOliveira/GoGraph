@@ -48,13 +48,20 @@ type TailSource struct {
 	// compat reports a history written before rmp #3138, whose replay needs
 	// the compatibility rule of compat_replay.go.
 	compat bool
+	// segs are the segment files, ctl the control file of a segmented log.
+	segs      []segment
+	ctl       wal.Control
+	walPath   string
+	segmented bool
 }
 
 // OpenTail opens the write-ahead log at walPath for a tail scan against the
 // snapshot whose manifest is m, read from snapDir (m nil: the store has no
 // snapshot and the whole log is its history). It refuses, with the sentinels
 // the deleted recovery.Open uses, a log that the snapshot does not reach ([ErrForeignSnapshot],
-// [ErrSnapshotTooOld], [ErrMissingSnapshot]) and a damaged segment set. The
+// [ErrSnapshotTooOld], [ErrMissingSnapshot]), a damaged segment set, and a log of which a
+// part is certainly missing (whole.go: [wal.ErrSegmentGap], [wal.ErrMissingControl],
+// [wal.ErrLegacyNotSealed]). The
 // source is never written: no prefix marker or control file is created.
 func OpenTail(walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error) {
 	defer metrics.Time("store.recovery.OpenTail").Stop()
@@ -76,6 +83,10 @@ func OpenTail(walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error
 		log:    log,
 		plan:   plan,
 		compat: isPreAStore(osBackend{}, walPath, haveManifest, m.Version, ctl, segmented) || needsFormatFinish(haveManifest, m.Version, ctl, segmented),
+	}
+	if err := s.checkWhole(walPath, m); err != nil {
+		_ = s.Close() // read-only; the refusal is the one reported
+		return nil, err
 	}
 	return s, nil
 }
@@ -138,9 +149,10 @@ type TailOptions[N comparable, W any] struct {
 
 // TailResult is the outcome of a [ScanTail].
 //
-// TailErr is why the scan stopped, classified exactly as [Result.TailErr]: nil
-// at a clean end, a benign torn tail, or a genuine-corruption sentinel. End is
-// the end of the last valid frame (a log position for a segmented log).
+// TailErr is why the scan stopped: nil at the end of the log, [wal.ErrTornFrame] when it
+// ends inside a frame, or what is wrong with it. Tear, which may be set with either of the
+// first two, says that the log may lack its last records. Frames counts the whole frames
+// read. End is the end of the last valid frame (a log position for a segmented log).
 // Constraints and Indexes are the schema after the tail: the seeds with every
 // CREATE/DROP the scan saw applied, ordered as [Result.Constraints] and
 // [Result.Indexes]. MaxTxnSeq and MaxCommitTS are the highest sequence and
@@ -148,18 +160,16 @@ type TailOptions[N comparable, W any] struct {
 // [ReplayResult]. A TailResult is a plain value.
 type TailResult struct {
 	TailErr     error
+	Tear        *Tear
 	Constraints []ConstraintRecord
 	Indexes     []IndexRecord
 	End         int64
+	Frames      int
 	Txns        int
 	Ops         int
 	MaxTxnSeq   uint64
 	MaxCommitTS uint64
 }
-
-// IsClean reports whether the scan stopped where recovery could reopen the log
-// for append: a clean end or a benign torn tail ([Result.IsClean]).
-func (r *TailResult) IsClean() bool { return !tailErrIsCorruption(r.TailErr) }
 
 // ScanTail reads src from its start to the end of the valid log and calls fn
 // once per committed transaction at or above the snapshot's redo position, in
@@ -167,7 +177,8 @@ func (r *TailResult) IsClean() bool { return !tailErrIsCorruption(r.TailErr) }
 // the same per-TxnSeq grouping until the [txn.OpCommit] marker, the same
 // orphan rule (a marker commits only the ops carrying its own sequence), the
 // same per-transaction cap, and the same stop reasons in
-// [TailResult.TailErr]. Ops of an un-marked trailing transaction are never
+// [TailResult.TailErr]. Unlike it, the scan stops at an op of an unknown kind
+// ([ErrCommittedTxnCorruptOp]) and judges whether the log is whole (whole.go). Ops of an un-marked trailing transaction are never
 // delivered. A transaction whose op cannot be decoded stops the scan with
 // [ErrCommittedTxnCorruptOp] before fn sees it. The commit marker's id annex is
 // decoded and a corrupt one stops the scan with [ErrCommitAnnexCorrupt]; the
@@ -209,6 +220,15 @@ func ScanTail[N comparable, W any](
 	if src.plan.src != nil {
 		err = sc.run(ctx, src.plan.src)
 		sc.res.TailErr = src.plan.checkReachesEnd(sc.res.TailErr, sc.res.End)
+		switch redo := src.ctl.CheckpointRedoPos; {
+		case err != nil || (sc.res.TailErr != nil && !errors.Is(sc.res.TailErr, wal.ErrTornFrame)):
+		case sc.sealed && !src.segmented:
+			sc.res.TailErr = fmt.Errorf("%w: %s is sealed, so a segmented log followed it", wal.ErrMissingControl, src.walPath)
+		case src.segmented && sc.res.End < int64(redo): //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+			sc.res.TailErr = fmt.Errorf("%w: the log ends at position %d, and a checkpoint has read it to %d", wal.ErrSegmentGap, sc.res.End, redo)
+		default:
+			sc.res.Tear = src.tear(&sc.res, sc.unfinished)
+		}
 	}
 	sc.res.Constraints = cAcc.snapshot()
 	sc.res.Indexes = iAcc.snapshot()
@@ -227,6 +247,13 @@ type tailScan[N comparable, W any] struct {
 	maxTxnOps       int
 	redo            int64
 	schemaBelowRedo bool
+	// sealed reports that the last frame sealed the legacy file; unfinished counts the ops
+	// above the redo position that no commit marker followed; closed is how many of the
+	// pending ops lie before the record of a clean close: that close, or the open before
+	// it, had recovered the log, so they are the rest of a crash already dealt with.
+	sealed     bool
+	unfinished int
+	closed     int
 }
 
 // run is the frame loop of [ScanTail]; it mirrors [replayWALInto] frame by
@@ -258,11 +285,15 @@ func (s *tailScan[N, W]) run(ctx context.Context, r wal.FrameSource) error {
 			// Node-id reservations bind ids of the old mapper; the paged
 			// engine allocates its own, so they carry nothing to migrate. The
 			// legacy seal ends the legacy file: ops still buffered are orphans.
-			if byte(op.Kind) == wal.CtlLegacySeal {
+			if s.sealed = byte(op.Kind) == wal.CtlLegacySeal; s.sealed {
 				s.pending, belowPending = s.pending[:0], 0
+			}
+			if byte(op.Kind) == wal.CtlNextIDsExact {
+				s.closed = len(s.pending)
 			}
 			continue
 		}
+		s.sealed = false
 		if op.Version == txn.OpRecordV3 {
 			stop, err := s.v3(ctx, &op, frameIdx, crossed, &belowPending)
 			if err != nil {
@@ -284,7 +315,10 @@ func (s *tailScan[N, W]) run(ctx context.Context, r wal.FrameSource) error {
 	if tErr := r.TailError(); tErr != nil {
 		s.res.TailErr = tErr
 	}
-	s.res.End = r.TailOffset()
+	s.res.End, s.res.Frames = r.TailOffset(), frameIdx
+	if crossed {
+		s.unfinished = len(s.pending) - max(belowPending, min(s.closed, len(s.pending)))
+	}
 	return nil
 }
 
@@ -317,7 +351,7 @@ func (s *tailScan[N, W]) v3(ctx context.Context, op *Op, frameIdx int, crossed b
 		metrics.IncCounter("store.recovery.ScanTail.orphanedOps", uint64(start))
 	}
 	committed := s.pending[start:]
-	defer func() { s.pending = s.pending[:0] }()
+	defer func() { s.pending, s.closed = s.pending[:0], 0 }()
 	if !crossed {
 		if s.schemaBelowRedo && !accumulateSchemaOnly(committed, s.cAcc, s.iAcc) {
 			s.res.TailErr = fmt.Errorf("%w: txn seq %d below the snapshot redo position at WAL frame %d",
@@ -432,8 +466,7 @@ func (s *tailScan[N, W]) decodeOp(dst []txn.Op[N, W], op *Op) ([]txn.Op[N, W], b
 
 // decodeTypedBody decodes the body of op after its two endpoints, following the
 // layouts [applyDecodedOp] and its by-handle helpers walk, and appends the
-// typed op(s). A kind the replay core ignores appends nothing, as it applies
-// nothing.
+// typed op(s). A kind that no build of the previous engine wrote is refused.
 func decodeTypedBody[N comparable, W any](dst []txn.Op[N, W], op *Op, src, dstKey N, rest []byte, wcodec txn.WeightCodec[W]) ([]txn.Op[N, W], bool) {
 	base := txn.Op[N, W]{Kind: op.Kind, Src: src, Dst: dstKey}
 	switch op.Kind {
@@ -540,7 +573,5 @@ func decodeTypedBody[N comparable, W any](dst []txn.Op[N, W], op *Op, src, dstKe
 		}
 		return append(dst, base), true
 	}
-	// The replay core applies no other kind (its switch has no default arm).
-	metrics.IncCounter("store.recovery.ScanTail.ignoredKind", 1)
-	return dst, true
+	return dst, false
 }

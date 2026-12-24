@@ -4,7 +4,7 @@
 //
 // # Usage
 //
-//	gograph-migrate -store DIR [-scratch DIR] [-memory-mib N]
+//	gograph-migrate -store DIR [-scratch DIR] [-memory-mib N] [-accept-torn-tail]
 //
 // The store must not be open in any process: the command takes the previous
 // engine's WAL lock for its whole run. On success DIR holds the paged store
@@ -12,6 +12,11 @@
 // store has been verified. The command is idempotent: a run that crashed
 // before publishing leaves the source intact and is simply rerun; a run that
 // crashed between the two publication renames is completed by the next run.
+//
+// A store of which a part is missing is refused. So is one whose log ends in the middle of
+// a record or a transaction: a crash leaves such an end, and so does the loss of
+// acknowledged commits. -accept-torn-tail migrates what is before it, and the report then
+// says what is left out.
 //
 // Node and relationship ids are not preserved: the paged store assigns dense
 // ids, so id(n) and id(r) change while every relationship keeps its endpoints,
@@ -56,6 +61,8 @@ type config struct {
 	store     string
 	scratch   string
 	memoryMiB int64
+	// acceptTorn is -accept-torn-tail.
+	acceptTorn bool
 }
 
 // run is main's testable body: it writes the report to out and the step log
@@ -72,7 +79,12 @@ func run(ctx context.Context, args []string, out, logw io.Writer) error {
 		Dir:         cfg.store,
 		ScratchDir:  cfg.scratch,
 		MemoryBytes: cfg.memoryMiB << 20,
+
+		AcceptTornTail: cfg.acceptTorn,
 	})
+	if errors.Is(err, migrate.ErrTornTail) {
+		return fmt.Errorf("%w; or, to give up what is missing, rerun with -accept-torn-tail", err)
+	}
 	if err != nil {
 		return err
 	}
@@ -86,6 +98,9 @@ func run(ctx context.Context, args []string, out, logw io.Writer) error {
 			"backup %s\n",
 		rep.Dir, rep.Duration, rep.Nodes, rep.Rels, rep.TailTxns, rep.DroppedRels, rep.SplitRels, rep.SplitAddedRels,
 		rep.BackupDir)
+	if err == nil && rep.TornTail != "" {
+		_, err = fmt.Fprintf(out, "WARNING: the new store may lack the last commits of the old one: %s\n", rep.TornTail)
+	}
 	return err
 }
 
@@ -101,9 +116,11 @@ func parseFlags(args []string, logw io.Writer) (config, error) {
 			"(default <store>.migrate-scratch; about 3x the snapshot size)")
 	fs.Int64Var(&cfg.memoryMiB, "memory-mib", migrate.DefaultMemoryBytes>>20,
 		fmt.Sprintf("memory budget in MiB for the sorts, the bulk build and the page cache (minimum %d)", migrate.MinMemoryBytes>>20))
+	fs.BoolVar(&cfg.acceptTorn, "accept-torn-tail", false,
+		"migrate a store whose log ends in the middle of a record or a transaction; commits may be missing, and the report says where the log ends")
 	fs.Usage = func() {
 		// A failed usage write has nowhere better to be reported.
-		_, _ = fmt.Fprintf(fs.Output(), "Usage: gograph-migrate -store DIR [-scratch DIR] [-memory-mib N]\n\n"+
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: gograph-migrate -store DIR [-scratch DIR] [-memory-mib N] [-accept-torn-tail]\n\n"+
 			"Converts a store of the previous engine into a paged store, offline and crash-safely.\n\n")
 		fs.PrintDefaults()
 	}

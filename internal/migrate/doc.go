@@ -14,6 +14,8 @@
 // does not embed the previous engine's recovery (D641): a tail only that
 // recovery can replay is refused with [ErrTailNeedsOldRecovery], and the
 // operator folds it into the snapshot with GoGraph v0.19.0 before migrating.
+// A store of which a part is missing is refused ([ErrSourceIncomplete]), and so is, unless
+// accepted, one whose log may lack its last records ([ErrTornTail]).
 // It owns no record layout: snapshot
 // components are decoded by store/snapshot (through internal/snapstream),
 // frames and op bodies by store/recovery ([legacylog.ScanTail]); the paged

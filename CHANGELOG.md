@@ -460,6 +460,11 @@ deprecated before.
   by removing and setting a label for example. The build now waits until such a transaction has ended. A development
   store that built an index beside other writers should be checked with `gograph-check verify -cross`
   ([docs/persistence.md](docs/persistence.md#check-and-repair)). v0.19.0 is not affected (rmp #4035).
+- An index dropped while its `CREATE INDEX` was still reading the store stayed registered. Every later write of that
+  label and property failed with "tree not found" until the store was opened again. In a store that had created some 4,000
+  indexes before, an index created next could make it an index in use without its entries, and reads by that property
+  missed rows. A constraint dropped at the moment its creation was committed could stay in force in the same way.
+  v0.19.0 is not affected (rmp #4040).
 - A clause after a leading `CALL { … } IN TRANSACTIONS` whose body returns nothing read a column that is not its own:
   `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
   after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,
@@ -581,6 +586,12 @@ deprecated before.
   `store.ErrCorruption`. A page of another store is recognised by its checksum (rmp #3996).
 - A copy of a store that was open, whose WAL was copied before its pages, is refused. It opened, and showed
   parts of transactions (rmp #3996).
+- `gograph-migrate` refuses a store of which a part is missing (a log segment, `wal.control`, the snapshot's manifest or
+  one of its components, or a snapshot left in `snapshot.bak`), and one whose log ends inside a record or a transaction.
+  It could publish the rest as the whole store, without a word. `-accept-torn-tail` migrates the second kind and reports
+  where the log ends (rmp #4024).
+- Two runs of `gograph-migrate` with one `-scratch` directory, on stores of the same base name, no longer delete each
+  other's files: each works in a private folder of random name (rmp #4024).
 - `check.Verify`, `check.Repair` and `gograph-check` return `store.ErrFormat` (exit status 2) for a store that a build
   with another format wrote, instead of calling it damaged (rmp #3997).
 - `Close` keeps to the limit of its context while a checkpoint of the background is paced or a backup runs, and

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
@@ -72,6 +73,9 @@ const (
 	BackupSuffix = ".v2-backup"
 	// ScratchSuffix names the default scratch directory <dir>.migrate-scratch.
 	ScratchSuffix = ".migrate-scratch"
+	// scratchPrefix begins the name of a run's own folder in the scratch directory; the
+	// rest is random.
+	scratchPrefix = "gograph-migrate-"
 )
 
 // Memory defaults of [Config].
@@ -97,6 +101,10 @@ var (
 	// faithfully: a record the snapshot decoder skips, a duplicate node id,
 	// an unknown schema kind, a weight of the wrong width, a special file.
 	ErrSourceInvalid = errors.New("migrate: the old store holds content that cannot be migrated")
+	// ErrSourceIncomplete reports a store of which a part is missing: log segments, the
+	// log's control file, the snapshot or one of its components. Migrating the rest would
+	// lose acknowledged data without a word (rmp #4024).
+	ErrSourceIncomplete = errors.New("migrate: a part of the old store is missing")
 	// ErrScratchCorrupt reports a scratch file that does not read back as
 	// written (a disk fault or outside interference).
 	ErrScratchCorrupt = errors.New("migrate: scratch data is corrupt")
@@ -123,7 +131,8 @@ var (
 // Config configures [Migrate].
 //
 // Dir is the old store's directory (its snapshot under Dir/snapshot, its WAL
-// at Dir/wal). ScratchDir holds the external sorts' runs; "" selects
+// at Dir/wal). ScratchDir holds the external sorts' runs, in a folder of random name that
+// the run creates and removes; "" selects
 // Dir + [ScratchSuffix]. MemoryBytes is
 // the memory budget, split between the migration's sorts, the bulk build and
 // the staged store's page cache; 0 selects [DefaultMemoryBytes]. Codec
@@ -131,7 +140,8 @@ var (
 // and the paged store is created for (nil WeightCodec: a weightless store);
 // MaxTxnOps is the old store's per-transaction op cap
 // (recovery.Options.MaxTxnOps convention). Logger receives one line per
-// completed step; nil discards.
+// completed step; nil discards. AcceptTornTail migrates a store whose log may lack its last
+// records ([ErrTornTail]); Report.TornTail then says what is left out.
 //
 // A Config is a plain value; Migrate does not retain it.
 type Config[N comparable, W any] struct {
@@ -142,6 +152,8 @@ type Config[N comparable, W any] struct {
 	ScratchDir  string
 	MemoryBytes int64
 	MaxTxnOps   int
+	// AcceptTornTail: see above.
+	AcceptTornTail bool
 }
 
 // Report describes a migration. It is a plain value.
@@ -160,6 +172,9 @@ type Report struct {
 	SplitRels, SplitAddedRels uint64
 	// TailTxns is the number of old WAL transactions replayed.
 	TailTxns int
+	// TornTail says, after a migration with Config.AcceptTornTail, where the log ended and
+	// what the new store lacks; empty when the log was whole.
+	TornTail string
 	// Duration is the wall time.
 	Duration time.Duration
 	// Resumed reports a run that only completed an interrupted publication.
@@ -174,7 +189,8 @@ type Report struct {
 //
 // Errors: [ErrInvalidConfig], [ErrNotFound], [ErrAlreadyMigrated],
 // [ErrBackupExists], [ErrInconsistentLayout], [ErrStoreLocked],
-// [ErrInsufficientSpace], [ErrTailNotClean], [ErrTailNeedsOldRecovery],
+// [ErrInsufficientSpace], [ErrSourceIncomplete], [ErrTailNotClean], [ErrTornTail],
+// [ErrTailNeedsOldRecovery],
 // [ErrTailChanged], [ErrLegacyMirrorConflict], [ErrBudget],
 // [ErrSourceInvalid], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
 // failing its checksum), the bulk build's errors (a constraint the data
@@ -229,12 +245,14 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	scratch := cfg.ScratchDir
 	if scratch == "" {
 		scratch = dir + ScratchSuffix
+		removeStaleScratch(scratch)
 	}
-	work := filepath.Join(scratch, "gograph-migrate-"+filepath.Base(dir))
-	if err := os.RemoveAll(work); err != nil {
-		return nil, fmt.Errorf("migrate: remove stale scratch: %w", err)
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return nil, fmt.Errorf("migrate: create scratch: %w", err)
 	}
-	if err := os.MkdirAll(work, 0o700); err != nil {
+	// A folder of its own: other migrations, and other users, may use the same scratch.
+	work, err := os.MkdirTemp(scratch, scratchPrefix+"*")
+	if err != nil {
 		return nil, fmt.Errorf("migrate: create scratch: %w", err)
 	}
 	defer func() {
@@ -261,6 +279,10 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 		return nil, err
 	}
 	rep.TailTxns = g.tail.Txns
+	if g.tail.Torn != nil {
+		rep.TornTail = describeTear(g.tail.Torn)
+		cfg.Logger.Warn("migrate: the log may lack its last records, which was accepted", "end", rep.TornTail)
+	}
 	cfg.Logger.Info("migrate: gate passed", "dir", dir, "tail_txns", g.tail.Txns)
 	crashpoint.Breakpoint(CrashpointGate)
 
@@ -303,6 +325,25 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	cfg.Logger.Info("migrate: published", "dir", dir, "backup", backup, "nodes", rep.Nodes, "rels", rep.Rels,
 		"dropped_rels", rep.DroppedRels, "split_rels", rep.SplitRels, "split_added_rels", rep.SplitAddedRels, "duration", rep.Duration)
 	return rep, nil
+}
+
+// removeStaleScratch removes what killed runs left in the default scratch directory. Only
+// migrations of this store use it, and the caller holds the store's lock. A link is left
+// alone: it can lead to a directory that others use. It is best effort: what stays takes
+// space and is never read.
+func removeStaleScratch(scratch string) {
+	if fi, err := os.Lstat(scratch); err != nil || !fi.IsDir() {
+		return
+	}
+	ents, err := os.ReadDir(scratch)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), scratchPrefix) {
+			_ = os.RemoveAll(filepath.Join(scratch, e.Name())) // best effort, as said above
+		}
+	}
 }
 
 // weightEncoder returns c as a record.WeightEncoder, nil for a nil codec.
@@ -377,7 +418,7 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 		src: src,
 		tcfg: TailConfig[N, W]{
 			Codec: cfg.Codec, WeightCodec: cfg.WeightCodec, MaxTxnOps: cfg.MaxTxnOps,
-			WALPath: filepath.Join(dir, "wal"), Manifest: m,
+			WALPath: filepath.Join(dir, "wal"), Manifest: m, AcceptTornTail: cfg.AcceptTornTail,
 		},
 	}
 	if src != nil {
@@ -390,6 +431,8 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 	}
 	why := ""
 	switch {
+	case !hasWAL(dir) && m != nil && m.WALFormat == snapshot.WALFormatSegmented:
+		return nil, fmt.Errorf("%w: the snapshot was taken beside a log, and there is none: %w", ErrSourceIncomplete, wal.ErrMissingControl)
 	case !hasWAL(dir):
 		// A snapshot-only store (cmd/gograph-import writes one): no tail.
 		g.tail = TailReport{Refs: map[uint64][]RelRef{}, Constraints: g.tcfg.Constraints, Indexes: g.tcfg.Indexes}
@@ -423,9 +466,9 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 }
 
 // hasWAL reports whether dir holds a previous-engine WAL: the single-file
-// log or the control file of a segmented one.
+// log, or the control file or the segments of a segmented one.
 func hasWAL(dir string) bool {
-	for _, name := range []string{"wal", "wal.control"} {
+	for _, name := range []string{"wal", "wal.control", "wal.d"} {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			return true
 		}
@@ -434,9 +477,17 @@ func hasWAL(dir string) bool {
 }
 
 // openSnapshot opens the snapshot in snapDir; nil without error when the
-// directory holds no published snapshot.
+// store has none. It fails with [ErrSourceIncomplete] for a snapshot without its manifest or
+// one of its components.
 func openSnapshot(snapDir string) (snapstream.Source, *snapshot.Manifest, error) {
 	if _, err := os.Lstat(filepath.Join(snapDir, "manifest.json")); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(snapDir + ".bak"); !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, fmt.Errorf("%w: a crash interrupted the publication of a snapshot, and %s.bak holds the last one; open and close the store with GoGraph v0.19.0, which puts it back, then migrate",
+				ErrSourceIncomplete, snapDir)
+		}
+		if _, err := os.Lstat(snapDir); !errors.Is(err, fs.ErrNotExist) {
+			return nil, nil, fmt.Errorf("%w: %s has no manifest.json", ErrSourceIncomplete, snapDir)
+		}
 		return nil, nil, nil
 	}
 	src, err := snapstream.Open(snapDir)
@@ -447,7 +498,33 @@ func openSnapshot(snapDir string) (snapstream.Source, *snapshot.Manifest, error)
 	if !ok {
 		return nil, nil, fmt.Errorf("%w: unexpected manifest type %T", ErrSourceInvalid, src.Manifest())
 	}
+	if err := checkComponents(snapDir, src, &m); err != nil {
+		return nil, nil, err
+	}
 	return src, &m, nil
+}
+
+// checkComponents refuses a snapshot whose manifest does not name a component that is there,
+// or lacks one that every snapshot of its kind has: the readers take it for empty.
+func checkComponents(snapDir string, src snapstream.Source, m *snapshot.Manifest) error {
+	for _, name := range []string{
+		snapshot.LabelsFile, snapshot.PropertiesFile, snapshot.MapperFile, snapshot.NodeIDsFile,
+		snapshot.TombstonesFile, snapshot.EdgeHandlesFile, snapshot.ConstraintsFile, snapshot.IndexDefsFile,
+	} {
+		if src.Has(name) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(snapDir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: the snapshot holds %s, and its manifest does not name it", ErrSourceIncomplete, name)
+		}
+	}
+	switch {
+	case !src.Has(snapshot.MapperFile) && (m.Order > 0 || m.Size > 0):
+		return fmt.Errorf("%w: the snapshot of %d nodes and %d relationships has no %s with their keys", ErrSourceIncomplete, m.Order, m.Size, snapshot.MapperFile)
+	case src.Has(snapshot.MapperFile) && (!src.Has(snapshot.LabelsFile) || !src.Has(snapshot.PropertiesFile)):
+		return fmt.Errorf("%w: the snapshot's manifest names no %s or no %s", ErrSourceIncomplete, snapshot.LabelsFile, snapshot.PropertiesFile)
+	}
+	return nil
 }
 
 // seedSchema reads the snapshot's schema into the tail configuration.

@@ -37,7 +37,8 @@ with `migrate.ErrNotFound`.
 |---|---|---|
 | No process has the store open | The tool takes the previous engine's exclusive, non-blocking `flock` on `<store>/wal.lock` for the whole run. | `migrate.ErrStoreLocked` |
 | Node keys are `string` and weights `float64` | The command uses `txn.NewStringCodec` and `txn.NewFloat64WeightCodec`, the codecs of the Cypher engine and `store.Open`. A store written with other codecs cannot be migrated with this command. | decode errors from the snapshot or WAL tail |
-| The WAL tail is clean | A torn, corrupt or over-cap tail is not migrated. | `migrate.ErrTailNotClean` |
+| No part of the store is missing | A store without a log segment, the log's control file, the snapshot's manifest or a component would migrate to less than it held. See [Incomplete stores](#incomplete-stores). | `migrate.ErrSourceIncomplete` |
+| The WAL tail is clean | A corrupt or over-cap tail is not migrated, nor is a torn one unless `-accept-torn-tail` is given. | `migrate.ErrTailNotClean`, with `migrate.ErrTornTail` for a torn one |
 | The WAL tail needs no previous-engine replay | See [Tails that need the previous engine](#tails-that-need-the-previous-engine). | `migrate.ErrTailNeedsOldRecovery` |
 | No `<store>.v2-backup` exists beside a non-paged `<store>` | The backup of an earlier migration must be moved away first. | `migrate.ErrBackupExists` |
 | Free disk space | See [Disk space](#disk-space). | `migrate.ErrInsufficientSpace` |
@@ -74,14 +75,15 @@ go build -o gograph-migrate github.com/FlavioCFOliveira/GoGraph/cmd/gograph-migr
 Run it on the stopped store:
 
 ```bash
-gograph-migrate -store DIR [-scratch DIR] [-memory-mib N]
+gograph-migrate -store DIR [-scratch DIR] [-memory-mib N] [-accept-torn-tail]
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-store` | — (required) | Previous-engine store directory, migrated in place. |
-| `-scratch` | `<store>.migrate-scratch` | Directory for the external-sort runs. The tool works in `<scratch>/gograph-migrate-<base name of store>` and removes it at the end; the default scratch root is removed when empty. |
+| `-scratch` | `<store>.migrate-scratch` | Directory for the external-sort runs. Each run works in a folder of its own, `<scratch>/gograph-migrate-<random>` with mode 0700, and removes it at the end, so several migrations can share one directory. The default directory is removed when empty. |
 | `-memory-mib` | 1024 (`migrate.DefaultMemoryBytes`) | Memory budget in MiB. Accepted range: 64 (`migrate.MinMemoryBytes`) to 1 073 741 824. |
+| `-accept-torn-tail` | off | Migrate a store whose log [may lack its last records](#incomplete-stores). |
 
 Memory use within `-memory-mib` (M):
 
@@ -112,6 +114,13 @@ A crash between the two renames leaves `<store>.v2-backup` and
 `<store>.migrating` without `<store>`; the rerun completes the publication and
 prints `completed the interrupted publication of …`.
 
+**Scratch files after a kill.** A run that is killed (SIGKILL, a power failure) leaves its folder
+`gograph-migrate-<random>`, up to three times the size of the snapshot. In the default directory
+`<store>.migrate-scratch` the next run that starts over deletes it; after the publication no run does, so
+delete the directory by hand. In a directory given with `-scratch` no run ever deletes it, because it could
+belong to another migration: delete it by hand when no migration uses the directory. No run reads the
+files of another one.
+
 ### Output
 
 On success the command prints one line to standard output:
@@ -119,6 +128,15 @@ On success the command prints one line to standard output:
 ```
 migrated <store> in <duration>: <n> nodes, <n> relationships, <n> tail transactions replayed; <n> relationships without a live endpoint dropped, <n> multi-typed relationships split into one per type (<n> added); backup <store>.v2-backup
 ```
+
+With `-accept-torn-tail`, and only when the log did end that way, a second line follows. It names the
+log file, the offset of its end, the number of whole records before it and what cannot be read:
+
+```
+WARNING: the new store may lack the last commits of the old one: <file>: <reason> (offset <n>, after <n> whole records)…
+```
+
+The step log has the same text from step 1 on, so it is there also when the run is interrupted.
 
 The node and relationship figures are the records the bulk build wrote, before
 the tail replay. Step progress is logged to standard error (`log/slog` text).
@@ -139,7 +157,9 @@ text, and `errors.Is` matches it.
 | `ErrInconsistentLayout` | `<store>.v2-backup` exists without `<store>` and without `<store>.migrating`. | Inspect the directories by hand; the backup is the source. |
 | `ErrStoreLocked` | Another process holds `<store>/wal.lock`. | Stop that process; rerun. |
 | `ErrInsufficientSpace` | Free space below the [estimate](#disk-space). | Free space, or put `-scratch` on another filesystem. |
-| `ErrTailNotClean` | The previous engine's recovery would classify the WAL tail as not clean: corruption, an undecodable committed op, an over-cap transaction, or a snapshot the log does not reach. Wraps the stop reason. | Nothing is migrated; the tool offers no repair. |
+| `ErrSourceIncomplete` | A part of the store is missing; the message names it. | See [Incomplete stores](#incomplete-stores). |
+| `ErrTornTail` | The log may lack its last records; the message names the file, the offset and the number of whole records before it. Always together with `ErrTailNotClean`. | See [Incomplete stores](#incomplete-stores). |
+| `ErrTailNotClean` | The previous engine's recovery would classify the WAL tail as not clean: corruption, an undecodable committed op, an over-cap transaction, or a snapshot the log does not reach; or the log cannot be read. Wraps the stop reason. | Nothing is migrated; the tool offers no repair. |
 | `ErrTailNeedsOldRecovery` | See [below](#tails-that-need-the-previous-engine). | Follow that procedure. |
 | `ErrTailChanged` | The replay read a different tail than the gate scan: the source changed during the run. | Ensure nothing writes the store; rerun. |
 | `ErrLegacyMirrorConflict` | A legacy undirected edge holds different values in its two directions. | Nothing is migrated; the tool offers no repair. |
@@ -150,6 +170,36 @@ text, and `errors.Is` matches it.
 Also returned: `snapshot.ErrCorrupted` (a snapshot component failing its
 checksum), errors of `store/bulk` (for example a constraint the data violates),
 errors of the paged store, and context cancellation.
+
+### Incomplete stores
+
+**`ErrSourceIncomplete`: a part is certainly missing.** The tool refuses, with or without
+`-accept-torn-tail`:
+
+* a log without its first segment that no checkpoint removed, without any segment, or without its
+  control file `wal.control`;
+* a snapshot without `manifest.json`, without a component that every snapshot has, or with a
+  component that the manifest does not name;
+* a store whose last snapshot is in `snapshot.bak`: v0.19.0 was stopped while it published the next
+  one. Open and close the store once with v0.19.0, which puts it back.
+
+In the other cases bring the missing files back, from a copy of the store. A log that ends before the
+position a checkpoint has read is refused too, with `ErrTailNotClean`.
+
+**`ErrTornTail`: the end of the log may be missing.** The log ends inside a record, inside a
+transaction, or without the empty segment that v0.19.0 keeps behind the last one. A crash leaves such
+an end, and then nothing that was acknowledged is missing. The loss of acknowledged commits leaves the
+same one, and nothing on disk tells them apart. So the tool refuses, and you decide:
+
+* if the process that used the store was killed or the machine crashed, open and close the store once
+  with v0.19.0, which recovers it, then migrate. That also cuts the end off for good, so keep a copy when
+  you are not sure; or
+* accept the end as it is with `-accept-torn-tail`; or
+* bring back a copy of the store.
+
+**What the tool cannot see:** a log cut exactly behind a commit record, and an imported snapshot
+(`cmd/gograph-import`) that was removed whole before the first checkpoint. Such a store looks like one
+that never held more. Compare the counts with those of the running store ([Verification](#verification)).
 
 ### Tails that need the previous engine
 
