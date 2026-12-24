@@ -301,8 +301,8 @@ func NeedsLabelChain(n int) bool { return n > MaxInlineLabels }
 // It fails, returning dst unchanged in length, with [ErrInvalidNode] for
 // labels or dense types that are not strictly ascending or exceed their inline
 // caps, a chained list or block below its chaining threshold, a property block
-// above [PropBlockMaxBytes], or an adjacency block whose groups name a type
-// listed as dense; and with [ErrBodyTooLarge] when the body exceeds
+// above [PropBlockMaxBytes], or an adjacency block whose groups name a dense
+// type; and with [ErrBodyTooLarge] when the body exceeds
 // [MaxNodeBodyBytes] (the page-fit guard of §8.6 then moves the largest inline
 // group to the dense tree, [AdjBlock.LargestGroup]).
 func AppendNodeBody(dst []byte, s *NodeBodySpec) ([]byte, NodeDescriptor, error) {
@@ -320,6 +320,8 @@ func AppendNodeBody(dst []byte, s *NodeBodySpec) ([]byte, NodeDescriptor, error)
 		return dst, d, fmt.Errorf("%w: labels not strictly ascending", ErrInvalidNode)
 	case !s.DenseAll && (len(s.DenseTypes) > MaxDenseTypes || !ascending(s.DenseTypes)):
 		return dst, d, fmt.Errorf("%w: dense types not strictly ascending or above %d", ErrInvalidNode, MaxDenseTypes)
+	case s.DenseAll && s.Adjacency.groups > 0:
+		return dst, d, fmt.Errorf("%w: %d inline groups in a node whose types are all dense", ErrInvalidNode, s.Adjacency.groups)
 	case propsChained && (len(s.Props) != 0 || s.PropsChain.Total <= PropBlockMaxBytes):
 		return dst, d, fmt.Errorf("%w: chained property block below the chaining threshold", ErrInvalidNode)
 	case !propsChained && len(s.Props) > PropBlockMaxBytes:

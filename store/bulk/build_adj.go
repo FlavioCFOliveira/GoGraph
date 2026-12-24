@@ -295,7 +295,8 @@ func bodyFixedBytes(n *spoolNode, denseTypes int) int {
 
 // writeNode writes the record of node n with adjacency na grouped in types:
 // groups above T(t) go dense (D12a), then the largest inline groups while the
-// body exceeds the record image (page-fit guard, §8.6).
+// body exceeds the record image (page-fit guard, §8.6), and all of them when more than
+// [record.MaxDenseTypes] would be dense.
 func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode, na *nodeAdj, types []typeCount) error {
 	eb := record.EntryBytesFor(b.cfg.weight)
 	limit := record.Threshold(eb)
@@ -322,6 +323,14 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 		types[big].dense = true
 		denseN++
 		inline -= record.GroupHeaderBytes + types[big].total()*eb
+	}
+	if denseN > record.MaxDenseTypes {
+		// The list of dense types is full: the body says that every type is dense, and no
+		// group may stay inline (§8.6, rmp #4061).
+		for i := range types {
+			types[i].dense = true
+		}
+		denseN = len(types)
 	}
 
 	// Inline groups, in type order: header, then OUT, LOOP, IN entries,
