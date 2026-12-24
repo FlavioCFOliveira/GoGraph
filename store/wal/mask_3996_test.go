@@ -170,8 +170,9 @@ func TestFlippedBitOfACommitIsDamage(t *testing.T) {
 
 func BenchmarkMaskOf(b *testing.B) {
 	page := make([]byte, 16<<10)
+	r := rand.New(rand.NewPCG(3996, 0)) //nolint:gosec // G404: test data, the same in every run
 	for i := range page[:4000] {
-		page[i] = byte(rand.IntN(256)) //nolint:gosec // G404: test data
+		page[i] = byte(r.IntN(256))
 	}
 	page[len(page)-1] = 1
 	b.SetBytes(int64(len(page)))
