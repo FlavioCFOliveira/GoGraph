@@ -305,6 +305,72 @@ func TestEvaluateOrderTies(t *testing.T) {
 	}
 }
 
+// TestEvaluateOrderByAverage checks the order of rows sorted by a float average:
+// two averages equal but for their rounding may come in either order, whatever
+// key follows, in the order of the values the engine returns; averages further
+// apart may not.
+func TestEvaluateOrderByAverage(t *testing.T) {
+	testfw.Begin(t)
+	node := func(k int64, x float64) tNode {
+		return tNode{props: map[string]value.PropertyValue{"k": iv(k), "x": value.Float64Value(x)}}
+	}
+	m := fixture(t, []tNode{node(1, 0.1), node(1, 0.1), node(1, 0.1), node(2, 0.1), node(3, 0.2)}, nil)
+	tenth := 0.1
+	three := (tenth + tenth + tenth) / 3 // the average of three tenths, one bit above 0.1
+	if three == tenth {
+		t.Fatal("the average of three tenths is exact: the case proves nothing")
+	}
+	k1, k2, k3 := []any{int64(1), three}, []any{int64(2), tenth}, []any{int64(3), 0.2}
+	cases := []struct {
+		name string
+		by   string
+		rows [][]any
+		ok   bool
+	}{
+		{"rounding decides before the next key", "a, k", [][]any{k2, k1, k3}, true},
+		{"equal averages leave the order to the next key", "a, k", [][]any{{int64(1), tenth}, k2, k3}, true},
+		{"equal averages, next key reversed", "a, k", [][]any{k2, {int64(1), tenth}, k3}, false},
+		{"rows against the engine's own averages", "a, k", [][]any{k1, k2, k3}, false},
+		{"averages further apart reversed", "a, k", [][]any{k2, k3, k1}, false},
+		{"larger average first", "a, k", [][]any{k3, k2, k1}, false},
+		{"descending", "a DESC, k", [][]any{k3, k1, k2}, true},
+		{"descending against the engine's own averages", "a DESC, k", [][]any{k3, k2, k1}, false},
+		{"an exact key before the average", "k, a", [][]any{k1, k2, k3}, true},
+		{"an exact key before the average reversed", "k, a", [][]any{k2, k1, k3}, false},
+	}
+	for _, tc := range cases {
+		want, err := Evaluate(m, mustParse(t, "MATCH (n) RETURN n.k AS k, avg(n.x) AS a ORDER BY "+tc.by), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CompareRows(&want, []string{"k", "a"}, tc.rows); (err == nil) != tc.ok {
+			t.Errorf("%s: accepted %v, want %v (%v)", tc.name, err == nil, tc.ok, err)
+		}
+	}
+}
+
+// TestTieGroups checks that a wide Approx groups the narrower rows it may pass.
+func TestTieGroups(t *testing.T) {
+	testfw.Begin(t)
+	ap := func(v, tol float64) any { return Approx{V: v, Tol: tol} }
+	for name, tc := range map[string]struct {
+		keys [][]any
+		want []int
+	}{
+		"exact":                     {[][]any{{int64(1)}, {1.0}, {int64(2)}, {nil}, {nil}}, []int{0, 0, 1, 2, 2}},
+		"exact, next key":           {[][]any{{int64(1), int64(1)}, {int64(1), int64(2)}}, []int{0, 1}},
+		"approx, next key":          {[][]any{{ap(1, .1), int64(1)}, {ap(1, .1), nil}}, []int{0, 0}},
+		"approx beyond tolerance":   {[][]any{{ap(1, .1)}, {ap(1.3, .1)}, {nil}}, []int{0, 1, 2}},
+		"wide reaches past narrow":  {[][]any{{ap(1, .5)}, {ap(1.2, 0)}, {ap(1.4, 0)}, {ap(2, 0)}}, []int{0, 0, 0, 1}},
+		"exact key before approx":   {[][]any{{int64(1), ap(1, 9)}, {int64(2), ap(1, 9)}}, []int{0, 1}},
+		"approx against an integer": {[][]any{{int64(1), nil}, {ap(1, .1), int64(0)}, {"x", nil}}, []int{0, 0, 1}},
+	} {
+		if got := tieGroups(tc.keys); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: groups %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // TestCompareRows checks the comparison helpers on the defects the batteries
 // must catch: a dropped, duplicated or altered row, a wrong order, and a float
 // outside its tolerance.

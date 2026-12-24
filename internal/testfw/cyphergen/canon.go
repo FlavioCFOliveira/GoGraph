@@ -270,7 +270,8 @@ func classMatch(want, got []*rowClass) bool {
 // CompareRows compares an engine result (its columns and rows, converted by
 // FromEngine) with the evaluator's expected rows: same columns; rows equal as
 // a bag, or, for an ordered result, tie group by tie group, with a group cut
-// by SKIP or LIMIT matched against every row of that group. It returns nil on
+// by SKIP or LIMIT matched against every row of that group, and the engine's
+// rows in order by the engine's own values of want.Keys. It returns nil on
 // a match and a description of the first difference otherwise.
 func CompareRows(want *Rows, gotCols []string, got [][]any) error {
 	if !slices.Equal(want.Columns, gotCols) {
@@ -296,6 +297,9 @@ func CompareRows(want *Rows, gotCols []string, got [][]any) error {
 		}
 		return nil
 	}
+	if i := outOfOrder(got, want.Keys); i > 0 {
+		return fmt.Errorf("engine rows %d and %d are not in the order of their own sort keys%s", i-1, i, diffHint(wantN, gotN))
+	}
 	head, tail := norm(want.Head), norm(want.Tail)
 	for start := 0; start < len(wantN); {
 		end := start
@@ -315,6 +319,26 @@ func CompareRows(want *Rows, gotCols []string, got [][]any) error {
 		start = end
 	}
 	return nil
+}
+
+// outOfOrder returns the first row that keys put before the row preceding it,
+// or 0 when the rows are in order.
+func outOfOrder(rows [][]any, keys []SortKey) int {
+	for i := 1; i < len(rows); i++ {
+		for _, k := range keys {
+			c := order(rows[i-1][k.Col], rows[i][k.Col])
+			if k.Desc {
+				c = -c
+			}
+			if c > 0 {
+				return i
+			}
+			if c < 0 {
+				break
+			}
+		}
+	}
+	return 0
 }
 
 // diffHint renders a few rows of each side for a failure message.

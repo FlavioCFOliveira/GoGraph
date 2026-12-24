@@ -349,6 +349,7 @@ read what the other writes and both commit when they write different items. UNIQ
 |---|---|
 | `internal/testfw/battery/cypherdiff` | random statements against the reference evaluator, rows and stored state |
 | `internal/testfw/battery/cyphereq` | the same statement under different planner options gives the same result |
+| `internal/testfw/battery/cyphertck` | the scenarios of the openCypher TCK that expect rows, under rewrites that keep their result: every rewrite in the soak layer, a sample in the short one |
 | `internal/testfw/battery/cypherfuncs` | every function and aggregator, value order, `db.*` procedures, EXPLAIN |
 | `internal/testfw/battery/cypherfront` | parser, printer, semantic analysis and plan translation on untrusted text |
 | `internal/testfw/battery/boltwire` | PackStream, message framing and the server state table against the Bolt specification |

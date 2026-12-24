@@ -19,8 +19,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -49,9 +49,11 @@ type config struct {
 	Reopens  int
 	RunFor   time.Duration
 	Sample   time.Duration
-	Samples  int       // the load goes on until it has this many
-	Start    time.Time // of the whole run
-	MaxDisk  int64     // bytes
+	Samples  int           // the load goes on until it has this many
+	Start    time.Time     // of the whole run
+	MaxDisk  int64         // bytes the store may use
+	MaxWrite int64         // bytes the run may write, 0 for no limit
+	Duration time.Duration // of the whole run
 }
 
 // mix is one shape of the load.
@@ -83,6 +85,14 @@ func mixes() map[string]mix {
 
 func (c *config) ackPath() string { return filepath.Join(c.Out, "acks") }
 
+// writtenPath holds the bytes that the lives have written so far, limitPath exists
+// once they reached MaxWrite.
+func (c *config) writtenPath() string { return filepath.Join(c.Out, "written") }
+func (c *config) limitPath() string   { return filepath.Join(c.Out, "write-limit") }
+
+// injectedPath is the file a life creates when it injects the defect Fault.
+func (c *config) injectedPath() string { return filepath.Join(c.Out, "injected") }
+
 // runningPath is the file a life creates when its load starts.
 func (c *config) runningPath() string { return filepath.Join(c.Out, "running") }
 
@@ -101,6 +111,8 @@ type life struct {
 	held    *paged.Snapshot // of faultSnapshot
 
 	stop   atomic.Bool
+	full   atomic.Bool  // the write limit is reached: the life ends
+	pause  atomic.Int64 // of a writer after an operation, to keep within the write limit
 	failed atomic.Bool
 
 	conflicts, cancels, cancelledCommits, tooOld, longReads, checks atomic.Uint64
@@ -116,7 +128,7 @@ func runLife(args []string) int {
 		return lifeFailed
 	case l.failed.Load():
 		return lifeFailed
-	case l.cfg.Kill:
+	case l.cfg.Kill && !l.full.Load():
 		return lifeSurvived
 	}
 	return 0
@@ -181,7 +193,7 @@ func (l *life) run(args []string) (err error) {
 	if err := l.verify(1); err != nil {
 		return errors.Join(err, l.close())
 	}
-	for segment := 0; segment <= c.Reopens && !l.failed.Load(); segment++ {
+	for segment := 0; segment <= c.Reopens && !l.failed.Load() && !l.full.Load(); segment++ {
 		if err := l.recheck(); err != nil {
 			return err
 		}
@@ -244,7 +256,8 @@ func (l *life) drain() error {
 	limit := min(max(l.cfg.RunFor, 5*time.Second), opTimeout)
 	p := l.o.Paged().Components().Purger
 	begin := time.Now()
-	for p.Stats().History > 0 {
+	// The history is that of the last pass; a store just opened has not had one.
+	for before := p.Stats().Passes; p.Stats().Passes < before+2 || p.Stats().History > 0; {
 		if time.Since(begin) > limit {
 			return fmt.Errorf("purge did not catch up in %v without load: %+v", limit, p.Stats())
 		}
@@ -339,6 +352,9 @@ func (l *life) load(d time.Duration) {
 	defer cancel()
 	if l.cfg.Fault == faultSnapshot {
 		l.held = l.o.Paged().BeginRead()
+		if err := l.injected("a snapshot"); err != nil {
+			l.fail("life", "%v", err)
+		}
 	}
 	var wg sync.WaitGroup
 	seed := func(role, i int) *rand.Rand {

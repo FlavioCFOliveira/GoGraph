@@ -11,8 +11,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
-// maxVersions bounds a walk down one record's version chain.
-const maxVersions = 4096
+// tooLong describes a version chain that did not end within versionBound.
+const tooLong = "version chain longer than the undo history: a cycle"
 
 // tokenInfo is one token of the TOKENS tree (§12.2).
 type tokenInfo struct {
@@ -421,10 +421,15 @@ func (c *checker) undoUpdate(v record.Header, tk undo.TargetKind, target uint64)
 	return u, true, ""
 }
 
+// versionBound bounds the versions a walk down one chain visits: the head, and
+// one for each undo record of the live history, which holds one before-image. A
+// longer walk visited some record twice.
+func (c *checker) versionBound() int { return len(c.s3.liveRec) + 1 }
+
 // resolveSchema returns the committed version of the schema entry whose
 // head is (h, body).
 func (c *checker) resolveSchema(h record.Header, body []byte) (record.Header, []byte, bool, string) {
-	for range maxVersions {
+	for range c.versionBound() {
 		if !c.isLoser(h) {
 			return h, body, false, ""
 		}
@@ -437,13 +442,13 @@ func (c *checker) resolveSchema(h record.Header, body []byte) (record.Header, []
 		}
 		h, body = u.prev, u.image
 	}
-	return h, body, false, "version chain longer than the walk bound"
+	return h, body, false, tooLong
 }
 
 // resolveHeader returns the committed header of a versioned entry whose head
 // is h: dense entries and user-key entries keep only their header in undo.
 func (c *checker) resolveHeader(h record.Header, tk undo.TargetKind, target uint64) (record.Header, bool, string) {
-	for range maxVersions {
+	for range c.versionBound() {
 		if !c.isLoser(h) {
 			return h, false, ""
 		}
@@ -456,7 +461,7 @@ func (c *checker) resolveHeader(h record.Header, tk undo.TargetKind, target uint
 		}
 		h = u.prev
 	}
-	return h, false, "version chain longer than the walk bound"
+	return h, false, tooLong
 }
 
 // nodeVersion is one version of a node record.
@@ -471,7 +476,7 @@ type nodeVersion struct {
 // result describes a chain that could not be read.
 func (c *checker) nodeVersions(r *nodeRec, yield func(v nodeVersion, inserted bool) bool) string {
 	v := nodeVersion{slot: r.slot, body: r.body}
-	for range maxVersions {
+	for range c.versionBound() {
 		if !yield(v, false) {
 			return ""
 		}
@@ -488,7 +493,7 @@ func (c *checker) nodeVersions(r *nodeRec, yield func(v nodeVersion, inserted bo
 		}
 		v = next
 	}
-	return "version chain longer than the walk bound"
+	return tooLong
 }
 
 // olderNode returns the version of node id that v replaced, read from v's
@@ -524,7 +529,7 @@ type relVersion struct {
 // relVersions is nodeVersions for relationship r.
 func (c *checker) relVersions(r *relRec, yield func(v relVersion, inserted bool) bool) string {
 	v := relVersion{slot: r.slot, body: r.body}
-	for range maxVersions {
+	for range c.versionBound() {
 		if !yield(v, false) {
 			return ""
 		}
@@ -541,7 +546,7 @@ func (c *checker) relVersions(r *relRec, yield func(v relVersion, inserted bool)
 		}
 		v = next
 	}
-	return "version chain longer than the walk bound"
+	return tooLong
 }
 
 // olderRel is olderNode for relationship id.
@@ -570,7 +575,7 @@ func (c *checker) olderRel(id uint64, v *relVersion) (older relVersion, inserted
 // unreadable loser chain is a finding.
 func (c *checker) committedNode(r *nodeRec) (nodeVersion, bool) {
 	v := nodeVersion{slot: r.slot, body: r.body}
-	for range maxVersions {
+	for range c.versionBound() {
 		if !c.isLoser(v.slot.Header) {
 			return v, true
 		}
@@ -587,14 +592,14 @@ func (c *checker) committedNode(r *nodeRec) (nodeVersion, bool) {
 		}
 		v = next
 	}
-	c.addPage(KindMVCC, pagefile.FileKindNodes, r.page, int64(r.off), "node %d: loser chain longer than the walk bound", r.id)
+	c.addPage(KindMVCC, pagefile.FileKindNodes, r.page, int64(r.off), "node %d: loser %s", r.id, tooLong)
 	return v, false
 }
 
 // committedRel is committedNode for relationship r.
 func (c *checker) committedRel(r *relRec) (relVersion, bool) {
 	v := relVersion{slot: r.slot, body: r.body}
-	for range maxVersions {
+	for range c.versionBound() {
 		if !c.isLoser(v.slot.Header) {
 			return v, true
 		}
@@ -611,7 +616,7 @@ func (c *checker) committedRel(r *relRec) (relVersion, bool) {
 		}
 		v = next
 	}
-	c.addPage(KindMVCC, pagefile.FileKindRels, r.page, int64(r.off), "relationship %d: loser chain longer than the walk bound", r.id)
+	c.addPage(KindMVCC, pagefile.FileKindRels, r.page, int64(r.off), "relationship %d: loser %s", r.id, tooLong)
 	return v, false
 }
 

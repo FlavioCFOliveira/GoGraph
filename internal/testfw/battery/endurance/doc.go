@@ -16,6 +16,8 @@
 //     acknowledgement file, which outlives the process. After every open the
 //     expected content is computed again from the numbers and compared with the
 //     store, value by value: a lost, extra or torn write fails.
+//     While the load runs, each writer also reads its item back after every
+//     acknowledged operation, so a loss that a later write covers fails too.
 //   - Isolation, while the load runs. The balances of the shared accounts, which
 //     transfers change under write conflicts, have a constant sum; the counters
 //     of a writer match its items; an acknowledged operation is visible to every
@@ -44,6 +46,9 @@
 //	GOGRAPH_ENDURANCE_DIR=/data/run1    an empty or absent directory for the store
 //	                                    and the results; kept after the run
 //	GOGRAPH_ENDURANCE_MAXDISK=20        the limit of the store directory in GiB
+//
+//	GOGRAPH_ENDURANCE_MAXWRITE=60       the most the run may write in GiB: the writers
+//	                                    slow down to keep within it over the duration
 //
 // The results are samples.csv, lives.log (what each life did) and verdict.txt.
 //

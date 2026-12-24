@@ -48,7 +48,7 @@ func liveOf(t *testing.T, seed uint64, gen string) int64 {
 func TestWorkUnits(t *testing.T) {
 	t.Parallel()
 	const seed = 20261207
-	s, err := script.Parse("units.bench", strings.NewReader("seed = 20261207\nscale = tiny\n---\nStructureGraph(gen: \"rmat\")\nStructureGraph(gen: \"simple\")\nWCC\nWCCParallel\nTarjanSCC\nKCore\nBCC\n"))
+	s, err := script.Parse("units.bench", strings.NewReader("seed = 20261207\nscale = tiny\n---\nStructureGraph(gen: \"rmat\")\nStructureGraph(gen: \"simple\")\nWCC\nWCCParallel\nStructureStore\nWCCStore\nTarjanSCC\nKCore\nBCC\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestWorkUnits(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]int64{}
-	for _, n := range []string{"WCC", "WCCParallel", "TarjanSCC"} {
+	for _, n := range []string{"WCC", "WCCParallel", "WCCStore", "TarjanSCC"} {
 		want[n] = liveOf(t, seed, csrfix.GenRMAT)
 	}
 	for _, n := range []string{"KCore", "BCC"} {

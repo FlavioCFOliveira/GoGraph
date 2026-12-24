@@ -32,6 +32,7 @@ const (
 	envMix      = "GOGRAPH_ENDURANCE_MIX"
 	envDir      = "GOGRAPH_ENDURANCE_DIR"
 	envMaxDisk  = "GOGRAPH_ENDURANCE_MAXDISK"
+	envMaxWrite = "GOGRAPH_ENDURANCE_MAXWRITE"
 
 	shortDuration = 5 * time.Second
 	soakDuration  = 2 * time.Minute
@@ -64,6 +65,7 @@ type spec struct {
 	duration        time.Duration
 	seed            uint64
 	maxDisk         int64
+	maxWrite        int64    // 0 for no limit
 	lives           []config // the plan
 }
 
@@ -106,11 +108,15 @@ func run(t *testing.T, r *rand.Rand, s *spec) *outcome {
 	for i := range s.lives {
 		c := &s.lives[i]
 		c.Dir, c.Out, c.Seed, c.Mix, c.Fault, c.Life = filepath.Join(s.dir, "store"), s.dir, s.seed, s.mix, s.fault, i
-		c.Start, c.MaxDisk = begin, s.maxDisk
+		c.Start, c.MaxDisk, c.MaxWrite, c.Duration = begin, s.maxDisk, s.maxWrite, s.duration
 		c.Sample = max(c.RunFor/300, 50*time.Millisecond)
 		// The kill falls anywhere in the last tenth.
 		if out.failure = oneLife(t, c, c.RunFor-time.Duration(r.Int64N(int64(c.RunFor)/10))); out.failure != "" {
 			return out
+		}
+		if _, err := os.Stat(c.limitPath()); err == nil {
+			fmt.Fprintf(&out.report, "ended after life %d and %v: the write limit is reached\n", i, time.Since(begin).Round(time.Second))
+			break
 		}
 	}
 	judgeRun(t, s, out)
@@ -164,7 +170,8 @@ func oneLife(t *testing.T, c *config, killAfter time.Duration) string {
 	if c.Kill && killedBySIGKILL(err) && ctx.Err() != nil {
 		return ""
 	}
-	if err == nil && !c.Kill {
+	_, full := os.Stat(c.limitPath())
+	if err == nil && (!c.Kill || full == nil) {
 		return ""
 	}
 	return fmt.Sprintf("life %d ended with %v\n%s", c.Life, err, stderr)
@@ -219,7 +226,7 @@ func judgeRun(t *testing.T, s *spec, out *outcome) {
 			one("life "+strconv.Itoa(n), m, byLife[n])
 		}
 	}
-	for _, c := range []int{colWrites, colWriteP50, colWriteP99, colReads, colReadP50, colReadP99} {
+	for _, c := range []int{colWrites, colWriteP50, colWriteP99, colReads, colReadP50, colReadP99, colSyncs, colCheckpointMS} {
 		q := func(rows [][columns]float64) float64 {
 			ys := make([]float64, 0, len(rows))
 			for i := range rows {
@@ -280,12 +287,14 @@ func TestEndurance(t *testing.T) {
 		}
 		s.duration = d
 	}
-	if v := os.Getenv(envMaxDisk); v != "" {
-		n, err := strconv.ParseInt(v, 10, 32)
-		if err != nil || n < 1 {
-			t.Fatalf("%s=%q is no number of GiB", envMaxDisk, v)
+	for name, limit := range map[string]*int64{envMaxDisk: &s.maxDisk, envMaxWrite: &s.maxWrite} {
+		if v := os.Getenv(name); v != "" {
+			n, err := strconv.ParseInt(v, 10, 32)
+			if err != nil || n < 1 {
+				t.Fatalf("%s=%q is no number of GiB", name, v)
+			}
+			*limit = n << 30
 		}
-		s.maxDisk = n << 30
 	}
 	names := slices.Sorted(maps.Keys(mixes()))
 	if s.mix == "" {
@@ -319,12 +328,13 @@ func TestEndurance(t *testing.T) {
 
 // TestChecksDetectDefects injects one defect at a time and requires the battery to
 // report it: a defect of the data and a snapshot that stays open by a check that
-// fails, a leak by the growth of its measure. A run without a defect is TestEndurance.
+// fails, a leak by the growth of its measure. It fails when the defect was not
+// injected. A run without a defect is TestEndurance.
 func TestChecksDetectDefects(t *testing.T) {
 	testfw.Begin(t)
 	for _, c := range []struct{ fault, fails, grows string }{
-		{faultLostWrite, "FAILED", ""},
-		{faultTornWrite, "FAILED", ""},
+		{faultLostWrite, "FAILED read", ""}, // by the writer that reads back or by a reader
+		{faultTornWrite, "FAILED read", ""},
 		{faultSnapshot, "purge did not catch up", ""},
 		{faultGoroutine, "", columnNames[colGoroutines]},
 		{faultFile, "", columnNames[colFiles]},
@@ -336,6 +346,11 @@ func TestChecksDetectDefects(t *testing.T) {
 			s := &spec{duration: 4 * time.Second, seed: r.Uint64(), maxDisk: 20 << 30, mix: "balanced", fault: c.fault, dir: env.TempDir()}
 			s.lives = []config{{RunFor: s.duration, Samples: 3 * minSamples}}
 			out := run(t, r, s)
+			injected, err := os.ReadFile(filepath.Join(s.dir, "injected"))
+			if err != nil {
+				t.Fatalf("the defect was not injected, so the run proves nothing: %v\n%s", err, out.failure)
+			}
+			t.Logf("injected: %s", injected)
 			grows := strings.Join(out.grows, "\n")
 			if c.fails != "" {
 				if !strings.Contains(out.failure, c.fails) {

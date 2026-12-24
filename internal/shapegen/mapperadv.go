@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -22,22 +24,21 @@ import (
 // # Determinism and cache
 //
 // [GenerateShardZeroKeys] returns the same byte-for-byte slice on
-// every call for a given n, regardless of process or platform.
-// Generation is fast (≈ 100 ns per accepted key on x86_64) but the
-// first call materialises a sizeable corpus (n = 1e5 needs ≈ 25 M
-// rejected candidates because acceptance is 1 / shard-count). To
-// amortise that cost across `go test` reinvocations, the function
-// transparently caches its output under
-// testdata/shapegen/mapper_shard0_keys.txt; subsequent calls with the
-// same or smaller n replay from the cache.
+// every call for a given n, regardless of process or platform. A key
+// is accepted with probability 1 / shard-count, so a sizeable corpus
+// is expensive (n = 1e5 tries about 25 M candidates). The first 1e5
+// keys are therefore checked into the repository, under
+// testdata/shapegen/mapper_shard0_keys.txt; a longer request continues
+// from the last of them, and the process keeps the result in memory.
 //
-// The cache file is checked into the repository: it is a
-// deterministic artefact of (a) the FNV-1a constants pinned in
-// [graph.fnv1aString] and (b) the candidate-string format pinned by
-// this file. Either change invalidates the cache; the generator
-// detects the invalidation by hashing the first cached entry and
-// regenerates the file when the first cached key no longer routes
-// to shard 0.
+// The file is a deterministic artefact of (a) the FNV-1a constants
+// pinned in [graph.fnv1aString] and (b) the candidate-string format
+// pinned by this file. The generator only reads it: when the first key
+// no longer routes to shard 0 it computes every key again, and
+//
+//	go test -run TestMapperAdv_TrackedKeys ./internal/shapegen -shapegen-update
+//
+// rewrites the file.
 //
 // # Runtime shard-count discovery
 //
@@ -65,8 +66,8 @@ var shardZeroKeyCache struct {
 // pinned by [graph.Mapper]. The returned slice is deterministic
 // across processes and platforms.
 //
-// The first call materialises (or refreshes) the on-disk cache; later
-// calls within the same process replay from memory in O(n).
+// The first call reads the tracked keys; later calls within the same
+// process replay from memory in O(n). It writes no file.
 //
 // n must be > 0; the helper panics on n <= 0 because the catalogue
 // has no use case for an empty corpus.
@@ -85,19 +86,15 @@ func GenerateShardZeroKeys(n int) []string {
 	return out
 }
 
-// ensureShardZeroKeys returns at least n shard-0 keys, hitting the
-// on-disk cache when valid and regenerating it when stale or short.
-// The function is internal to this file and is invoked under the
-// in-memory cache lock.
+// ensureShardZeroKeys returns at least n shard-0 keys: the tracked ones
+// when valid, extended when they are too few. The function is internal
+// to this file and is invoked under the in-memory cache lock.
 func ensureShardZeroKeys(n int) []string {
-	path := shardZeroKeyCacheAbsPath()
-	cached, ok := loadShardZeroCache(path)
-	if ok && len(cached) >= n && cacheIsValid(cached) {
-		return cached
+	cached, ok := loadShardZeroCache(shardZeroKeyCacheAbsPath())
+	if !ok || !cacheIsValid(cached) {
+		cached = nil
 	}
-	keys := computeShardZeroKeys(n)
-	_ = saveShardZeroCache(path, keys)
-	return keys
+	return extendShardZeroKeys(cached, n)
 }
 
 // shardZeroKeyCacheAbsPath resolves the package-relative cache path
@@ -131,11 +128,15 @@ func loadShardZeroCache(path string) ([]string, bool) {
 }
 
 // cacheIsValid verifies that the first cached key still routes to
-// shard 0 under the active hash configuration. Any drift in
+// shard 0 under the active hash configuration, and that the last one
+// names the candidate to continue from. Any drift in
 // [graph.fnv1aString] or [graph.MapperShardCount] flips the bit and
 // triggers full regeneration.
 func cacheIsValid(keys []string) bool {
 	if len(keys) == 0 {
+		return false
+	}
+	if _, err := candidateIndex(keys[len(keys)-1]); err != nil {
 		return false
 	}
 	m := graph.NewMapper[string]()
@@ -143,51 +144,45 @@ func cacheIsValid(keys []string) bool {
 	return graph.MapperShardOf(id) == 0
 }
 
-// saveShardZeroCache writes the keys to path, one per line. The
-// directory tree is created on demand so the function works from
-// fresh checkouts. Errors are surfaced but never panic — a failure
-// to save is harmless: subsequent invocations regenerate.
-func saveShardZeroCache(path string, keys []string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304 -- testdata path inside the repo.
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	w := bufio.NewWriter(f)
-	for _, k := range keys {
-		if _, err := w.WriteString(k); err != nil {
-			return err
-		}
-		if err := w.WriteByte('\n'); err != nil {
-			return err
-		}
-	}
-	return w.Flush()
+// candidatePrefix starts every candidate string.
+const candidatePrefix = "k-"
+
+// candidateIndex returns the i of the candidate string "k-<i>".
+func candidateIndex(key string) (int, error) {
+	return strconv.Atoi(strings.TrimPrefix(key, candidatePrefix))
 }
 
-// computeShardZeroKeys brute-forces strings whose FNV-1a hash modulo
-// the active mapper shard count equals 0. Candidate strings are
-// "k-<i>" for i = 0, 1, 2, ...; the prefix is short to keep the inner
-// loop cache-friendly and the suffix increments monotonically so the
-// generated set is deterministic across runs.
+// extendShardZeroKeys brute-forces strings whose FNV-1a hash modulo
+// the active mapper shard count equals 0, until keys holds n. Candidate
+// strings are "k-<i>" for i = 0, 1, 2, ..., continuing after the last
+// of keys; the prefix is short to keep the inner loop cache-friendly
+// and the suffix increments monotonically so the generated set is
+// deterministic across runs.
 //
 // Acceptance probability is 1 / [graph.MapperShardCount], so n = 1e5
 // requires roughly n * shardCount candidate evaluations. At shard
 // count 256 this is ≈ 25 M evaluations; FNV-1a over 6-12 byte
 // strings runs ≈ 100 Mops/s on x86_64, putting the worst-case
 // generation cost at ≈ 250 ms.
-func computeShardZeroKeys(n int) []string {
-	keys := make([]string, 0, n)
+func extendShardZeroKeys(keys []string, n int) []string {
+	if len(keys) >= n {
+		return keys
+	}
+	start := 0
+	if len(keys) > 0 {
+		last, err := candidateIndex(keys[len(keys)-1])
+		if err != nil {
+			panic(fmt.Sprintf("shapegen: extending keys that end with %q", keys[len(keys)-1]))
+		}
+		start = last + 1
+	}
+	keys = slices.Grow(keys, n-len(keys))
 	m := graph.NewMapper[string]()
 	// Pre-size the candidate buffer so the inner loop avoids
 	// strconv.Itoa's allocator path on every iteration.
 	buf := make([]byte, 0, 16)
-	for i := 0; len(keys) < n; i++ {
-		buf = buf[:0]
-		buf = append(buf, 'k', '-')
+	for i := start; len(keys) < n; i++ {
+		buf = append(buf[:0], candidatePrefix...)
 		buf = strconv.AppendInt(buf, int64(i), 10)
 		s := string(buf)
 		if graph.MapperShardOf(m.Intern(s)) == 0 {

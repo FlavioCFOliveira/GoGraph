@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // The columns of samples.csv. The time is the seconds since the run started;
@@ -42,6 +44,9 @@ const (
 	colReads
 	colReadP50
 	colReadP99
+	colSyncs
+	colCheckpointMS
+	colWritten
 	columns
 )
 
@@ -49,6 +54,7 @@ var columnNames = [columns]string{
 	"seconds", "life", "heap", "rss", "goroutines", "files", "store_bytes", "wal_bytes", "undo_live_bytes",
 	"purge_history", "purge_lag_ts", "redo_distance", "checkpoints", "revoked", "conflicts",
 	"writes_s", "write_p50_us", "write_p99_us", "reads_s", "read_p50_us", "read_p99_us",
+	"wal_syncs_s", "checkpoint_ms", "written_bytes",
 }
 
 // histogram counts latencies in buckets of an eighth of a power of two.
@@ -87,12 +93,64 @@ type sampler struct {
 	parent        int
 	last          time.Time
 	taken         int
+	syncs         uint64 // of the WAL at the last sample
+	written       int64  // by the lives before
 	writes, reads histogram
 }
 
 func newSampler(l *life) (*sampler, error) {
 	f, err := os.OpenFile(filepath.Join(l.cfg.Out, "samples.csv"), os.O_APPEND|os.O_WRONLY, 0o600)
-	return &sampler{l: l, f: f, parent: os.Getppid(), last: time.Now()}, err
+	s := &sampler{l: l, f: f, parent: os.Getppid(), last: time.Now()}
+	if b, rerr := os.ReadFile(l.cfg.writtenPath()); rerr == nil {
+		s.written, _ = strconv.ParseInt(string(b), 10, 64) // 0 for the first life
+	}
+	return s, err
+}
+
+// budget returns the bytes that the run has written so far and keeps it within
+// MaxWrite: it slows the writers down when they are ahead of the share of the time
+// that has passed, and ends the life when the limit is reached.
+func (s *sampler) budget() (int64, error) {
+	l, c := s.l, s.l.o.Paged().Components()
+	n, ok := processWritten()
+	if !ok {
+		// The engine's own count since the store was opened: a lower bound.
+		n = int64(c.WAL.Stats().Bytes) + int64(c.Pager.Stats().PagesWritten)*pagefile.PageSize
+	}
+	n += s.written
+	if err := os.WriteFile(l.cfg.writtenPath(), strconv.AppendInt(nil, n, 10), 0o600); err != nil || l.cfg.MaxWrite == 0 {
+		return n, err
+	}
+	if n >= l.cfg.MaxWrite {
+		l.full.Store(true)
+		l.stop.Store(true)
+		l.logf("write limit reached: %d bytes", n)
+		return n, os.WriteFile(l.cfg.limitPath(), nil, 0o600)
+	}
+	pause := l.pause.Load()
+	if share := time.Since(l.cfg.Start).Seconds() / l.cfg.Duration.Seconds(); float64(n) > share*float64(l.cfg.MaxWrite) {
+		pause = min(pause+pause/4+int64(time.Millisecond), int64(time.Second))
+	} else {
+		pause -= pause / 5
+	}
+	l.pause.Store(pause)
+	return n, nil
+}
+
+// processWritten returns the bytes that the process caused to be written to
+// storage; ok is false where the system does not tell.
+func processWritten() (n int64, ok bool) {
+	b, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.Lines(string(b)) {
+		if v, found := strings.CutPrefix(line, "write_bytes: "); found {
+			n, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n, err == nil
+		}
+	}
+	return 0, false
 }
 
 func (s *sampler) close() error { return s.f.Close() }
@@ -103,8 +161,11 @@ func (s *sampler) sample() error {
 	if os.Getppid() != s.parent {
 		return errors.New("the parent process ended")
 	}
-	if err := s.l.leaks.leak(s.l.cfg.Fault); err != nil {
-		return err
+	switch s.l.cfg.Fault {
+	case faultGoroutine, faultFile, faultHeap:
+		if err := errors.Join(s.l.leaks.leak(s.l.cfg.Fault), s.l.injected("leaks at every sample")); err != nil {
+			return err
+		}
 	}
 	var v [columns]float64
 	l, c := s.l, s.l.o.Paged().Components()
@@ -130,9 +191,20 @@ func (s *sampler) sample() error {
 	v[colRevoked], v[colConflicts] = float64(c.Retention.Stats().Revoked), float64(l.conflicts.Load())
 	n, p50, p99 := s.writes.take()
 	v[colWrites], v[colWriteP50], v[colWriteP99] = float64(n)/window, p50, p99
+	syncs := c.WAL.Stats().Syncs
+	if syncs >= s.syncs { // less after the store was opened again: no rate for this window
+		v[colSyncs] = float64(syncs-s.syncs) / window
+	}
+	s.syncs = syncs
+	v[colCheckpointMS] = float64(cp.LastDurationNS) / 1e6
 	n, p50, p99 = s.reads.take()
 	v[colReads], v[colReadP50], v[colReadP99] = float64(n)/window, p50, p99
 
+	written, err := s.budget()
+	if err != nil {
+		return err
+	}
+	v[colWritten] = float64(written)
 	var b []byte
 	for i := range v {
 		if i > 0 {

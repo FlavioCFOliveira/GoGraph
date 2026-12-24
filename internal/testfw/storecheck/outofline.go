@@ -98,7 +98,7 @@ func (c *checker) accountNode(r *nodeRec) {
 	v := nodeVersion{slot: r.slot, body: r.body}
 	// The committed head of a live node was decoded, claiming, by loadNodes.
 	decoded := c.s3.nodes[r.id] != nil && !c.isLoser(r.slot.Header)
-	for range maxVersions {
+	for range c.versionBound() {
 		if v.slot.Header.Has(record.FlagHasDyn) {
 			c.s3.refRuns[v.slot.DynRef] = struct{}{}
 		}
@@ -130,7 +130,7 @@ func (c *checker) accountNode(r *nodeRec) {
 func (c *checker) accountRel(r *relRec) {
 	v := relVersion{slot: r.slot, body: r.body}
 	decoded := c.s3.rels[r.id] != nil && !c.isLoser(r.slot.Header)
-	for range maxVersions {
+	for range c.versionBound() {
 		if v.slot.Header.Has(record.FlagHasDyn) {
 			c.s3.refRuns[v.slot.DynRef] = struct{}{}
 		}
@@ -167,7 +167,7 @@ func (c *checker) accountSchemaHistory() error {
 		id := binary.BigEndian.Uint32(e.key)
 		c.accountSchemaText(id, e.val[record.RecordHeaderBytes:])
 		h := headerOf(e.val)
-		for range maxVersions {
+		for range c.versionBound() {
 			u, live, _ := c.undoUpdate(h, undo.TargetSchema, 0)
 			if !live || u.flags&undo.FlagInserted != 0 {
 				break

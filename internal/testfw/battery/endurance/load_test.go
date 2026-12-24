@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -24,7 +25,9 @@ const (
 	faultGoroutine = "goroutine"  // goroutines are leaked
 	faultFile      = "file"       // open files are leaked
 	faultHeap      = "heap"       // memory is leaked
-	faultAt        = 20           // the first create of writer 0 from here on is lost or torn
+	// The write that is lost or torn is the first one of writer 0 from an operation
+	// between these two on, whatever its kind, that changes an item.
+	faultFrom, faultTo = 20, 120
 )
 
 // leaks holds what an injected defect did.
@@ -139,9 +142,9 @@ func counters(w, after *writer) statement {
 func (l *life) write(ctx context.Context, w *writer, r *rand.Rand) {
 	for !l.stop.Load() {
 		o := w.next()
-		before := *w
+		before, old := *w, w.slots[o.slot]
 		w.apply(&o) // the slots now hold the content after o; before holds the counters
-		if err := l.commit(ctx, &before, &o, w, r); err != nil {
+		if err := l.commitOrFail(ctx, &before, &o, w, r, old != w.slots[o.slot]); err != nil {
 			l.fail("write", "writer %d, operation %d (%+v): %v", w.id, w.seq, o, err)
 			return
 		}
@@ -149,23 +152,72 @@ func (l *life) write(ctx context.Context, w *writer, r *rand.Rand) {
 			l.fail("write", "acknowledgement: %v", err)
 			return
 		}
+		if err := l.readBack(ctx, w, o.slot); err != nil {
+			l.fail("read back", "writer %d, operation %d (%+v) is acknowledged: %v", w.id, w.seq, o, err)
+			return
+		}
+		for left := time.Duration(l.pause.Load()); left > 0 && !l.stop.Load(); left -= 10 * time.Millisecond {
+			time.Sleep(min(left, 10*time.Millisecond))
+		}
 	}
+}
+
+// commitOrFail is commit, or the injected defect: the operation that changes the
+// item is lost or commits its counters only.
+func (l *life) commitOrFail(ctx context.Context, w *writer, o *op, after *writer, r *rand.Rand, changes bool) error {
+	fault := l.cfg.Fault
+	if w.id != 0 || l.leaks.write || !changes || w.seq < faultFrom+l.cfg.Seed%(faultTo-faultFrom) || fault != faultLostWrite && fault != faultTornWrite {
+		return l.commit(ctx, w, o, after, r)
+	}
+	l.leaks.write = true
+	if fault == faultTornWrite {
+		c := counters(w, after)
+		if err := l.query(ctx, l.eng.RunInTxAny, c.text, c.params, nil); err != nil {
+			return err
+		}
+	}
+	return l.injected("operation %d (%+v)", after.seq, *o)
+}
+
+// injected records that the defect of the configuration was injected.
+func (l *life) injected(format string, args ...any) error {
+	return os.WriteFile(l.cfg.injectedPath(), fmt.Appendf(nil, format, args...), 0o600)
+}
+
+// readBack requires the item of slot s and the counters of w to be what the
+// operation that w has just acknowledged left. The other checks look at a writer
+// from time to time and could miss a lost write that a later one covers.
+func (l *life) readBack(ctx context.Context, w *writer, s int) error {
+	none := num(nil)
+	want := []int64{int64(w.seq), w.n, w.sum, none, none, none, none, none, none, none}
+	if it := &w.slots[s]; it.live {
+		copy(want[3:], []int64{int64(s), it.v, int64(it.body), int64(it.bodyLen), int64(w.id)})
+		if it.linked {
+			copy(want[8:], []int64{int64(it.weight), int64(it.to)})
+		}
+	}
+	rows := 0
+	err := l.query(ctx, l.eng.RunAny, `MATCH (c:Writer {id: $w}) OPTIONAL MATCH (i:Item {k: $k}) OPTIONAL MATCH (x:Writer)-[:OWNS]->(i) OPTIONAL MATCH (i)-[r:LINK]->(j:Item)
+RETURN c.seq, c.n, c.sum, i.s, i.v, i.b, i.bl, x.id, r.q, j.s`, map[string]any{"w": w.id, "k": key(w.id, s)}, func(row []expr.Value) error {
+		rows++
+		got := make([]int64, 0, len(row))
+		for _, v := range row {
+			got = append(got, num(v))
+		}
+		if !slices.Equal(got, want) {
+			return fmt.Errorf("the store holds operation, items, sum, slot, value, body, length, owner, link and target %v, want %v (%d is none)", got, want, none)
+		}
+		return nil
+	})
+	if err == nil && rows != 1 {
+		return fmt.Errorf("reading it back gives %d rows, want 1", rows)
+	}
+	return err
 }
 
 // commit runs o until it is committed: a conflict or a cancelled context runs it
 // again. The caller stops the load only between operations.
 func (l *life) commit(ctx context.Context, w *writer, o *op, after *writer, r *rand.Rand) error {
-	if w.id == 0 && w.seq >= faultAt && o.kind == opCreate && !l.leaks.write { // no later write heals a missing item
-		switch l.cfg.Fault {
-		case faultLostWrite:
-			l.leaks.write = true
-			return nil
-		case faultTornWrite:
-			l.leaks.write = true
-			c := counters(w, after)
-			return l.query(ctx, l.eng.RunInTxAny, c.text, c.params, nil)
-		}
-	}
 	begin := time.Now()
 	defer func() { l.sampler.writes.observe(time.Since(begin)) }()
 	for attempt := 0; ; attempt++ {

@@ -593,7 +593,7 @@ Per family:
 | `frontend` | `frontend/corpus.bench` | `cypher`, `cypher/ast`, `cypher/ir`, `cypher/parser`, `cypher/parser/gen`, `cypher/sema` |
 | `graphcore` | `graphcore/core.bench` | `ds`, `graph`, `graph/adjlist`, `graph/csr`, `graph/generation` |
 | `paths` | `paths/*.bench` | `graph/csr`, `search` |
-| `structure` | `structure/structure.bench` | `graph/csr`, `search` |
+| `structure` | `structure/structure.bench` | `graph/csr`, `graph/csr/storecsr`, `search`, `search/internal/storeproj` |
 | `analytics` | `analytics/analytics.bench` | `graph/csr`, `search/centrality`, `search/community`, `search/flow` |
 | `tier2` | `tier2/tier2.bench` | `search/centrality`, `search/extern`, `store/bulk`, `store/csrfile` |
 | `lpgmvcc` | `lpgmvcc/*.bench` | `graph/lpg`, `graph/lpg/schema`, `graph/mvcc` |
@@ -655,6 +655,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `BCC` | node | graph: string = simple | search, graph/csr |
 | `BFS` | node | graph: string = rmat | search, graph/csr |
 | `BFSDirectionOpt` | node | graph: string = rmat | search, graph/csr |
+| `BSIAggregate` | query |  | cypher, graph/index/bsi, store/index |
+| `BSIBuild` | entry |  | cypher, graph/index/bsi, store/index |
 | `BellmanFord` | node | graph: string = negdag | search, graph/csr |
 | `Betweenness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `BetweennessParallel` | node | workers: int = 4, graph: string = rmat | search/centrality, graph/csr |
@@ -794,6 +796,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `StoreOpen` | open |  | store, store/recovery, graph/lpg/paged, store/wal, store/pagefile, store/record, store/undo, graph/codec |
 | `StructureGraph` | arc (fixture build) | gen: string = rmat, name: string, nodes: int = 0, degree: int = 8 | graph/csr, internal/shapegen |
 | `StructureSources` | feed (fixture build) | width: int = 0 |  |
+| `StructureStore` | arc (fixture build) | graph: string = rmat | store/bulk, graph/lpg/paged, bench/perf/fixture |
 | `TarjanSCC` | node | graph: string = rmat | search, graph/csr |
 | `Tier2Sources` | feed (fixture build) | width: int = 0 |  |
 | `TopologicalSort` | node | graph: string = dag | search, graph/csr |
@@ -803,6 +806,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `WALOpen` | log (fixture build) |  | store/wal |
 | `WCC` | node | graph: string = rmat | search, graph/csr |
 | `WCCParallel` | node | workers: int = 4, graph: string = rmat | search, graph/csr |
+| `WCCStore` | node |  | search, graph/csr, graph/csr/storecsr, search/internal/storeproj, store/kernel |
 | `WeightedBetweenness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `YenK` | path | k: int = 4, impl: string = yen, graph: string = grid | search, graph/csr |
 
