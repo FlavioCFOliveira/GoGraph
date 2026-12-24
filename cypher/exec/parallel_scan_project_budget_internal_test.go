@@ -95,7 +95,7 @@ func TestParallelScanProject_BatchedRowOvershootStructural(t *testing.T) {
 	}
 
 	w := max(1, int64(len(op.results))) // the workers of Init; with one processor the operator is its own
-	fr := op.flushRows          // the batch Init actually sized
+	fr := op.flushRows                  // the batch Init actually sized
 	got := int64(len(rows))
 
 	// Non-vacuity: if the batch were 1 this test would be measuring the
