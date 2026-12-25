@@ -15,7 +15,6 @@ package cypher_test
 // power control still gate every push, together.
 
 import (
-	"slices"
 	"testing"
 	"time"
 
@@ -47,13 +46,19 @@ func processOf(s []cycleSample) []uint64 {
 }
 
 // allocRatio is THE gated statistic (rmp #2589): the bytes the last wipe
-// allocated over the most any wipe of the first half did, each counted by
+// allocated over the mean of the first half of the wipes, each counted by
 // [wipeAlloc], so that the engine's background goroutines do not move it (rmp #3829).
 // Not over the first wipe alone: the first ones may allocate up to a quarter less than
-// those that follow, which are equal (rmp #3623). A cost that
-// grows with every cycle doubles from the third to the sixth.
+// those that follow, which are equal (rmp #3623). Not over the most of them: a cost that
+// grows with every cycle then only doubles, less the fixed cost of a wipe, which left the
+// control below a tenth of room.
 func allocRatio(v []uint64) float64 {
-	return float64(v[len(v)-1]) / float64(slices.Max(v[:len(v)/2]))
+	half := v[:len(v)/2]
+	var sum uint64
+	for _, b := range half {
+		sum += b
+	}
+	return float64(v[len(v)-1]) * float64(len(half)) / float64(sum)
 }
 
 // TestDeleteDoesNotDegradeAcrossCycles is the rmp #2400 gate: wiping a fixed
@@ -105,7 +110,7 @@ func TestDetachDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
 // its power reads exactly like a gate that is passing. Cycle i wipes i×4 000
 // nodes, so the last cycle does 6x the first cycle's work. The bytes the wipe
 // allocates grow less than that, because each cycle also has a fixed cost: the
-// ratio was 1.73 to 2.08 over 20 runs on a loaded host, against 0.98 to 1.21 for
+// ratio was 2.31 to 2.72 over 13 runs on a loaded host, against 0.98 to 1.28 for
 // the healthy gates.
 //
 // A failure here means the short-layer gates can no longer see a

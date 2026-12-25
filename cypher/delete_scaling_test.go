@@ -349,7 +349,7 @@ func wipeAlloc(t *testing.T) uint64 {
 // maxAllocRatio is the threshold of the allocation gates. The bytes a wipe
 // allocates ([wipeAlloc]) hardly depend on the scheduler, so it can be tighter:
 // TestDeleteCycleGateDetectsDegradation records both sides (rmp #3829).
-const maxAllocRatio = 1.5
+const maxAllocRatio = 1.7
 
 // singleStatementDeleteBudget bounds the one-statement delete below. The
 // assessment found that a single-statement delete of about 90 000 nodes
