@@ -109,3 +109,13 @@ func SetPurgePassEnd(p *Purger, f func()) {
 // SetPurgeIdle makes the worker wait d after a pass that ran to its end, so that only a wake
 // begins the next one. Test-only seam (rmp #4019).
 func SetPurgeIdle(p *Purger, d time.Duration) { p.idle.Store(int64(d)) }
+
+// SetLoadStep installs f to run before the load of a stream reads the page before
+// another. A nil f removes it. Test-only seam (task 4127).
+func SetLoadStep(s *Store, f func(stream int)) {
+	if f == nil {
+		s.loadStep.Store(nil)
+		return
+	}
+	s.loadStep.Store(&f)
+}

@@ -1241,24 +1241,77 @@ func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
 			st.lastTxHdr = 0
 			break
 		}
+		if f := s.loadStep.Load(); f != nil {
+			(*f)(si)
+		}
 		prev := pi.Prev
-		if err := s.checkPage(prev); err != nil {
+		pp, err := s.pageBefore(ctx, img, page, &pi, si)
+		if errors.Is(err, ErrCorrupt) {
+			// Purge goes on beside this walk. It may have freed the page since the directory
+			// entry was read, and another stream may have it now (rmp #4127).
+			purged, perr := s.purgedBelow(ctx, si, pi.Seq)
+			if perr != nil {
+				return perr
+			}
+			if purged {
+				st.lastTxHdr = 0
+				break
+			}
 			return s.fail(err)
 		}
-		if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, prev, img); err != nil {
-			return err
-		}
-		pp, err := pageOf(img, prev, si)
 		if err != nil {
-			return s.fail(err)
-		}
-		if pp.Next != page || pp.Seq+1 != pi.Seq {
-			return s.fail(corruptPage(prev, "undo page chain is inconsistent"))
+			return err
 		}
 		page, pi = prev, pp
 	}
 	st.loaded = true
 	return nil
+}
+
+// pageBefore reads into img the page before page, whose header is pi, in the chain of stream si.
+func (s *Store) pageBefore(ctx context.Context, img *[pagefile.PageSize / 8]uint64, page uint64, pi *PageInfo, si int) (PageInfo, error) {
+	prev := pi.Prev
+	if err := s.checkPage(prev); err != nil {
+		return PageInfo{}, err
+	}
+	if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, prev, img); err != nil {
+		return PageInfo{}, err
+	}
+	pp, err := pageOf(img, prev, si)
+	if err == nil && (pp.Next != page || pp.Seq+1 != pi.Seq) {
+		err = corruptPage(prev, "undo page chain is inconsistent")
+	}
+	return pp, err
+}
+
+// purgedBelow reports whether purge may have freed the pages of stream si with a sequence below seq:
+// the head, or the free-from page of a deferred advance, has passed them.
+func (s *Store) purgedBelow(ctx context.Context, si int, seq uint64) (bool, error) {
+	var hdr [8]uint64
+	for {
+		e, err := s.readDirEntry(ctx, si, &hdr)
+		if err != nil {
+			return false, err
+		}
+		if e.HeadPageSeq >= seq {
+			return true, nil
+		}
+		if e.FreeFrom == 0 {
+			return false, nil
+		}
+		var w [8]uint64
+		if err := s.copyWords(ctx, e.FreeFrom, 0, w[:], &hdr); err != nil {
+			return false, err
+		}
+		if pi, err := pageInfo(&w, e.FreeFrom); err == nil && int(pi.Stream) == si {
+			return pi.Seq >= seq, nil
+		}
+		// The free-from page is not one of the stream: purge has gone on since, or it is damaged.
+		again, err := s.readDirEntry(ctx, si, &hdr)
+		if err != nil || again == e {
+			return false, err
+		}
+	}
 }
 
 // pageOf decodes and validates the undo page image img of page, which must

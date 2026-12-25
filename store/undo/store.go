@@ -169,6 +169,10 @@ type Store struct {
 	// not yet logged (logTxHdrState). Test-only seam (sprint 382 D653).
 	logFault atomic.Pointer[func(typ wal.RecordType)]
 
+	// loadStep, when set, runs before loadStream reads the page before another of
+	// stream si. Test-only seam (task 4127).
+	loadStep atomic.Pointer[func(si int)]
+
 	pagesInit    atomic.Uint64
 	records      atomic.Uint64
 	bytes        atomic.Uint64
