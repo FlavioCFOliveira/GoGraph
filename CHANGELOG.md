@@ -635,6 +635,12 @@ deprecated before.
   `x`, without an error; `DELETE p` with such a hint could delete the wrong nodes. v0.19.0 has the fault. A hint that would
   walk a named path of several relationships in another order is not used now, which the result reports as a notification.
   `USING JOIN` with a relationship that an earlier `MATCH` binds failed with "is not in the row" (rmp #4107).
+- The bounds of `shortestPath()` and `allShortestPaths()` are the ones written: an upper bound of 0, as in `[*0..0]` and
+  `[*..0]`, was read as no bound and gave longer paths. A list of relationships that is bound already, as in
+  `MATCH (a)-[r*2]->(c) MATCH p = shortestPath((a)-[r*]->(c))`, was replaced by the list of the path found; it is now
+  refused with `VariableAlreadyBound`. v0.19.0 has both faults: run such statements again. A condition of the search that
+  is no Boolean, `WHERE length(p)`, is an error of its type, as everywhere. For callers of `cypher/exec`: `WithHopBounds`
+  takes a maximum of 0 as 0, and `math.MaxInt` as no bound (rmp #4113).
 - `shortestPath()` and `allShortestPaths()` are shortest paths wherever they stand. In `CALL { … }`, `COUNT { … }`,
   `COLLECT { … }` and `EXISTS { … }` they ran as ordinary paths of variable length, without an error:
   `MATCH (a:A), (c:C) RETURN COUNT { MATCH p = shortestPath((a)-[*]->(c)) }` counted every path, and took as long. And two
@@ -756,6 +762,16 @@ deprecated before.
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
   least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
   were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
+- A variable that is not defined, an unknown function, an aggregate or a missing parameter in the `WHERE` of
+  `COUNT { (n)-->(m) WHERE … }` is refused. The name counted as null and the count was 0, without an error, so
+  `MATCH (n) WHERE COUNT { (n)-->(m) WHERE typo.v = 2 } = 0 DETACH DELETE n` deleted every node. So did a missing
+  parameter in `reduce()`. v0.19.0 is affected (rmp #4116).
+- `duration.inSeconds` and `duration.inDays` between values 200 years or more apart count the offsets, and lose no day
+  before the year -4800. `duration.inSeconds(datetime('1800-01-01T00:00Z'), datetime('2200-01-01T00:00+05:00'))` was
+  18,000 seconds too long. v0.19.0 is affected (rmp #4114).
+- `bolt/server`: the decode of a message takes of `Options.MaxInboundDecodeBytes` what it needs. It took at least 1 MiB
+  for a moment, so with a small limit, or many messages at once, a message that fitted was refused with a transient
+  error (rmp #4115).
 - `bolt/server`: a panic of the host's metrics backend or logger in a goroutine of a connection could end the process.
   It now ends that connection only, and what can still report it does: the counter `bolt.server.conn.panics`, or a log
   record with the stack. The transaction, the connection slot and the memory of the connection are given back

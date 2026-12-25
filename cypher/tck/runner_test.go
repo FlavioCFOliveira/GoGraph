@@ -1093,9 +1093,7 @@ import (
 //     ([+-]Y+(-MM(-DD)?)?) and ParseLocalDateTime accepts a bare
 //     date with no T separator. fnDurationInSeconds /
 //     fnDurationInDays now go through elapsedSecsAndNanos, which
-//     returns (secs, nanos) without overflowing int64-nanos;
-//     the both-local date-bearing branch uses Julian-Day-Number
-//     arithmetic (julianDayGregorian) outside ±200 years.
+//     returns (secs, nanos) without overflowing int64-nanos.
 //     formatDuration decomposes (Seconds, Nanos) into H/M/S on
 //     the seconds axis directly so the toString of a ±10^9-year
 //     duration no longer saturates. Closes Temporal10 [9]

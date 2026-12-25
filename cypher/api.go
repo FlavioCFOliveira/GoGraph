@@ -20470,7 +20470,7 @@ func buildShortestPath(
 				if perr != nil {
 					return false, perr
 				}
-				return v == expr.BoolValue(true), nil
+				return expr.Holds(v)
 			}
 		}
 		pathPred = compile(predExpr)
@@ -20482,20 +20482,13 @@ func buildShortestPath(
 
 	dir := irDirToExec(p.Direction)
 
-	// Translate the IR's "unbounded" sentinel (math.MaxInt) to the operator's
-	// no-upper-bound sentinel (0); a real maximum is passed verbatim.
-	maxHops := p.MaxDepth
-	if maxHops == math.MaxInt {
-		maxHops = 0
-	}
-
 	// The paged engine (task 3454) searches through relationship-traversal
 	// cursors, its predecessor and frontier state charged to the statement's
 	// memory account.
 	ps := pagedOf(g)
 	if p.All {
 		op := exec.NewPagedAllShortestPaths(child, ps, p.RelTypes, dir, srcCol, dstCol).
-			WithHopBounds(p.MinDepth, maxHops).
+			WithHopBounds(p.MinDepth, p.MaxDepth).
 			WithOptional(p.Optional)
 		if pathPred != nil {
 			op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)
@@ -20503,7 +20496,7 @@ func buildShortestPath(
 		return op, nil
 	}
 	op := exec.NewPagedShortestPath(child, ps, p.RelTypes, dir, srcCol, dstCol).
-		WithHopBounds(p.MinDepth, maxHops).
+		WithHopBounds(p.MinDepth, p.MaxDepth).
 		WithOptional(p.Optional)
 	if pathPred != nil {
 		op = op.WithPathPredicate(pathPred).WithElementPredicates(nodePred, relPred, restPred)

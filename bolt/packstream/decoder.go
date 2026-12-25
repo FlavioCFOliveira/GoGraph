@@ -179,7 +179,7 @@ type Decoder struct {
 	r *bufio.Reader
 	// shared is the optional engine-wide inbound-decode ceiling (nil = no
 	// aggregate bound). Set per decode via SetInboundBudget; the decoder draws
-	// poolHeld bytes from it in inboundReserveChunk steps and returns them via
+	// poolHeld bytes from it in steps of up to inboundReserveChunk and returns them via
 	// ReleaseInboundBudget/Reset. It bounds total decode memory ACROSS
 	// connections, complementing the per-message decodedRemaining. See
 	// [InboundBudget] and ErrInboundBudgetExceeded.
@@ -315,7 +315,7 @@ func (d *Decoder) releaseShared() {
 }
 
 // reserveShared charges cost bytes against the shared budget, drawing more from
-// the shared pool in inboundReserveChunk steps when the local slack runs out.
+// the shared pool in steps of up to inboundReserveChunk when the local slack runs out.
 // It returns [ErrInboundBudgetExceeded] when the pool cannot satisfy the charge
 // (fail-fast backpressure) WITHOUT consuming any slack, so the caller can reject
 // the message with the per-message budget left balanced. A nil budget is a
@@ -329,10 +329,7 @@ func (d *Decoder) reserveShared(cost int64) error {
 		return nil
 	}
 	need := cost - d.poolAvail
-	chunk := need
-	if chunk < inboundReserveChunk {
-		chunk = inboundReserveChunk
-	}
+	chunk := max(need, min(max(d.poolHeld, minReserveChunk), inboundReserveChunk))
 	if !d.shared.tryReserve(chunk) {
 		// A full chunk will not fit; try the exact remainder before giving up.
 		chunk = need

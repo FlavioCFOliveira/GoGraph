@@ -1,6 +1,8 @@
 package server
 
 import (
+	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/clock"
@@ -50,9 +52,7 @@ func (s *Server) SetDrainTimeoutForTest(d time.Duration) { s.drainTimeout = d }
 // InboundFreeForTest reports whether the whole inbound budget of limit bytes is
 // available, so a test can prove that nothing kept a charge.
 func (s *Server) InboundFreeForTest(limit int64) bool {
-	if !s.inbound.TryReserve(limit) {
-		return false
-	}
-	s.inbound.Release(limit)
-	return true
+	// Read, not reserved for a moment: a message that arrives in that moment is refused.
+	remaining := reflect.ValueOf(s.inbound).Elem().FieldByName("remaining")
+	return (*atomic.Int64)(remaining.Addr().UnsafePointer()).Load() == limit
 }

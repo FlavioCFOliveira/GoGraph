@@ -218,6 +218,7 @@ RETURN p
 A condition of the `MATCH` that reads the path or its list of relationships, in the
 `WHERE` or in the property map of the pattern, is part of the search: the result is the
 shortest path that satisfies it. The `WHERE` of a later `WITH` filters the paths found.
+The variable of the relationships must be new: `shortestPath` does not match a list that is bound already.
 
 Both stand wherever a `MATCH` does, in `CALL { … }`, `EXISTS { … }`, `COUNT { … }`, `COLLECT { … }` and
 `UNION` too, and in the pattern of `EXISTS { p = shortestPath(…) }` and `COUNT { … }`. `CREATE`, `MERGE`, a pattern

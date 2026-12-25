@@ -1582,7 +1582,7 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 	// scoping pass (rmp #1691). The check is structural; the variables it
 	// introduces (path, relationship-list) are still bound by the code below.
 	if pp.Shortest != ast.ShortestNone {
-		a.checkShortestPath(pp)
+		a.checkShortestPath(pp, relSeen)
 	}
 	// relSeen tracks named relationship variables already introduced in
 	// this uniqueness scope — this path pattern, or the whole clause when
@@ -1629,7 +1629,9 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 //   - When the inner relationship is variable-length, its minimal length must
 //     be 0 or 1 (`[*2..5]` is rejected). An omitted lower bound (default 1) and
 //     an explicit 0 or 1 are accepted.
-func (a *analyser) checkShortestPath(pp *ast.PathPattern) {
+//   - The relationship variable is new, as in Neo4j: the search finds the
+//     list, it does not match one that is given (rmp #4113).
+func (a *analyser) checkShortestPath(pp *ast.PathPattern, relSeen map[string]bool) {
 	if pp.Variable == nil {
 		a.error(invalidShortestPathError(
 			"shortestPath requires a named path binding (p = shortestPath(...))", pp.Pos))
@@ -1653,6 +1655,11 @@ func (a *analyser) checkShortestPath(pp *ast.PathPattern) {
 		if m := *rp.Range.Min; m != 0 && m != 1 {
 			a.error(invalidShortestPathError(
 				"shortestPath does not support a minimal length different from 0 or 1", rp.Pos))
+		}
+	}
+	if rp.Variable != nil && !relSeen[*rp.Variable] { // the caller reports a name of this clause
+		if sym, bound := a.scope.Lookup(*rp.Variable); bound && !relVarConflicts(sym.Type, rp) {
+			a.error(variableAlreadyBoundError(*rp.Variable, rp.Pos))
 		}
 	}
 }
@@ -2324,6 +2331,9 @@ func (a *analyser) countSubquery(c *ast.CountSubquery) {
 	if c.Pattern != nil {
 		sub.patternIntroduce(c.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(c.Pattern)
+		if c.Where != nil {
+			sub.whereClause(c.Where)
+		}
 		a.errs = append(a.errs, sub.errs...)
 		return
 	}

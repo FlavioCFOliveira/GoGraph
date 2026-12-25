@@ -7,13 +7,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-// inboundReserveChunk is the granularity at which a [Decoder] draws from a
-// shared [InboundBudget]: a decode charges the shared atomic in ~1 MiB steps
-// rather than once per collection, keeping atomic contention to a handful of
-// operations per message. The unused tail of the last reserved chunk is the
-// only overshoot a decoder holds beyond what it has actually charged — at most
-// this many bytes per in-flight connection.
-const inboundReserveChunk = 1 << 20 // 1 MiB
+// A [Decoder] draws from a shared [InboundBudget] in steps, not once for each
+// collection, so that a message costs a handful of updates of the shared atomic.
+// The first step is minReserveChunk, and each later one takes as much again as the
+// decoder holds, up to inboundReserveChunk. What is reserved and not used is thus
+// at most minReserveChunk or half of what is held: a message of a few bytes does
+// not refuse another connection's by holding 1 MiB for a moment (rmp #4115).
+const (
+	minReserveChunk     = 4 << 10 // 4 KiB
+	inboundReserveChunk = 1 << 20 // 1 MiB
+)
 
 // ErrInboundBudgetExceeded is returned by the decoder when a message's
 // decoded-collection charge would push the engine-wide inbound-decode memory

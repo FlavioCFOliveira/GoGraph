@@ -11,6 +11,7 @@ package exec_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -966,9 +967,9 @@ func TestShortestPath_SameNodeZeroHop(t *testing.T) {
 	}
 }
 
-// shortestNoMaxHopsForTest mirrors the operator's "no upper bound" sentinel (0)
+// shortestNoMaxHopsForTest is the operator's "no upper bound"
 // for tests that need to set hop bounds explicitly.
-const shortestNoMaxHopsForTest = 0
+const shortestNoMaxHopsForTest = math.MaxInt
 
 func TestShortestPath_LongerPath(t *testing.T) {
 	// Path: 0→1→2→3. Shortest path from 0 to 3 should be length 3.

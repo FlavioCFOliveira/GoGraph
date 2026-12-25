@@ -101,9 +101,6 @@ func TestShortestPaths_AgreeWithModel(t *testing.T) {
 			var single []string
 			for range 1 + rnd.IntN(2) {
 				h := pmHop{dir: rnd.IntN(3) - 1, varLen: rnd.IntN(8) > 0, lo: rnd.IntN(2), hi: rnd.IntN(5) - 1, to: end()}
-				if h.hi == 0 {
-					h.hi = -1
-				}
 				if !h.varLen {
 					h.lo, h.hi = 0, 0
 				}

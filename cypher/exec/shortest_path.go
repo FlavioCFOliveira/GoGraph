@@ -88,13 +88,16 @@ package exec
 
 import (
 	"context"
+	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
-// shortestNoMaxHops is the sentinel MaxHops value meaning "no upper bound".
-const shortestNoMaxHops = 0
+// shortestNoMaxHops is the maxHops of a pattern without an upper bound, the one the plan
+// has too (ir.ShortestPath.MaxDepth). It is no 0, which is a bound: `[*0..0]` and `[*..0]`
+// (rmp #4113).
+const shortestNoMaxHops = math.MaxInt
 
 // spPredEntry records one predecessor edge during BFS. rawPos is the position
 // within the expansion's own CSR (forward CSR for a forward expansion, reverse
@@ -284,7 +287,7 @@ func (op *ShortestPath) WithTypeFilter(edgeType string) *ShortestPath {
 
 // WithHopBounds sets the accepted path-length window. minHops is the minimum
 // length (a zero-length src==dst path is reported only when minHops == 0);
-// maxHops caps the BFS depth ([shortestNoMaxHops] == 0 means unbounded). It
+// maxHops caps the BFS depth (math.MaxInt means unbounded, 0 no relationship at all). It
 // returns op for chaining.
 func (op *ShortestPath) WithHopBounds(minHops, maxHops int) *ShortestPath {
 	op.minHops = minHops
@@ -1507,8 +1510,8 @@ func (op *AllShortestPaths) WithTypeFilter(edgeType string) *AllShortestPaths {
 	return op
 }
 
-// WithHopBounds sets the accepted path-length window. It returns op for
-// chaining.
+// WithHopBounds sets the accepted path-length window; see
+// [ShortestPath.WithHopBounds]. It returns op for chaining.
 func (op *AllShortestPaths) WithHopBounds(minHops, maxHops int) *AllShortestPaths {
 	op.minHops = minHops
 	op.maxHops = maxHops

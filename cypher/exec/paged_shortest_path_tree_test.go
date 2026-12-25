@@ -183,7 +183,7 @@ func TestPagedShortestPathTree_EqualsPerRowBFS(t *testing.T) {
 	configs := make([]treeConfig, 0, 3*5*6)
 	for _, dir := range []Direction{DirOut, DirIn, DirBoth} {
 		for _, ty := range [][]string{nil, {"A"}, {"A", "C"}, {"Z"}, {"B", "Z"}} {
-			for _, b := range [][2]int{{1, 0}, {0, 0}, {1, 1}, {1, 2}, {0, 3}, {2, 4}} {
+			for _, b := range [][2]int{{1, shortestNoMaxHops}, {0, shortestNoMaxHops}, {0, 0}, {1, 0}, {1, 1}, {1, 2}, {0, 3}, {2, 4}} {
 				configs = append(configs, treeConfig{dir: dir, types: ty, minHops: b[0], maxHops: b[1]})
 			}
 		}
@@ -263,7 +263,7 @@ func TestPagedShortestPathTree_OneBFSPerSource(t *testing.T) {
 		rows = append(rows, pairRow(chain[0], chain[i]))
 	}
 	for _, dir := range []Direction{DirOut, DirBoth} {
-		c := treeConfig{dir: dir, minHops: 1}
+		c := treeConfig{dir: dir, minHops: 1, maxHops: shortestNoMaxHops}
 		paths, reads := runTreeOp(t, tg.ps, c, rows)
 		for i, p := range paths {
 			if p == expr.Null {
