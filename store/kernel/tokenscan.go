@@ -106,6 +106,26 @@ func (c *labelScan) ID() uint64 {
 	return c.tc.ID()
 }
 
+// ReadWhole makes the scan of a label read the whole version of each node from the next one
+// on, not its labels alone, so that [LabelScanCursor.PropBlock] hands on its properties without
+// a second read. The nodes it returns are the same.
+func (c *labelScan) ReadWhole() {
+	c.inv.live("LabelScanCursor.ReadWhole")
+	if c.open {
+		c.tc.ReadWhole()
+	}
+}
+
+// PropBlock is [NodeCursor.PropBlock] of the current node of a label scan after
+// [LabelScanCursor.ReadWhole]; it returns false without it.
+func (c *labelScan) PropBlock() ([]byte, bool) {
+	c.inv.live("LabelScanCursor.PropBlock")
+	if !c.open {
+		return nil, false
+	}
+	return c.tc.PropBlock()
+}
+
 // Err returns the error that ended the iteration, or nil.
 func (c *labelScan) Err() error {
 	c.inv.live("LabelScanCursor.Err")

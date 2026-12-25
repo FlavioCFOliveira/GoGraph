@@ -86,6 +86,7 @@ import (
 // reused across batches via [Chunk.Reset].
 type Chunk struct {
 	cols     []column
+	kept     *keptProps // properties of the nodes of column 0 (kept_props.go), or nil
 	capacity int
 }
 
@@ -228,6 +229,7 @@ func releaseChunk(c *Chunk) {
 		return
 	}
 	c.Reset()
+	c.dropKept()
 	metrics.IncCounter("cypher.pool.node_id_chunk.put", 1)
 	nodeIDChunkPool.Put(c)
 }
@@ -440,6 +442,9 @@ func (c *Chunk) AppendRowFrom(src *Chunk, srcRow int) {
 	if len(c.cols) != len(src.cols) {
 		panic(fmt.Sprintf("exec: Chunk.AppendRowFrom: column count mismatch: dst %d, src %d",
 			len(c.cols), len(src.cols)))
+	}
+	if c.kept != nil && src.kept != nil {
+		c.kept.addRow(c.Len(), src.kept, srcRow)
 	}
 	for j := range src.cols {
 		sc := &src.cols[j]
@@ -1032,6 +1037,9 @@ func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr
 // memory); zeroes the validity bitmap words while keeping the bitmap backing; and
 // restores the allValid fast path.
 func (c *Chunk) Reset() {
+	if c.kept != nil {
+		c.kept.reset()
+	}
 	for j := range c.cols {
 		col := &c.cols[j]
 		// Reset every backing's length, retaining its array for pool reuse. A

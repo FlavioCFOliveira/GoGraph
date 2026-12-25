@@ -17420,6 +17420,7 @@ func tryBuildColumnarFilterChain(
 	}
 	predFn := newRowPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
 	cpred, _ := buildColumnarPredicate(sel.PredicateExpr, schema, g, params, reg, bopts)
+	keepNodeProperties(scanCP, schema, sel.PredicateExpr)
 	filter := exec.NewColumnarFilter(scanCP, predFn, cpred)
 	claimFused(bopts, sel, filter, walker, params)
 	projOp, err := buildIRProjection(proj.Items, profileIntermediate(bopts, filter), schema, g, params, reg, bopts, nil)
@@ -17871,6 +17872,7 @@ func tryBuildColumnarAggSource(
 	} else {
 		cpred = makeColumnarConjunctionPredicate(cpreds)
 	}
+	keepNodeProperties(source, schema, predsInner...)
 	filter := exec.NewColumnarFilter(source, chainRowPredicates(rowPreds), cpred)
 	// The OUTERMOST fused Selection's output is this filter's output (rmp #2788).
 	claimFused(bopts, plan, filter, walker, params)
@@ -17924,6 +17926,9 @@ func tryBuildColumnarProjection(
 			// keep the byte-identical row-input path rather than failing the query.
 			//nolint:nilerr // WithChunkInput validates both preconditions (exec/columnar_project.go:170,173) before it mutates anything (exec/columnar_project.go:175-176), so on error cp is still the unmodified row-input operator and the query result is byte-identical
 			return cp, true, nil
+		}
+		for i := range items {
+			keepNodeProperties(child, inputSchema, items[i].Expr)
 		}
 	}
 	return cp, true, nil
@@ -18148,6 +18153,10 @@ func tryBuildColumnarAggInput(
 			// the byte-identical row-input path rather than failing the query.
 			//nolint:nilerr // WithScalarChunkInput validates both preconditions (exec/columnar_project.go:196,199) before it mutates anything (exec/columnar_project.go:201-202), so on error cp is still the unmodified row-input operator and the query result is byte-identical
 			return cp, true, nil
+		}
+		keepNodeProperties(child, schemaSnap, p.GroupByExprs...)
+		for i := range p.Aggregates {
+			keepNodeProperties(child, schemaSnap, p.Aggregates[i].ArgumentExpr)
 		}
 	}
 	return cp, true, nil
@@ -18401,6 +18410,9 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 	return func(src *exec.Chunk, srcRow int, dst *exec.Chunk, dstCol int) error {
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
+				if fillKeptScalar(ps, src, srcRow, nodeChunkCol, dst, dstCol, propName) {
+					return nil
+				}
 				id := graph.NodeID(id64)
 				// One property-cursor read (task 3452).
 				if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, propName); err != nil || handled {
@@ -18510,9 +18522,13 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 	it := &c.items[dstCol]
 	if src.IsInt64Column(it.nodeCol) {
 		if id64, valid := src.Int64(it.nodeCol, srcRow); valid {
+			ps := pagedOf(it.g)
+			if fillKeptScalar(ps, src, srcRow, it.nodeCol, dst, dstCol, it.propName) {
+				return nil
+			}
 			id := graph.NodeID(id64)
 			// One property-cursor read (task 3452).
-			if handled, err := pagedFillScalarProperty(pagedOf(it.g), dst, dstCol, id, it.propName); err != nil || handled {
+			if handled, err := pagedFillScalarProperty(ps, dst, dstCol, id, it.propName); err != nil || handled {
 				return err
 			}
 		}
@@ -18998,10 +19014,14 @@ func readSlot(specs *[]readGroupSpec, col int, key string) (gi, ki int) {
 }
 
 // readChunkScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns
-// for the leaf's key of node id: through the evaluator's per-row reads when r
-// is held, directly otherwise.
-func (tp *typedPred) readChunkScalar(g *lpg.ReadView[string, float64], ps exec.PagedSource, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
+// for the leaf's key of node id, the node of row row of src: from the scan that
+// filled src when it handed the property on ([keptScalar]), through the
+// evaluator's per-row reads when r is held, directly otherwise.
+func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
 	if ps != nil {
+		if sv, st := keptScalar(ps, src, row, tp.col, tp.prop); st != exec.KeptUnknown {
+			return sv, st == exec.KeptValue
+		}
 		rd := pagedReader(ps)
 		sv, found, _, err := rd.nodePropertyScalar(uint64(id), tp.prop)
 		if err != nil {
@@ -19097,7 +19117,7 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		}
 		return true, true
 	case typedPredIn:
-		pv, present := tp.readChunkScalar(g, ps, id, r)
+		pv, present := tp.readChunkScalar(src, row, g, ps, id, r)
 		if !present {
 			return false, true // NULL IN [non-empty list] is NULL → drop
 		}
@@ -19117,7 +19137,7 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		}
 		return false, true // every element decided not-equal → FALSE or NULL → drop
 	default: // typedPredCompare
-		pv, present := tp.readChunkScalar(g, ps, id, r)
+		pv, present := tp.readChunkScalar(src, row, g, ps, id, r)
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.

@@ -297,6 +297,11 @@ type tokenScan struct {
 	// Scan.
 	legs []tokenLeg
 	toks []uint32
+	// whole is set by ReadWhole; props is then the property block of the current
+	// node, and propsOK false when it is in a chain.
+	props   []byte
+	whole   bool
+	propsOK bool
 }
 
 // Next advances to the next entity that carries the token at the snapshot
@@ -321,9 +326,12 @@ func (c *tokenScan) Next() bool {
 		}
 		var ok bool
 		var err error
-		if len(c.legs) == 0 {
+		switch {
+		case c.whole:
+			ok, err = c.readWhole(id)
+		case len(c.legs) == 0:
 			ok, err = c.lk.hasToken(c.ctx, c.t.x, c.t.entity, id, c.token, c.s)
-		} else {
+		default:
 			ok, err = c.lk.hasTokens(c.ctx, c.t.x, c.t.entity, id, c.toks, c.s)
 		}
 		if err != nil {
@@ -450,6 +458,38 @@ func (c *tokenScan) fail(err error) bool {
 	c.err, c.done = err, true
 	return false
 }
+
+// ReadWhole makes the recheck of a node read its whole version, not its label list alone, from
+// the next call of Next on, so that [TokenCursor.PropBlock] can hand on the properties of the
+// node. It changes nothing in a scan of relationships.
+func (c *tokenScan) ReadWhole() { c.whole = c.t != nil && c.t.entity == EntityNode }
+
+// readWhole is the recheck of node id after ReadWhole: [lookup.hasTokens] on the whole version.
+func (c *tokenScan) readWhole(id uint64) (bool, error) {
+	c.props, c.propsOK = nil, false
+	body, ok, err := c.lk.visibleNode(c.ctx, c.t.x, id, c.s)
+	if err != nil || !ok {
+		return false, err
+	}
+	labels := body.Labels()
+	toks := c.toks
+	if len(c.legs) == 0 {
+		toks = []uint32{c.token}
+	}
+	for _, t := range toks {
+		if has, err := nodeHasLabel(c.ctx, c.t.x.chains, &labels, id, t, &c.lk.chain); err != nil || !has {
+			return false, err
+		}
+	}
+	_, chained := body.PropsChain()
+	c.props, c.propsOK = body.PropBlock(), !chained
+	return true, nil
+}
+
+// PropBlock returns the property block of the current node (§8.4) without copying it, or false
+// when the node keeps it in a chain and when the scan does not read whole nodes. The bytes are
+// valid until the next call of Next or Close.
+func (c *tokenScan) PropBlock() ([]byte, bool) { return c.props, c.propsOK }
 
 // ID returns the current entity id.
 func (c *tokenScan) ID() uint64 { return c.id }

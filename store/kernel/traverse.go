@@ -47,6 +47,8 @@ const (
 // be re-initialised any number of times, which is the allocation-free way to expand row
 // after row; [RelTraversalCursor.Close] ends its use. It holds no latch or pin between
 // calls; positioned data stays valid until the next Init, InitInto, Next or Close.
+// An iteration that [NodeCursor.Relationships] started also ends with the position of that
+// cursor.
 //
 // A closed cursor reads nothing: its positioning calls and Err fail with an error wrapping
 // [ErrInvalidArgument], and a second Close does nothing. What Close gives to the next
@@ -161,23 +163,29 @@ func (c *relTraversal) reset(ctx context.Context, s mvcc.Snapshot) {
 	c.hasPeek, c.position, c.into = false, false, false
 }
 
-// start is Init and InitInto.
-func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, dir record.Direction, types []uint32, into bool, nbr uint64) {
+// begin prepares an iteration of node and reports whether its version is wanted.
+func (c *relTraversal) begin(ctx context.Context, s mvcc.Snapshot, node uint64, dir record.Direction, into bool, nbr uint64) bool {
 	if c.k == nil {
-		return // closed: reported by Err
+		return false // closed: reported by Err
 	}
 	c.reset(ctx, s)
 	if s.Ended() {
 		c.err = graph.ErrViewClosed
-		return
+		return false
 	}
 	n, ok := directionSegments(dir, &c.dirs)
 	if !ok {
 		c.err = fmt.Errorf("%w: traversal direction %d", ErrInvalidArgument, dir)
-		return
+		return false
 	}
 	c.ndirs, c.dir, c.node, c.into, c.nbr = n, dir, node, into, nbr
-	if _, _, ok := record.NodeLocation(node); !ok {
+	_, _, ok = record.NodeLocation(node)
+	return ok
+}
+
+// start is Init and InitInto.
+func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, dir record.Direction, types []uint32, into bool, nbr uint64) {
+	if !c.begin(ctx, s, node, dir, into, nbr) {
 		return
 	}
 	view, found, err := c.k.vis.Node(ctx, node, s, &c.nodeVB)
@@ -193,7 +201,12 @@ func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, 
 		c.err = err
 		return
 	}
-	c.body = body
+	c.plan(&body, types)
+}
+
+// plan sets the iteration over body, the visible version of the node, after begin.
+func (c *relTraversal) plan(body *record.NodeBody, types []uint32) {
+	c.body = *body
 	c.adj = c.body.Adjacency()
 
 	switch {
@@ -202,7 +215,7 @@ func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, 
 		slices.Sort(c.types)
 		c.types = slices.Compact(c.types)
 		c.mode = travTyped
-	case into && !c.body.DenseAll():
+	case c.into && !c.body.DenseAll():
 		// Untyped ExpandInto: every type the node holds, inline or listed
 		// dense (two disjoint sets), each probed for nbr.
 		for g := range c.adj.Groups() {
@@ -220,7 +233,7 @@ func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, 
 		c.mode = travMerge
 		if c.body.DenseAll() || c.body.DenseTypeCount() > 0 {
 			c.closeDense()
-			c.dc, c.dcOpen = c.k.dense.SeekAll(ctx, node, dir), true
+			c.dc, c.dcOpen = c.k.dense.SeekAll(c.ctx, c.node, c.dir), true
 		}
 	}
 }

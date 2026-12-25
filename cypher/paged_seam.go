@@ -268,7 +268,7 @@ func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertySca
 	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
 		return sv, false, exists, err
 	}
-	if sv, ok := inlineScalar(pc); ok {
+	if sv, ok := inlineScalar(pc.Entry()); ok {
 		return sv, true, true, nil
 	}
 	pv, err := pc.Value()
@@ -300,22 +300,22 @@ func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, id uint64, key st
 	return found, true, err
 }
 
-// inlineScalar returns what [lpg.ScalarOf] makes of the value pc is positioned
-// on, decoded in place, when it is an inline int64, float64, bool, string or
-// Date; ok is false for every other value, which the caller reads boxed. Only
-// a string allocates: its bytes alias the cursor and are copied.
-func inlineScalar(pc *kernel.PropertyCursor) (sv lpg.PropertyScalar, ok bool) {
-	switch pc.Kind() {
+// inlineScalar returns what [lpg.ScalarOf] makes of the value of e, decoded in
+// place, when it is an inline int64, float64, bool, string or Date; ok is false
+// for every other value, which the caller reads boxed. Only a string allocates:
+// its bytes alias the entry and are copied.
+func inlineScalar(e record.PropEntry) (sv lpg.PropertyScalar, ok bool) {
+	switch e.Kind {
 	case record.KindInt64:
-		if i, isInt := pc.Int64(); isInt {
+		if i, isInt := e.Int64(); isInt {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropInt64, uint64(i), ""), true
 		}
 	case record.KindFloat64:
-		if f, isFloat := pc.Float64(); isFloat {
+		if f, isFloat := e.Float64(); isFloat {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropFloat64, math.Float64bits(f), ""), true
 		}
 	case record.KindBool:
-		if b, isBool := pc.Bool(); isBool {
+		if b, isBool := e.Bool(); isBool {
 			var n uint64
 			if b {
 				n = 1
@@ -323,11 +323,11 @@ func inlineScalar(pc *kernel.PropertyCursor) (sv lpg.PropertyScalar, ok bool) {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropBool, n, ""), true
 		}
 	case record.KindString:
-		if text, isText := pc.Text(); isText {
+		if text, isText := e.Text(); isText {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropString, 0, string(text)), true
 		}
 	case record.KindTemporal:
-		if days, isDate := pc.DateDays(); isDate {
+		if days, isDate := e.DateDays(); isDate {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropTemporal, uint64(days), ""), true
 		}
 	}
@@ -537,7 +537,7 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 		return true, nil
 	}
 	// An inline scalar or Date is decoded in place, unboxed (rmp #3596).
-	if sv, ok := inlineScalar(pc); ok {
+	if sv, ok := inlineScalar(pc.Entry()); ok {
 		putScalar(dst, col, sv)
 		return true, nil
 	}
@@ -550,6 +550,57 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 	}
 	dst.PutValue(col, lpgPropToExpr(pv))
 	return true, nil
+}
+
+// keptScalar returns property key of the node in column nodeCol of row row of src as the scan
+// that filled src read it, when that scan read at the snapshot a read would use now and the value
+// is one [inlineScalar] decodes; otherwise its state is [exec.KeptUnknown] and the caller reads
+// the store. A statement that writes moves its snapshot, so it never gets a value from before.
+func keptScalar(ps exec.PagedSource, src *exec.Chunk, row, nodeCol int, key string) (sv lpg.PropertyScalar, st exec.KeptState) {
+	if nodeCol != 0 || !src.KeepsNodeProperties() {
+		return sv, exec.KeptUnknown
+	}
+	e, st := src.KeptNodeProperty(row, key, ps.PagedSnapshot())
+	if st == exec.KeptValue {
+		var ok bool
+		if sv, ok = inlineScalar(e); !ok {
+			st = exec.KeptUnknown
+		}
+	}
+	return sv, st
+}
+
+// fillKeptScalar is [pagedFillScalarProperty] for the node in column nodeCol of row srcRow of src,
+// from what the scan that filled src handed on; it reports false when the store must be read.
+func fillKeptScalar(ps exec.PagedSource, src *exec.Chunk, srcRow, nodeCol int, dst *exec.Chunk, col int, propName string) bool {
+	sv, st := keptScalar(ps, src, srcRow, nodeCol, propName)
+	switch st {
+	case exec.KeptAbsent:
+		dst.PutNull(col)
+	case exec.KeptValue:
+		putScalar(dst, col, sv)
+	default:
+		return false
+	}
+	return true
+}
+
+// keepNodeProperties tells the scan below op which properties of its variable, the one in
+// column 0 of schema, the expressions es read.
+func keepNodeProperties(op exec.Operator, schema map[string]int, es ...ast.Expression) {
+	for _, e := range es {
+		for n := range ast.Walk(e) {
+			p, ok := n.(*ast.Property)
+			if !ok {
+				continue
+			}
+			if v, ok := p.Receiver.(*ast.Variable); ok {
+				if col, bound := schema[v.Name]; bound && col == 0 {
+					exec.KeepNodeProperties(op, p.Key)
+				}
+			}
+		}
+	}
 }
 
 // putScalar writes sv, a value [inlineScalar] decoded, into dst's column col:

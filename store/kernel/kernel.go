@@ -174,6 +174,10 @@ func (k *Kernel) WeightCopy() bool { return k.weightCopy }
 // It is a single atomic load: safe for concurrent use, allocation-free.
 func (k *Kernel) NodeIDHighWater() uint64 { return k.nodeIDs.HighWater() }
 
+// RelIDHighWater is [Kernel.NodeIDHighWater] of the relationship ids: the store never held as
+// many relationships at one time.
+func (k *Kernel) RelIDHighWater() uint64 { return k.relIDs.HighWater() }
+
 // The functions that return a cursor are small enough to be inlined, so that a cursor that
 // stays local is not allocated. For that, the functions that take the state from a pool must
 // not be inlined into them.

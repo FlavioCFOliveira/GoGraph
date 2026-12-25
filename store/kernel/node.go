@@ -373,6 +373,18 @@ func (c *nodeCursor) chainedLabels() ([]byte, error) {
 	return b, nil
 }
 
+// PropBlock returns the property block of the current node version (§8.4) without copying it,
+// or false when the version keeps it in a chain, which only [NodeCursor.Properties] reads, and
+// when the cursor is not positioned. The bytes are valid until the cursor moves.
+func (c *nodeCursor) PropBlock() ([]byte, bool) {
+	c.inv.live("NodeCursor.PropBlock")
+	if !c.positioned {
+		return nil, false
+	}
+	_, chained := c.body.PropsChain()
+	return c.body.PropBlock(), !chained
+}
+
 // Properties positions pc on the properties of the current node version.
 // pc copies the property block (or reads a chained one), so it stays valid
 // after this cursor moves.
@@ -382,6 +394,23 @@ func (c *nodeCursor) Properties(pc *PropertyCursor) error {
 		return ErrNoPosition
 	}
 	return pc.fromNode(c.ctx, c.snap, c.id, &c.body)
+}
+
+// Relationships starts tc on the relationships of the current node, as
+// [RelTraversalCursor.Init] at the snapshot of this cursor does, from the version this cursor
+// holds: the node is not read again. tc reads that version in place, so its iteration must end
+// before this cursor moves or is closed. Errors surface through tc's Next and Err.
+func (c *nodeCursor) Relationships(tc *RelTraversalCursor, dir record.Direction, types []uint32) error {
+	c.inv.live("NodeCursor.Relationships")
+	if !c.positioned {
+		return ErrNoPosition
+	}
+	tc.inv.live("RelTraversalCursor.Init")
+	tc.inv.set(stateInitial)
+	if tc.begin(c.ctx, c.snap, c.id, dir, false, 0) {
+		tc.plan(&c.body, types)
+	}
+	return nil
 }
 
 // Close ends any iteration and returns its state to the kernel's pool. Close is idempotent

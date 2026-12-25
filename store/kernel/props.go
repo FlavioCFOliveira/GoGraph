@@ -223,6 +223,13 @@ func (c *propertyCursor) Err() error {
 	return c.err
 }
 
+// Entry returns the current property as the block holds it. Its bytes alias the cursor and stay
+// valid until it is re-positioned.
+func (c *propertyCursor) Entry() record.PropEntry {
+	c.inv.access("PropertyCursor.Entry")
+	return c.ent
+}
+
 // Key returns the property-key token id of the current property.
 func (c *propertyCursor) Key() uint32 {
 	c.inv.access("PropertyCursor.Key")
