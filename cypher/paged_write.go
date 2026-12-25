@@ -123,8 +123,18 @@ func (e *Engine) execPagedStatement(
 	// catalogue; no write enqueues into it (the commit fan-out maintains the
 	// paged indexes, task 3444).
 	if inTx != nil {
-		// The batch's rows were read before the batches that ran since (rmp #3878).
-		inTx.rows = freshRows(inTx.rows, &a.src)
+		// The batch's rows were read before the batches that ran since (rmp #3878),
+		// and may hold nodes that read through the outer query's view (rmp #4072).
+		var rowsMem memtrack.Local
+		rowsMem.Bind(memtrack.FromContext(ctx))
+		defer rowsMem.Close()
+		fresh, ferr := freshRows(ctx, inTx.rows, &a.src, e.maxResultBytes, &rowsMem)
+		if ferr != nil {
+			return NewErrResult(ferr), nil, nil
+		}
+		outer := inTx.rows
+		inTx.rows = fresh
+		defer func() { inTx.rows = outer }()
 	}
 	op, cols, berr := buildPlanWithMutatorFull(plan, walker, labelSrc, queryReg, params, a, nil, e.idxMgr, e.maxCollectItems,
 		e.procReg,

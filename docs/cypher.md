@@ -502,8 +502,10 @@ RETURN count(*) AS items
   are not kept.
 - **What each part reads.** The clauses before the `CALL` read one snapshot,
   taken when the statement starts; a value they pass into the body is the
-  value at that instant. The body reads, in each batch, the graph as of that
-  batch, which includes the earlier batches. The clauses after the `CALL` read
+  value at that instant. A node, a relationship or a path is no such copy, also
+  inside a list or a map: each batch reads it again, once for the batch, so a
+  large list costs that read in every batch. The body reads, in each batch, the
+  graph as of that batch, which includes the earlier batches. The clauses after the `CALL` read
   the graph after the last batch, so a node the body created or a property it
   set is visible there. The rows the batches return are kept until the
   statement ends and count against `MaxResultRows` and `MaxResultBytes`.

@@ -772,7 +772,7 @@ deprecated before.
   property maps accepted it, evaluated it once per row and could write the wrong value (rmp #3889).
 - A node, relationship or path held in a list, map or other value reflects later SET, REMOVE and DELETE
   clauses of the same statement, including across the batches of `CALL { } IN TRANSACTIONS`
-  (rmp #3878).
+  (rmp #3878, #4072).
 - The variables of the outer query stay visible in every clause of an `EXISTS`, `COUNT` or `COLLECT`
   subquery; a WITH in the subquery hid them, and a later MATCH bound the name anew (rmp #3882).
 - A host function that its registry does not declare pure is evaluated once per row where the statement

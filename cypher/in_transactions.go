@@ -17,7 +17,8 @@ package cypher
 //  1. The OUTER query is built by the read builder at S0, a revocable snapshot
 //     taken when the statement starts, and pulled n rows at a time. S0 is
 //     validated after each batch's rows are pulled, so every outer row is exact
-//     at S0.
+//     at S0. A batch reads every entity its rows hold again, in its own view
+//     ([freshRows]): none of its values reads through the view of the outer query.
 //  2. Each BATCH is an ordinary autocommit write — its own storage transaction
 //     of the paged engine, committed or rolled back through its undo records
 //     ([Engine.runInTxBatch]) — whose plan is the body over the batch's
@@ -51,6 +52,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // DefaultInTransactionsBatchSize is the number of outer rows a
@@ -263,6 +265,9 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		for int64(len(batch)) < n {
 			ok, nerr := outer.Next(&pull)
 			if nerr != nil {
+				if verr := outerLife.viewErr(); verr != nil && !errors.Is(nerr, verr) {
+					nerr = verr // the outer query failed on what a failed read left behind
+				}
 				return nil, fail(k, nerr)
 			}
 			if !ok {
@@ -350,7 +355,14 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	endLife := stmtLife{g: e.g}
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
-	st.rows = freshRows(out, pagedOf(e.g.ReadAt(endLife.snap)))
+	var rowsMem memtrack.Local
+	rowsMem.Bind(memtrack.FromContext(ctx))
+	defer rowsMem.Close()
+	endRows, ferr := freshRows(ctx, out, pagedOf(e.g.ReadAt(endLife.snap)), e.maxResultBytes, &rowsMem)
+	if ferr != nil {
+		return nil, fail(0, fmt.Errorf("cypher: %w", ferr))
+	}
+	st.rows = endRows
 	var hintNotes []Notification
 	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false, &endLife)
 	if berr != nil {

@@ -83,12 +83,18 @@ func (l *stmtLife) borrow(snap *lpg.Snapshot) {
 // or corruption error, a cancelled cursor, or a revoked snapshot), so a row
 // whose reads failed is never delivered as exact.
 func (l *stmtLife) check() error {
-	if v, ok := l.pv.(pagedViewErr); ok {
-		if err := v.Err(); err != nil {
-			return err
-		}
+	if err := l.viewErr(); err != nil {
+		return err
 	}
 	return l.g.CheckSnapshot(l.snap)
+}
+
+// viewErr returns the first read failure recorded on the statement's view, or nil.
+func (l *stmtLife) viewErr() error {
+	if v, ok := l.pv.(pagedViewErr); ok {
+		return v.Err()
+	}
+	return nil
 }
 
 // pagedViewErr is the failure report of a paged read view
