@@ -596,6 +596,11 @@ deprecated before.
 
 ### Fixed
 
+- A `USING INDEX` or `USING JOIN` hint no longer changes a named path. `MATCH p = (:A)-->(b:B {v: 7}) USING INDEX b:B(v)`
+  gave the nodes of `p` in the wrong order, and `MATCH p = (a)-->(b:B)-->(x) USING JOIN ON b` gave `b` in the place of
+  `x`, without an error; `DELETE p` with such a hint could delete the wrong nodes. v0.19.0 has the fault. A hint that would
+  walk a named path of several relationships in another order is not used now, which the result reports as a notification.
+  `USING JOIN` with a relationship that an earlier `MATCH` binds failed with "is not in the row" (rmp #4107).
 - `UNION` removes nodes and relationships that repeat also when the result is streamed. Through `Engine.RunStreamed` and
   `Session.RunAnyStreamed`, so for every reading statement in autocommit over Bolt, `MATCH (n:A) RETURN n UNION
   MATCH (n:A) RETURN n` gave each node twice. `Engine.Run` was right. v0.19.0 is affected (rmp #4098).
