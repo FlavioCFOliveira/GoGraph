@@ -273,18 +273,9 @@ func applyNormalizers(query string) string {
 // documents. Reporting from the token stream is behaviourally equivalent for
 // every input — ERRCHAR matches exactly the characters the grammar does not
 // know — at no cost to the accepting path.
-//
-// The single exception is the `~` of the openCypher regex-match operator `=~`,
-// which the grammar has no token for and which [comparisonOp] recovers by
-// peeking past the ASSIGN token. That `~` is a legitimate part of a valid
-// query, so it is exempted here. See [isRegexCombiner].
 func collectErrCharErrors(l *errorListener, stream *antlr.CommonTokenStream) {
-	toks := stream.GetAllTokens()
-	for i, tok := range toks {
+	for _, tok := range stream.GetAllTokens() {
 		if tok.GetTokenType() != gen.CypherLexerERRCHAR {
-			continue
-		}
-		if isRegexCombiner(toks, i) {
 			continue
 		}
 		if len(l.errs) >= maxParseErrors {
@@ -304,29 +295,6 @@ func collectErrCharErrors(l *errorListener, stream *antlr.CommonTokenStream) {
 			Column:         tok.GetColumn(),
 		})
 	}
-}
-
-// isRegexCombiner reports whether toks[i] is the `~` that completes the
-// openCypher regex-match operator `=~`, i.e. an ERRCHAR `~` immediately
-// preceded, with no intervening character, by an ASSIGN token.
-//
-// The vendored grammar has no REGMATCH token, so `=~` lexes as ASSIGN followed
-// by a hidden ERRCHAR `~`, and [comparisonOp] reconstructs the operator by
-// peeking the character after the `=`. This predicate is the exact mirror of
-// that peek, applied from the token side: it exempts precisely the `~` that
-// [isRegexMatchAssign] will go on to claim, so a valid `=~` query is accepted
-// while a stray `~` anywhere else is reported. Adjacency is checked on
-// character offsets, so `= ~` — which is not the operator — is still an error.
-//
-// Replacing both halves with a real REGMATCH lexer rule remains the clean fix
-// and is gated on regenerating the ANTLR ATN.
-func isRegexCombiner(toks []antlr.Token, i int) bool {
-	if toks[i].GetText() != "~" || i == 0 {
-		return false
-	}
-	prev := toks[i-1]
-	return prev.GetTokenType() == gen.CypherLexerASSIGN &&
-		prev.GetStop()+1 == toks[i].GetStart()
 }
 
 // recoverParseScript calls p.Script() and converts any runtime panic into a
@@ -785,9 +753,8 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 	}
 
 	// Validate string-literal escape sequences before any rewriting so that
-	// `normalizeSingleQuotes` does not silently hide a malformed `\u…`
-	// escape under a benign-looking double-quoted form.
-	if err := validateUnicodeEscapes(query); err != nil {
+	// the error gives the place in the text as written.
+	if err := validateEscapes(query); err != nil {
 		return nil, PlanModeNone, err
 	}
 
@@ -851,11 +818,6 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 		return nil, PlanModeNone, se
 	}
 
-	// The arithmetic visitors (VisitAddSubExpression / VisitMultDivExpression
-	// / VisitPowerExpression) lift list/string predicates (IN, CONTAINS,
-	// STARTS WITH, ENDS WITH) above each arithmetic level as the tree is
-	// built, so no post-pass is required here. See cypher/parser/rebalance.go
-	// for the rationale.
 	if q, ok := result.(ast.Query); ok {
 		applyShortestMarkers(q, spMarkers)
 		return q, v.planMode, nil
@@ -886,7 +848,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
-	if err := validateUnicodeEscapes(query); err != nil {
+	if err := validateEscapes(query); err != nil {
 		return nil, []error{err}
 	}
 

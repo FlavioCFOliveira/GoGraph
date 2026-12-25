@@ -1806,6 +1806,7 @@ func TestUnicodeEscapeValidation(t *testing.T) {
 		`RETURN '\u00'`,
 		`RETURN '\u00ZZ'`,
 		`RETURN "\u123"`,
+		`RETURN '\uuu0041'`, // the grammar has one u
 	}
 	for _, q := range rejected {
 		q := q
@@ -1821,8 +1822,7 @@ func TestUnicodeEscapeValidation(t *testing.T) {
 	accepted := []string{
 		`RETURN 'A'`,
 		`RETURN "A"`,
-		`RETURN '\uuu0041'`, // grammar allows u+
-		`RETURN '\\u41'`,    // escaped backslash; literal u41
+		`RETURN '\\u41'`, // escaped backslash; literal u41
 		`RETURN '\t\n'`,
 	}
 	for _, q := range accepted {

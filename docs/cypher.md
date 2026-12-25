@@ -215,6 +215,10 @@ MATCH p = allShortestPaths((a)-[*]-(b))
 RETURN p
 ```
 
+A condition of the `MATCH` that reads the path or its list of relationships, in the
+`WHERE` or in the property map of the pattern, is part of the search: the result is the
+shortest path that satisfies it. The `WHERE` of a later `WITH` filters the paths found.
+
 The hop count is the only metric (unweighted). The lower hop bound must be
 `0` or `1`. When no path exists, `MATCH` produces no row and `OPTIONAL MATCH`
 produces one row with the path variable set to `null`. Over a multigraph,
@@ -254,6 +258,10 @@ Supported predicates:
 | `exists(…)` | `exists(n.email)`, `exists((n)-[:KNOWS]->())` |
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
 | `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
+
+From the loosest to the tightest, the operators are `OR`; `XOR`; `AND`; `NOT`; the comparisons `=`, `<>`, `<`, `>`,
+`<=`, `>=`; the predicates `IS NULL`, `IS NOT NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`; `+`, `-`,
+`||`; `*`, `/`, `%`; `^`; the sign `-`, `+`; and `.name`, `[…]`, `:Label`: `a + b IS NULL` is `(a + b) IS NULL`.
 
 An operator over a value of a type it is not defined for raises `InvalidArgumentType`, and an invalid
 pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAINS`, `STARTS WITH` and
@@ -2730,6 +2738,10 @@ and executed the remainder, so `!= 2` silently evaluated as `= 2` and `:!A`
 silently matched exactly the `:A` nodes — the precise opposite of the intent, in
 both cases with no error. The same applies to `#`, `&`, `?`, `@`, `~` and `\`
 outside a string literal, and to an unterminated string literal.
+
+In a string literal a backslash begins one of the escapes `\\`, `\'`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` (two
+of them for a surrogate pair) and `\UXXXXXXXX`; any other is a syntax error, so the regular expression `\d+` is
+written `'\\d+'`.
 
 An unrecognised character inside a string literal, a backtick-quoted identifier
 or a comment is ordinary content and is unaffected:

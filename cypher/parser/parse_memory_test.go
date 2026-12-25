@@ -65,6 +65,7 @@ func parseShapes(n int) []parseShape {
 		{"order", "RETURN 1 AS b ORDER BY b" + r(",b DESC")},
 		{"union", "RETURN 1" + r(" UNION RETURN 1")},
 		{"isnull", "RETURN [" + j("a:A,") + "]"},
+		{"predicates", "RETURN [" + j("a IN a IN a IS NULL=~a,") + "]"},
 		{"comp", "RETURN [" + j("[x IN a|x],") + "]"},
 		{"exists", "RETURN [" + j("EXISTS{(a)},") + "]"},
 		{"patpred", "RETURN [" + j("(a)-->(b),") + "]"},
@@ -202,7 +203,7 @@ func TestParseMemoryEstimate(t *testing.T) {
 // parseWords are the tokens [TestParseMemoryOfAnyText] puts together: one for each part a
 // token can play in the grammar.
 var parseWords = []string{
-	"(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "|", "..", "$", "=", "+=", "<", ">", "<>", "-", "+", "/", "*", "||", "^",
+	"(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "|", "..", "$", "=", "+=", "=~", "<", ">", "<>", "-", "+", "/", "*", "||", "^",
 	"a", "b", "1", "0", "-1", "1.5", "'x'", "`c`", "null", "true",
 	"MATCH", "OPTIONAL", "WHERE", "RETURN", "WITH", "AS", "UNWIND", "CREATE", "MERGE", "ON", "SET", "REMOVE", "DELETE", "DETACH",
 	"ORDER", "BY", "DESC", "SKIP", "LIMIT", "UNION", "ALL", "CALL", "YIELD", "FOREACH", "IN", "IS", "NOT", "AND", "OR", "XOR",

@@ -118,14 +118,8 @@ type BinaryOp struct {
 	Operator string // e.g. "+", "-", "=", "<>", "AND", "OR", "IN", "CONTAINS"
 	Pos      Position
 	EndPos   Position
-	// Parenthesized records that this BinaryOp was explicitly parenthesized in
-	// the source. The parser reads it while it builds an arithmetic chain: a
-	// list or string predicate (IN, CONTAINS, STARTS WITH, ENDS WITH) is lifted
-	// out of the chain unless the user wrote the parentheses: `[1] + (2 IN [3])
-	// + 4` stays `[1] + bool + 4`, but `[1] + 2 IN [3] + 4` becomes
-	// `([1] + 2) IN ([3] + 4)`.
-	//
-	// The parser sets it only on those predicates and leaves it set. It records
+	// Parenthesized records that the source had parentheses around this operator.
+	// The parser sets it only on IN, CONTAINS, STARTS WITH and ENDS WITH. It records
 	// how the source was written, like Pos, and has no meaning of its own: two
 	// trees that differ only in it are the same expression, and [Print], which
 	// writes every parenthesis, yields a text whose tree has it set.

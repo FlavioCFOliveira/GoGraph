@@ -6,13 +6,12 @@ package cypher_test
 // Two defects were fixed together, because activating one without the other
 // would have shipped a non-conformant, security-hazardous operator:
 //
-//  1. PARSER (cypher/parser/visitor.go): the vendored ANTLR grammar has no
+//  1. PARSER (cypher/parser): the vendored ANTLR grammar had no
 //     `=~` token, so the lexer silently recovered the trailing `~` and the
 //     visitor emitted a plain `=`. The whole regex execution path
 //     (cypher/expr/eval.go, cypher/expr/regexcache.go) was therefore dead —
-//     `'abc' =~ '[a-z]+'` evaluated as string equality (false). The visitor
-//     now peeks the source character after the `=` token and emits the
-//     dedicated "=~" operator when it is a contiguous `~`.
+//     `'abc' =~ '[a-z]+'` evaluated as string equality (false). The
+//     grammar has the token REGEX_MATCH since rmp #4100.
 //
 //  2. ANCHORING (cypher/expr): openCypher `=~` is an ANCHORED full-string
 //     match equivalent to Java Matcher.matches(), but evalStringOp used Go's

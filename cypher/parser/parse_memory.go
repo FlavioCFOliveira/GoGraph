@@ -123,7 +123,8 @@ func (m *tokenMeter) add(kind, channel int) {
 	case gen.CypherLexerCOMMA, gen.CypherLexerSEMI, gen.CypherLexerRANGE, gen.CypherLexerSTICK, gen.CypherLexerDOLLAR,
 		gen.CypherLexerASSIGN, gen.CypherLexerADD_ASSIGN, gen.CypherLexerLE, gen.CypherLexerGE, gen.CypherLexerGT,
 		gen.CypherLexerLT, gen.CypherLexerNOT_EQUAL, gen.CypherLexerDIV,
-		gen.CypherLexerMOD, gen.CypherLexerCARET, gen.CypherLexerMULT, gen.CypherLexerDOUBLEBAR, antlr.TokenEOF:
+		gen.CypherLexerMOD, gen.CypherLexerCARET, gen.CypherLexerMULT, gen.CypherLexerDOUBLEBAR, gen.CypherLexerREGEX_MATCH,
+		antlr.TokenEOF:
 		m.bytes += meterLight
 		m.endChain()
 	case gen.CypherLexerSUB, gen.CypherLexerPLUS:

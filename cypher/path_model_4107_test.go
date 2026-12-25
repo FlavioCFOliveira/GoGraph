@@ -33,6 +33,8 @@ type pmRel struct {
 type pmGraph struct {
 	nodes []pmNode
 	rels  []pmRel
+	// ties makes shortestPath() give every path it may choose, not the first.
+	ties bool
 }
 
 func newPMGraph(r *rand.Rand, nodes, rels int) *pmGraph {
@@ -136,12 +138,17 @@ type pmPath struct {
 	name string
 	head pmNodePat
 	hops []pmHop
+	// shortest is shortestPath or allShortestPaths, for a path of one hop, or "".
+	shortest string
 }
 
 func (p *pmPath) String() string {
 	s := p.head.String()
 	for _, h := range p.hops {
 		s += h.String()
+	}
+	if p.shortest != "" {
+		s = p.shortest + "(" + s + ")"
 	}
 	if p.name != "" {
 		s = p.name + " = " + s
@@ -162,6 +169,7 @@ func (p *pmPath) vars() []string {
 // pmCond is a condition: its text and whether it is true in an environment.
 type pmCond struct {
 	text  string
+	vars  []string // the variables it reads
 	holds func(pmEnv) bool
 }
 
@@ -211,8 +219,9 @@ func (g *pmGraph) match(c *pmClause, in []pmEnv) []pmEnv {
 	var out []pmEnv
 	for _, e := range in {
 		n := len(out)
-		g.matchPaths(c.paths, e, make([]bool, len(g.rels)), func(m pmEnv) {
-			if pmHolds(c.where, m) {
+		paths, conds, rest := c.searches()
+		g.matchPaths(paths, conds, e, make([]bool, len(g.rels)), func(m pmEnv) {
+			if pmHolds(rest, m) {
 				out = append(out, m)
 			}
 		})
@@ -228,15 +237,81 @@ func (g *pmGraph) match(c *pmClause, in []pmEnv) []pmEnv {
 	return out
 }
 
-func (g *pmGraph) matchPaths(paths []*pmPath, e pmEnv, used []bool, yield func(pmEnv)) {
+// searches returns the paths of c with the shortest paths last, the conditions each of
+// those is searched under, which are the ones that read it and no later one, and the
+// other conditions.
+func (c *pmClause) searches() (paths []*pmPath, conds map[*pmPath][]pmCond, rest []pmCond) {
+	conds, rest = map[*pmPath][]pmCond{}, slices.Clone(c.where)
+	for i := len(c.paths) - 1; i >= 0; i-- {
+		if p := c.paths[i]; p.shortest != "" {
+			own := func(x pmCond) bool {
+				return slices.Contains(x.vars, p.name) || p.hops[0].name != "" && slices.Contains(x.vars, p.hops[0].name)
+			}
+			for _, x := range rest {
+				if own(x) {
+					conds[p] = append(conds[p], x)
+				}
+			}
+			rest = slices.DeleteFunc(rest, own)
+			paths = append([]*pmPath{p}, paths...)
+		}
+	}
+	var others []*pmPath
+	for _, p := range c.paths {
+		if p.shortest == "" {
+			others = append(others, p)
+		}
+	}
+	return append(others, paths...), conds, rest
+}
+
+// matchShortest yields e with every path of the least length among those of p that
+// satisfy conds, for each pair of ends; one of them for shortestPath.
+func (g *pmGraph) matchShortest(p *pmPath, conds []pmCond, e pmEnv, yield func(pmEnv)) {
+	type pair struct{ from, to int }
+	best := map[pair][]pmEnv{}
+	for i := range g.nodes {
+		b, ok := g.bindNode(&p.head, i, e)
+		if !ok {
+			continue
+		}
+		// The relationships of a shortest path may be those of other paths.
+		g.matchHops(p, 0, b, []int{i}, nil, make([]bool, len(g.rels)), func(m pmEnv) {
+			if !pmHolds(conds, m) {
+				return
+			}
+			x := m[p.name]
+			k := pair{i, x.nodes[len(x.nodes)-1]}
+			if old := best[k]; len(old) == 0 || len(old[0][p.name].rels) > len(x.rels) {
+				best[k] = []pmEnv{m}
+			} else if len(old[0][p.name].rels) == len(x.rels) {
+				best[k] = append(old, m)
+			}
+		})
+	}
+	for _, ms := range best {
+		if p.shortest == "shortestPath" && !g.ties {
+			ms = ms[:1]
+		}
+		for _, m := range ms {
+			yield(m)
+		}
+	}
+}
+
+func (g *pmGraph) matchPaths(paths []*pmPath, conds map[*pmPath][]pmCond, e pmEnv, used []bool, yield func(pmEnv)) {
 	if len(paths) == 0 {
 		yield(e)
 		return
 	}
 	p := paths[0]
+	if p.shortest != "" {
+		g.matchShortest(p, conds[p], e, func(m pmEnv) { g.matchPaths(paths[1:], conds, m, used, yield) })
+		return
+	}
 	for i := range g.nodes {
 		if b, ok := g.bindNode(&p.head, i, e); ok {
-			g.matchHops(p, 0, b, []int{i}, nil, used, func(m pmEnv) { g.matchPaths(paths[1:], m, used, yield) })
+			g.matchHops(p, 0, b, []int{i}, nil, used, func(m pmEnv) { g.matchPaths(paths[1:], conds, m, used, yield) })
 		}
 	}
 }
@@ -406,7 +481,7 @@ func (g *pmGraph) condOn(r *rand.Rand, v string, kind pmKind, c int) pmCond {
 func (g *pmGraph) condsOn(v string, kind pmKind, c int) []pmCond {
 	cond := func(text string, holds func(pmVal) bool) pmCond {
 		text = strings.ReplaceAll(strings.ReplaceAll(text, "@", v), "#", strconv.Itoa(c))
-		return pmCond{text: text, holds: func(e pmEnv) bool {
+		return pmCond{text: text, vars: []string{v}, holds: func(e pmEnv) bool {
 			return e[v].kind != pmNull && holds(e[v])
 		}}
 	}

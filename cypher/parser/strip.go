@@ -189,8 +189,8 @@ func (s *stripScanner) scan() bool {
 			s.skipBacktick()
 		case c == '\'' || c == '"':
 			if !s.stringLiteral() {
-				// An unterminated string: the query will not parse anyway, and
-				// the scanner has no idea where the literal ends. Refuse.
+				// An unterminated string, or one with a wrong escape: the query
+				// will not parse. Refuse, so that the parser reads it as written.
 				return false
 			}
 		case c >= '0' && c <= '9':
@@ -256,7 +256,8 @@ func (s *stripScanner) skipBacktick() {
 }
 
 // stringLiteral consumes the quoted string at s.i and records it when the
-// region is hoistable. It reports false for an unterminated string.
+// region is hoistable. It reports false for an unterminated string, and for one
+// to record that has a wrong escape.
 func (s *stripScanner) stringLiteral() bool {
 	q, n := s.q, len(s.q)
 	start, quote := s.i, q[s.i]
@@ -269,10 +270,14 @@ func (s *stripScanner) stringLiteral() bool {
 		if q[s.i] == quote {
 			s.i++
 			if s.hoistable {
+				text, err := unquoteString(q[start:s.i])
+				if err != nil {
+					return false // the parser reports the wrong escape, with its place
+				}
 				s.spans = append(s.spans, [2]int{start, s.i})
 				s.params = append(s.params, AutoParam{
 					Name: autoParamName(AutoString, len(s.params)),
-					Str:  unquoteString(q[start:s.i]),
+					Str:  text,
 					Kind: AutoString,
 				})
 			}

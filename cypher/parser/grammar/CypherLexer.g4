@@ -191,6 +191,12 @@ SEEK: 'SEEK';
 // single `|` as STICK; no rule accepted two adjacent STICK tokens before.
 DOUBLEBAR: '||';
 
+// REGEX_MATCH is the regular expression operator `=~` (rmp #4100), openCypher's
+// RegularExpression, a string predicate like STARTS WITH. Without a token of its
+// own it was read as a comparison. It sits after DOUBLEBAR and before ID for the
+// reason FOREACH does. `= ~` is not the operator.
+REGEX_MATCH: '=~';
+
 ID: LetterOrDigit+;
 
 // ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more
@@ -229,16 +235,17 @@ LINE_COMMENT : '//' ~[\r\n]*    -> channel(COMMENTS);
 // ERRCHAR matches any character no rule above accepts. It is NOT a licence to
 // ignore such input: collectErrCharErrors in cypher/parser/parse.go reports every
 // ERRCHAR token as a syntax error, because hiding them silently deleted the
-// character and answered a different query (rmp #2167). The single exemption is
-// the `~` of the regex operator `=~`, which has no token of its own; see
-// isRegexCombiner in the same file. Do not rely on this rule to absorb anything
-// else.
+// character and answered a different query (rmp #2167).
 ERRCHAR      : .                -> channel(HIDDEN);
 
+// EscapeSequence is openCypher's EscapedChar (1.0.0-M23, 007895af,
+// grammar/basic-grammar.xml). The eight digits of `\U` are the four that `\u` has
+// and four characters. validateEscapes in cypher/parser/escape.go refuses every
+// other escape before the lexer runs, a wrong case included, which this
+// case-insensitive grammar cannot tell (rmp #4101).
 fragment EscapeSequence:
     '\\' [btnfr"'\\]
-    | '\\' ([0-3]? [0-7])? [0-7]
-    | '\\' 'u'+ HexDigit HexDigit HexDigit HexDigit
+    | '\\' 'u' HexDigit HexDigit HexDigit HexDigit
 ;
 
 fragment ExponentPart: [e] [+-]? DecDigits;

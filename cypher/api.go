@@ -499,18 +499,6 @@ type buildOpts struct {
 	// path (write path, public BuildPlanWithMutator, tests), which means the leaf
 	// gets the full unbounded GOMAXPROCS budget — the prior behaviour.
 	parallelGov *exec.ParallelGovernor
-	// pendingPathPred maps a named path variable to a whole-path predicate that a
-	// WHERE Selection above a shortestPath()/allShortestPaths() binding wants
-	// fused INTO the operator (#1786). The Selection registers the predicate
-	// keyed on the path variable before building its child; the ShortestPath
-	// physical builder consumes a matching entry (deleting it) and runs an
-	// exhaustive search returning the shortest SATISFYING path. consumedPathPred
-	// records which keys were consumed so the Selection can drop its now-redundant
-	// post-filter. This indirection is needed because the path-binding operator is
-	// not the Selection's direct child: an outer MATCH (a),(c) binds the endpoints,
-	// so the ShortestPath sits inside a CorrelatedApply below the WHERE Selection.
-	pendingPathPred  map[string]ast.Expression
-	consumedPathPred map[string]struct{}
 	// expandTripletSeq is the ordered list of (srcCol, edgeCol, dstCol)
 	// triplets registered by each [exec.Expand] operator as its physical
 	// builder runs. A [*ir.NamedPath] wrapper above an Expand subtree
@@ -10201,19 +10189,11 @@ func buildOperatorRec(
 		} else if ok {
 			return op, nil
 		}
-		// Whole-path predicate fused onto shortestPath/allShortestPaths (#1786):
-		// when this Selection sits directly above a ShortestPath node and its
-		// predicate references the path variable, the unconstrained shortest path
-		// may fail the predicate even though a longer SATISFYING path exists
-		// (e.g. `shortestPath((a)-[*]->(c)) WHERE length(p) > 1` with a direct
-		// a->c edge plus a->b->c). Neo4j answers this with an exhaustive search
-		// returning the shortest path that satisfies the predicate. Push the
-		// predicate INTO the operator so it returns the shortest satisfying path
-		// rather than the unconstrained shortest post-filtered away.
-		if op, ok, err := tryBuildShortestPathWithPredicate(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
-			return nil, err
-		} else if ok {
-			return op, nil
+		// The conditions of a shortestPath() or allShortestPaths() are tested during the
+		// search: the shortest path that satisfies them may be longer than the
+		// shortest one. The translator marks them (rmp #1786, #4104).
+		if sp, ok := p.Child.(*ir.ShortestPath); ok && p.InSearch {
+			return buildShortestPath(sp, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts, p.PredicateExpr)
 		}
 		// Index nested-loop join (#2233): the SAME structural shape as the hash join
 		// below, at Θ(B·log N) instead of Θ(N+B). Tried first because it is admitted
@@ -11295,7 +11275,7 @@ func buildOperatorRec(
 			Optional:  true,
 		}), nil
 	case *ir.ShortestPath:
-		return buildShortestPath(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+		return buildShortestPath(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts, nil)
 
 	case *ir.VarLengthExpand:
 		child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
@@ -12220,9 +12200,7 @@ func (b *buildOpts) forWorker() *buildOpts {
 // column-indexed field on this struct (edgeVarMeta, pathVarMeta, pathVarChain,
 // vleRelMeta, expandTripletSeq, and the scalar-column sets) is keyed to the OUTER
 // layout, so carrying it would have the inner RowContext reconstruct entities from
-// the wrong slots. pendingPathPred is worse than useless: it is keyed by path
-// variable NAME, so an inner shortestPath() binding a path variable the outer plan
-// also named would consume the OUTER clause's pending predicate.
+// the wrong slots.
 //
 // # What it carries, and what it deliberately does not
 //
@@ -16658,72 +16636,6 @@ func pickEdgeType(stored, accepted []string) string {
 	return best
 }
 
-// exprReferencesVarName reports whether e directly or transitively references
-// a *ast.Variable whose Name equals target.
-func exprReferencesVarName(e ast.Expression, target string) bool {
-	if e == nil || target == "" {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.Variable:
-		return n.Name == target
-	case *ast.Property:
-		return exprReferencesVarName(n.Receiver, target)
-	case *ast.LabelPredicate:
-		return exprReferencesVarName(n.Receiver, target)
-	case *ast.BinaryOp:
-		return exprReferencesVarName(n.Left, target) || exprReferencesVarName(n.Right, target)
-	case *ast.UnaryOp:
-		return exprReferencesVarName(n.Operand, target)
-	case *ast.FunctionInvocation:
-		for _, a := range n.Args {
-			if exprReferencesVarName(a, target) {
-				return true
-			}
-		}
-	case *ast.SubscriptExpr:
-		return exprReferencesVarName(n.Expr, target) || exprReferencesVarName(n.Index, target)
-	case *ast.SliceExpr:
-		return exprReferencesVarName(n.Expr, target) ||
-			exprReferencesVarName(n.From, target) ||
-			exprReferencesVarName(n.To, target)
-	case *ast.CaseExpression:
-		if exprReferencesVarName(n.Subject, target) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprReferencesVarName(alt.Condition, target) || exprReferencesVarName(alt.Consequent, target) {
-				return true
-			}
-		}
-		return exprReferencesVarName(n.ElseExpr, target)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if exprReferencesVarName(el, target) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range n.Values {
-			if exprReferencesVarName(val, target) {
-				return true
-			}
-		}
-	case *ast.ReduceExpr:
-		return exprReferencesVarName(n.Init, target) ||
-			exprReferencesVarName(n.Source, target) ||
-			exprReferencesVarName(n.Projection, target)
-	case *ast.ListComprehension:
-		return exprReferencesVarName(n.Source, target) ||
-			exprReferencesVarName(n.Predicate, target) ||
-			exprReferencesVarName(n.Projection, target)
-	case *ast.PatternComprehension:
-		return exprReferencesVarName(n.Predicate, target) ||
-			exprReferencesVarName(n.Projection, target)
-	}
-	return false
-}
-
 // buildIRProjection converts IR ProjectionItems to a physical Project operator.
 // When an item carries a parsed AST expression (item.Expr != nil), the
 // executor evaluates it via expr.Eval against a full RowContext — enabling
@@ -20452,149 +20364,13 @@ func nodeIDOrNodeValue(v expr.Value) (uint64, bool) {
 //
 // When no graph is available the child is returned unchanged (the same
 // degenerate fallback the VarLengthExpand case uses).
-func buildShortestPath(
-	p *ir.ShortestPath,
-	walker nodeWalkerIface,
-	labelSrc labelResolverIface,
-	reg expr.FunctionRegistry,
-	params map[string]expr.Value,
-	schema map[string]int,
-	idxMgr *index.Manager,
-	procReg *procs.Registry,
-	argByTag map[uint32]*exec.Argument,
-	bopts *buildOpts,
-) (exec.Operator, error) {
-	// Consume a whole-path predicate a WHERE Selection above this binding
-	// registered for fusion (#1786). The closure is built inside
-	// buildShortestPathWithPred AFTER the path column is registered in the local
-	// schema, so the predicate's path-variable reference resolves to the correct
-	// column; consume only when a graph is available (the operator can run the
-	// exhaustive search) so the Selection knows whether its post-filter is
-	// redundant.
-	var predExpr ast.Expression
-	if bopts != nil && p.PathVar != "" && bopts.pendingPathPred != nil {
-		if pp, ok := bopts.pendingPathPred[p.PathVar]; ok {
-			var g *lpg.ReadView[string, float64]
-			if lw, lok := walker.(*lpgNodeWalker); lok {
-				g = lw.g
-			}
-			if g != nil {
-				predExpr = pp
-				delete(bopts.pendingPathPred, p.PathVar)
-				if bopts.consumedPathPred == nil {
-					bopts.consumedPathPred = map[string]struct{}{}
-				}
-				bopts.consumedPathPred[p.PathVar] = struct{}{}
-			}
-		}
-	}
-	return buildShortestPathWithPred(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts, predExpr)
-}
-
-// tryBuildShortestPathWithPredicate detects a Selection whose child is a
-// shortestPath()/allShortestPaths() binding and whose predicate references the
-// bound path variable, and fuses the predicate INTO the operator as a whole-path
-// predicate evaluated DURING the (exhaustive) search (#1786). It returns
-// (op, true, nil) when the fusion applies, (nil, false, nil) when it does not
-// (the caller then builds the ordinary post-filter Selection).
 //
-// The fusion is gated to the case the divergence describes: the predicate
-// references the path variable, so the unconstrained shortest path could fail
-// it while a longer satisfying path exists. A predicate that does NOT reference
-// the path variable (only the endpoints, say) constrains nothing the operator
-// can use, so it is left as an ordinary post-filter.
-func tryBuildShortestPathWithPredicate(
-	sel *ir.Selection,
-	walker nodeWalkerIface,
-	labelSrc labelResolverIface,
-	reg expr.FunctionRegistry,
-	params map[string]expr.Value,
-	schema map[string]int,
-	idxMgr *index.Manager,
-	procReg *procs.Registry,
-	argByTag map[uint32]*exec.Argument,
-	bopts *buildOpts,
-) (exec.Operator, bool, error) {
-	if sel.PredicateExpr == nil || bopts == nil {
-		return nil, false, nil
-	}
-	// The path-binding operator may be the Selection's direct child OR nested in
-	// the right arm of a CorrelatedApply/Apply (the common case, where an outer
-	// MATCH binds the endpoints). Find the ShortestPath whose path variable the
-	// predicate references.
-	sp := findShortestPathForPathVar(sel.Child, sel.PredicateExpr)
-	if sp == nil {
-		return nil, false, nil
-	}
-	var g *lpg.ReadView[string, float64]
-	if lw, lok := walker.(*lpgNodeWalker); lok {
-		g = lw.g
-	}
-	if g == nil {
-		return nil, false, nil
-	}
-
-	pathVar := sp.PathVar
-	// Register the predicate EXPRESSION (not a closure) for fusion: the closure
-	// must be built where the ShortestPath operator's own schema is in scope (the
-	// inner arm of the surrounding CorrelatedApply), because that schema is where
-	// the path column is registered — the outer Selection's schema indexes the
-	// path variable differently. buildShortestPathWithPred builds the closure
-	// against its local schema.
-	if bopts.pendingPathPred == nil {
-		bopts.pendingPathPred = map[string]ast.Expression{}
-	}
-	if bopts.consumedPathPred == nil {
-		bopts.consumedPathPred = map[string]struct{}{}
-	}
-	bopts.pendingPathPred[pathVar] = sel.PredicateExpr
-
-	child, err := buildOperator(sel.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
-	if err != nil {
-		return nil, false, err
-	}
-	if _, consumed := bopts.consumedPathPred[pathVar]; !consumed {
-		// The ShortestPath builder did not consume the predicate (e.g. no graph
-		// was available, so it returned the child unchanged). Leave the pending
-		// entry cleared and fall back to the ordinary post-filter Selection.
-		delete(bopts.pendingPathPred, pathVar)
-		return nil, false, nil
-	}
-	// Predicate is now enforced inside the operator; the post-filter Selection is
-	// redundant and is dropped.
-	return child, true, nil
-}
-
-// findShortestPathForPathVar descends a plan looking for an [ir.ShortestPath]
-// whose (non-empty) path variable is referenced by pred. It follows the
-// right-arm-of-Apply chains that wrap a correlated shortestPath binding (the
-// endpoints bound by an outer MATCH), as well as the direct-child case. It does
-// NOT cross another Selection/Projection that could reshape the path variable.
-func findShortestPathForPathVar(plan ir.LogicalPlan, pred ast.Expression) *ir.ShortestPath {
-	switch n := plan.(type) {
-	case *ir.ShortestPath:
-		if n.PathVar != "" && exprReferencesVarName(pred, n.PathVar) {
-			return n
-		}
-		return nil
-	case *ir.Apply:
-		return findShortestPathForPathVar(n.Inner, pred)
-	case *ir.CorrelatedApply:
-		return findShortestPathForPathVar(n.Inner, pred)
-	case *ir.OptionalApply:
-		return findShortestPathForPathVar(n.Inner, pred)
-	}
-	return nil
-}
-
-// buildShortestPathWithPred is [buildShortestPath] with an optional whole-path
-// predicate expression (#1786). When predExpr is non-nil the operator runs an
-// EXHAUSTIVE search returning the shortest path that SATISFIES the predicate
-// (rather than the unconstrained shortest, post-filtered). The predicate closure
-// is built HERE, after the path column is registered in this local schema, so
-// the path-variable reference resolves to the correct column and hydrates via
-// the pathVarMeta registered just below.
-func buildShortestPathWithPred(
+// A non-nil predExpr holds the conditions of the search ([ir.Selection.InSearch], rmp
+// #1786): the operator returns the shortest path that SATISFIES it, by an exhaustive
+// search unless every conjunct is one on the elements of the path. Its closure is built
+// after the path column is registered in this schema, so that the path variable resolves
+// to that column and hydrates through pathVarMeta.
+func buildShortestPath(
 	p *ir.ShortestPath,
 	walker nodeWalkerIface,
 	labelSrc labelResolverIface,

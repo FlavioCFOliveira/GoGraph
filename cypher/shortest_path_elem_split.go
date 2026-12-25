@@ -15,7 +15,8 @@ import (
 type elemPredicateSplit struct {
 	// node holds the `all/none(x IN nodes(p) WHERE φ(x))` conjuncts.
 	node ast.Expression
-	// rel holds the `all/none(x IN relationships(p) WHERE φ(x))` conjuncts.
+	// rel holds the `all/none(x IN relationships(p) WHERE φ(x))` conjuncts, and those
+	// over the relationship-list variable, which is the same list.
 	rel ast.Expression
 	// rest holds every other conjunct, evaluated on the whole path.
 	rest ast.Expression
@@ -31,8 +32,8 @@ type elemPredicateSplit struct {
 // or empty), into per-element and whole-path conjuncts.
 //
 // A conjunct is per-element when it is `all(x IN nodes(p) WHERE φ)`,
-// `none(x IN nodes(p) WHERE φ)`, or the same over relationships(p), with p the
-// path variable itself, and φ is element-local: it references neither the path
+// `none(x IN nodes(p) WHERE φ)`, or the same over relationships(p) or relVar, with p
+// the path variable itself, and φ is element-local: it references neither the path
 // variable nor the relationship-list variable, and is built only from
 // expression forms whose variable references are fully visible (no
 // subquery, pattern, comprehension or reduce) and from deterministic,
@@ -99,6 +100,9 @@ func elemConjunctKind(c ast.Expression, pathVar, relVar string) elemKind {
 	}
 	if lc.Variable == "" || lc.Variable == pathVar || (relVar != "" && lc.Variable == relVar) {
 		return elemKindNone
+	}
+	if v, isVar := lc.Source.(*ast.Variable); isVar && relVar != "" && v.Name == relVar && elemLocal(lc.Predicate, pathVar, relVar) {
+		return elemKindRel
 	}
 	src, ok := lc.Source.(*ast.FunctionInvocation)
 	if !ok || len(src.Args) != 1 || src.Distinct {

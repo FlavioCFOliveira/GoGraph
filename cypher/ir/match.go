@@ -88,12 +88,12 @@ func buildPropertySelection(nodeVar string, props ast.Expression, child LogicalP
 //
 // optional=true emits OptionalExpand instead of Expand for relationship hops.
 func (t *translator) translateMatch(m *ast.Match, child LogicalPlan, optional bool) (LogicalPlan, error) {
-	plan, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), child, optional)
+	plan, where, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), child, optional)
 	if err != nil {
 		return nil, err
 	}
-	if m.Where != nil {
-		plan, err = t.translateExistsPredicate(m.Where.Predicate, plan)
+	if where != nil {
+		plan, err = t.translateExistsPredicate(where, plan)
 		if err != nil {
 			return nil, err
 		}
@@ -139,12 +139,12 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 		// relationship-bearing branch returned the inner plan
 		// unwrapped, so `OPTIONAL MATCH ()-[r]->()` on an empty graph
 		// returned zero rows instead of one null row.
-		inner, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), nil, false)
+		inner, where, err := t.matchPattern(m.Pattern, wherePredicate(m.Where), nil, false)
 		if err != nil {
 			return nil, err
 		}
-		if m.Where != nil {
-			inner, err = t.translateExistsPredicate(m.Where.Predicate, inner)
+		if where != nil {
+			inner, err = t.translateExistsPredicate(where, inner)
 			if err != nil {
 				return nil, err
 			}
@@ -160,12 +160,12 @@ func (t *translator) translateOptionalMatch(m *ast.OptionalMatch, child LogicalP
 	// exec.Argument seeds the outer row into it at execution time.
 	child = t.checkEntities(child, m.Pattern.Paths...)
 	optTag := nextArgTag()
-	innerPlan, err := t.optionalInnerPattern(m.Pattern, wherePredicate(m.Where), child, optTag)
+	innerPlan, where, err := t.optionalInnerPattern(m.Pattern, wherePredicate(m.Where), child, optTag)
 	if err != nil {
 		return nil, err
 	}
-	if m.Where != nil {
-		innerPlan, err = t.translateExistsPredicate(m.Where.Predicate, innerPlan)
+	if where != nil {
+		innerPlan, err = t.translateExistsPredicate(where, innerPlan)
 		if err != nil {
 			return nil, err
 		}
@@ -194,11 +194,12 @@ func wherePredicate(w *ast.Where) ast.Expression {
 //
 // The returned plan is the inner subtree only; child is NOT included. The
 // caller must wrap it with NewOptionalApplyWithTag(child, plan, outerArgTag).
-func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, outerArgTag uint32) (LogicalPlan, error) {
+// rest is the part of where the plan does not hold yet, as in [translator.matchPattern].
+func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, outerArgTag uint32) (_ LogicalPlan, rest ast.Expression, _ error) {
 	if pat == nil || len(pat.Paths) == 0 {
 		// No paths — the inner subtree is just the Argument leaf so the outer
 		// OptionalApply has something to drive (one inner row per outer row).
-		return t.argument(t.facts(child), true, outerArgTag), nil
+		return t.argument(t.facts(child), true, outerArgTag), where, nil
 	}
 
 	outer := t.facts(child)
@@ -206,6 +207,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression
 	pat, reversed := anchorPaths(pat, where, ctx.outerVars.has, t.freshAnonVar)
 	defer t.enterReversed(reversed)()
 	pat, late := splitLateProps(shortestLast(pat), ctx.outerVars.has, t.freshAnonVar)
+	rest, late = t.takeSearchConds(pat, where, late)
 	defer t.enterClause(pat, child)()
 	// Any name visible to the outer scope is visible to the first inner path.
 	ctx.innerBound = ctx.outerVars.layer()
@@ -214,11 +216,11 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression
 	for _, pp := range pat.Paths {
 		err := t.stopped()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		plan, err = t.appendOptionalInnerPath(plan, pp, outerArgTag, ctx)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -231,7 +233,7 @@ func (t *translator) optionalInnerPattern(pat *ast.Pattern, where ast.Expression
 		plan = NewCorrelatedApplyWithTag(outerLeaf, plan, nextArgTag())
 	}
 
-	return t.applyLateProps(late, plan), nil
+	return t.applyLateProps(late, plan), rest, nil
 }
 
 // optionalInnerCtx threads the mutable bookkeeping that
@@ -638,11 +640,13 @@ func (t *translator) subsequentOptionalPath(
 // child is used as the outer side of the first join, and the first path is
 // itself eligible for the shared-variable rewrite against child.Vars().
 //
-// where is the predicate of the clause, or nil. It is not applied here; it says which
-// nodes have a constant key ([anchorPaths]).
-func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, optional bool) (LogicalPlan, error) {
+// where is the predicate of the clause, or nil. It says which nodes have a constant key
+// ([anchorPaths]), and the shortest paths of the pattern are searched under the part that
+// reads them ([translator.takeSearchConds]). The caller applies rest, the other part, nil
+// when there is none.
+func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child LogicalPlan, optional bool) (_ LogicalPlan, rest ast.Expression, _ error) {
 	if pat == nil || len(pat.Paths) == 0 {
-		return child, nil
+		return child, where, nil
 	}
 
 	child = t.checkEntities(child, pat.Paths...)
@@ -665,6 +669,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 	}
 	defer t.enterReversed(reversed)()
 	pat, late := splitLateProps(shortestLast(pat), boundVars.has, t.freshAnonVar)
+	rest, late = t.takeSearchConds(pat, where, late)
 	defer t.enterClause(pat, child)()
 	pure := t.pureBoundRelPath(pat, child)
 	if pure >= 0 {
@@ -675,7 +680,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 
 	for i, pp := range pat.Paths {
 		if err := t.stopped(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		// Detect whether this path's leading node variable (or, for a
 		// shortest-path binding, its trailing endpoint) is already bound by
@@ -688,7 +693,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 			// First path with no preceding child: build as a standalone subtree.
 			p, err := t.matchPathPattern(pp, optional, "", boundVars)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			plan = p
 			for _, v := range pathPatternVars(pp) {
@@ -722,14 +727,14 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 			tag := nextArgTag()
 			innerPlan, err := t.matchPathPatternWithArg(pp, optional, leadVar, leadArgument(leadVar, tag), boundVars)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			plan = NewCorrelatedApplyWithTag(plan, innerPlan, tag)
 		} else {
 			// No shared variable — fall back to plain Apply (Cartesian product).
 			p, err := t.matchPathPattern(pp, optional, "", boundVars)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			plan = t.joinPath(plan, p, pp, boundVars)
 		}
@@ -738,7 +743,7 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 		}
 		t.recordClauseRels(pp)
 	}
-	return t.applyLateProps(late, plan), nil
+	return t.applyLateProps(late, plan), rest, nil
 }
 
 // enterClause opens the relationship-uniqueness scope of one MATCH or OPTIONAL
@@ -1596,14 +1601,11 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 		pp.Shortest == ast.ShortestAll, optional,
 		fromVar, toVar, pathVar, relVar, relTypes, dir, minDepth, maxDepth, child,
 	)
-	if rp.Properties != nil && pathVar != "" {
-		// Every relationship of the path satisfies the map. As a predicate of the
-		// path it restricts the search, like one in the WHERE (rmp #3849).
-		plan = t.matchApplyVarLengthRelFilter(rp, &ast.FunctionInvocation{
-			Name:     "relationships",
-			Args:     []ast.Expression{&ast.Variable{Name: pathVar}},
-			Internal: true,
-		}, plan)
+	if cond := t.searchConds[pp]; cond != nil {
+		delete(t.searchConds, pp)
+		sel := NewSelectionExpr(cond.String(), cond, plan)
+		sel.InSearch = true
+		plan = sel
 	}
 	return plan, nil
 }

@@ -191,7 +191,7 @@ func (v *BaseCypherParserVisitor) VisitUnaryAddSubExpression(ctx *UnaryAddSubExp
 	return v.VisitChildren(ctx)
 }
 
-func (v *BaseCypherParserVisitor) VisitAtomicExpression(ctx *AtomicExpressionContext) interface{} {
+func (v *BaseCypherParserVisitor) VisitPredicateExpression(ctx *PredicateExpressionContext) interface{} {
 	return v.VisitChildren(ctx)
 }
 

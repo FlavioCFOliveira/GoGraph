@@ -662,6 +662,10 @@ type Selection struct {
 	Child LogicalPlan
 	// Predicate is the opaque string representation of the filter expression.
 	Predicate string
+	// InSearch says that the predicate is a condition of the search of the
+	// [ShortestPath] directly below, which finds the shortest path that satisfies it.
+	// It is not a filter over the paths found without it (rmp #4104).
+	InSearch bool
 }
 
 // NewSelection creates a Selection operator with a string-only predicate.

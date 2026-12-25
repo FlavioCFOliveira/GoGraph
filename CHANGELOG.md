@@ -132,6 +132,19 @@ no second type on a relationship. Address a relationship by its handle.
   was compared by its offset everywhere. Neo4j compares both by offset; `docs/cypher.md` states the difference and
   what happens to data that hold such pairs. `lpg.CompareTemporal` returns 0 for them. Earlier versions are
   affected.
+- `IS NULL`, `IS NOT NULL` and `=~` bind looser than the arithmetic and the unary minus, and these three, `IN`,
+  `STARTS WITH`, `ENDS WITH` and `CONTAINS` chain from left to right and bind tighter than the comparisons, as in
+  openCypher 9 (rmp #4100). v0.19.0 read `a + b IS NULL` as `a + (b IS NULL)`, so that
+  `WHERE n.f + n.l IS NOT NULL` lost rows and `SET n.p = n.f + n.l IS NULL` stored a wrong value, and
+  `a =~ b = true` as `a =~ b AND b = true`. Such statements may answer differently now, and an operator of the
+  arithmetic after a predicate (`a IS NULL + b`) is a syntax error: write `(a IS NULL) + b`. Check the values that
+  such an expression stored.
+- A string literal takes the escapes of openCypher 9 and no other: `\\`, `\'`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`,
+  `\uXXXX` and `\UXXXXXXXX` (rmp #4101). v0.19.0 stored `'\uD83D\uDE00'`, the form in which JSON writes an emoji, as two
+  U+FFFD without an error, and the text is lost; it is one character now, and half of such a pair is a syntax error.
+  `'\U0001F600'` was kept as written. Every other escape is a syntax error with its place. v0.19.0 kept `\N`, `\101` and
+  their like as written, and so it did every escape in a literal that `MATCH` or `WHERE` compares with `=`. Write a
+  backslash as `\\`, or pass the text as a parameter, which is never decoded.
 
 **Values, import and the log.**
 
@@ -601,6 +614,13 @@ deprecated before.
   `x`, without an error; `DELETE p` with such a hint could delete the wrong nodes. v0.19.0 has the fault. A hint that would
   walk a named path of several relationships in another order is not used now, which the result reports as a notification.
   `USING JOIN` with a relationship that an earlier `MATCH` binds failed with "is not in the row" (rmp #4107).
+- `shortestPath()` and `allShortestPaths()` are searched under every condition of their `MATCH` that reads the path or its
+  list of relationships, and under no condition of a later clause. A row was lost, or null came from an `OPTIONAL MATCH`,
+  although a longer path satisfies the condition, when the condition read only the list (`WHERE size(r) > 1`), when the
+  pattern had a map of properties, and when one `MATCH` had two shortest paths. The other way round,
+  `MATCH p = shortestPath(…) WITH p WHERE length(p) > 1` searched for a longer path instead of dropping the row, and after
+  an `OPTIONAL MATCH` the `WHERE` of such a `WITH` gave rows it must remove. v0.19.0 has both faults. New:
+  `ir.Selection.InSearch` (rmp #4104).
 - `UNION` removes nodes and relationships that repeat also when the result is streamed. Through `Engine.RunStreamed` and
   `Session.RunAnyStreamed`, so for every reading statement in autocommit over Bolt, `MATCH (n:A) RETURN n UNION
   MATCH (n:A) RETURN n` gave each node twice. `Engine.Run` was right. v0.19.0 is affected (rmp #4098).

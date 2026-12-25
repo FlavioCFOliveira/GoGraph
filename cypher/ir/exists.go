@@ -139,7 +139,7 @@ func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan
 
 	// EXISTS { pattern } — translate the pattern with the Argument as base.
 	if exists.Pattern != nil {
-		plan, err := t.matchPattern(exists.Pattern, wherePredicate(exists.Where), arg, false)
+		plan, where, err := t.matchPattern(exists.Pattern, wherePredicate(exists.Where), arg, false)
 		if err != nil {
 			return nil, err
 		}
@@ -147,8 +147,8 @@ func (t *translator) existsSubPlan(exists *ast.ExistsSubquery, outer LogicalPlan
 		// EXISTS { (n)-->(m) WHERE n.prop = m.prop }) becomes a
 		// Selection wrapping the matched plan, so SemiApply / AntiSemiApply
 		// only see rows that satisfy the WHERE filter.
-		if exists.Where != nil {
-			plan = NewSelectionExpr(exists.Where.Predicate.String(), exists.Where.Predicate, plan)
+		if where != nil {
+			plan = NewSelectionExpr(where.String(), where, plan)
 		}
 		return plan, nil
 	}

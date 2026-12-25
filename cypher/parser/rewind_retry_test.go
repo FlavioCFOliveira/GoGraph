@@ -45,7 +45,7 @@ func TestRewoundRetryAgreesWithFreshStream(t *testing.T) {
 	retried := 0
 	check := func(label, raw string) {
 		t.Helper()
-		if guardInput(raw) != nil || validateUnicodeEscapes(raw) != nil {
+		if guardInput(raw) != nil || validateEscapes(raw) != nil {
 			return
 		}
 		norm := normalize(raw)

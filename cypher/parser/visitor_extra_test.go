@@ -79,9 +79,9 @@ func TestUnquoteString(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := unquoteString(tc.input)
-			if got != tc.want {
-				t.Errorf("unquoteString(%q) = %q; want %q", tc.input, got, tc.want)
+			got, err := unquoteString(tc.input)
+			if err != nil || got != tc.want {
+				t.Errorf("unquoteString(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
 			}
 		})
 	}

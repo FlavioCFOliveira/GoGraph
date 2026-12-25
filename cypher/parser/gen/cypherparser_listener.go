@@ -145,8 +145,8 @@ type CypherParserListener interface {
 	// EnterUnaryAddSubExpression is called when entering the unaryAddSubExpression production.
 	EnterUnaryAddSubExpression(c *UnaryAddSubExpressionContext)
 
-	// EnterAtomicExpression is called when entering the atomicExpression production.
-	EnterAtomicExpression(c *AtomicExpressionContext)
+	// EnterPredicateExpression is called when entering the predicateExpression production.
+	EnterPredicateExpression(c *PredicateExpressionContext)
 
 	// EnterListExpression is called when entering the listExpression production.
 	EnterListExpression(c *ListExpressionContext)
@@ -427,8 +427,8 @@ type CypherParserListener interface {
 	// ExitUnaryAddSubExpression is called when exiting the unaryAddSubExpression production.
 	ExitUnaryAddSubExpression(c *UnaryAddSubExpressionContext)
 
-	// ExitAtomicExpression is called when exiting the atomicExpression production.
-	ExitAtomicExpression(c *AtomicExpressionContext)
+	// ExitPredicateExpression is called when exiting the predicateExpression production.
+	ExitPredicateExpression(c *PredicateExpressionContext)
 
 	// ExitListExpression is called when exiting the listExpression production.
 	ExitListExpression(c *ListExpressionContext)

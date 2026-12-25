@@ -1850,7 +1850,7 @@ func (v *visitor) VisitNotExpression(ctx *gen.NotExpressionContext) interface{} 
 	return inner
 }
 
-// VisitComparisonExpression handles addSub (cmpSign addSub)*.
+// VisitComparisonExpression handles predicateExpr (cmpSign predicateExpr)*.
 //
 // Multiple chained comparison operators (`a < b < c`) lower to the
 // AND-joined pairwise comparisons (`a < b AND b < c`), matching the
@@ -1859,14 +1859,14 @@ func (v *visitor) VisitNotExpression(ctx *gen.NotExpressionContext) interface{} 
 // (variables, properties) which is the only legal shape for chained
 // comparisons per the spec.
 func (v *visitor) VisitComparisonExpression(ctx *gen.ComparisonExpressionContext) interface{} {
-	adds := ctx.AllAddSubExpression()
+	terms := ctx.AllPredicateExpression()
 	cmps := ctx.AllComparisonSigns()
-	if len(adds) == 0 {
+	if len(terms) == 0 {
 		return unsupported(ctx, "comparisonExpression", "empty")
 	}
-	operands := make([]ast.Expression, len(adds))
-	for i, add := range adds {
-		e, err := asExpr(v.visit(add))
+	operands := make([]ast.Expression, len(terms))
+	for i, term := range terms {
+		e, err := asExpr(v.visit(term))
 		if err != nil {
 			return &SemaError{Rule: "comparisonExpression", Pos: positionOf(ctx), Message: err.Error()}
 		}
@@ -1944,8 +1944,7 @@ func (v *visitor) VisitAddSubExpression(ctx *gen.AddSubExpressionContext) interf
 			op = operators[opIdx]
 		}
 		opIdx++
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: op, Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(mults[i]), Left: left, Operator: op, Right: right}
 	}
 	return left
 }
@@ -1970,8 +1969,7 @@ func (v *visitor) VisitMultDivExpression(ctx *gen.MultDivExpressionContext) inte
 		if i-1 < len(operators) {
 			op = operators[i-1]
 		}
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: op, Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(powers[i]), Left: left, Operator: op, Right: right}
 	}
 	return left
 }
@@ -1991,15 +1989,14 @@ func (v *visitor) VisitPowerExpression(ctx *gen.PowerExpressionContext) interfac
 		if err != nil {
 			return &SemaError{Rule: "powerExpression", Pos: positionOf(ctx), Message: err.Error()}
 		}
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: "^", Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(unaries[i]), Left: left, Operator: "^", Right: right}
 	}
 	return left
 }
 
-// VisitUnaryAddSubExpression handles [+-] atomicExpression.
+// VisitUnaryAddSubExpression handles [+-] propertyOrLabelExpression.
 func (v *visitor) VisitUnaryAddSubExpression(ctx *gen.UnaryAddSubExpressionContext) interface{} {
-	inner, err := asExpr(v.visit(ctx.AtomicExpression()))
+	inner, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
 	if err != nil {
 		return &SemaError{Rule: "unaryAddSubExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
@@ -2010,78 +2007,58 @@ func (v *visitor) VisitUnaryAddSubExpression(ctx *gen.UnaryAddSubExpressionConte
 	return inner
 }
 
-// VisitAtomicExpression handles propertyOrLabelExpr (stringExpr | listExpr | nullExpr)*.
-func (v *visitor) VisitAtomicExpression(ctx *gen.AtomicExpressionContext) interface{} {
-	base, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+// VisitPredicateExpression handles addSub (stringExpr | listExpr | nullExpr)*, openCypher's
+// StringListNullPredicateExpression. The predicates chain from left to right: each one takes
+// all that stands before it for its left operand.
+func (v *visitor) VisitPredicateExpression(ctx *gen.PredicateExpressionContext) interface{} {
+	left, err := asExpr(v.visit(ctx.AddSubExpression()))
 	if err != nil {
-		return &SemaError{Rule: "atomicExpression", Pos: positionOf(ctx), Message: err.Error()}
+		return &SemaError{Rule: "predicateExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-
-	// Apply postfix string predicates (STARTS WITH, ENDS WITH, CONTAINS).
-	for _, se := range ctx.AllStringExpression() {
-		r := v.visit(se)
-		if err := firstError(r); err != nil {
-			return err
+	pos := positionOf(ctx)
+	for _, child := range ctx.GetChildren()[1:] {
+		tree, ok := child.(antlr.ParseTree)
+		if !ok {
+			return unsupported(ctx, "predicateExpression", "unknown predicate")
 		}
-		// stringExpression returns a partial BinaryOp with nil Left; fill it in.
-		if partial, ok := r.(*ast.BinaryOp); ok {
-			partial.Left = base
-			base = partial
-		}
-	}
-
-	// Apply IN. Subscripts and slices are postfix operators of the operand
-	// (propertyOrLabelExpression, rmp #2918), so `3 IN list[0]` already
-	// reaches here as `3 IN (list[0])`: list operators bind tighter than
-	// the IN comparison, as openCypher requires.
-	for _, le := range ctx.AllListExpression() {
-		r := v.visit(le)
-		if err := firstError(r); err != nil {
-			return err
-		}
-		if in, ok := r.(*listInExpr); ok {
-			base = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: base, Operator: "IN", Right: in.list}
+		switch p := v.visit(tree).(type) {
+		case *SemaError:
+			return p
+		case *ast.BinaryOp:
+			p.Pos, p.Left = pos, left
+			left = p
+		case *ast.UnaryOp:
+			p.Pos, p.Operand = pos, left
+			left = p
+		default:
+			return unsupported(ctx, "predicateExpression", "unknown predicate")
 		}
 	}
-
-	// Apply IS NULL / IS NOT NULL.
-	for _, ne := range ctx.AllNullExpression() {
-		r := v.visit(ne)
-		if err := firstError(r); err != nil {
-			return err
-		}
-		if op, ok := r.(string); ok {
-			base = &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: op, Operand: base}
-		}
-	}
-
-	return base
+	return left
 }
 
-// VisitListExpression handles IN propertyOrLabelExpression.
+// VisitListExpression handles IN addSubExpression. The parent sets Pos and Left of the
+// *ast.BinaryOp it returns.
 func (v *visitor) VisitListExpression(ctx *gen.ListExpressionContext) interface{} {
-	right, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+	right, err := asExpr(v.visit(ctx.AddSubExpression()))
 	if err != nil {
 		return &SemaError{Rule: "listExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	return &listInExpr{list: right}
+	return &ast.BinaryOp{EndPos: endPositionOf(ctx), Operator: "IN", Right: right}
 }
 
-// listInExpr is an internal transfer type for the IN rhs.
-type listInExpr struct{ list ast.Expression }
-
-// VisitStringExpression returns a partial *BinaryOp with nil Left (filled by parent).
+// VisitStringExpression handles stringExpPrefix addSubExpression. The parent sets Pos and
+// Left of the *ast.BinaryOp it returns.
 func (v *visitor) VisitStringExpression(ctx *gen.StringExpressionContext) interface{} {
 	pfx := ctx.StringExpPrefix()
 	if pfx == nil {
 		return unsupported(ctx, "stringExpression", "missing prefix")
 	}
-	op := stringPrefixOp(pfx)
-	right, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+	right, err := asExpr(v.visit(ctx.AddSubExpression()))
 	if err != nil {
 		return &SemaError{Rule: "stringExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	return &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: op, Right: right}
+	return &ast.BinaryOp{EndPos: endPositionOf(ctx), Operator: stringPrefixOp(pfx), Right: right}
 }
 
 // VisitStringExpPrefix returns the operator string.
@@ -2089,12 +2066,14 @@ func (v *visitor) VisitStringExpPrefix(ctx *gen.StringExpPrefixContext) interfac
 	return stringPrefixOp(ctx)
 }
 
-// VisitNullExpression returns "IS NULL" or "IS NOT NULL".
+// VisitNullExpression handles IS NOT? NULL. The parent sets Pos and Operand of the
+// *ast.UnaryOp it returns.
 func (v *visitor) VisitNullExpression(ctx *gen.NullExpressionContext) interface{} {
+	op := "IS NULL"
 	if ctx.NOT() != nil {
-		return "IS NOT NULL"
+		op = "IS NOT NULL"
 	}
-	return "IS NULL"
+	return &ast.UnaryOp{EndPos: endPositionOf(ctx), Operator: op}
 }
 
 // VisitPropertyOrLabelExpression handles
@@ -2506,11 +2485,8 @@ func (v *visitor) VisitLhs(ctx *gen.LhsContext) interface{} {
 	return ""
 }
 
-// VisitParenthesizedExpression returns the inner expression (no wrapper node).
-// When the inner expression is a list/string predicate BinaryOp (IN, CONTAINS,
-// STARTS WITH, ENDS WITH) the Parenthesized flag is set so that
-// [liftListPredicate] does not lift that predicate out of an enclosing
-// arithmetic chain.
+// VisitParenthesizedExpression returns the inner expression (no wrapper node), with
+// [ast.BinaryOp.Parenthesized] set on the operators its documentation names.
 func (v *visitor) VisitParenthesizedExpression(ctx *gen.ParenthesizedExpressionContext) interface{} {
 	inner := v.visit(ctx.Expression())
 	if bo, ok := inner.(*ast.BinaryOp); ok {
@@ -3197,15 +3173,19 @@ func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
 
 // VisitStringLit handles "string" or 'string' tokens.
 func (v *visitor) VisitStringLit(ctx *gen.StringLitContext) interface{} {
-	raw := ctx.STRING_LITERAL().GetText()
-	s := unquoteString(raw)
+	s, err := unquoteString(ctx.STRING_LITERAL().GetText())
+	if err != nil {
+		return &SemaError{Rule: "stringLit", Pos: positionOf(ctx), Message: err.Error()}
+	}
 	return &ast.StringLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: s}
 }
 
 // VisitCharLit handles char literals (treated as strings in Cypher).
 func (v *visitor) VisitCharLit(ctx *gen.CharLitContext) interface{} {
-	raw := ctx.CHAR_LITERAL().GetText()
-	s := unquoteString(raw)
+	s, err := unquoteString(ctx.CHAR_LITERAL().GetText())
+	if err != nil {
+		return &SemaError{Rule: "charLit", Pos: positionOf(ctx), Message: err.Error()}
+	}
 	return &ast.StringLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: s}
 }
 
@@ -3588,34 +3568,8 @@ func relationshipTypes(ctx gen.IRelationshipTypesContext) []string {
 }
 
 // comparisonOp returns the operator string for a ComparisonSigns node.
-//
-// The vendored ANTLR grammar (cypher/parser/gen) recognises the comparison
-// signs ASSIGN | LE | GE | GT | LT | NOT_EQUAL; it has no dedicated token for
-// the openCypher regex-match operator `=~`. Regenerating the grammar to add a
-// proper REGMATCH token requires the ANTLR tool (a JDK + the ANTLR jar), which
-// is not available in this environment, so we cannot edit cypher/parser/gen.
-//
-// In practice the lexer routes the trailing `~` to the catch-all ERRCHAR rule
-// on the hidden channel, so `'abc' =~ '[a-z]+'` reaches the parser as an ASSIGN
-// sign sitting between the two operands. We disambiguate `=~` from a plain `=`
-// here by peeking the source character immediately after the `=` token: when it
-// is a contiguous `~` we emit the dedicated "=~" operator (handled downstream in
-// cypher/ir/translator.go, cypher/sema/types.go, and cypher/expr/eval.go);
-// otherwise it is an ordinary equality. A plain `=` is always followed by
-// whitespace or the right operand, never by `~`, so this peek never
-// misclassifies it.
-//
-// Residual: an ERRCHAR token is a syntax error since rmp #2167 — it was
-// silently discarding unrecognised characters and returning wrong answers — so
-// this `~` is exempted explicitly. [isRegexCombiner] in cypher/parser/parse.go
-// is the exact mirror of the peek below and must stay in step with it. The clean
-// fix (a real REGMATCH lexer rule) is a future enhancement gated on grammar
-// regeneration.
 func comparisonOp(ctx gen.IComparisonSignsContext) string {
 	if ctx.ASSIGN() != nil {
-		if isRegexMatchAssign(ctx.ASSIGN()) {
-			return "=~"
-		}
 		return "="
 	}
 	if ctx.LE() != nil {
@@ -3636,31 +3590,6 @@ func comparisonOp(ctx gen.IComparisonSignsContext) string {
 	return "="
 }
 
-// isRegexMatchAssign reports whether the source character immediately following
-// the given ASSIGN token is a contiguous `~`, i.e. the two characters spell the
-// openCypher regex-match operator `=~`.
-//
-// It reads from the token's underlying CharStream at position GetStop()+1
-// (GetStop is the char index of the `=`). CharStream.GetText is bounds-safe:
-// when the index is past end-of-input it returns the empty string rather than
-// panicking, so a trailing `=` at the very end of the query is handled
-// gracefully. A nil token or stream yields false.
-func isRegexMatchAssign(assign antlr.TerminalNode) bool {
-	if assign == nil {
-		return false
-	}
-	tok := assign.GetSymbol()
-	if tok == nil {
-		return false
-	}
-	stream := tok.GetInputStream()
-	if stream == nil {
-		return false
-	}
-	next := tok.GetStop() + 1
-	return stream.GetText(next, next) == "~"
-}
-
 // stringPrefixOp maps StringExpPrefix alternatives to Cypher operators.
 func stringPrefixOp(ctx gen.IStringExpPrefixContext) string {
 	if ctx.STARTS() != nil {
@@ -3671,6 +3600,9 @@ func stringPrefixOp(ctx gen.IStringExpPrefixContext) string {
 	}
 	if ctx.CONTAINS() != nil {
 		return "CONTAINS"
+	}
+	if ctx.REGEX_MATCH() != nil {
+		return "=~"
 	}
 	return "STARTS WITH"
 }
@@ -3888,89 +3820,6 @@ func hasInvalidNumericChar(s string) bool {
 		return true
 	}
 	return false
-}
-
-// unquoteString strips surrounding quotes from a string/char literal token
-// and processes the openCypher 9 §6.3.3 escape sequences:
-//
-//	\\ \' \" \b \f \n \r \t \uXXXX
-//
-// A backslash followed by any other character is preserved verbatim
-// (matches the ANTLR grammar that accepts e.g. `\\u41` as the two
-// literal characters `\` and `u41` once the leading `\\` is decoded).
-// The grammar already rejects malformed \u escapes at parse time
-// (`\u`, `\uH`, `\u00ZZ`, …) so the 4-hex-digit case is safe here.
-//
-// Implementation note: chained strings.ReplaceAll cannot be used —
-// it would mis-decode patterns like `\\'` (literal backslash followed
-// by an end-of-string quote) because the `\\'` substring would match
-// the `\'` rule before the `\\` rule. A single left-to-right walk
-// over the runes is the only correct decoding.
-func unquoteString(raw string) string {
-	if len(raw) < 2 {
-		return raw
-	}
-	q := raw[0]
-	if q != '\'' && q != '"' {
-		return raw
-	}
-	inner := raw[1 : len(raw)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c != '\\' || i+1 >= len(inner) {
-			b.WriteByte(c)
-			continue
-		}
-		next := inner[i+1]
-		switch next {
-		case '\\':
-			b.WriteByte('\\')
-			i++
-		case '\'':
-			b.WriteByte('\'')
-			i++
-		case '"':
-			b.WriteByte('"')
-			i++
-		case 'n':
-			b.WriteByte('\n')
-			i++
-		case 't':
-			b.WriteByte('\t')
-			i++
-		case 'r':
-			b.WriteByte('\r')
-			i++
-		case 'b':
-			b.WriteByte('\b')
-			i++
-		case 'f':
-			b.WriteByte('\f')
-			i++
-		case 'u':
-			// Walk past any additional `u` characters (the grammar
-			// accepts `\uuu...XXXX` where the trailing 4 hex digits
-			// define the codepoint). Decode the 4 hex digits if they
-			// are present; otherwise emit the raw backslash and let
-			// the unconsumed text follow.
-			j := i + 2
-			for j < len(inner) && inner[j] == 'u' {
-				j++
-			}
-			if j+4 <= len(inner) && isHex(inner[j]) && isHex(inner[j+1]) && isHex(inner[j+2]) && isHex(inner[j+3]) {
-				cp, _ := strconv.ParseUint(inner[j:j+4], 16, 32)
-				b.WriteRune(rune(cp))
-				i = j + 3
-			} else {
-				b.WriteByte('\\')
-			}
-		default:
-			b.WriteByte('\\')
-		}
-	}
-	return b.String()
 }
 
 // isHex reports whether b is an ASCII hexadecimal digit.

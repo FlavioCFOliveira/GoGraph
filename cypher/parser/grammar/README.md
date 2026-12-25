@@ -229,6 +229,20 @@ re-applied after any upstream refresh:
   and `AdaptivePredict` decision numbers are unchanged, and `gen-patches.patch`
   applied without change.
 
+- **Level of the predicates** (rmp #4100) — `predicateExpression` takes the place of
+  `atomicExpression`, so no rule index moves. It is
+  `addSubExpression (stringExpression | listExpression | nullExpression)*`, the operand of
+  `comparisonExpression`; the right operand of `listExpression` and `stringExpression` is an
+  `addSubExpression`; and `unaryAddSubExpression` takes a `propertyOrLabelExpression`. This is
+  StringListNullPredicateExpression of openCypher 1.0.0-M23 (`007895af`,
+  `grammar/basic-grammar.xml`). Upstream has the predicates as postfixes of the operand of a sign,
+  tighter than the arithmetic. `=~` is the token `REGEX_MATCH` (100, after `DOUBLEBAR`; `ID` and the
+  tokens below it moved by +1) and the last alternative of `stringExpPrefix`. ATN state numbers moved by
+  **+1** in every rule after `stringExpPrefix`; no `AdaptivePredict` decision number moved.
+
+- **Escapes of a string literal** (rmp #4101) — lexer only. `EscapeSequence` is EscapedChar of the same
+  grammar: the octal escapes and the repeated `u` are gone.
+
 ## How to update
 
 1. Identify the new commit hash:

@@ -53,8 +53,7 @@ type parseErrorGolden struct {
 }
 
 // parseErrorGoldens spans every route into the error path: the ERRCHAR
-// promotion (five characters, including the stray `~` the `=~` exemption must
-// NOT cover), unterminated literals of all three quoting styles, plain parser
+// promotion (five characters, including a stray `~`), unterminated literals of all three quoting styles, plain parser
 // errors of every reported shape (mismatched input, no viable alternative,
 // extraneous input, missing token), the empty input, and the incomplete-WITH
 // input that drives antlr4-go v4.13.1 into the unchecked type assertion
@@ -407,10 +406,7 @@ func TestParseErrorsUnchanged(t *testing.T) {
 	}
 }
 
-// twoStageValid are statements the two-stage path must keep ACCEPTING. The
-// regex pair is the `=~` combiner exemption: `~` reaches ERRCHAR, and
-// [isRegexCombiner] exempts exactly the one that completes the operator — the
-// stray `~` in parseErrorGoldens proves the exemption is not blanket.
+// twoStageValid are statements the two-stage path must keep ACCEPTING.
 var twoStageValid = []struct{ name, query string }{
 	{"regex_literal", "MATCH (n) WHERE n.a =~ '.*' RETURN n"},
 	{"regex_param", "MATCH (n) WHERE n.a =~ $p RETURN n"},
@@ -513,7 +509,7 @@ func TestBailStageAgreesWithFullPass(t *testing.T) {
 		if err := guardInput(raw); err != nil {
 			return
 		}
-		if err := validateUnicodeEscapes(raw); err != nil {
+		if err := validateEscapes(raw); err != nil {
 			return
 		}
 		norm := normalize(raw)

@@ -279,7 +279,7 @@ notExpression
     ;
 
 comparisonExpression
-    : addSubExpression (comparisonSigns addSubExpression)*
+    : predicateExpression (comparisonSigns predicateExpression)*
     ;
 
 comparisonSigns
@@ -304,25 +304,34 @@ powerExpression
     ;
 
 unaryAddSubExpression
-    : (PLUS | SUB)? atomicExpression
+    : (PLUS | SUB)? propertyOrLabelExpression
     ;
 
-atomicExpression
-    : propertyOrLabelExpression (stringExpression | listExpression | nullExpression)*
+// Local modification (rmp #4100): the string, list and null predicates stand
+// between the comparisons and the additions, chain from left to right, and take
+// an addition as their right operand, as openCypher's
+// StringListNullPredicateExpression does (1.0.0-M23, 007895af,
+// grammar/basic-grammar.xml). Upstream had them as postfixes of the operand of
+// a sign (atomicExpression), which binds them tighter than the arithmetic:
+// `a + b IS NULL` was `a + (b IS NULL)`. The rule keeps the place of
+// atomicExpression, so no rule index moves.
+predicateExpression
+    : addSubExpression (stringExpression | listExpression | nullExpression)*
     ;
 
 listExpression
-    : IN propertyOrLabelExpression
+    : IN addSubExpression
     ;
 
 stringExpression
-    : stringExpPrefix propertyOrLabelExpression
+    : stringExpPrefix addSubExpression
     ;
 
 stringExpPrefix
     : STARTS WITH
     | ENDS WITH
     | CONTAINS
+    | REGEX_MATCH
     ;
 
 nullExpression

@@ -17,9 +17,8 @@ package parser
 // complement of the intended result. None of this is visible to the openCypher
 // TCK, which only executes syntactically valid queries — hence this file.
 //
-// The one character that legitimately reaches ERRCHAR is the `~` of the
-// openCypher regex-match operator `=~`, which the vendored grammar has no token
-// for; TestErrChar_RegexOperatorStillAccepted fences that exemption.
+// The `~` of the openCypher regex-match operator `=~` belongs to a token of its own;
+// TestErrChar_RegexOperatorStillAccepted fences it.
 
 import (
 	"errors"
@@ -93,11 +92,8 @@ func TestErrChar_RejectsUnrecognisedCharacters(t *testing.T) {
 	}
 }
 
-// TestErrChar_RegexOperatorStillAccepted fences the single exemption: the `~`
-// of `=~`. The vendored grammar has no REGMATCH token, so `=~` lexes as ASSIGN
-// followed by a hidden ERRCHAR `~` that cypher/parser/visitor.go recovers by
-// peeking the source. Reporting that `~` would break a valid openCypher
-// operator, and the TCK would not catch it — it has no `=~` scenarios.
+// TestErrChar_RegexOperatorStillAccepted fences the `~` of `=~`, the token
+// REGEX_MATCH. The TCK has no `=~` scenarios.
 func TestErrChar_RegexOperatorStillAccepted(t *testing.T) {
 	queries := []string{
 		"RETURN 'abc' =~ '[a-z]+' AS m",

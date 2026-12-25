@@ -2,8 +2,6 @@ package parser
 
 import (
 	"errors"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/antlr4-go/antlr/v4"
 
@@ -288,9 +286,7 @@ func checkClosed(query string) *ParseError {
 	default:
 		return nil
 	}
-	before := query[:start]
-	e.Line = 1 + strings.Count(before, "\n")
-	e.Column = utf8.RuneCountInString(before[strings.LastIndexByte(before, '\n')+1:])
+	e.Line, e.Column = lineColumn(query, start)
 	return e
 }
 

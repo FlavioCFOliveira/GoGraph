@@ -7,7 +7,7 @@ package parser
 //
 // [ParseStatement] runs, in this order:
 //
-//	guardInput + validateUnicodeEscapes   → "Guard"
+//	guardInput + validateEscapes   → "Guard"
 //	rewriteShortestPath + applyNormalizers → "Normalize"
 //	InputStream + Lexer + TokenStream.Fill + collectErrCharErrors → "Lex"
 //	CypherParser.Script                    → the Parse delta
@@ -125,7 +125,7 @@ func BenchmarkFrontEndStage(b *testing.B) {
 		}},
 		{"Guard", func(raw, _ string) {
 			sinkErr = guardInput(raw)
-			sinkErr = validateUnicodeEscapes(raw)
+			sinkErr = validateEscapes(raw)
 		}},
 		{"Normalize", func(raw, _ string) {
 			sinkString = normalizeStage(raw)

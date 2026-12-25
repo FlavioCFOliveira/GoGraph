@@ -208,6 +208,9 @@ type translator struct {
 	// reversedPaths names the paths of the current MATCH clause that are walked from
 	// their last node ([translator.enterReversed]).
 	reversedPaths []string
+	// searchConds holds the conditions of the shortest paths not translated yet
+	// ([translator.takeSearchConds]).
+	searchConds map[*ast.PathPattern]ast.Expression
 	// merges records the AST-derived read and write footprint of every MERGE
 	// operator this translator built, for the clause-isolation analysis of
 	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.

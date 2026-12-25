@@ -14,7 +14,7 @@ import (
 // the lexer reads as code.
 func guardAgrees(t *testing.T, q string) (compared bool) {
 	t.Helper()
-	if guardInput(q) != nil || validateUnicodeEscapes(q) != nil {
+	if guardInput(q) != nil || validateEscapes(q) != nil {
 		return false
 	}
 	q = applyNormalizers(q) // may add brackets of its own, around -0x1

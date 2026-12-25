@@ -296,11 +296,11 @@ func (s *BaseCypherParserListener) EnterUnaryAddSubExpression(ctx *UnaryAddSubEx
 // ExitUnaryAddSubExpression is called when production unaryAddSubExpression is exited.
 func (s *BaseCypherParserListener) ExitUnaryAddSubExpression(ctx *UnaryAddSubExpressionContext) {}
 
-// EnterAtomicExpression is called when production atomicExpression is entered.
-func (s *BaseCypherParserListener) EnterAtomicExpression(ctx *AtomicExpressionContext) {}
+// EnterPredicateExpression is called when production predicateExpression is entered.
+func (s *BaseCypherParserListener) EnterPredicateExpression(ctx *PredicateExpressionContext) {}
 
-// ExitAtomicExpression is called when production atomicExpression is exited.
-func (s *BaseCypherParserListener) ExitAtomicExpression(ctx *AtomicExpressionContext) {}
+// ExitPredicateExpression is called when production predicateExpression is exited.
+func (s *BaseCypherParserListener) ExitPredicateExpression(ctx *PredicateExpressionContext) {}
 
 // EnterListExpression is called when production listExpression is entered.
 func (s *BaseCypherParserListener) EnterListExpression(ctx *ListExpressionContext) {}
