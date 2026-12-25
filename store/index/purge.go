@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/versionpath"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -614,12 +615,20 @@ func (p *Purger) justifyOlder(ctx context.Context, e Entity, id uint64, head, su
 //     or was, the head again, and a node's run may have been rewritten in place
 //     ([record.NodeStore.VersionBody], rmp #3940). The read is not trusted even
 //     when it succeeded: an entry the version justifies would be removed.
+//
 //   - The read failed and the head is another version of the writer: rollback
 //     frees the storage of each version of the writer as it undoes it, before
 //     the writer's stamp leaves the head (rmp #3945). A read that succeeded
 //     stands, so new writes of the writer cause no retry (rmp #3944).
 //
-// A failure under an unchanged head is corruption.
+//   - The read failed, the head is unchanged and its writer is rolling back, or has ended a
+//     rollback since: a write that changes a version in place allocates its chains after the
+//     undo record of that version, so the rollback frees them while the head still names
+//     them (rmp #4076). The rollback may wait for the stripe of the entity before it gets to
+//     the head, so settle does not ask for a new walk under it: it returns
+//     [pagecache.ErrWouldBlock], and purge examines the record again in its next pass.
+//
+// Any other failure under an unchanged head is corruption.
 func (p *Purger) settle(ctx context.Context, e Entity, id uint64, head record.Header, err error) error {
 	now, herr := p.x.header(ctx, e, id)
 	if herr != nil {
@@ -627,6 +636,11 @@ func (p *Purger) settle(ctx context.Context, e Entity, id uint64, head record.He
 	}
 	if !now.Uncommitted() || !mvcc.SameTx(now.Stamp, head.Stamp) || err != nil && now != head {
 		return errHeadMoved
+	}
+	if err != nil {
+		if st, _ := p.x.status.Resolve(head.Stamp); st == mvcc.StatusAborting || st == mvcc.StatusAborted {
+			return fmt.Errorf("index: purge of an entity whose newest version is rolled back: %w", pagecache.ErrWouldBlock)
+		}
 	}
 	return err
 }

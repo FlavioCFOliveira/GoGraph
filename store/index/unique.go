@@ -401,6 +401,11 @@ func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScra
 // is therefore the candidate's corruption only while its newest version is the
 // one that was read; otherwise classify starts again (rmp #3946). Each new
 // start follows a step of a rollback or another write of the candidate.
+//
+// The rollback of a write that changed a version in place frees the chains of
+// that write while the newest version still names them. A failed read of a
+// version that is being rolled back is therefore no corruption either: the
+// candidate blocks until the rollback has ended (rmp #4076).
 func (c *Constraints) classify(ctx context.Context, k *Constraint, sc *uniqueScratch, id uint64, me mvcc.Snapshot) (uqState, uint64, error) {
 	for {
 		st, ts, h, err := c.classifyOnce(ctx, k, sc, id, me)
@@ -411,7 +416,15 @@ func (c *Constraints) classify(ctx context.Context, k *Constraint, sc *uniqueScr
 		if herr != nil {
 			return uqFree, 0, herr
 		}
-		if now == h {
+		if now != h {
+			continue
+		}
+		switch st, _ := c.status.Resolve(h.Stamp); st {
+		case mvcc.StatusAborting:
+			ts, _, serr := c.stamp(h, me)
+			return uqBlocked, ts, serr
+		case mvcc.StatusAborted: // ended since: the newest version is another one
+		default:
 			return uqFree, 0, err
 		}
 	}
