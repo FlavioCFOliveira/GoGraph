@@ -160,7 +160,7 @@ var warmStatements = []string{
 // warm makes t ready for ordinary statements.
 func (c *predictions) warm(t *predictionTables) {
 	for _, text := range warmStatements {
-		stream, _ := lexNormalized(applyNormalizers(text))
+		stream, _ := lexText(text)
 		p := gen.NewCypherParser(stream)
 		p.Interpreter = antlr.NewParserATNSimulator(p, c.atn, t.decisions, t.contexts)
 		p.Interpreter.SetPredictionMode(antlr.PredictionModeSLL)

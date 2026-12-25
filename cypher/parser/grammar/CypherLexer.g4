@@ -197,6 +197,23 @@ DOUBLEBAR: '||';
 // reason FOREACH does. `= ~` is not the operator.
 REGEX_MATCH: '=~';
 
+// SHORTESTPATH and ALLSHORTESTPATHS (rmp #4108) open the parser's shortestPathPattern rule. They
+// sit after REGEX_MATCH and before ID, and are listed in the parser's `symbol` rule, for the
+// reasons FOREACH and EXPLAIN are: both words stay names.
+SHORTESTPATH: 'SHORTESTPATH';
+ALLSHORTESTPATHS: 'ALLSHORTESTPATHS';
+
+// A number has no sign: `-` is always the token SUB, so that `a -1` and `a-1` are the same
+// subtraction, and the parser's unaryAddSubExpression reads the sign of `-1` (rmp #4109). The
+// forms are those of openCypher's <unsigned numeric literal> (opencypher/openCypher 677cbafa,
+// grammar/openCypher.bnf).
+//
+// DIGIT is a number made only of the characters of a word: `42`, `0x1F`, `0o17`, `1_000`, `1e9`.
+// It precedes ID, which matches the same characters; the longest match wins, so `1abc` is still
+// one ID, which the visitor refuses as a number. FLOAT has a point or the sign of an exponent.
+DIGIT : HexInteger | OctalInteger | Integer ([e] Integer [fd]?)?;
+FLOAT : (DecDigits '.' DecDigits | '.' DecDigits) ExponentPart? [fd]? | Integer [e] [+-] DecDigits [fd]?;
+
 ID: LetterOrDigit+;
 
 // ESC_LITERAL is openCypher's EscapedSymbolicName (rmp #3150): one or more
@@ -207,27 +224,10 @@ ID: LetterOrDigit+;
 // escaped with double backticks"); likewise <double grave accent> in 2024.3
 // (677cbafa) grammar/openCypher.bnf. The visitor's symbolText unescapes it.
 ESC_LITERAL    : ('`' ~'`'* '`')+;
-CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)? '\'';
+// CHAR_LITERAL is a string in single quotes, STRING_LITERAL one in double quotes: they
+// denote the same (rmp #4109).
+CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)* '\'';
 STRING_LITERAL : '"' (~["\\\r\n] | EscapeSequence)* '"';
-
-// DIGIT's hexadecimal alternative is HexDigits, the `0x`-prefixed integer
-// (rmp #3206). It used to be the single-character HexDigit, so `-` followed by
-// any of a-f lexed as one negative "number": `a-c` became `a` and DIGIT `-c`,
-// and failed to parse. openCypher's <unsigned hexadecimal integer> is
-// `{ 0x | 0X } { [ <underscore> ] <hex digit> }...` (opencypher/openCypher
-// 677cbafa, grammar/openCypher.bnf). The `'0'` alternative keeps the one
-// HexDigit case the parser relies on: normalizeVarlenBounds writes a lower
-// bound of zero as `-0` (cypher/parser/normalize.go), which must stay one DIGIT
-// token. A bare `0` still lexes as ID, which precedes DIGIT.
-DIGIT : SUB? (HexDigits | OctalDigit | Digits | '0' | FLOAT);
-// Both parts of a decimal and the exponent are DecDigits, which may begin with 0
-// (rmp #3204): openCypher's <unsigned decimal in common notation> is
-// `<unsigned decimal integer> <period> <unsigned decimal integer>` and its
-// <exponent> is a <signed decimal integer>, where <unsigned decimal integer> is
-// `<digit> [ { [ <underscore> ] <digit> }... ]` (677cbafa,
-// grammar/openCypher.bnf). With Digits, which must begin with 1-9, `1.0e-3`
-// lexed as `1`, `.`, `0e`, `-3` and failed to parse.
-FLOAT : (DecDigits '.' DecDigits | '.' DecDigits) ExponentPart? [fd]? | Digits (ExponentPart [fd]? | [fd]);
 
 WS           : [ \t\r\n\u000C]+ -> channel(HIDDEN);
 COMMENT      : '/*' .*? '*/'    -> channel(COMMENTS);
@@ -250,11 +250,11 @@ fragment EscapeSequence:
 
 fragment ExponentPart: [e] [+-]? DecDigits;
 
-fragment HexDigits  : '0x' HexDigit ((HexDigit | '_')* HexDigit)?;
-fragment HexDigit   : [0-9a-f];
-fragment OctalDigit : '0' Digits;
-fragment Digits     : [1-9] ([0-9_]* [0-9])?;
-fragment DecDigits  : [0-9] ([0-9_]* [0-9])?;
+fragment HexInteger   : '0x' ('_'? HexDigit)+;
+fragment OctalInteger : '0o' ('_'? [0-7])+;
+fragment HexDigit     : [0-9a-f];
+fragment Integer      : [0-9] ('_'? [0-9])*;
+fragment DecDigits    : [0-9] ([0-9_]* [0-9])?;
 
 fragment LetterOrDigit: Letter | [0-9];
 

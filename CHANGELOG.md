@@ -143,6 +143,10 @@ no second type on a relationship. Address a relationship by its handle.
   - An aggregate with another number of arguments than it takes: `max(x, 0)` gave the maximum of `x`, `collect()` a list
     of `true`, `percentileDisc(x)` the median. The error is `SyntaxError.InvalidNumberOfArguments`.
   - ``count(`*`)`` counts the values of the variable `*` that are not null; it counted the rows, as `count(*)` does.
+- A predicate whose value is neither a Boolean nor null raises `InvalidArgumentType`, as an operand of `NOT` does: in a
+  `WHERE`, in `any`, `all`, `none` and `single`, and after a `WHEN` without a subject. `WHERE n.name` over a string kept
+  no row, without an error. `nodes()` and `relationships()` of a list are a type error; they gave an empty list (rmp
+  #4110).
 - Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
   (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
   node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`
@@ -631,6 +635,18 @@ deprecated before.
   `x`, without an error; `DELETE p` with such a hint could delete the wrong nodes. v0.19.0 has the fault. A hint that would
   walk a named path of several relationships in another order is not used now, which the result reports as a notification.
   `USING JOIN` with a relationship that an earlier `MATCH` binds failed with "is not in the row" (rmp #4107).
+- `shortestPath()` and `allShortestPaths()` are shortest paths wherever they stand. In `CALL { … }`, `COUNT { … }`,
+  `COLLECT { … }` and `EXISTS { … }` they ran as ordinary paths of variable length, without an error:
+  `MATCH (a:A), (c:C) RETURN COUNT { MATCH p = shortestPath((a)-[*]->(c)) }` counted every path, and took as long. And two
+  paths of one name, in the parts of a `UNION` or on both sides of a `WITH`, were both searched as shortest paths when one
+  of them was, which lost rows. v0.19.0 has both faults: run such statements again. Both functions are now rules of the
+  grammar, so a comment in them is no error, and `EXISTS { p = shortestPath(…) }` and `COUNT { p = … }` work in a `WHERE`
+  and a `RETURN` too. In `CREATE` and `MERGE` they are refused with an error that says so (rmp #4108).
+- The parser reads the text of a statement as it is written; it rewrote it first, which changed some statements and
+  refused others. v0.19.0 is affected. `NOT NOT x` was `x`, so `RETURN NOT NOT 'a'` gave `'a'` and is now an error of its
+  type. A comment between two `NOT`, in `CALL p /* c */ YIELD x` or before the bounds of a relationship, a blank as in
+  `n.k -1` and `[r* 2..3]`, `` n.`k`-1 `` and `- - 1` were syntax errors. A place in an error counts the characters as
+  written: one after `*1..2`, `a-1` or `0.5` was off by some. `-5[0]` is `-(5[0])` (rmp #4109).
 - `shortestPath()` and `allShortestPaths()` are searched under every condition of their `MATCH` that reads the path or its
   list of relationships, and under no condition of a later clause. A row was lost, or null came from an `OPTIONAL MATCH`,
   although a longer path satisfies the condition, when the condition read only the list (`WHERE size(r) > 1`), when the
@@ -689,6 +705,14 @@ deprecated before.
   offset; it found neither, without an error. `query.WithRange` with a bound that has no order, such as a list, a
   boolean or a duration, fails with `query.ErrUnorderedBound`; it matched nothing in silence. Earlier versions are
   affected (rmp #4026).
+- Sound statements that were refused or gave no rows; earlier versions are affected (rmp #4110):
+  - A property value of `CREATE`, `MERGE` or `SET n = {…}` and `SET n += {…}` is judged by its value, not by the
+    beginning of its text: `CREATE (n {a: {b: 1}.b})` and `CREATE (n {a: [[1], [2]][0]})` were refused with
+    `InvalidPropertyType`.
+  - `any(x IN ['a'] WHERE x + 'b' = 'ab')`, and the same with `all`, `none` and `single`, was refused: `+` joins strings.
+  - `CALL db.labels() YIELD label WHERE label = 'A'` without a `RETURN` returns the rows it keeps. `Run` refused it, and
+    `RunInTx` returned no rows and no error.
+  - `toString()` of a whole Float from 1e21 on ends with `.0`, as below it.
 - `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
   `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
 - `WriteWithProps` of GraphML and JSON Lines lost relationship types and relationship properties without an error. Both

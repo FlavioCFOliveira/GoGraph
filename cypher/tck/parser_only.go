@@ -43,6 +43,9 @@ func (s *Scenario) WantParseError() bool {
 // SkipReason categorises why a scenario is excluded from the pass-rate gate.
 // Every category corresponds to a known gap between the antlr/grammars-v4
 // grammar (commit 284602b) and the full openCypher specification.
+//
+// The normalize functions the reasons below name rewrote the text of a statement before
+// the lexer. The grammar has read these forms itself since rmp #4109, which removed them.
 type SkipReason string
 
 const (
@@ -174,8 +177,7 @@ var parseTimeErrors = map[string]bool{
 	"InvalidClauseComposition": true,
 	"DifferentColumnsInUnion":  true,
 	// InvalidRelationshipPattern: a negative range bound (`-[r*-2]->`)
-	// is rejected by the normalize step's user-given-`-` preservation,
-	// so ParseInt fails and the parser surfaces a SyntaxError. The
+	// is rejected by the grammar, whose bounds have no sign. The
 	// missing-`*` variant (`-[r..]->`, Match4 [9]) still parses today
 	// and is tracked via [grammarGapExact].
 	"InvalidRelationshipPattern": true,
@@ -186,14 +188,8 @@ var parseTimeErrors = map[string]bool{
 //
 // `Literals2 [11]` and `Literals3 [12]/[13]/[14]` were previously listed here
 // because the grammar tokenised the malformed input as two adjacent valid
-// tokens. They have since been resolved:
-//   - `Literals2 [11]` (`9223372h54775808`) is now rejected by `VisitAtom`
-//     via `hasInvalidNumericChar` (digit-prefixed ID containing a non-numeric,
-//     non-float-suffix letter).
-//   - `Literals3 [12]/[13]/[14]` (incomplete/invalid hex literals) are
-//     rejected by `VisitAtom` via the existing hex/oct overflow branch:
-//     `strconv.ParseInt` fails on `0x` (no digits) and on `0x…j…`/`0x…Z…`
-//     (invalid hex characters).
+// tokens. A word that begins with a digit and is no number is no name either, so
+// `VisitAtom` rejects them all.
 //
 // No exact-pair entries are currently active.
 var grammarGapExact = [][2]string{

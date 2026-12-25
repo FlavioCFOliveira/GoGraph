@@ -70,7 +70,11 @@ func evalCaseGeneric(n *ast.CaseExpression, row RowContext, st *evalCallState, p
 		if err != nil {
 			return nil, err
 		}
-		if IsTruthy(cond) {
+		holds, err := Holds(cond)
+		if err != nil {
+			return nil, err
+		}
+		if holds {
 			return evalExpr(alt.Consequent, row, st, params, reg)
 		}
 	}

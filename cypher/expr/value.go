@@ -136,6 +136,24 @@ func IsTruthy(v Value) bool {
 	return ok && bool(b)
 }
 
+// Holds reports whether the predicate whose value is v holds: true does, false and null
+// do not. Any other value is an error, as it is for AND, OR and NOT: `WHERE n.name` over
+// a string kept no row and said nothing (rmp #4110).
+func Holds(v Value) (bool, error) {
+	if b, ok := v.(BoolValue); ok {
+		return bool(b), nil
+	}
+	return false, notPredicateError(v)
+}
+
+// notPredicateError is the error of [Holds] over v, which is no Boolean: nil for null.
+func notPredicateError(v Value) error {
+	if v == nil || IsNull(v) {
+		return nil
+	}
+	return &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: a predicate must be a Boolean, got %s", v.Kind())}
+}
+
 // IsNull reports whether v is the NULL singleton.
 func IsNull(v Value) bool { return v.Kind() == KindNull }
 

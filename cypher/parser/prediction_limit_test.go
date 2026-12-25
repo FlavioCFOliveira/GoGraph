@@ -18,8 +18,7 @@ import (
 // what is read deep ahead. It returns the tree, or the error, and the tokens read so. mode
 // is that of the first stage.
 func readIn(c *predictions, text string, mode int) (tree string, ahead int) {
-	text, _ = rewriteShortestPath(text)
-	stream, errs := lexNormalized(applyNormalizers(text))
+	stream, errs := lexText(text)
 	if len(errs.errs) > 0 {
 		return fmt.Sprintf("%#v", errs.errs[0]), 0
 	}
@@ -163,7 +162,7 @@ func TestNestedSubqueriesAreVisitedOnce(t *testing.T) {
 		for _, inner := range []string{"a", "(a)-->(b)"} { // the second one is an error of the visitor
 			visits := func(depth int) (visitor uint32, walked int) {
 				text := "RETURN " + strings.Repeat(k[0], depth) + inner + strings.Repeat(k[1], depth)
-				stream, _ := lexNormalized(applyNormalizers(text))
+				stream, _ := lexText(text)
 				p, _ := newParser(context.Background(), stream, antlr.PredictionModeSLL)
 				tree, err := recoverParseScript(p)
 				if err != nil {
@@ -191,7 +190,7 @@ func TestNestedSubqueriesAreVisitedOnce(t *testing.T) {
 // TestVisitorStopsWithItsContext pins that the walk of a long tree ends with the context.
 func TestVisitorStopsWithItsContext(t *testing.T) {
 	testfw.Begin(t)
-	stream, _ := lexNormalized("RETURN [0" + strings.Repeat(",1", 5000) + "]")
+	stream, _ := lexText("RETURN [0" + strings.Repeat(",1", 5000) + "]")
 	p, _ := newParser(context.Background(), stream, antlr.PredictionModeSLL)
 	tree, err := recoverParseScript(p)
 	if err != nil {
@@ -210,7 +209,7 @@ func TestVisitorStopsWithItsContext(t *testing.T) {
 // reads deep ahead, which are the slow ones.
 func TestDeepReadStopsWithItsContext(t *testing.T) {
 	testfw.Begin(t)
-	stream, _ := lexNormalized(nestedIn([2]string{"[x IN ", "]"}, 20))
+	stream, _ := lexText(nestedIn([2]string{"[x IN ", "]"}, 20))
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	p, reads := newParser(ctx, stream, antlr.PredictionModeSLL)

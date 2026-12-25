@@ -69,8 +69,8 @@ re-applied after any upstream refresh:
   the generated parser, in `gen-patches.patch`: `Atom` and `NotExpression` take
   `CASE`, `NOT` and `all(x IN` as the alternative the grammar gives them, without a
   prediction, when the error strategy asks for it (`EagerKeywords`). The patch pins the
-  alternatives 3 (`caseExpression`) and 7 (`filterWith`) of `atom`, and the decisions 67
-  and 91: check them after any regeneration.
+  alternatives 1 (`literal`), 3 (`caseExpression`) and 7 (`filterWith`) of `atom`, and the
+  decisions 68 and 93: check them after any regeneration.
 
 - **Postfix list operators** (rmp #2918) — the subscript/slice alternative is
   removed from `listExpression` (now `IN propertyOrLabelExpression` only) and
@@ -127,15 +127,7 @@ re-applied after any upstream refresh:
   regenerated with every pinned state of 600 or above moved by +10; its
   `MultiPartQ` states, which precede `readingStatement`, did not move.
 
-- **Numeric literals** (rmp #3204, rmp #3206) — lexer only. `FLOAT` reads both
-  parts of a decimal and the exponent with the new `DecDigits` fragment
-  (`[0-9] ([0-9_]* [0-9])?`), so a part may begin with 0: `1.0e-3` and `0.0`
-  are one token. `DIGIT`'s hexadecimal alternative is `HexDigits` (the
-  `0x`-prefixed integer) instead of the single-character `HexDigit`, so `a-c`
-  is no longer `a` followed by the "number" `-c`; a literal `'0'` alternative
-  keeps `-0`, which `normalizeVarlenBounds` writes for a zero lower bound, one
-  token. Source: openCypher `677cbafa` `grammar/openCypher.bnf`, <unsigned
-  numeric literal>. No token was added, so token ids are unchanged.
+- **Numeric literals** (rmp #3204, rmp #3206) — replaced by rmp #4109, below.
 
 - **Keywords as names** (rmp #3210) — every openCypher keyword GoGraph
   tokenises is listed in `symbol`, and `reservedWord` keeps only the words that
@@ -243,6 +235,30 @@ re-applied after any upstream refresh:
 - **Escapes of a string literal** (rmp #4101) — lexer only. `EscapeSequence` is EscapedChar of the same
   grammar: the octal escapes and the repeated `u` are gone.
 
+- **Shortest paths** (rmp #4108) — the tokens `SHORTESTPATH` (101) and `ALLSHORTESTPATHS` (102), after
+  `REGEX_MATCH` and before `ID`, both listed in `symbol`; and the rule `shortestPathPattern`, the last one (index
+  94), as an alternative of `patternElem` in `patternPart`. The word was taken out of the text before, and given
+  back by the name of the path.
+
+- **The text as it is written** (rmp #4109) — the parser rewrote the text of a statement before the lexer. Its
+  nine rewrites are gone, and the grammar reads what they stood for:
+
+  | Rewrite | Now |
+  |---|---|
+  | `'x'` to `"x"` | `CHAR_LITERAL` is a string of any length |
+  | `NOT NOT x` to `x` | `notExpression` is `NOT* comparisonExpression`, and every NOT is in the tree |
+  | `CALL p YIELD x` to `CALL p() YIELD x` | an alternative of `queryCallSt` |
+  | `a-1` to `a - 1`, `-0x1A` to `(-26)` | no number has a sign: `-` is always `SUB`, and `unaryAddSubExpression` is `(PLUS \| SUB)* propertyOrLabelExpression`; the visitor joins a minus to the number after it |
+  | `*1..3` to `*-1..-3` | `DIGIT` precedes `ID` |
+  | `2E-01`, `0.5` and `.05` to other spellings | `FLOAT` reads them |
+
+  `DIGIT` is a number that is a word too (`42`, `0x1F`, `0o17`, `1_000`, `1e9`) and `FLOAT` has a point or a signed
+  exponent; `numLit` takes both. `DIGIT` is listed in `symbol`, last, because such a word was always read as a name
+  where only a name can stand: `(n:1)`, `$1`, `AS 1`. In `atom` it is a literal without a prediction: see `eagerAtom`
+  in the patch. The numeric-ID hunks of the patch (`Literal`, `NumLit`, `RangeLit`) are gone.
+
+  `DIGIT` and `FLOAT` moved before `ID`, so every token from there on has another id.
+
 ## How to update
 
 1. Identify the new commit hash:
@@ -273,8 +289,8 @@ re-applied after any upstream refresh:
    The target runs ANTLR, then `scripts/fix-antlr-gen.py` (`go vet` clean-up
    plus checkout-independent header normalisation), then `goimports`, then
    re-applies the hand-written parser patches captured in `gen-patches.patch`
-   (see `docs/tck/parser-report.md` — the numeric-ID workarounds in `Atom`,
-   `Literal`, `RangeLit` and `NumLit`). For an unchanged grammar this
+   (see `docs/tck/parser-report.md`: the keywords that are names too, in `Atom` and
+   `NotExpression`). For an unchanged grammar this
    reproduces `cypher/parser/gen/` byte-for-byte.
 
    If a grammar change shifts the code the patches target, the `git apply`

@@ -167,7 +167,9 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			if err != nil {
 				return appended, err
 			}
-			keep = expr.IsTruthy(v)
+			if keep, err = expr.Holds(v); err != nil {
+				return appended, err
+			}
 		}
 		if !keep {
 			// The reject branch the operator already takes, and the ONLY place the

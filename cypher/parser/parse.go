@@ -220,31 +220,6 @@ func tokenName(t int, litNames, symNames []string) string {
 	return ""
 }
 
-// applyNormalizers applies the full text-rewriting pipeline to query before
-// lexing. Both [Parse] and [ParseStrict] call this helper so that neither
-// diverges from the other on valid input.
-//
-// The pipeline order is load-bearing: each rewrite produces output that
-// subsequent rewrites consume. Do not reorder without verifying the TCK suite.
-func applyNormalizers(query string) string {
-	query = normalizeSingleQuotes(query)
-	query = normalizeDoubleNot(query)
-	query = normalizeCallNoParen(query)
-	query = normalizeNegHexOct(query)
-	query = normalizeFloatExpZeroPad(query)
-	query = normalizeArithmeticMinus(query)
-	// normalizeVarlenDotDot is intentionally NOT applied here: openCypher
-	// requires a leading `*` on every variable-length relationship pattern
-	// (`-[*]-`, `-[*..n]-`, `-[*n..m]-`), and the TCK Match4 [9] gates
-	// against accepting `-[:T..]-` without the star. Keeping the helper
-	// defined and unit-tested in this package documents the rewrite that
-	// used to run but is no longer in the pipeline.
-	query = normalizeVarlenBounds(query)
-	query = normalizeZeroDotFloat(query)
-	query = normalizeLeadingDotFloat(query)
-	return query
-}
-
 // collectErrCharErrors appends a [ParseError] to l for every ERRCHAR token in
 // stream, honouring the same [maxParseErrors] cap the ANTLR listener applies.
 // stream must already be filled.
@@ -455,24 +430,24 @@ func (b *bailErrorStrategy) RecoverInline(_ antlr.Parser) antlr.Token {
 	return nil // not reached
 }
 
-// lexNormalized lexes already-normalized text into a filled token stream and
+// lexText lexes the text of a statement into a filled token stream and
 // returns the lexical diagnostics, ERRCHAR promotions included.
 //
 // It is the lexing block of [ParseStatement] verbatim, factored out so that the
 // two stages below run identical code and differ in exactly one input: the
 // parser's error strategy.
-func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener) {
-	return lexNormalizedContext(context.Background(), normalized)
+func lexText(text string) (*antlr.CommonTokenStream, *errorListener) {
+	return lexTextContext(context.Background(), text)
 }
 
 // lexStep is the number of tokens after which the lexer looks at its context.
 const lexStep = 4096
 
-// lexNormalizedContext is [lexNormalized] that stops when ctx is done. The stream then
+// lexTextContext is [lexText] that stops when ctx is done. The stream then
 // ends early, and the caller, which looks at ctx, drops it.
-func lexNormalizedContext(ctx context.Context, normalized string) (*antlr.CommonTokenStream, *errorListener) {
+func lexTextContext(ctx context.Context, text string) (*antlr.CommonTokenStream, *errorListener) {
 	lexErrListener := &errorListener{}
-	input := antlr.NewInputStream(normalized)
+	input := antlr.NewInputStream(text)
 	lexer := gen.NewCypherLexer(input)
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(lexErrListener)
@@ -501,7 +476,7 @@ func lexNormalizedContext(ctx context.Context, normalized string) (*antlr.Common
 // caller sees.
 var errParserBailed = errors.New("parser: first stage did not accept")
 
-// parseAccepting is the FIRST stage: it lexes normalized and parses it under
+// parseAccepting is the FIRST stage: it lexes text and parses it under
 // [bailErrorStrategy].
 //
 // It returns the parse tree when the statement parsed with no diagnostic at all
@@ -513,8 +488,8 @@ var errParserBailed = errors.New("parser: first stage did not accept")
 //
 // A parse that did not accept returns no tree. It leaves one, with exceptions
 // stamped on its contexts, and it is never walked.
-func parseAccepting(normalized string) (gen.IScriptContext, error) {
-	tree, _, err := parseAcceptingStream(normalized)
+func parseAccepting(text string) (gen.IScriptContext, error) {
+	tree, _, err := parseAcceptingStream(text)
 	return tree, err
 }
 
@@ -522,14 +497,14 @@ func parseAccepting(normalized string) (gen.IScriptContext, error) {
 // stream, so that [ParseStatement] can hand it to [parseDiagnostic] when the
 // first stage bails. The stream is non-nil exactly when err is
 // [errParserBailed].
-func parseAcceptingStream(normalized string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	return parseAcceptingStreamContext(context.Background(), normalized, Limits{})
+func parseAcceptingStream(text string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
+	return parseAcceptingStreamContext(context.Background(), text, Limits{})
 }
 
 // parseAcceptingStreamContext is [parseAcceptingStream] under ctx and l: a done
 // context stops the parse and returns ctx.Err(), with a nil stream.
-func parseAcceptingStreamContext(ctx context.Context, normalized string, l Limits) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	stream, lexErrListener := lexNormalizedContext(ctx, normalized)
+func parseAcceptingStreamContext(ctx context.Context, text string, l Limits) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
+	stream, lexErrListener := lexTextContext(ctx, text)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -695,8 +670,8 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 
 // ParseStatementContext is [ParseStatement] that stops when ctx is done.
 //
-// The parse checks ctx before it starts, between its stages (input guards and
-// normalisation, lexing, each of the two parse passes, the tree walk), and
+// The parse checks ctx before it starts, between its stages (input guards,
+// lexing, each of the two parse passes, the tree walk), and
 // inside each parse pass at least once every 64 tokens consumed or rewound. A
 // done context makes it return ctx.Err() — [context.Canceled] or
 // [context.DeadlineExceeded], unwrapped, so errors.Is applies — and no AST.
@@ -752,30 +727,14 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 		return nil, PlanModeNone, err
 	}
 
-	// Validate string-literal escape sequences before any rewriting so that
-	// the error gives the place in the text as written.
+	// A wrong escape is reported with its place; the lexer would report the
+	// literal that has it as one that does not end.
 	if err := validateEscapes(query); err != nil {
 		return nil, PlanModeNone, err
 	}
 
-	// The text as written, before any rewrite below: an unaliased projection
-	// item is named by it (see [sourceMap]).
-	original := query
-
-	// Strip shortestPath()/allShortestPaths() wrappers from named MATCH path
-	// bindings into the plain patterns they wrap, recording each as a marker to
-	// stamp back onto the AST after the build (rmp #1690). Runs before the other
-	// normalizers so the unwrapped inner pattern's variable-length bounds are
-	// normalized as usual. A query with no such wrapper is returned untouched.
-	query, spMarkers := rewriteShortestPath(query)
-
-	query = applyNormalizers(query)
-	if err := ctx.Err(); err != nil {
-		return nil, PlanModeNone, err
-	}
-
 	if opts.Reserve != nil {
-		bytes, err := estimateParse(ctx, original, query, opts.Limits)
+		bytes, err := estimateParse(ctx, query, opts.Limits)
 		if err != nil {
 			return nil, PlanModeNone, err
 		}
@@ -805,7 +764,6 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 	v := newVisitor(opts.Limits)
 	v.ctx = ctx
 	v.hostExists = opts.HostExists
-	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
@@ -819,11 +777,9 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 	}
 
 	if q, ok := result.(ast.Query); ok {
-		applyShortestMarkers(q, spMarkers)
 		return q, v.planMode, nil
 	}
 	if sq, ok := result.(*ast.SingleQuery); ok {
-		applyShortestMarkers(sq, spMarkers)
 		return sq, v.planMode, nil
 	}
 
@@ -851,12 +807,6 @@ func ParseStrict(query string) (ast.Query, []error) {
 	if err := validateEscapes(query); err != nil {
 		return nil, []error{err}
 	}
-
-	// As in [ParseStatement]: the text as written names the unaliased items, and a
-	// shortestPath() wrapper is read as the pattern it holds.
-	original := query
-	query, spMarkers := rewriteShortestPath(query)
-	query = applyNormalizers(query)
 
 	// Lex.
 	lexErrListener := &errorListener{}
@@ -918,7 +868,6 @@ func ParseStrict(query string) (ast.Query, []error) {
 
 	// Walk the parse tree.
 	v := newVisitor(Limits{})
-	v.src = newSourceMap(original, query)
 	result := v.visit(tree)
 
 	if v.tooComplex != nil {
@@ -929,7 +878,6 @@ func ParseStrict(query string) (ast.Query, []error) {
 	}
 
 	if q, ok := result.(ast.Query); ok {
-		applyShortestMarkers(q, spMarkers)
 		return q, nil
 	}
 

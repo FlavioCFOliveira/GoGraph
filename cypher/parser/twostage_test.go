@@ -198,15 +198,16 @@ var parseErrorGoldens = []parseErrorGolden{
 		query: "RETURN 1 +",
 		want: ParseError{
 			OffendingToken: "",
-			Message:        "mismatched input '<EOF>' expecting {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', 'USING', 'INDEX', 'JOIN', 'SCAN', 'SEEK', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT}",
+			Message:        "mismatched input '<EOF>' expecting {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', 'USING', 'INDEX', 'JOIN', 'SCAN', 'SEEK', 'SHORTESTPATH', 'ALLSHORTESTPATHS', DIGIT, FLOAT, ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL}",
 			// rmp #3218: the set no longer names ')', '}', ']', '/', 'CONSTRAINT', 'MANDATORY', FLOAT, the token after each
 			// expected interval (an antlr4-go Interval's Stop is exclusive). rmp #2165: the five hint keywords are
-			// symbols, so they start an expression.
-			Expected: []string{"'('", "'{'", "'['", "'-'", "'+'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "'USING'", "'INDEX'", "'JOIN'", "'SCAN'", "'SEEK'", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL", "DIGIT"},
+			// symbols, so they start an expression. rmp #4108, #4109: the two words of the shortest
+			// paths are symbols, and FLOAT is a token of its own.
+			Expected: []string{"'('", "'{'", "'['", "'-'", "'+'", "'$'", "'CALL'", "'YIELD'", "'FILTER'", "'EXTRACT'", "'COUNT'", "'ANY'", "'NONE'", "'SINGLE'", "'ALL'", "'ASC'", "'ASCENDING'", "'BY'", "'CREATE'", "'DELETE'", "'DESC'", "'DESCENDING'", "'DETACH'", "'EXISTS'", "'LIMIT'", "'MATCH'", "'MERGE'", "'ON'", "'OPTIONAL'", "'ORDER'", "'REMOVE'", "'RETURN'", "'SET'", "'SKIP'", "'WHERE'", "'WITH'", "'UNION'", "'UNWIND'", "'AND'", "'AS'", "'CONTAINS'", "'DISTINCT'", "'ENDS'", "'IN'", "'IS'", "'NOT'", "'OR'", "'STARTS'", "'XOR'", "'FALSE'", "'TRUE'", "'NULL'", "'CASE'", "'WHEN'", "'THEN'", "'ELSE'", "'END'", "'EXPLAIN'", "'PROFILE'", "'REDUCE'", "'COLLECT'", "'USING'", "'INDEX'", "'JOIN'", "'SCAN'", "'SEEK'", "'SHORTESTPATH'", "'ALLSHORTESTPATHS'", "DIGIT", "FLOAT", "ID", "ESC_LITERAL", "CHAR_LITERAL", "STRING_LITERAL"},
 			Line:     1,
 			Column:   10,
 		},
-		text: "parse error at 1:10, expected one of {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', 'USING', 'INDEX', 'JOIN', 'SCAN', 'SEEK', ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL, DIGIT}",
+		text: "parse error at 1:10, expected one of {'(', '{', '[', '-', '+', '$', 'CALL', 'YIELD', 'FILTER', 'EXTRACT', 'COUNT', 'ANY', 'NONE', 'SINGLE', 'ALL', 'ASC', 'ASCENDING', 'BY', 'CREATE', 'DELETE', 'DESC', 'DESCENDING', 'DETACH', 'EXISTS', 'LIMIT', 'MATCH', 'MERGE', 'ON', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'SET', 'SKIP', 'WHERE', 'WITH', 'UNION', 'UNWIND', 'AND', 'AS', 'CONTAINS', 'DISTINCT', 'ENDS', 'IN', 'IS', 'NOT', 'OR', 'STARTS', 'XOR', 'FALSE', 'TRUE', 'NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN', 'PROFILE', 'REDUCE', 'COLLECT', 'USING', 'INDEX', 'JOIN', 'SCAN', 'SEEK', 'SHORTESTPATH', 'ALLSHORTESTPATHS', DIGIT, FLOAT, ID, ESC_LITERAL, CHAR_LITERAL, STRING_LITERAL}",
 	},
 	{
 		name:  "parse_set_no_target",
@@ -454,11 +455,11 @@ var cypherRuleNames = gen.NewCypherParser(
 	antlr.NewCommonTokenStream(gen.NewCypherLexer(antlr.NewInputStream("")), antlr.TokenDefaultChannel),
 ).RuleNames
 
-// fullStrategyTree parses normalized under the DefaultErrorStrategy and reports
+// fullStrategyTree parses text under the DefaultErrorStrategy and reports
 // whether it was accepted with no diagnostic at all, together with the tree's
 // string form. It is the reference [parseAccepting] is measured against.
-func fullStrategyTree(normalized string) (tree string, accepted bool) {
-	stream, lexErrListener := lexNormalized(normalized)
+func fullStrategyTree(text string) (tree string, accepted bool) {
+	stream, lexErrListener := lexText(text)
 	if len(lexErrListener.errs) > 0 {
 		return "", false
 	}
@@ -475,8 +476,8 @@ func fullStrategyTree(normalized string) (tree string, accepted bool) {
 }
 
 // bailStrategyTree is [parseAccepting] with the tree rendered the same way.
-func bailStrategyTree(normalized string) (tree string, accepted bool) {
-	t, err := parseAccepting(normalized)
+func bailStrategyTree(text string) (tree string, accepted bool) {
+	t, err := parseAccepting(text)
 	if err != nil || t == nil {
 		return "", false
 	}
@@ -494,13 +495,9 @@ func bailStrategyTree(normalized string) (tree string, accepted bool) {
 // anywhere in that set would mean the fast path accepts or rejects something
 // the full pass does not.
 func TestBailStageAgreesWithFullPass(t *testing.T) {
-	normalize := func(q string) string {
-		q, _ = rewriteShortestPath(q)
-		return applyNormalizers(q)
-	}
 	// accepted counts the inputs on which the tree-identity half of the oracle
 	// actually ran. Without it the sweep could stay green while accepting
-	// nothing at all: a broken corpus loader or a broken normalizer would make
+	// nothing at all: a broken corpus loader would make
 	// every comparison false == false, and the stronger assertion would go
 	// silent rather than fail.
 	accepted := 0
@@ -512,9 +509,8 @@ func TestBailStageAgreesWithFullPass(t *testing.T) {
 		if err := validateEscapes(raw); err != nil {
 			return
 		}
-		norm := normalize(raw)
-		wantTree, wantOK := fullStrategyTree(norm)
-		gotTree, gotOK := bailStrategyTree(norm)
+		wantTree, wantOK := fullStrategyTree(raw)
+		gotTree, gotOK := bailStrategyTree(raw)
 		if gotOK != wantOK {
 			t.Fatalf("%s: bail accepted=%v, full accepted=%v for %q", label, gotOK, wantOK, raw)
 		}

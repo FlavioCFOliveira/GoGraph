@@ -90,10 +90,14 @@ func parseShapes(n int) []parseShape {
 		{"shortest path", "MATCH " + r("p=shortestPath((a)-[*]-(b)),") + "() RETURN 1"},
 		{"with everything", "MATCH (a) " + r("WITH DISTINCT a, max(a.b) AS b, count(DISTINCT a) AS c ORDER BY a.b SKIP 0 LIMIT 9 WHERE a.b < 2 ") + "RETURN a"},
 		{"minus", "RETURN " + r("- ") + "1"},
+		{"tight minus", "RETURN " + r("-") + "a"},
+		{"plus", "RETURN " + r("+") + "a"},
+		{"not", "RETURN " + r("NOT ") + "a"},
 		{"hexadecimal", "RETURN [" + j("-0x1,") + "]"},
 		{"decimal", "RETURN [" + j("0.5,") + "]"},
 		{"written names", "RETURN 0" + r(",'a'+'b'")[:8*min(n, 500)]},
 		{"using", "MATCH (a:A)" + r(" USING SCAN a:A") + " RETURN a"},
+		{"procedures", r("CALL a YIELD b ") + "RETURN b"},
 		{"yield", "CALL db.labels() YIELD label" + r(",label") + " RETURN label"},
 		{"detach", "MATCH (a) " + r("DETACH DELETE a ")},
 		{"semicolons", "RETURN 1" + r(";")},
@@ -125,11 +129,9 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 	limits := Limits{MaxSteps: MaxStepsCeiling, MaxExpressionDepth: MaxExpressionDepthCeiling}
 	keep := make([]any, 0, 8*times)
 	once := func() {
-		written := strings.Clone(query)
-		text, _ := rewriteShortestPath(written)
-		text = applyNormalizers(text)
-		stream, errs := lexNormalized(text)
-		keep = append(keep, written, text, stream, errs)
+		text := strings.Clone(query)
+		stream, errs := lexText(text)
+		keep = append(keep, text, stream, errs)
 		if len(errs.errs) > 0 {
 			return
 		}
@@ -155,7 +157,6 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 			return
 		}
 		v := newVisitor(limits)
-		v.src = newSourceMap(written, text)
 		keep = append(keep, v, v.visit(tree))
 	}
 	// The parser keeps what it learns of the grammar, for the process. What other texts
@@ -172,8 +173,7 @@ func heldByParse(tb testing.TB, query string, times int) (held, estimate int64) 
 	held = (liveHeap() - before) / int64(times)
 	runtime.KeepAlive(keep)
 
-	text, _ := rewriteShortestPath(query)
-	estimate, err := estimateParse(context.Background(), query, applyNormalizers(text), limits)
+	estimate, err := estimateParse(context.Background(), query, limits)
 	if err != nil {
 		tb.Fatalf("%.60s: %v", query, err)
 	}
@@ -257,7 +257,7 @@ func TestChainIsRefusedOnItsTokens(t *testing.T) {
 	parsed, refused := 0, 0
 	for range testfw.AtLeast(r, 2000) {
 		var b strings.Builder
-		b.WriteString([]string{"MATCH (a) RETURN a", "MATCH (a) RETURN [a", "MATCH (a) SET a", "MATCH (a) REMOVE a", "RETURN a.a", "CALL a"}[r.IntN(6)])
+		b.WriteString([]string{"MATCH (a) RETURN a", "MATCH (a) RETURN - -+ -a", "MATCH (a) RETURN -- -1 + a", "MATCH (a) RETURN [a", "MATCH (a) SET a", "MATCH (a) REMOVE a", "RETURN a.a", "CALL a"}[r.IntN(8)])
 		for range r.IntN(12) {
 			b.WriteString(chainPart(r, 2))
 		}
@@ -269,7 +269,7 @@ func TestChainIsRefusedOnItsTokens(t *testing.T) {
 		}
 		parsed++
 		most := 1 + r.IntN(6)
-		_, err = estimateParse(t.Context(), text, applyNormalizers(text), Limits{MaxExpressionDepth: most})
+		_, err = estimateParse(t.Context(), text, Limits{MaxExpressionDepth: most})
 		if err == nil {
 			continue
 		}
@@ -287,18 +287,29 @@ func TestChainIsRefusedOnItsTokens(t *testing.T) {
 	}
 	// The names of a function and of a procedure are no levels, with or without brackets.
 	for _, text := range []string{"RETURN a.b.c.d.e(1)", "CALL a.b.c.d.e()", "CALL a.b.c.d.e", "CALL a .b.c.d.e"} {
-		if _, err := estimateParse(t.Context(), text, text, Limits{MaxExpressionDepth: 2}); err != nil {
+		if _, err := estimateParse(t.Context(), text, Limits{MaxExpressionDepth: 2}); err != nil {
 			t.Errorf("%s: %v", text, err)
 		}
 	}
 	for _, link := range []string{"[0]", ".a", "[0].a", "[..]"} {
 		text := "MATCH (a) RETURN a" + strings.Repeat(link, 300)
 		levels := 300 * (strings.Count(link, "[") + strings.Count(link, "a"))
-		if _, err := estimateParse(t.Context(), text, text, Limits{MaxExpressionDepth: levels}); err != nil {
+		if _, err := estimateParse(t.Context(), text, Limits{MaxExpressionDepth: levels}); err != nil {
 			t.Errorf("%d levels of %s, all allowed: %v", levels, link, err)
 		}
-		if _, err := estimateParse(t.Context(), text, text, Limits{MaxExpressionDepth: levels - 1}); !errors.Is(err, ErrTooComplex) {
+		if _, err := estimateParse(t.Context(), text, Limits{MaxExpressionDepth: levels - 1}); !errors.Is(err, ErrTooComplex) {
 			t.Errorf("%d levels of %s, one too many: %v", levels, link, err)
+		}
+	}
+	// Signs are levels too (rmp #4109), and any number of plus signs is none.
+	for signs, refused := range map[string]bool{
+		strings.Repeat("-", DefaultMaxExpressionDepth+2):  true,
+		strings.Repeat("- ", maxQueryBytes/2-10):          true,
+		strings.Repeat("-", DefaultMaxExpressionDepth/10): false,
+		strings.Repeat("+", 10*DefaultMaxExpressionDepth): false,
+	} {
+		if _, err := estimateParse(t.Context(), "RETURN "+signs+"1", Limits{}); errors.Is(err, ErrTooComplex) != refused {
+			t.Errorf("%d bytes of %.2q: %v, want refused %v", len(signs), signs, err, refused)
 		}
 	}
 }

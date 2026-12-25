@@ -132,7 +132,11 @@ func (e *Engine) applyShowProjection(ctx context.Context, cols []string, rows []
 			if err != nil {
 				return nil, nil, err
 			}
-			if !expr.IsTruthy(v) {
+			holds, err := expr.Holds(v)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !holds {
 				continue
 			}
 		}

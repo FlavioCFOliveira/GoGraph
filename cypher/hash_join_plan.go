@@ -289,8 +289,8 @@ func buildResidualFilter(
 			}
 			// Three-valued AND: any non-true conjunct drops the row. Mirrors a
 			// chain of Selection operators (each Filter keeps only truthy rows).
-			if !expr.IsTruthy(v) {
-				return expr.BoolValue(false), nil
+			if holds, err := expr.Holds(v); err != nil || !holds {
+				return expr.BoolValue(false), err
 			}
 		}
 		return expr.BoolValue(true), nil

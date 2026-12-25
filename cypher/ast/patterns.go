@@ -174,10 +174,7 @@ type PathElement struct {
 
 // ShortestKind classifies a path pattern wrapped in shortestPath(...) or
 // allShortestPaths(...). ShortestNone (the zero value) means an ordinary
-// (non-shortest) path. The parser records the kind by stripping the wrapper
-// keyword in a pre-lex normalizer and stamping it back onto the matching named
-// PathPattern after the AST is built (rmp #1690): the grammar itself is left
-// untouched, so the proven TCK-green parser is unchanged.
+// (non-shortest) path.
 type ShortestKind uint8
 
 const (
@@ -197,8 +194,7 @@ type PathPattern struct {
 	Pos      Position
 	EndPos   Position
 	// Shortest classifies a shortestPath()/allShortestPaths() wrapper around
-	// this path (ShortestNone for an ordinary path). Set by the parser's
-	// post-AST shortest-path pass (rmp #1690).
+	// this path (ShortestNone for an ordinary path).
 	Shortest ShortestKind
 }
 

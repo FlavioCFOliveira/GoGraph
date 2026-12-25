@@ -19599,12 +19599,12 @@ func buildColumnarExpandPredicate(predExpr ast.Expression, schema map[string]int
 // chainRowPredicates returns the BOXED row predicate for a fused stack of
 // Selections (#2186). preds must be in the order the stacked [exec.Filter]s would
 // evaluate them — innermost first — and the returned predicate reproduces that chain
-// exactly: it evaluates each in turn and returns the first value that is not truthy,
+// exactly: it evaluates each in turn and returns the first value that does not hold,
 // so evaluation order, short-circuiting and the returned value are identical to the
 // operator chain it replaces.
 //
 // Returning the first non-truthy value rather than a synthesised FALSE is what makes
-// it byte-identical: [exec.Filter] keeps a row iff [expr.IsTruthy] holds, so FALSE
+// it byte-identical: [exec.Filter] keeps a row iff [expr.Holds], so FALSE
 // and NULL both drop it, and a downstream reader of the value sees what the original
 // chain produced.
 //
@@ -19626,8 +19626,8 @@ func chainRowPredicates(preds []func(exec.Row) (expr.Value, error)) func(exec.Ro
 			if err != nil {
 				return nil, err
 			}
-			if !expr.IsTruthy(v) {
-				return v, nil // this Filter would have dropped the row here
+			if holds, err := expr.Holds(v); err != nil || !holds {
+				return v, err // this Filter would have dropped the row, or failed, here
 			}
 			last = v
 		}

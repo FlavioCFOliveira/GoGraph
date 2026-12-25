@@ -88,8 +88,7 @@ func leadingHex(s string, limit int) (v uint32, n int) {
 // backticks and in comments a backslash is a character like any other. query is closed
 // ([checkClosed]).
 //
-// It reads the text as written, because the lexer reads one that the normalizers have
-// changed, and would report a wrong escape as a literal that does not end.
+// The lexer would report a wrong escape as a literal that does not end.
 func validateEscapes(query string) error {
 	if strings.IndexByte(query, '\\') < 0 {
 		return nil

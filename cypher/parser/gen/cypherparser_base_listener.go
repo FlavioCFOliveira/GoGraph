@@ -588,3 +588,9 @@ func (s *BaseCypherParserListener) EnterReduceExpression(ctx *ReduceExpressionCo
 
 // ExitReduceExpression is called when production reduceExpression is exited.
 func (s *BaseCypherParserListener) ExitReduceExpression(ctx *ReduceExpressionContext) {}
+
+// EnterShortestPathPattern is called when production shortestPathPattern is entered.
+func (s *BaseCypherParserListener) EnterShortestPathPattern(ctx *ShortestPathPatternContext) {}
+
+// ExitShortestPathPattern is called when production shortestPathPattern is exited.
+func (s *BaseCypherParserListener) ExitShortestPathPattern(ctx *ShortestPathPatternContext) {}

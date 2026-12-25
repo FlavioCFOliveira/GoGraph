@@ -1,12 +1,11 @@
 package parser
 
 // source_map_3213_test.go — rmp #3213: an unaliased projection item carries its
-// source text as written, through every rewrite the parser applies first.
+// source text as written.
 //
 // Layer: short.
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -54,26 +53,4 @@ func lastReturnItems(t *testing.T, q ast.Query) []*ast.ProjectionItem {
 		t.Fatalf("not a single query with RETURN: %T", q)
 	}
 	return sq.Return.Projection.Items
-}
-
-func TestSourceMapAlignment_3213(t *testing.T) {
-	t.Parallel()
-	orig := "RETURN a-1, 'x', -0x1A"
-	norm := "RETURN a - 1, \"x\", (-26)"
-	m := newSourceMap(orig, norm)
-	for _, tc := range []struct{ norm, want string }{
-		{"a - 1", "a-1"},
-		{`"x"`, "'x'"},
-		{"(-26)", "-0x1A"},
-		{"RETURN", "RETURN"},
-	} {
-		start := strings.Index(norm, tc.norm)
-		got := m.text(start, start+len([]rune(tc.norm))-1)
-		if got != tc.want {
-			t.Errorf("span %q maps to %q, want %q", tc.norm, got, tc.want)
-		}
-	}
-	if got := m.text(-1, 2); got != "" {
-		t.Errorf("an out-of-range span maps to %q, want \"\"", got)
-	}
 }

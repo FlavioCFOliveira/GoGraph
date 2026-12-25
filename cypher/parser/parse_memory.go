@@ -40,9 +40,6 @@ const (
 	// meterText is what the copies of the text take for each byte of it: characters of
 	// four bytes for the lexer and for the names of the columns, and the literals.
 	meterText = 16
-	// meterRewritten is meterText for a text the parser reads otherwise than it was
-	// written: the map between the two has two integers for each character.
-	meterRewritten = 36
 )
 
 // openBracket is a bracket that has not ended.
@@ -58,8 +55,9 @@ type tokenMeter struct {
 
 	depth, deepest int // brackets
 	cases          int // CASE keywords
-	longest        int // levels of the longest chain, such as a.b[0].c, which has 3
+	longest        int // levels of the longest chain, such as a.b[0].c, which has 3, or of minus signs
 
+	signs   int  // minus signs in a row that end at the last token, as in - - 1, which has 2
 	chain   int  // levels of the chain that ends at the last token
 	dotted  bool // the chain has only names: it is a namespace when "(" follows
 	called  bool // the chain began after CALL: with only names, it is that of a procedure
@@ -90,8 +88,8 @@ func (m *tokenMeter) add(kind, channel int) {
 	if channel != antlr.TokenDefaultChannel {
 		return
 	}
-	prev, operand, key := m.prev, m.operand, m.key
-	m.prev, m.operand, m.key = kind, false, false
+	prev, operand, key, signs := m.prev, m.operand, m.key, m.signs
+	m.prev, m.operand, m.key, m.signs = kind, false, false, 0
 	switch kind {
 	case gen.CypherLexerLPAREN, gen.CypherLexerLBRACK, gen.CypherLexerLBRACE:
 		m.addOpen(kind, operand)
@@ -131,6 +129,11 @@ func (m *tokenMeter) add(kind, channel int) {
 		m.bytes += meterLight
 		if !operand {
 			m.bytes += meterName // a sign
+			m.signs = signs
+			if kind == gen.CypherLexerSUB { // a plus has no level in the tree
+				m.signs++
+			}
+			m.longest = max(m.longest, m.signs-1) // the last one may be part of a number
 		}
 		m.endChain()
 	default:
@@ -203,11 +206,11 @@ func (m *tokenMeter) check(l Limits) *ParseError {
 	return nil
 }
 
-// estimateParse returns the most bytes the parse of normalized, the text written as
-// original, holds at a time. It holds four bytes for each character while it runs. It
-// returns the error of [tokenMeter.check], and that of ctx when it is done.
-func estimateParse(ctx context.Context, original, normalized string, l Limits) (int64, error) {
-	lexer := gen.NewCypherLexer(antlr.NewInputStream(normalized))
+// estimateParse returns the most bytes the parse of text holds at a time. It holds four
+// bytes for each character while it runs. It returns the error of [tokenMeter.check], and
+// that of ctx when it is done.
+func estimateParse(ctx context.Context, text string, l Limits) (int64, error) {
+	lexer := gen.NewCypherLexer(antlr.NewInputStream(text))
 	lexer.RemoveErrorListeners()
 	var m tokenMeter
 	for i := 0; ; i++ {
@@ -225,9 +228,5 @@ func estimateParse(ctx context.Context, original, normalized string, l Limits) (
 	if err := m.check(l); err != nil {
 		return 0, err
 	}
-	perByte := int64(meterText)
-	if original != normalized {
-		perByte = meterRewritten
-	}
-	return meterBase + m.bytes + perByte*int64(max(len(original), len(normalized))), nil
+	return meterBase + m.bytes + meterText*int64(len(text)), nil
 }

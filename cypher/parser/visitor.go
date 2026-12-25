@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,11 +29,6 @@ type visitor struct {
 	// node below is identical whether the prefix was written or not, which is
 	// exactly what makes the prefix free of semantic side effects.
 	planMode PlanMode
-	// src maps the parsed (normalised) text back to the query as written, so an
-	// unaliased projection item can carry its source text
-	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
-	// the item's Text is then left empty.
-	src *sourceMap
 	// hostExists makes exists() a call like any other ([ParseStatementHostExists]).
 	hostExists bool
 	// limits bounds the statement. Building a node from its children does not recurse
@@ -958,6 +952,9 @@ func (v *visitor) VisitCreateSt(ctx *gen.CreateStContext) interface{} {
 	if err != nil {
 		return err
 	}
+	if err := refuseShortestPath("CREATE", pat.Paths...); err != nil {
+		return err
+	}
 	return &ast.Create{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Pattern: pat}
 }
 
@@ -965,6 +962,9 @@ func (v *visitor) VisitCreateSt(ctx *gen.CreateStContext) interface{} {
 func (v *visitor) VisitMergeSt(ctx *gen.MergeStContext) interface{} {
 	pp, err := v.visitPatternPart(ctx.PatternPart())
 	if err != nil {
+		return err
+	}
+	if err := refuseShortestPath("MERGE", pp); err != nil {
 		return err
 	}
 	m := &ast.Merge{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Pattern: pp}
@@ -1366,12 +1366,20 @@ func (v *visitor) VisitProjectionItem(ctx *gen.ProjectionItemContext) interface{
 	if symCtx := ctx.Symbol(); symCtx != nil {
 		s := symbolText(symCtx)
 		item.Alias = &s
-	} else if v.src != nil {
-		if e := ctx.Expression(); e != nil && e.GetStart() != nil && e.GetStop() != nil {
-			item.Text = v.src.text(e.GetStart().GetStart(), e.GetStop().GetStop())
-		}
+	} else {
+		item.Text = sourceText(ctx.Expression())
 	}
 	return item
+}
+
+// sourceText returns the text of ctx as the statement has it: it names an unaliased item
+// (openCypher TCK Return4 [4]–[6], Return6 [6], Graph5 [5]; rmp #3213).
+func sourceText(ctx antlr.ParserRuleContext) string {
+	from, to := ctx.GetStart(), ctx.GetStop()
+	if from == nil || to == nil || to.GetStop() < from.GetStart() {
+		return ""
+	}
+	return from.GetInputStream().GetText(from.GetStart(), to.GetStop())
 }
 
 // VisitOrderSt handles ORDER BY items.
@@ -1493,14 +1501,22 @@ func (v *visitor) visitPattern(ctx gen.IPatternContext) (*ast.Pattern, error) {
 	return nil, fmt.Errorf("expected *ast.Pattern, got %T", r)
 }
 
-// VisitPatternPart handles [variable =] patternElem.
+// VisitPatternPart handles [variable =] (patternElem | shortestPathPattern).
 func (v *visitor) VisitPatternPart(ctx *gen.PatternPartContext) interface{} {
 	pp := &ast.PathPattern{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 	if sym := ctx.Symbol(); sym != nil {
 		s := symbolText(sym)
 		pp.Variable = &s
 	}
-	r := v.visit(ctx.PatternElem())
+	elem := ctx.PatternElem()
+	if sp := ctx.ShortestPathPattern(); sp != nil {
+		pp.Shortest = ast.ShortestSingle
+		if sp.ALLSHORTESTPATHS() != nil {
+			pp.Shortest = ast.ShortestAll
+		}
+		elem = sp.PatternElem()
+	}
+	r := v.visit(elem)
 	if err := firstError(r); err != nil {
 		return err
 	}
@@ -1508,6 +1524,17 @@ func (v *visitor) VisitPatternPart(ctx *gen.PatternPartContext) interface{} {
 		pp.Head = head
 	}
 	return pp
+}
+
+// refuseShortestPath returns the error of a shortestPath() or allShortestPaths() in paths,
+// those of a clause that makes what its pattern describes, and nil when there is none.
+func refuseShortestPath(clause string, paths ...*ast.PathPattern) *SemaError {
+	for _, pp := range paths {
+		if pp.Shortest != ast.ShortestNone {
+			return &SemaError{Rule: "patternPart", Pos: pp.Pos, Message: "shortestPath() and allShortestPaths() are not allowed in " + clause}
+		}
+	}
+	return nil
 }
 
 func (v *visitor) visitPatternPart(ctx gen.IPatternPartContext) (*ast.PathPattern, error) {
@@ -1713,63 +1740,32 @@ func (v *visitor) VisitRangeLit(ctx *gen.RangeLitContext) interface{} {
 	return rq
 }
 
+// visitRangeLit reads * | *n | *[min]..[max], each a number of relationships.
 func (v *visitor) visitRangeLit(ctx gen.IRangeLitContext) (*ast.RangeQuantifier, error) {
 	if ctx == nil {
 		return nil, nil
 	}
 	rq := &ast.RangeQuantifier{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// normalizeVarlenBounds pre-processes unsigned integer bounds to their
-	// negated form (e.g. "*1..3" → "*-1..-3") so that the lexer emits DIGIT
-	// tokens instead of ID tokens. ctx.GetText() therefore returns strings like
-	// "*-2", "*-1..-3", "*..-3", "*-1..", "*.." — always starting with "*".
-	// We parse bounds from the raw text and take abs() to recover the original
-	// positive hop count.
-	text := ctx.GetText() // e.g. "*-2", "*-1..-3", "*..-3", "*-1..", "*.."
-	inner := strings.TrimPrefix(text, "*")
-
-	hasRange := strings.Contains(inner, "..")
-	if !hasRange {
-		// *n  — fixed length or bare *.
-		if inner == "" {
-			// bare *  — unbounded in both directions
-			return rq, nil
+	var ranged bool
+	for _, child := range ctx.GetChildren() {
+		switch c := child.(type) {
+		case antlr.TerminalNode:
+			ranged = ranged || c.GetSymbol().GetTokenType() == gen.CypherParserRANGE
+		case gen.INumLitContext:
+			n, err := strconv.ParseInt(c.GetText(), 10, 64)
+			if err != nil {
+				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range bound: " + c.GetText()}
+			}
+			if ranged {
+				rq.Max = &n
+			} else {
+				rq.Min = &n
+			}
 		}
-		n, err := strconv.ParseInt(inner, 10, 64)
-		if err != nil {
-			return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range bound: " + inner}
-		}
-		if n < 0 {
-			n = -n
-		}
-		rq.Min = &n
-		rq.Max = &n
-		return rq, nil
 	}
-
-	// *min?..max?
-	parts := strings.SplitN(inner, "..", 2)
-	if len(parts) == 2 {
-		if parts[0] != "" {
-			n, err := strconv.ParseInt(parts[0], 10, 64)
-			if err != nil {
-				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range min: " + parts[0]}
-			}
-			if n < 0 {
-				n = -n
-			}
-			rq.Min = &n
-		}
-		if parts[1] != "" {
-			n, err := strconv.ParseInt(parts[1], 10, 64)
-			if err != nil {
-				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range max: " + parts[1]}
-			}
-			if n < 0 {
-				n = -n
-			}
-			rq.Max = &n
-		}
+	if !ranged {
+		rq.Max = rq.Min // *n is *n..n, and * has no bound
 	}
 	return rq, nil
 }
@@ -1844,8 +1840,8 @@ func (v *visitor) VisitNotExpression(ctx *gen.NotExpressionContext) interface{} 
 	if err != nil {
 		return &SemaError{Rule: "notExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if ctx.NOT() != nil {
-		return &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: "NOT", Operand: inner}
+	for _, not := range slices.Backward(ctx.AllNOT()) {
+		inner = &ast.UnaryOp{Pos: positionOfToken(not.GetSymbol()), EndPos: endPositionOf(ctx), Operator: "NOT", Operand: inner}
 	}
 	return inner
 }
@@ -1994,17 +1990,41 @@ func (v *visitor) VisitPowerExpression(ctx *gen.PowerExpressionContext) interfac
 	return left
 }
 
-// VisitUnaryAddSubExpression handles [+-] propertyOrLabelExpression.
+// VisitUnaryAddSubExpression handles [+-]* propertyOrLabelExpression.
+//
+// A minus before a number is part of it: the least integer has no positive counterpart, so
+// it can be read only with its sign. What stands between the two makes no difference.
 func (v *visitor) VisitUnaryAddSubExpression(ctx *gen.UnaryAddSubExpressionContext) interface{} {
-	inner, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+	operand := ctx.PropertyOrLabelExpression()
+	var signs []antlr.Token
+	for _, child := range ctx.GetChildren() {
+		if t, ok := child.(antlr.TerminalNode); ok {
+			signs = append(signs, t.GetSymbol())
+		}
+	}
+	var inner ast.Expression
+	var err error
+	if n := len(signs) - 1; n >= 0 && signs[n].GetTokenType() == gen.CypherParserSUB && isNumber(operand) {
+		inner, err = numberLiteral("-"+operand.GetText(), positionOfToken(signs[n]), endPositionOf(ctx))
+		signs = signs[:n]
+	} else {
+		inner, err = asExpr(v.visit(operand))
+	}
 	if err != nil {
 		return &SemaError{Rule: "unaryAddSubExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if ctx.SUB() != nil {
-		return &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: "-", Operand: inner}
+	for _, sign := range slices.Backward(signs) {
+		if sign.GetTokenType() == gen.CypherParserSUB { // a plus changes nothing
+			inner = &ast.UnaryOp{Pos: positionOfToken(sign), EndPos: endPositionOf(ctx), Operator: "-", Operand: inner}
+		}
 	}
-	// Unary + is a no-op; omit the wrapper.
 	return inner
+}
+
+// isNumber reports whether ctx, an operand, is a number and nothing more.
+func isNumber(ctx antlr.ParserRuleContext) bool {
+	t := ctx.GetStart()
+	return t == ctx.GetStop() && (t.GetTokenType() == gen.CypherParserDIGIT || t.GetTokenType() == gen.CypherParserFLOAT)
 }
 
 // VisitPredicateExpression handles addSub (stringExpr | listExpr | nullExpr)*, openCypher's
@@ -2168,6 +2188,11 @@ func (v *visitor) applyPostfixOperators(ctx *gen.PropertyOrLabelExpressionContex
 	return base, nil
 }
 
+// positionOfToken is positionOf for a single token.
+func positionOfToken(tok antlr.Token) ast.Position {
+	return ast.Position{Line: uint32(tok.GetLine()), Column: uint32(tok.GetColumn()), Offset: uint32(tok.GetStart())}
+}
+
 // endPositionOfToken is endPositionOf for a single token: the first byte past
 // its text.
 func endPositionOfToken(tok antlr.Token) ast.Position {
@@ -2191,86 +2216,11 @@ func (v *visitor) visitPropertyExpression(ctx gen.IPropertyExpressionContext) (a
 		return nil, err
 	}
 
-	// Chain of .name accessors.
-	names := ctx.AllName()
-
-	// Special case (T937): ANTLR's lexer tokenises a float literal such as
-	// `1.0` as the three tokens `1`, `.`, `0` because the DIGIT terminal
-	// matches the integer `1` greedily and the trailing `.0` falls into the
-	// propertyExpression chain as a property access. The visitor sees
-	// Atom=IntLiteral{1} + AllName=["0"] and would otherwise emit
-	// Property{Receiver: IntLiteral{1}, Key: "0"} — a runtime null on any
-	// evaluation path. Property keys in openCypher cannot start with a
-	// digit (unless explicitly back-quoted), so a single accessor whose key
-	// is all digits unambiguously reconstructs the float literal.
-	if len(names) == 1 {
-		key := nameText(names[0])
-		// The fractional-part token may carry an exponent suffix too
-		// (e.g. `1.0e9` lexes as 1 + . + 0e9), so accept either a
-		// pure-digit key or a digit-run-with-exponent shape.
-		isFracKey := isAllDigits(key) || looksLikeExponentFloat(key)
-		if isFracKey {
-			if intLit, ok := base.(*ast.IntLiteral); ok {
-				// Recover a leading sign that was absorbed into the integer
-				// token: int64 cannot represent -0, so an input like
-				// `-0.001` reaches this branch as IntLit{Value: 0} and the
-				// sign is lost when we format the float string. When the
-				// integer's source text starts with '-' we re-add the sign so
-				// ParseFloat produces the value the literal denotes — for an
-				// all-zero fraction (`-0.0`) IEEE-754 negative zero, as
-				// Neo4j's literal interpreter yields (rmp #3735). The
-				// non-zero-integer branch keeps its sign in intLit.Value
-				// already.
-				sign := ""
-				if intLit.Value == 0 && ctx.Atom() != nil &&
-					strings.HasPrefix(ctx.Atom().GetText(), "-") {
-					sign = "-"
-				}
-				f, ferr := strconv.ParseFloat(fmt.Sprintf("%s%d.%s", sign, intLit.Value, key), 64)
-				if ferr == nil {
-					return &ast.FloatLiteral{Pos: intLit.Pos, EndPos: endPositionOf(ctx), Value: f}, nil
-				}
-			}
-			// When the integer part overflows int64, VisitNumLit returns an
-			// OverflowIntLit sentinel. The subsequent `.0` (or `.0e9`)
-			// accessor is the fractional part of a long float literal —
-			// reconstruct the float64 by parsing the full "NNN.frac" form.
-			if ovfLit, ok := base.(*ast.OverflowIntLit); ok {
-				f, ferr := strconv.ParseFloat(ovfLit.Text+"."+key, 64)
-				if ferr == nil {
-					return &ast.FloatLiteral{Pos: ovfLit.Pos, EndPos: endPositionOf(ctx), Value: f}, nil
-				}
-			}
-		}
-	}
-
-	// An OverflowIntLit that was NOT consumed by the float-reconstruction
-	// block above is a pure integer literal whose value exceeds int64 range.
-	// Surface it as an IntegerOverflow compile error per openCypher.
-	if ovf, ok := base.(*ast.OverflowIntLit); ok {
-		return nil, &SemaError{Rule: "numLit", Pos: ovf.Pos,
-			Message: "integer literal out of range: " + ovf.Text}
-	}
-
-	for _, n := range names {
+	for _, n := range ctx.AllName() {
 		key := nameText(n)
 		base = &ast.Property{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Receiver: base, Key: key}
 	}
 	return base, nil
-}
-
-// isAllDigits reports whether s consists exclusively of ASCII decimal
-// digits. An empty string returns false.
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // VisitPropertyExpression is the Visit method required by the interface.
@@ -2328,79 +2278,10 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	}
 	if sym := ctx.Symbol(); sym != nil {
 		name := symbolText(sym)
-		// A backtick-quoted symbol is always a variable: openCypher's
-		// EscapedSymbolicName admits any character, a leading digit included
-		// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines
-		// 730-733 and 773-780). The numeric-literal reinterpretations below
-		// apply only to the unquoted ID token the lexer hands over for a
-		// digit-led word (rmp #3182).
-		if isEscapedSymbol(sym.GetText()) {
-			return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
-		}
-		// A digit-led word that carries an openCypher digit separator or an
-		// approximate-number suffix (`1_000`, `0x1_F`, `1e3d`) is a numeric
-		// literal; the lexer hands it over as ID (rmp #3204).
-		if lit, ok, err := separatedNumericLiteral(name); ok {
-			if err != nil {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: err.Error()}
-			}
-			return literalWithPos(lit, positionOf(ctx), endPositionOf(ctx))
-		}
-		// Detect hex (0x…/0X…) and octal (0o…/0O…) integer literals that overflow
-		// int64. The ANTLR lexer tokenises these as ID rather than DIGIT, so they
-		// reach VisitAtom as symbol tokens. When the literal is valid and fits in
-		// int64, return an IntLiteral; when it overflows, return a SemaError so
-		// that the caller reports a compile-time IntegerOverflow.
-		if strings.HasPrefix(name, "0x") || strings.HasPrefix(name, "0X") ||
-			strings.HasPrefix(name, "0o") || strings.HasPrefix(name, "0O") {
-			n, err := parseInt(name)
-			if err != nil {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "integer literal out of range: " + name}
-			}
-			return &ast.IntLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: n}
-		}
-		// Detect scientific-notation float literals such as `1e9`, `1E9`,
-		// `1e-3`, `2E+10`. The ANTLR lexer's FLOAT rule accepts
-		// `Digits ExponentPart` but in practice ANTLR's DIGIT/Symbol
-		// dispatch tokenises these as ID for Symbol-position atoms
-		// (e.g. RETURN 1e9 AS x), so they arrive here as a symbol that
-		// begins with a digit and matches the exponent shape.
-		// openCypher identifiers cannot begin with a digit, so the
-		// reinterpretation is unambiguous.
-		if name != "" && name[0] >= '0' && name[0] <= '9' && looksLikeExponentFloat(name) {
-			f, ferr := strconv.ParseFloat(name, 64)
-			if ferr == nil {
-				return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
-			}
-			// ErrRange means the literal is a well-formed exponent float that
-			// overflows IEEE-754 double precision. Surface a FloatingPointOverflow
-			// compile-time error per the openCypher TCK (Literals5 [27]).
-			// Falling through to the Variable branch would turn "1e309" into a
-			// variable named "1e309", which is both wrong and deceptive.
-			if errors.Is(ferr, strconv.ErrRange) {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + name}
-			}
-		}
-
-		// Detect malformed decimal integer literals that the ANTLR lexer
-		// accepts as ID tokens because the LetterOrDigit class is broader than
-		// the openCypher integer-literal grammar. A token that begins with a
-		// decimal digit ([1-9]) but contains a non-numeric, non-float-suffix
-		// letter (anything outside e/E/f/F/d/D) is not a valid identifier
-		// (Cypher identifiers must begin with a letter or underscore) and is
-		// not a valid numeric literal. The openCypher TCK expects such input
-		// to raise an InvalidNumberLiteral compile-time error.
-		if name != "" && name[0] >= '1' && name[0] <= '9' && hasInvalidNumericChar(name) {
-			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
-		}
-		// Every valid digit-led literal has been recognised above. What remains
-		// is a word such as `1f`, `1d` or `1e` that is neither a numeric literal
-		// — openCypher 677cbafa (grammar/openCypher.bnf) admits the F/D suffix
-		// only on a decimal with a fraction or an exponent (<approximate numeric
-		// literal>) — nor a name, because an unquoted identifier starts with an
-		// XID_START character (<identifier start>), never a digit. It used to
-		// become a variable and fail later as an undefined one (rmp #3219).
-		if name != "" && name[0] >= '0' && name[0] <= '9' {
+		// A word that begins with a digit and is no number, such as `1a`, `1f` or `0x`, is no
+		// name either: openCypher's <identifier start> is never a digit (677cbafa,
+		// grammar/openCypher.bnf; rmp #3219). In backticks it is one (rmp #3182).
+		if name != "" && name[0] >= '0' && name[0] <= '9' && !isEscapedSymbol(sym.GetText()) {
 			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
 		}
 		return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
@@ -3116,72 +2997,37 @@ func (v *visitor) VisitBoolLit(ctx *gen.BoolLitContext) interface{} {
 	return &ast.BoolLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: ctx.TRUE() != nil}
 }
 
-// VisitNumLit handles integer and float literals.
-//
-// Positive integers are tokenised as ID rather than DIGIT due to lexer-rule
-// ordering (ID : LetterOrDigit+ appears before DIGIT : SUB? ... in the grammar).
-// The parser's numeric-ID fixes ensure that purely-numeric ID tokens reach this
-// visitor via the numLit rule; ctx.GetText() is used instead of
-// ctx.DIGIT().GetText() to support both token types transparently.
+// VisitNumLit handles integer and float literals. They have no sign: see
+// [visitor.VisitUnaryAddSubExpression].
 func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
-	text := ctx.GetText()
-	if text == "" {
-		// Fallback: try the DIGIT terminal if GetText is somehow empty.
-		if d := ctx.DIGIT(); d != nil {
-			text = d.GetText()
-		}
+	n, err := numberLiteral(ctx.GetText(), positionOf(ctx), endPositionOf(ctx))
+	if err != nil {
+		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if text == "" {
-		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "empty number literal"}
-	}
-	// openCypher digit separators (`1_000.000_1`) are dropped before parsing;
-	// the lexer admits `_` only between two digits (rmp #3204).
-	text = strings.ReplaceAll(text, "_", "")
-	// Try float first (handles scientific notation / decimals in the DIGIT token).
-	if !isHexOrOctalText(text) && strings.ContainsAny(text, ".eEfFdD") {
-		f, err := strconv.ParseFloat(trimApproximateSuffix(text), 64)
-		if err != nil {
-			// Distinguish overflow (FloatingPointOverflow per openCypher TCK
-			// Literals5 [27]) from a malformed literal (generic SemaError).
-			if errors.Is(err, strconv.ErrRange) {
-				return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + text}
-			}
-			return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "invalid number: " + text}
-		}
-		// `-0.0` keeps its sign: IEEE-754 negative zero, as Neo4j's literal
-		// interpreter yields (rmp #3735), so `1.0 / -0.0` is -Infinity. TCK
-		// Literals5 [9], [10] expect `0.0` for it, which -0.0 equals.
-		return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
-	}
-	// Hex / octal / decimal integer.
-	n, intErr := parseInt(text)
-	if intErr != nil {
-		// Integer literals that overflow int64 are a compile-time IntegerOverflow
-		// error per the openCypher TCK.  However, very long decimal literals
-		// (more than 19 ASCII digits, optionally preceded by '-') are a special
-		// case: the ANTLR DIGIT rule tokenises the integer part of a long float
-		// literal such as "126354…09218.0" as a standalone token, leaving ".0"
-		// as a separate DOT+ID pair.  The openCypher TCK expects these long-float
-		// queries to succeed, producing a rounded IEEE-754 double.  We fall back
-		// to float64 only for this case: when the digit run exceeds 19 characters
-		// (longer than any valid int64).  Exactly-19-digit overflowing integers
-		// (e.g. 9223372036854775808) are an error.
-		digitLen := len(text)
-		if text != "" && (text[0] == '-' || text[0] == '+') {
-			digitLen = len(text) - 1
-		}
-		if digitLen > 19 {
-			// Return a sentinel so visitPropertyExpression can reconstruct a
-			// float literal when a fractional accessor follows (e.g. NNN.0).
-			// In every other context the sentinel surfaces as IntegerOverflow.
-			return &ast.OverflowIntLit{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Text: text}
-		}
-		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "integer literal out of range: " + text}
-	}
-	return &ast.IntLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: n}
+	return n
 }
 
-// VisitStringLit handles "string" or 'string' tokens.
+// numberLiteral returns the literal of text, which is a DIGIT or FLOAT token, with a minus
+// before it when the literal has one.
+func numberLiteral(text string, pos, end ast.Position) (ast.Expression, error) {
+	digits := strings.ReplaceAll(text, "_", "") // openCypher's digit separator (rmp #3204)
+	if !isHexOrOctalText(strings.TrimPrefix(digits, "-")) && strings.ContainsAny(digits, ".eE") {
+		// `-0.0` keeps its sign, as in Neo4j (rmp #3735), so `1.0 / -0.0` is -Infinity.
+		// TCK Literals5 [9], [10] expect `0.0` for it, which -0.0 equals.
+		f, err := strconv.ParseFloat(trimApproximateSuffix(digits), 64)
+		if err != nil {
+			return nil, fmt.Errorf("floating-point literal out of range: %s", text)
+		}
+		return &ast.FloatLiteral{Pos: pos, EndPos: end, Value: f}, nil
+	}
+	n, err := parseInt(digits)
+	if err != nil {
+		return nil, fmt.Errorf("integer literal out of range: %s", text)
+	}
+	return &ast.IntLiteral{Pos: pos, EndPos: end, Value: n}, nil
+}
+
+// VisitStringLit handles strings in double quotes.
 func (v *visitor) VisitStringLit(ctx *gen.StringLitContext) interface{} {
 	s, err := unquoteString(ctx.STRING_LITERAL().GetText())
 	if err != nil {
@@ -3190,7 +3036,7 @@ func (v *visitor) VisitStringLit(ctx *gen.StringLitContext) interface{} {
 	return &ast.StringLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: s}
 }
 
-// VisitCharLit handles char literals (treated as strings in Cypher).
+// VisitCharLit handles strings in single quotes.
 func (v *visitor) VisitCharLit(ctx *gen.CharLitContext) interface{} {
 	s, err := unquoteString(ctx.CHAR_LITERAL().GetText())
 	if err != nil {
@@ -3656,18 +3502,9 @@ func multDivOperators(ctx *gen.MultDivExpressionContext) []string {
 	return ops
 }
 
-// parseInt parses decimal, hex (0x…/0X…), and octal (0o…/0O…) integer strings.
-//
-// For hexadecimal literals, it first tries signed parsing (base 16, 64-bit);
-// if that overflows, it retries with unsigned 64-bit parsing and reinterprets
-// the bits as a signed int64.  This handles the two's-complement minimum value
-// 0x8000000000000000 (= INT64_MIN = -9223372036854775808) which cannot be
-// represented as a signed positive hex literal but is valid when negated.
+// parseInt parses a decimal, hexadecimal (0x…) or octal (0o…) integer, with or without a
+// minus. -0x8000000000000000 is the least integer.
 func parseInt(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	// A negative hexadecimal or octal literal reaches here whole since rmp
-	// #3206 made DIGIT accept `-0x…`: parse the magnitude and negate it, so
-	// -0x8000000000000000 is INT64_MIN.
 	if rest, neg := strings.CutPrefix(s, "-"); neg && isHexOrOctalText(rest) {
 		base := 16
 		if rest[1] == 'o' || rest[1] == 'O' {
@@ -3708,128 +3545,6 @@ func trimApproximateSuffix(s string) string {
 		}
 	}
 	return s
-}
-
-// separatedLiteralRE matches the openCypher numeric literals that carry a digit
-// separator or an approximate-number suffix, which the lexer tokenises as ID:
-// <unsigned decimal integer>, <unsigned hexadecimal integer> and <unsigned
-// octal integer> with `_` between digits, and a decimal in scientific notation
-// with an optional F/D suffix (opencypher/openCypher 677cbafa,
-// grammar/openCypher.bnf, <unsigned numeric literal>).
-var separatedLiteralRE = regexp.MustCompile(`(?i)^(?:` +
-	`0x(?:_?[0-9a-f])+|0o(?:_?[0-7])+|` +
-	`[0-9](?:_?[0-9])*(?:e[+-]?[0-9](?:_?[0-9])*)?[fd]?` +
-	`)$`)
-
-// separatedNumericLiteral parses name as an openCypher numeric literal when it
-// carries a digit separator or an approximate-number suffix. ok is false for
-// any other word, which the caller then treats as before. An integer suffixed
-// with F or D is not an openCypher literal (a suffix needs a mantissa with a
-// fraction or an exponent), so it is left to the caller.
-func separatedNumericLiteral(name string) (lit ast.Expression, ok bool, err error) {
-	if name == "" || name[0] < '0' || name[0] > '9' || !separatedLiteralRE.MatchString(name) {
-		return nil, false, nil
-	}
-	hasSep := strings.Contains(name, "_")
-	suffix := trimApproximateSuffix(name) != name && !isHexOrOctalText(name)
-	if !hasSep && !suffix {
-		return nil, false, nil
-	}
-	text := strings.ReplaceAll(name, "_", "")
-	isFloat := !isHexOrOctalText(text) && strings.ContainsAny(text, "eE")
-	if suffix && !isFloat {
-		return nil, false, nil
-	}
-	if isFloat {
-		f, perr := strconv.ParseFloat(trimApproximateSuffix(text), 64)
-		if perr != nil {
-			return nil, true, fmt.Errorf("floating-point literal out of range: %s", name)
-		}
-		return &ast.FloatLiteral{Value: f}, true, nil
-	}
-	n, perr := parseInt(text)
-	if perr != nil {
-		return nil, true, fmt.Errorf("integer literal out of range: %s", name)
-	}
-	return &ast.IntLiteral{Value: n}, true, nil
-}
-
-// literalWithPos stamps a literal built by [separatedNumericLiteral] with its
-// source span.
-func literalWithPos(lit ast.Expression, pos, end ast.Position) ast.Expression {
-	switch l := lit.(type) {
-	case *ast.FloatLiteral:
-		l.Pos, l.EndPos = pos, end
-	case *ast.IntLiteral:
-		l.Pos, l.EndPos = pos, end
-	}
-	return lit
-}
-
-// looksLikeExponentFloat reports whether s has the textual shape of a
-// scientific-notation float literal: a leading digit run followed by an
-// exponent marker (e/E), an optional sign, and a trailing digit run.
-// The string is permitted to carry the optional `f`/`d` type suffix
-// declared by the openCypher FLOAT lexer rule but no other characters.
-// Examples: "1e9", "1E9", "2e-3", "10E+05".
-func looksLikeExponentFloat(s string) bool {
-	if s == "" {
-		return false
-	}
-	i := skipDigitRun(s, 0)
-	if i == 0 {
-		return false
-	}
-	if i >= len(s) || (s[i] != 'e' && s[i] != 'E') {
-		return false
-	}
-	i++
-	if i < len(s) && (s[i] == '+' || s[i] == '-') {
-		i++
-	}
-	start := i
-	i = skipDigitRun(s, i)
-	if i == start {
-		return false
-	}
-	if i < len(s) {
-		switch s[i] {
-		case 'f', 'F', 'd', 'D':
-			i++
-		}
-	}
-	return i == len(s)
-}
-
-// skipDigitRun advances past consecutive ASCII decimal digits starting
-// at position i and returns the new index.
-func skipDigitRun(s string, i int) int {
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	return i
-}
-
-// hasInvalidNumericChar reports whether s contains any character that is
-// not a decimal digit and not a recognised float-literal suffix character
-// (e, E, f, F, d, D — exponent marker or type suffix). It is the inner
-// check for the digit-prefixed-but-malformed integer rejection in
-// VisitAtom: a token starting with [1-9] that contains any other letter
-// (such as `h` in "9223372h54775808") is neither a valid identifier nor a
-// valid numeric literal.
-func hasInvalidNumericChar(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			continue
-		}
-		switch c {
-		case 'e', 'E', 'f', 'F', 'd', 'D', '+', '-':
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 // isHex reports whether b is an ASCII hexadecimal digit.

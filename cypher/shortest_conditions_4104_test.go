@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
@@ -260,7 +258,7 @@ func pmLengths(row string, vs []string, kinds map[string]pmKind, single []string
 }
 
 // A shortestPath() in the body of a subquery is searched under the conditions of its
-// MATCH too. The parser does not mark such a path as shortest, so the test does.
+// MATCH too.
 func TestShortestPathConditionsInSubquery_4104(t *testing.T) {
 	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
@@ -273,26 +271,6 @@ func TestShortestPathConditionsInSubquery_4104(t *testing.T) {
 		"p = shortestPath((a)-[*]->(c)) WITH a, p WHERE length(p) > a.k":                                           "[]",
 	} {
 		q := "MATCH (a:A)-->(c:C) RETURN COLLECT { MATCH " + body + " RETURN length(p) } AS l"
-		entry, err := e.compilePlanCacheEntry(q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		marked := 0
-		findPlanNode(entry.plan, func(p ir.LogicalPlan) bool {
-			pr, ok := p.(*ir.Projection)
-			for i := 0; ok && i < len(pr.Items); i++ {
-				for n := range ast.Walk(pr.Items[i].Expr) {
-					if pp, isPath := n.(*ast.PathPattern); isPath && pp.Variable != nil {
-						pp.Shortest = ast.ShortestSingle
-						marked++
-					}
-				}
-			}
-			return false
-		})
-		if marked == 0 {
-			t.Fatalf("%s: no path in the plan", q)
-		}
 		if got, _ := pmRun(t, e, q); !slices.Equal(got, []string{want}) {
 			t.Errorf("%s\n got %v\nwant %s", q, got, want)
 		}

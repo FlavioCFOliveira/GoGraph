@@ -115,14 +115,11 @@ func (c *invokingStateChecker) EnterEveryRule(ctx antlr.ParserRuleContext) {
 	}()
 }
 
-// checkInvokingStates parses query, prepared as [ParseStatement] prepares it,
+// checkInvokingStates parses query
 // with the default error strategy and the checker attached, and returns the number of contexts it inspected.
 func checkInvokingStates(t *testing.T, query string) int {
 	t.Helper()
-	// The text pipeline of ParseStatement: the shortestPath() rewrite, then
-	// the normalizers.
-	text, _ := rewriteShortestPath(query)
-	stream, lexErrs := lexNormalized(applyNormalizers(text))
+	stream, lexErrs := lexText(query)
 	if len(lexErrs.errs) > 0 {
 		t.Fatalf("%q: lex error: %v", query, lexErrs.errs[0])
 	}

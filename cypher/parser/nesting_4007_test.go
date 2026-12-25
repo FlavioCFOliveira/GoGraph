@@ -71,13 +71,16 @@ var nestings = map[string]func(n int) string{
 	"path parentheses":      nested("MATCH ", "(", "()", ")", " RETURN 1"),
 	"subscripts":            nested("RETURN ", "a[", "0", "]", ""),
 	"minus":                 nested("RETURN ", "-(", "1", ")", ""),
+	"minus signs":           nested("RETURN ", "- -(", "1", ")", ""),
+	"not not":               nested("RETURN ", "NOT NOT (", "true", ")", ""),
+	"shortest path":         nested("MATCH p=shortestPath(", "(", "(a)-->()", ")", ") RETURN 1"),
 	"foreach":               nested("", "FOREACH(i IN [1]|", "CREATE()", ")", ""),
 }
 
 // fullContextTokens parses text as [parseStatement] does and returns the tokens both
 // stages read in predictions with full context.
 func fullContextTokens(text string) int {
-	stream, _ := lexNormalized(applyNormalizers(text))
+	stream, _ := lexText(text)
 	counted := &fullContext{}
 	for stage := range 2 {
 		stream.Seek(0)
@@ -172,13 +175,13 @@ func TestEagerKeywordsGiveTheSameTree(t *testing.T) {
 	accepted, first := 0, 0
 	for range testfw.AtLeast(r, 1500) {
 		text := "MATCH (a) RETURN " + expression(4) + " AS x"
-		stream, _ := lexNormalized(applyNormalizers(text))
+		stream, _ := lexText(text)
 		predicted, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 		predicted.RemoveErrorListeners()
 		errs := &errorListener{}
 		predicted.AddErrorListener(errs)
 		want, werr := recoverParseScript(predicted)
-		tree, _, err := parseAcceptingStreamContext(context.Background(), applyNormalizers(text), Limits{})
+		tree, _, err := parseAcceptingStreamContext(context.Background(), text, Limits{})
 		if err == nil {
 			first++
 			if werr != nil || len(errs.errs) > 0 {

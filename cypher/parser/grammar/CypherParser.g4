@@ -199,8 +199,11 @@ removeItem
     | atom (DOT name | LBRACK (expression? RANGE expression? | expression) RBRACK)*
     ;
 
+// Local modification (rmp #4109): the parentheses may be left out before YIELD, as in
+// `CALL p YIELD x RETURN x`, which is `CALL p() YIELD x RETURN x`. The visitor gives both the
+// same call. Without YIELD they are needed, as in openCypher's InQueryCall.
 queryCallSt
-    : CALL invocationName parenExpressionChain (YIELD yieldItems)?
+    : CALL invocationName (parenExpressionChain (YIELD yieldItems)? | YIELD yieldItems)
     ;
 
 parenExpressionChain
@@ -274,8 +277,9 @@ andExpression
     : notExpression (AND notExpression)*
     ;
 
+// NOT* is openCypher's NotExpression, `{ NOT } ComparisonExpression` (rmp #4109).
 notExpression
-    : NOT? comparisonExpression
+    : NOT* comparisonExpression
     ;
 
 comparisonExpression
@@ -303,8 +307,10 @@ powerExpression
     : unaryAddSubExpression (CARET unaryAddSubExpression)*
     ;
 
+// A sign is a token of its own, never a part of a number (rmp #4109), and `- -1` has two. The
+// visitor joins a minus to the number it stands before, so that the least integer can be written.
 unaryAddSubExpression
-    : (PLUS | SUB)? propertyOrLabelExpression
+    : (PLUS | SUB)* propertyOrLabelExpression
     ;
 
 // Local modification (rmp #4100): the string, list and null predicates stand
@@ -352,8 +358,10 @@ propertyExpression
     : atom (DOT name)*
     ;
 
+// Local modification (rmp #4108): shortestPathPattern. The visitor refuses it in CREATE and
+// MERGE, and the semantic analysis refuses one without a name.
 patternPart
-    : (symbol ASSIGN)? patternElem
+    : (symbol ASSIGN)? (patternElem | shortestPathPattern)
     ;
 
 patternElem
@@ -535,6 +543,7 @@ boolLit
 
 numLit
     : DIGIT
+    | FLOAT
     ;
 
 stringLit
@@ -581,6 +590,11 @@ name
 // name reading are both viable, adaptive prediction takes the lowest
 // alternative, which in every rule that offers both is the keyword's:
 // `RETURN null` is the null literal.
+//
+// DIGIT is here because a number that is also a word was always read as a name where only a
+// name can stand: `(n:1)`, `(n:5e12)`, `$1`, `AS 1`. openCypher has no such name (an
+// UnescapedSymbolicName begins with an IdentifierStart). In an expression it is the number, the
+// lower alternative of `atom` (rmp #4109).
 symbol
     : ESC_LITERAL
     | ID
@@ -644,6 +658,9 @@ symbol
     | WITH
     | XOR
     | YIELD
+    | SHORTESTPATH
+    | ALLSHORTESTPATHS
+    | DIGIT
     ;
 
 // reservedWord holds the words GoGraph tokenises that are not openCypher
@@ -671,4 +688,11 @@ foreachSt
 // rule it replaces carried — and shifts no earlier rule's index.
 reduceExpression
     : REDUCE LPAREN symbol ASSIGN expression COMMA filterExpression STICK expression RPAREN
+    ;
+
+// shortestPathPattern (rmp #4108): shortestPath((a)-[*]->(b)) and allShortestPaths(…), in the
+// place of the pattern of a path. openCypher's grammar has neither; the form is that of Neo4j. It
+// is the last rule so that it shifts no rule index.
+shortestPathPattern
+    : (SHORTESTPATH | ALLSHORTESTPATHS) LPAREN patternElem RPAREN
     ;

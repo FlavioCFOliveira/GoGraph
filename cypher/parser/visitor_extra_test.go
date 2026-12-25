@@ -2,6 +2,7 @@ package parser
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -27,7 +28,7 @@ func TestParseIntDispatch(t *testing.T) {
 		{name: "hex upper", input: "0X1A", want: 26},
 		{name: "octal lower", input: "0o17", want: 15},
 		{name: "octal upper", input: "0O17", want: 15},
-		{name: "trimmed whitespace", input: "  42  ", want: 42},
+		{name: "least hex", input: "-0x8000000000000000", want: math.MinInt64},
 		{name: "decimal overflow returns error", input: "99999999999999999999", wantErr: true},
 		{name: "hex overflow returns error", input: "0xFFFFFFFFFFFFFFFFFF", wantErr: true},
 		{name: "octal overflow returns error", input: "0o7777777777777777777777", wantErr: true},

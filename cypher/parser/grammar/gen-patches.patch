@@ -1,19 +1,27 @@
 diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parser.go
 --- a/cypher/parser/gen/cypher_parser.go
 +++ b/cypher/parser/gen/cypher_parser.go
-@@ -9119,7 +9119,8 @@
- 	p.SetState(588)
- 	p.GetErrorHandler().Sync(p)
- 
--	if p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
-+	// notKeywordFix: NOT is a `symbol` too; see [EagerKeywords].
-+	if eagerNot(p) || p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 67, p.GetParserRuleContext()) == 1 {
- 		{
- 			p.SetState(587)
- 			p.Match(CypherParserNOT)
-@@ -12942,11 +12943,25 @@
+@@ -9167,7 +9167,7 @@
+ 	if p.HasError() {
+ 		goto errorExit
+ 	}
+-	_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 68, p.GetParserRuleContext())
++	_alt = predictNot(p, 68) // notKeywordFix: NOT is a `symbol` too; see [EagerKeywords].
+ 	if p.HasError() {
+ 		goto errorExit
+ 	}
+@@ -9188,7 +9188,7 @@
+ 		if p.HasError() {
+ 			goto errorExit
+ 		}
+-		_alt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 68, p.GetParserRuleContext())
++		_alt = predictNot(p, 68)
+ 		if p.HasError() {
+ 			goto errorExit
+ 		}
+@@ -13051,11 +13051,18 @@
  	p.EnterRule(localctx, 116, CypherParserRULE_atom)
- 	p.SetState(756)
+ 	p.SetState(770)
  	p.GetErrorHandler().Sync(p)
 +
 +	var atomAlt int
@@ -23,223 +31,15 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +	// atomKeywordFix: a word such as CASE is a `symbol` too; see [EagerKeywords].
 +	atomAlt = eagerAtom(p)
 +	if atomAlt == 0 {
-+		atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext())
++		atomAlt = p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 93, p.GetParserRuleContext())
  	}
-+	// atomNumericIDFix: a purely-numeric token (e.g. "3", "42") was lexed as ID
-+	// instead of DIGIT due to lexer-rule ordering. AdaptivePredict picks the
-+	// Symbol alternative (11) for it; force the Literal alternative (1) so the
-+	// integer flows through NumLit and becomes an IntLiteral in the AST.
-+	if atomAlt == 11 && isNumericIDToken(p.GetTokenStream().LT(1)) {
-+		atomAlt = 1
-+	}
  
--	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 91, p.GetParserRuleContext()) {
+-	switch p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), 93, p.GetParserRuleContext()) {
 +	switch atomAlt {
  	case 1:
  		p.EnterOuterAlt(localctx, 1)
  		{
-@@ -17459,9 +17474,16 @@
- 	localctx = NewLiteralContext(p, p.GetParserRuleContext(), p.GetState())
- 	p.EnterRule(localctx, 160, CypherParserRULE_literal)
- 	p.SetState(967)
--	p.GetErrorHandler().Sync(p)
--	if p.HasError() {
--		goto errorExit
-+	// literalSyncFix: skip the ATN Sync when the next token is a purely-numeric
-+	// ID (e.g. "3", "42"). The ATN prediction set for this state does not
-+	// include ID, so Sync would report a spurious syntax error. We know the
-+	// token is valid for the NumLit alternative (handled below), so the Sync is
-+	// safe to skip in this targeted case.
-+	if !isNumericIDToken(p.GetTokenStream().LT(1)) {
-+		p.GetErrorHandler().Sync(p)
-+		if p.HasError() {
-+			goto errorExit
-+		}
- 	}
- 
- 	switch p.GetTokenStream().LA(1) {
-@@ -17479,6 +17501,21 @@
- 			p.NumLit()
- 		}
- 
-+	case CypherParserID:
-+		// literalNumericIDFix: a purely-numeric token was lexed as ID instead of
-+		// DIGIT due to lexer-rule ordering. Treat it as a NumLit so that integer
-+		// literals are correctly parsed in expressions (e.g. 3 IN [1, 2, 3]).
-+		if isNumericIDToken(p.GetTokenStream().LT(1)) {
-+			p.EnterOuterAlt(localctx, 2)
-+			{
-+				p.SetState(961)
-+				p.NumLit()
-+			}
-+		} else {
-+			p.SetError(antlr.NewNoViableAltException(p, nil, nil, nil, nil, nil))
-+			goto errorExit
-+		}
-+
- 	case CypherParserNULL_W:
- 		p.EnterOuterAlt(localctx, 3)
- 		{
-@@ -17666,7 +17703,6 @@
- func (p *CypherParser) RangeLit() (localctx IRangeLitContext) {
- 	localctx = NewRangeLitContext(p, p.GetParserRuleContext(), p.GetState())
- 	p.EnterRule(localctx, 162, CypherParserRULE_rangeLit)
--	var _la int
- 
- 	p.EnterOuterAlt(localctx, 1)
- 	{
-@@ -17677,28 +17713,19 @@
- 			goto errorExit
- 		}
- 	}
--	p.SetState(971)
--	p.GetErrorHandler().Sync(p)
--	if p.HasError() {
--		goto errorExit
--	}
--	_la = p.GetTokenStream().LA(1)
--
--	if _la == CypherParserDIGIT {
--		{
--			p.SetState(970)
--			p.NumLit()
--		}
--
--	}
-+	// rangeLitNumericIDFix: consume an optional lower bound (DIGIT or
-+	// purely-numeric ID such as "1" or "10") BEFORE the ATN Sync so the
-+	// error-recovery logic does not fire on a valid numeric ID token. The
-+	// visitor extracts the bounds via ctx.GetText(), so consuming the token
-+	// here is sufficient.
-+	p.rangeNumBound()
- 	p.SetState(977)
- 	p.GetErrorHandler().Sync(p)
- 	if p.HasError() {
- 		goto errorExit
- 	}
--	_la = p.GetTokenStream().LA(1)
- 
--	if _la == CypherParserRANGE {
-+	if p.GetTokenStream().LA(1) == CypherParserRANGE {
- 		{
- 			p.SetState(973)
- 			p.Match(CypherParserRANGE)
-@@ -17707,21 +17734,14 @@
- 				goto errorExit
- 			}
- 		}
-+		// Consume an optional upper bound with the same ID-aware helper.
-+		p.rangeNumBound()
- 		p.SetState(975)
- 		p.GetErrorHandler().Sync(p)
- 		if p.HasError() {
- 			goto errorExit
- 		}
--		_la = p.GetTokenStream().LA(1)
- 
--		if _la == CypherParserDIGIT {
--			{
--				p.SetState(974)
--				p.NumLit()
--			}
--
--		}
--
- 	}
- 
- errorExit:
-@@ -17934,7 +17954,18 @@
- 	localctx = NewNumLitContext(p, p.GetParserRuleContext(), p.GetState())
- 	p.EnterRule(localctx, 166, CypherParserRULE_numLit)
- 	p.EnterOuterAlt(localctx, 1)
--	{
-+
-+	// numLitNumericIDFix: accept a purely-numeric ID token in addition to DIGIT,
-+	// since positive integers tokenise as ID due to lexer-rule ordering. When
-+	// the next token is a numeric ID, consume it and attach it to the rule
-+	// context so ctx.GetText() returns the integer text (e.g. "3", "42"). The
-+	// DIGIT() accessor will still return nil, but VisitNumLit reads GetText()
-+	// instead.
-+	if isNumericIDToken(p.GetTokenStream().LT(1)) {
-+		tok := p.GetTokenStream().LT(1)
-+		p.GetTokenStream().Consume()
-+		localctx.AddTokenNode(tok) //nolint:staticcheck // generated-parser pattern
-+	} else {
- 		p.SetState(981)
- 		p.Match(CypherParserDIGIT)
- 		if p.HasError() {
-@@ -19396,6 +19427,70 @@
- 	return localctx
- }
- 
-+// ─────────────────────────────────────────────────────────────────────────────
-+// Numeric-ID workarounds (vendored from the post-generation patch suite)
-+//
-+// The vendored Cypher grammar's lexer orders `ID: LetterOrDigit+` before
-+// `DIGIT: ...`, so positive integers in expressions (e.g. `3`, `42`, range
-+// bounds inside `[r*1..3]`) tokenise as ID rather than DIGIT. The Atom,
-+// Literal, NumLit, and RangeLit rules above call into the helpers below so
-+// numeric-ID tokens are accepted wherever the grammar expects DIGIT.
-+//
-+// These helpers are kept at the end of the file so they survive ANTLR
-+// regeneration (the generator never emits anything at this location). If you
-+// re-run `make generate-cypher-parser`, you MUST re-apply the surgical edits
-+// to Atom, Literal, NumLit, and RangeLit, plus restore this block — see
-+// docs/tck/parser-report.md for the canonical recipe.
-+// ─────────────────────────────────────────────────────────────────────────────
-+
-+// isNumericIDToken reports whether tok is an ID token whose text consists
-+// entirely of ASCII decimal digits (e.g. "3", "42", "100"). This is the
-+// canonical check used by the numeric-ID workarounds throughout this file.
-+func isNumericIDToken(tok antlr.Token) bool {
-+	if tok == nil {
-+		return false
-+	}
-+	if tok.GetTokenType() != CypherParserID {
-+		return false
-+	}
-+	text := tok.GetText()
-+	if len(text) == 0 {
-+		return false
-+	}
-+	for _, ch := range text {
-+		if ch < '0' || ch > '9' {
-+			return false
-+		}
-+	}
-+	return true
-+}
-+
-+// rangeNumBound consumes a DIGIT or a purely-numeric ID token and adds it as a
-+// child terminal of the current rule context. This is a targeted workaround
-+// for the ANTLR lexer ambiguity where single- or multi-digit integers inside a
-+// range-literal (e.g. [r*1..3]) are tokenised as ID instead of DIGIT because
-+// the ID rule (LetterOrDigit+) appears before DIGIT in the lexer grammar.
-+//
-+// The approach:
-+//  1. Peek at the next token. Accept it if it is DIGIT, or if it is ID and its
-+//     text consists entirely of ASCII digits.
-+//  2. Consume the token so the token-stream cursor advances past it.
-+//  3. Wrap the consumed token in a TerminalNode and add it to the current
-+//     rule context so ctx.GetText() returns the expected concatenated text
-+//     (e.g. "*1..3").
-+//
-+// If the next token is neither DIGIT nor a numeric ID, this is a no-op.
-+func (p *CypherParser) rangeNumBound() {
-+	tok := p.GetTokenStream().LT(1)
-+	if tok == nil {
-+		return
-+	}
-+	if tok.GetTokenType() == CypherParserDIGIT || isNumericIDToken(tok) {
-+		p.GetTokenStream().Consume()
-+		p.GetParserRuleContext().AddTokenNode(tok) //nolint:staticcheck // generated-parser pattern
-+	}
-+}
-+
- // IForeachStContext is an interface to support dynamic dispatch.
- type IForeachStContext interface {
- 	antlr.ParserRuleContext
-@@ -19921,4 +20016,48 @@
+@@ -20215,4 +20222,55 @@
  	}
  	p.ExitRule()
  	return localctx
@@ -251,7 +51,7 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +// CASE, NOT, ALL, ANY, NONE and SINGLE may name a variable or a function too. The
 +// prediction told `NOT (…)` from a call of a function named not by reading to the end of
 +// the parentheses, once for each nested one, and kept a configuration for each level it
-+// was in: the time grew with the cube of the nesting. Like the block above, these helpers
++// was in: the time grew with the cube of the nesting. These helpers
 +// are re-applied by gen-patches.patch, with their calls in Atom and NotExpression.
 +// ─────────────────────────────────────────────────────────────────────────────
 +
@@ -268,9 +68,13 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
  }
 +
 +// eagerAtom returns the alternative of the rule atom that the next word begins under
-+// [EagerKeywords], or 0 to predict it.
++// [EagerKeywords], or 0 to predict it. A number is always a literal: DIGIT is a `symbol` where
++// only a name can stand, and a prediction between the two reports an error of what follows
++// the number at the number (rmp #4109).
 +func eagerAtom(p *CypherParser) int {
 +	switch s := p.GetTokenStream(); s.LA(1) {
++	case CypherParserDIGIT, CypherParserFLOAT:
++		return 1 // literal
 +	case CypherParserCASE:
 +		if eagerKeywords(p) {
 +			return 3 // caseExpression
@@ -283,8 +87,11 @@ diff --git a/cypher/parser/gen/cypher_parser.go b/cypher/parser/gen/cypher_parse
 +	return 0
 +}
 +
-+// eagerNot reports whether the next word is NOT and is the operator under
-+// [EagerKeywords].
-+func eagerNot(p *CypherParser) bool {
-+	return p.GetTokenStream().LA(1) == CypherParserNOT && eagerKeywords(p)
++// predictNot is the prediction of the given decision of the rule notExpression, whether another
++// NOT follows (1) or the operand (2): under [EagerKeywords] the word NOT is the operator.
++func predictNot(p *CypherParser, decision int) int {
++	if p.GetTokenStream().LA(1) == CypherParserNOT && eagerKeywords(p) {
++		return 1
++	}
++	return p.GetInterpreter().AdaptivePredict(p.BaseParser, p.GetTokenStream(), decision, p.GetParserRuleContext())
 +}

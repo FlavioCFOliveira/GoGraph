@@ -288,4 +288,7 @@ type CypherParserVisitor interface {
 
 	// Visit a parse tree produced by CypherParser#reduceExpression.
 	VisitReduceExpression(ctx *ReduceExpressionContext) interface{}
+
+	// Visit a parse tree produced by CypherParser#shortestPathPattern.
+	VisitShortestPathPattern(ctx *ShortestPathPatternContext) interface{}
 }

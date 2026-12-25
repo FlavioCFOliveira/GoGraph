@@ -219,6 +219,10 @@ A condition of the `MATCH` that reads the path or its list of relationships, in 
 `WHERE` or in the property map of the pattern, is part of the search: the result is the
 shortest path that satisfies it. The `WHERE` of a later `WITH` filters the paths found.
 
+Both stand wherever a `MATCH` does, in `CALL { … }`, `EXISTS { … }`, `COUNT { … }`, `COLLECT { … }` and
+`UNION` too, and in the pattern of `EXISTS { p = shortestPath(…) }` and `COUNT { … }`. `CREATE`, `MERGE`, a pattern
+comprehension and an expression do not take them. The two words are not reserved.
+
 The hop count is the only metric (unweighted). The lower hop bound must be
 `0` or `1`. When no path exists, `MATCH` produces no row and `OPTIONAL MATCH`
 produces one row with the path variable set to `null`. Over a multigraph,
@@ -262,6 +266,10 @@ Supported predicates:
 From the loosest to the tightest, the operators are `OR`; `XOR`; `AND`; `NOT`; the comparisons `=`, `<>`, `<`, `>`,
 `<=`, `>=`; the predicates `IS NULL`, `IS NOT NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`; `+`, `-`,
 `||`; `*`, `/`, `%`; `^`; the sign `-`, `+`; and `.name`, `[…]`, `:Label`: `a + b IS NULL` is `(a + b) IS NULL`.
+
+A predicate is true, false or null, and null keeps no row. Any other value, as in `WHERE n.name` over a string,
+raises `InvalidArgumentType`: in a `WHERE`, wherever it stands, in `any(x IN list WHERE …)` and its kin, and after
+the `WHEN` of a `CASE` without a subject. Neo4j takes a list for true when it is not empty.
 
 An operator over a value of a type it is not defined for raises `InvalidArgumentType`, and an invalid
 pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAINS`, `STARTS WITH` and
@@ -596,8 +604,9 @@ rows before emitting any output. The number of distinct groups is bounded by
   has a function of that name.
 - `reduce(s = 0, x IN list | s + x)` has no `WHERE`: filter the list,
   `reduce(s = 0, x IN [x IN list WHERE x > 1] | s + x)`.
-- A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
-  which is a syntax error.
+- `nodes()` and `relationships()` take a path; a list, as any other value, is a type error.
+- `toString()` of a Float writes all its digits, without an exponent, and ends a whole number with `.0`, whatever its
+  size: `toString(1e21)` is `1000000000000000000000.0`. Neo4j writes `1.0E21`.
 
 ### Functions of the host
 
@@ -2806,8 +2815,8 @@ RETURN 'd' + date('2024-01-02')      // → 'd2024-01-02'
 RETURN 't' + null                    // → null
 ```
 
-`toString(v) = '' + v` holds for every kind `toString()` accepts. A map, node,
-relationship, path or point operand yields `null`. A list operand keeps the list
+`toString(v) = '' + v` holds for every kind `toString()` accepts. With a map, node,
+relationship, path or point the statement fails with `InvalidArgumentType`. A list operand keeps the list
 rule: `'x' + [1]` is `['x', 1]` and `[1] + 'x'` is `[1, 'x']`. The result is
 charged against the per-evaluation string byte budget before it is allocated,
 like string + string. Before rmp #3365 a mixed string + non-string expression

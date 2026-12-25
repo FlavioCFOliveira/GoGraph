@@ -75,7 +75,7 @@ var builderShapes = []struct{ name, text string }{
 func TestStatementsOfBuildersAreAccepted(t *testing.T) {
 	testfw.Begin(t)
 	for _, s := range builderShapes {
-		stream, _ := lexNormalized(applyNormalizers(s.text))
+		stream, _ := lexText(s.text)
 		most := maxDeepAhead + countedTokens(stream)/deepAheadShare
 		_, places := readIn(unlimited(), s.text, 0)
 		t.Logf("%-34s %6d bytes: %5d of %d places", s.name, len(s.text), places, most)

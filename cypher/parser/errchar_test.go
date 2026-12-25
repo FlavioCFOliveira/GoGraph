@@ -138,8 +138,8 @@ func TestErrChar_AcceptedInsideLiterals(t *testing.T) {
 // The query then parsed cleanly with the rest of itself absorbed into the
 // invented string — `RETURN 'abc AS s` returned the string "abc AS s".
 //
-// This is a separate defect from ERRCHAR: it happens in the pre-lex rewrite, so
-// promoting ERRCHAR to an error does not cover it. Both must hold.
+// This was a separate defect from ERRCHAR: it happened in a rewrite of the text before the
+// lexer, which rmp #4109 removed.
 func TestErrChar_UnterminatedSingleQuoteIsRejected(t *testing.T) {
 	queries := []string{
 		"RETURN 'abc",
@@ -149,19 +149,12 @@ func TestErrChar_UnterminatedSingleQuoteIsRejected(t *testing.T) {
 		"MATCH (n) WHERE n.name = 'abc RETURN n",
 	}
 	for _, q := range queries {
-		got, err := Parse(q)
-		if err == nil {
+		if got, err := Parse(q); err == nil {
 			t.Errorf("Parse(%q) returned no error (AST %T); the closing quote was invented", q, got)
-			continue
-		}
-		// The normalizer must leave the literal alone so the stray quote is
-		// reported at its true position, not swallowed into a rewritten string.
-		if norm := applyNormalizers(q); !strings.Contains(norm, "'") {
-			t.Errorf("applyNormalizers(%q) = %q, want the unterminated quote preserved", q, norm)
 		}
 	}
 
-	// A *terminated* single-quoted literal must still be rewritten and accepted.
+	// A *terminated* single-quoted literal is accepted.
 	for _, q := range []string{
 		`RETURN 'abc' AS s`,
 		`RETURN 'it\'s' AS s`,

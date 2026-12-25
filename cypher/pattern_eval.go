@@ -364,8 +364,8 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 			if perr != nil {
 				return perr
 			}
-			if !expr.IsTruthy(pv) {
-				return nil
+			if holds, herr := expr.Holds(pv); herr != nil || !holds {
+				return herr
 			}
 		}
 		var projVal = expr.Null

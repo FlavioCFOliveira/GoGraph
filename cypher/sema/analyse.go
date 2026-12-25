@@ -701,10 +701,11 @@ func inferListElementType(e ast.Expression) string {
 // quantifier list comprehension is compatible with the source list's
 // element type. The check is intentionally narrow — it only fires when
 // the source is a homogeneously-typed ListLiteral and the predicate uses
-// an arithmetic operator (% / / * + -) on the bound variable. The
-// arithmetic family requires Number; encountering it with a String /
-// Boolean element kind raises InvalidArgumentType per openCypher
-// TCK Quantifier1-4.
+// an arithmetic operator (% / * - ^) on the bound variable. These
+// require a Number; one of them with a String / Boolean element kind raises
+// InvalidArgumentType per openCypher TCK Quantifier1-4. `+` also joins
+// strings, `x + 'b'` and `'b' + x` with a boolean x included, so it is left to
+// the evaluation, which knows both operands (rmp #4110).
 func (a *analyser) checkQuantifierPredicateTypes(lc *ast.ListComprehension, pos ast.Position) {
 	if lc == nil || lc.Predicate == nil {
 		return
@@ -722,14 +723,10 @@ func (a *analyser) checkQuantifierPredicateTypes(lc *ast.ListComprehension, pos 
 }
 
 // quantifierPredicateUsesArithOn reports whether e contains a binary
-// arithmetic operator (% / / * + -) where one operand references the
+// arithmetic operator (% / * - ^) where one operand references the
 // loop-bound variable named varName. The walker descends into BinaryOp,
 // UnaryOp, FunctionInvocation, list/map literals, and case expressions so
-// the typical TCK predicates `x % 2 = 0`, `x + 1 > 0`, `x * 2 = 4` are all
-// caught. String concatenation via "+" is intentionally NOT excluded — if
-// the list element kind is "string" we still flag `x + 'suffix'` because
-// the TCK examples only exercise arithmetic; a future refinement could
-// permit the string-concat case.
+// the typical TCK predicates `x % 2 = 0`, `x * 2 = 4` are all caught.
 func quantifierPredicateUsesArithOn(e ast.Expression, varName string) bool { // structural walker
 	if e == nil {
 		return false
@@ -737,7 +734,7 @@ func quantifierPredicateUsesArithOn(e ast.Expression, varName string) bool { // 
 	switch n := e.(type) {
 	case *ast.BinaryOp:
 		switch n.Operator {
-		case "%", "/", "*", "+", "-", "^":
+		case "%", "/", "*", "-", "^":
 			if isVarRef(n.Left, varName) || isVarRef(n.Right, varName) {
 				return true
 			}
@@ -1624,8 +1621,8 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 // checkShortestPath enforces the openCypher 9 structural rules for a
 // shortestPath() / allShortestPaths() binding (rmp #1691):
 //
-//   - The binding must be named (`p = shortestPath(...)`). The parser only
-//     rewrites the named MATCH form; an unnamed wrapper is rejected here.
+//   - The binding must be named (`p = shortestPath(...)`). The grammar
+//     has the unnamed one too; it is rejected here.
 //   - The inner pattern must be exactly one relationship between two node
 //     patterns (`(a)-[*]-(b)`); a chained multi-segment inner pattern is
 //     rejected.
@@ -2234,9 +2231,8 @@ func (a *analyser) checkExpr(e ast.Expression) {
 
 	case *ast.PathPattern:
 		// A shortestPath()/allShortestPaths() wrapper in expression context
-		// (WHERE / RETURN / EXISTS{} / COUNT{}) is not supported: the parser
-		// only rewrites the named MATCH binding form, so a stamped wrapper here
-		// is rejected with a clear message rather than mis-evaluated (rmp #1691).
+		// (WHERE / RETURN / EXISTS{} / COUNT{}) is not supported: it is
+		// rejected with a clear message rather than mis-evaluated (rmp #1691).
 		if v.Shortest != ast.ShortestNone {
 			a.error(invalidShortestPathError(
 				"shortestPath is only supported as a named path binding in MATCH / OPTIONAL MATCH", v.Pos))

@@ -97,11 +97,8 @@ const braceWithColon = 'M'
 //
 // # Why a hand-written scanner
 //
-// The generated ANTLR lexer cannot be used for this. Its tokenisation is
-// context-dependent in exactly the places that matter: `'p42'` arrives as
-// ERRCHAR, ID, ERRCHAR rather than as a string token, a bare `40` is sometimes
-// ID and sometimes DIGIT, and DIGIT swallows a leading `-`. Memgraph reached
-// the same conclusion and hand-wrote its stripper.
+// The generated ANTLR lexer makes an object of every token of a text whose parse
+// the plan cache then saves. Memgraph hand-wrote its stripper too.
 //
 // # What it hoists
 //
@@ -112,8 +109,8 @@ const braceWithColon = 'M'
 //   - plain decimal integers — `0`, or a digit run starting 1-9 that fits int64
 //     — not adjacent to an identifier byte, `.`, `$` or a non-ASCII byte.
 //
-// A digit run is left in the text when it follows `-` (the sign belongs to the
-// literal in some lexer contexts and not in others), `*` or `..`
+// A digit run is left in the text when it follows `-` (the parser joins the sign
+// to the number), `*` or `..`
 // (variable-length bounds are <unsigned decimal integer> syntax, not value
 // expressions), `{` or a `,` inside a brace that has no `:` (quantifier
 // bounds), or `$` (a numeric parameter name). Hexadecimal, octal, exponent,
@@ -500,8 +497,7 @@ const asciiCaseBit = byte(0x20)
 //
 // Only tok is folded, and only by clearing [asciiCaseBit], because kw is known
 // upper case at every call site: that is one operation per byte, where a
-// two-sided fold such as [eqFold] costs two branches per byte. [eqFold] is kept
-// as it is — it serves shortestpath.go, whose literals are lower case.
+// two-sided fold costs two branches per byte.
 //
 // Clearing the bit is safe for every byte the scanner can put in tok, not only
 // for letters:
@@ -523,4 +519,14 @@ func eqFoldUpperASCII(tok, kw string) bool {
 		}
 	}
 	return true
+}
+
+// isIdentStart and isIdentChar report whether c may begin, or continue, an unquoted name of
+// ASCII letters.
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isIdentChar(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
 }

@@ -1,6 +1,7 @@
 package ast
 
 import (
+	"math"
 	"strings"
 	"unicode/utf8"
 )
@@ -274,9 +275,7 @@ func (p printer) callClause(c *Call) string {
 
 	// The argument list is always written, "()" when empty: the parser yields a
 	// nil Args for both "CALL p" and "CALL p()", and openCypher's in-query CALL
-	// (ExplicitProcedureInvocation) requires the parentheses. Omitting them made
-	// the output depend on the parser's no-paren rewrite (normalizeCallNoParen),
-	// which does not read a doubled backtick in the procedure name (rmp #3178).
+	// (ExplicitProcedureInvocation) requires the parentheses (rmp #3178).
 	argParts := make([]string, len(c.Args))
 	for i, a := range c.Args {
 		argParts[i] = p.expr(a)
@@ -549,11 +548,11 @@ func (p printer) parameter(prm *Parameter) string {
 }
 
 func (p printer) property(prop *Property) string {
-	return p.expr(prop.Receiver) + "." + quoteName(prop.Key)
+	return p.receiver(prop.Receiver) + "." + quoteName(prop.Key)
 }
 
 func (p printer) labelPredicate(l *LabelPredicate) string {
-	out := "(" + p.expr(l.Receiver)
+	out := "(" + p.receiver(l.Receiver)
 	for _, lbl := range l.Labels {
 		out += ":" + quoteName(lbl)
 	}
@@ -598,7 +597,30 @@ func (p printer) unaryOp(u *UnaryOp) string {
 	case "IS NULL", "IS NOT NULL":
 		return "(" + p.expr(u.Operand) + " " + u.Operator + ")"
 	}
+	if neg, number := negativeNumber(u.Operand); u.Operator == "-" && number && !neg {
+		return "(-(" + p.expr(u.Operand) + "))" // `- 5` is the number -5 (rmp #4109)
+	}
 	return "(" + u.Operator + " " + p.expr(u.Operand) + ")"
+}
+
+// receiver writes the operand of a property lookup, a subscript or a label test, which bind
+// tighter than a sign: `-5[0]` is `-(5[0])`.
+func (p printer) receiver(e Expression) string {
+	if neg, _ := negativeNumber(e); neg {
+		return "(" + p.expr(e) + ")"
+	}
+	return p.expr(e)
+}
+
+// negativeNumber reports whether e is a number, and whether it is written with a minus.
+func negativeNumber(e Expression) (negative, number bool) {
+	switch n := e.(type) {
+	case *IntLiteral:
+		return n.Value < 0, true
+	case *FloatLiteral:
+		return math.Signbit(n.Value), true
+	}
+	return false, false
 }
 
 func (p printer) caseExpression(c *CaseExpression) string {
@@ -687,11 +709,11 @@ func (p printer) countSubquery(c *CountSubquery) string {
 }
 
 func (p printer) subscriptExpr(s *SubscriptExpr) string {
-	return p.expr(s.Expr) + "[" + p.expr(s.Index) + "]"
+	return p.receiver(s.Expr) + "[" + p.expr(s.Index) + "]"
 }
 
 func (p printer) sliceExpr(s *SliceExpr) string {
-	out := p.expr(s.Expr) + "["
+	out := p.receiver(s.Expr) + "["
 	if s.From != nil {
 		out += p.expr(s.From)
 	}

@@ -2,7 +2,7 @@ package cypher_test
 
 // Regression gate for #1788 (sprint 250): a '*' adjacent to an integer literal
 // inside a list literal or list/pattern comprehension was being rewritten by
-// the normalizeVarlenBounds parser pre-pass into a negative literal (intended
+// a pre-pass of the parser, since removed (rmp #4109), into a negative literal (intended
 // only for variable-length relationship range bounds [r*N..M]), silently
 // negating the multiplication result. The fix scopes that rewrite to
 // relationship-detail brackets (those preceded by '-'). These tests pin the
@@ -66,7 +66,7 @@ func TestListLiteralMultiplication_1788(t *testing.T) {
 }
 
 // TestVarlenBoundsStillWork_1788 guards that the relationship-range path the
-// normalizer was built to serve still parses and bound-checks after the fix.
+// pre-pass was built to serve still parses and bound-checks after the fix.
 func TestVarlenBoundsStillWork_1788(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)

@@ -382,3 +382,7 @@ func (v *BaseCypherParserVisitor) VisitForeachSt(ctx *ForeachStContext) interfac
 func (v *BaseCypherParserVisitor) VisitReduceExpression(ctx *ReduceExpressionContext) interface{} {
 	return v.VisitChildren(ctx)
 }
+
+func (v *BaseCypherParserVisitor) VisitShortestPathPattern(ctx *ShortestPathPatternContext) interface{} {
+	return v.VisitChildren(ctx)
+}

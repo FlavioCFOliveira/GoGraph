@@ -157,7 +157,11 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 				return nil, err
 			}
 			st.settle(before, pv)
-			if !IsTruthy(pv) {
+			holds, err := Holds(pv)
+			if err != nil {
+				return nil, err
+			}
+			if !holds {
 				continue
 			}
 		}

@@ -462,10 +462,8 @@ func (v *VarLengthExpand) Vars() []string {
 // ShortestPath computes the shortest (fewest-hops) path, or — when All is true
 // — every minimum-length path, between two already-bound endpoint node
 // variables. It is the IR node for a named `MATCH p = shortestPath((a)-[*]-(b))`
-// / `allShortestPaths(...)` binding (rmp #1692): the parser's pre-lex normaliser
-// strips the wrapper keyword and stamps the kind onto the inner named
-// [ast.PathPattern] (rmp #1690), and [translator.matchShortestPath] turns the
-// stamped pattern into this node.
+// / `allShortestPaths(...)` binding (rmp #1692), which [translator.matchShortestPath]
+// makes of an [ast.PathPattern] whose Shortest says so.
 //
 // Both endpoints are produced by Child (bound from an outer clause or scanned
 // when unbound). The physical builder lowers this to an
@@ -480,7 +478,7 @@ type ShortestPath struct {
 	FromVar string
 	ToVar   string
 	// PathVar is the named path variable bound to the resulting path. Always
-	// non-empty (the parser only rewrites the named binding form).
+	// non-empty (the semantic analysis refuses one without a name).
 	PathVar string
 	// RelVar is the inner relationship variable name, or empty when the inner
 	// relationship is anonymous. Bound as LIST<RELATIONSHIP> for the path.

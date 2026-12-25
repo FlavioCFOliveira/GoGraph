@@ -51,7 +51,7 @@ func nestedText(r *rand.Rand, kinds [][2]string, depth int) string {
 
 // treeOf returns what a parser with the tables of c makes of text: its tree, or its error.
 func treeOf(c *predictions, text string) string {
-	stream, _ := lexNormalized(applyNormalizers(text))
+	stream, _ := lexText(text)
 	p, reads := c.newParser(context.Background(), stream, antlr.PredictionModeLL)
 	reads.most = math.MaxInt
 	errs := &errorListener{stop: true}

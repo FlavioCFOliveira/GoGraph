@@ -289,6 +289,9 @@ type CypherParserListener interface {
 	// EnterReduceExpression is called when entering the reduceExpression production.
 	EnterReduceExpression(c *ReduceExpressionContext)
 
+	// EnterShortestPathPattern is called when entering the shortestPathPattern production.
+	EnterShortestPathPattern(c *ShortestPathPatternContext)
+
 	// ExitScript is called when exiting the script production.
 	ExitScript(c *ScriptContext)
 
@@ -570,4 +573,7 @@ type CypherParserListener interface {
 
 	// ExitReduceExpression is called when exiting the reduceExpression production.
 	ExitReduceExpression(c *ReduceExpressionContext)
+
+	// ExitShortestPathPattern is called when exiting the shortestPathPattern production.
+	ExitShortestPathPattern(c *ShortestPathPatternContext)
 }

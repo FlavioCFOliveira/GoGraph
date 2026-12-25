@@ -456,6 +456,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 		if err != nil {
 			return nil, err
 		}
+	} else if sel, ok := plan.(*Selection); ok {
+		// `CALL p() YIELD a WHERE …` is a whole statement: it returns the columns it
+		// yields, as it does without the WHERE (rmp #4110).
+		if call, ok := sel.Child.(*ProcedureCall); ok {
+			plan = NewProduceResults(call.YieldVars, sel)
+		}
 	}
 
 	return plan, nil

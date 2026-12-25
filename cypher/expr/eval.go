@@ -2354,10 +2354,13 @@ func countQuantifierMatches(name string, lc *ast.ListComprehension, list ListVal
 			predVal = BoolValue(true)
 		}
 
+		holds, err := Holds(predVal)
 		switch {
+		case err != nil:
+			return quantifierCounts{}, err
 		case IsNull(predVal):
 			c.nullCount++
-		case IsTruthy(predVal):
+		case holds:
 			c.trueCount++
 		default:
 			c.falseCount++

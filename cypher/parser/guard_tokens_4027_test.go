@@ -17,8 +17,7 @@ func guardAgrees(t *testing.T, q string) (compared bool) {
 	if guardInput(q) != nil || validateEscapes(q) != nil {
 		return false
 	}
-	q = applyNormalizers(q) // may add brackets of its own, around -0x1
-	stream, errs := lexNormalized(q)
+	stream, errs := lexText(q)
 	if len(errs.errs) > 0 {
 		return false
 	}

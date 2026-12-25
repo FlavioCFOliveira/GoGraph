@@ -15,6 +15,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -71,6 +72,40 @@ func propValueText(v ast.Expression) string {
 	return strings.TrimSpace(v.String())
 }
 
+// errDeferredValue reports a map value that only the runtime evaluator of the entry can
+// give.
+var errDeferredValue = errors.New("exec: the value is no literal")
+
+// unstorableLiteral reports whether v is written as a map, or as a list with a map, a
+// list or a null in it: a value that is no property whatever the row holds.
+func unstorableLiteral(v ast.Expression) bool {
+	switch v := v.(type) {
+	case *ast.MapLiteral:
+		return true
+	case *ast.ListLiteral:
+		return slices.ContainsFunc(v.Elements, func(e ast.Expression) bool {
+			switch e.(type) {
+			case *ast.MapLiteral, *ast.ListLiteral, *ast.NullLiteral:
+				return true
+			}
+			return false
+		})
+	}
+	return false
+}
+
+// literalPropValue decodes the value v from its printed text. What the text begins with
+// does not tell what the value is: `{b: 1}.b` and `[[1], [2]][0]` are no map and no
+// nested list, so only a value that is one as an expression is refused here; the runtime
+// evaluator decides any other (rmp #4110).
+func literalPropValue(v ast.Expression, text string, params map[string]expr.Value) (lpg.PropertyValue, error) {
+	pv, err := parsePropValueWithParams(text, params)
+	if isInvalidPropertyValueErr(err) && !unstorableLiteral(v) {
+		return lpg.PropertyValue{}, errDeferredValue
+	}
+	return pv, err
+}
+
 // resolvePropMapValue resolves one map value with $name substitution from
 // params, exactly as [parsePropValueWithParams] does on its printed form. A
 // bare parameter is looked up by name without printing it, which saves the
@@ -79,7 +114,7 @@ func resolvePropMapValue(v ast.Expression, params map[string]expr.Value) (lpg.Pr
 	if p, ok := v.(*ast.Parameter); ok && p != nil {
 		return resolveParamPropValue(p.Name, params)
 	}
-	return parsePropValueWithParams(propValueText(v), params)
+	return literalPropValue(v, propValueText(v), params)
 }
 
 // propMapDeferred resolves the literal entries of a property map when the query
@@ -106,7 +141,7 @@ func propMapDeferred(props ast.Expression) ([]propLiteral, error) {
 			// An expression printed with a leading $param — deferred.
 			continue
 		}
-		pv, err := parsePropValue(valStr)
+		pv, err := literalPropValue(ml.Values[i], valStr, nil)
 		if err != nil {
 			if errors.Is(err, ErrPropertyValueIsNull) {
 				continue // null value: openCypher says do not set the property
@@ -215,10 +250,10 @@ func propMapWithNulls(ml *ast.MapLiteral, params map[string]expr.Value) (props [
 			// primitives or homogeneous lists of primitives). Reject with
 			// InvalidPropertyType rather than silently dropping the key —
 			// matching the single-property form `SET n.k = {…}` (Set1 [10]).
-			if valueStringIsNonStorable(valStr) {
+			if unstorableLiteral(ml.Values[i]) && valueStringIsNonStorable(valStr) {
 				return nil, nil, fmt.Errorf("value for key %q is a map or a list of maps, which cannot be stored as a property: %w", key, ErrNestedPropertyValue)
 			}
-			pv, perr = parsePropValueWithParams(valStr, params)
+			pv, perr = literalPropValue(ml.Values[i], valStr, params)
 		}
 		if perr != nil {
 			if errors.Is(perr, ErrPropertyValueIsNull) {
