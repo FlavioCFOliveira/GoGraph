@@ -163,6 +163,7 @@ var rowsRemovedCensus = map[string]struct {
 	"DeleteRelationship": {classSilentRemoved, "deletes and forwards; it drops no row"},
 	"DetachDelete":       {classSilentRemoved, "deletes and forwards; it drops no row"},
 	"SetProperty":        {classSilentRemoved, "writes and forwards"},
+	"WriteList":          {classSilentRemoved, "writes and forwards"},
 	"SetAllProperties":   {classSilentRemoved, "writes and forwards"},
 	"SetLabels":          {classSilentRemoved, "writes and forwards"},
 	"RemoveLabels":       {classSilentRemoved, "writes and forwards"},

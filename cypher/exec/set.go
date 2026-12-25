@@ -88,7 +88,6 @@ type SetProperty struct {
 	valueExpr   string        // opaque literal string from IR
 	parsedMap   []propLiteral // cached parse of valueExpr when it is a literal map
 	merge       bool          // true when mode is SET n += {…}
-	list        *setList      // the items of a run of SET n.k = …, of which this is the first; nil for one
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -198,14 +197,6 @@ func (op *SetProperty) Next(out *Row) (bool, error) {
 			return true, nil
 		}
 		return false, fmt.Errorf("exec: SetProperty %q: %w", op.entityVar, err)
-	}
-
-	if op.list != nil {
-		if err := op.applyList(&ent, childRow); err != nil {
-			return false, err
-		}
-		*out = childRow
-		return true, nil
 	}
 
 	if ent.isRel {
@@ -488,18 +479,8 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 		// its key and reserves the new one, at the mutator choke point (rmp #2358).
 		return setProps(op.mutator, &entityBinding{nodeKey: nodeKey}, propEntries(op.parsedMap, new([]PropEntry)))
 	}
-	// SET n = {…}: replace all properties. Every existing value is released by the
-	// DelNodeProperty sweep below, which runs BEFORE any SetNodeProperty, so an
-	// entry in the replacement map equal to the node's current value is not
-	// rejected as its own duplicate (H-C, #1905) — the ordering is what preserves
-	// that, now that enforcement is at the mutator (rmp #2358).
-	// nodeClearKeys, not the raw present: see its rmp #2943 commentary.
-	for k := range nodeClearKeys(op.mutator, nodeKey) {
-		if err := op.mutator.DelNodeProperty(nodeKey, k); err != nil {
-			return err
-		}
-	}
-	return setProps(op.mutator, &entityBinding{nodeKey: nodeKey}, propEntries(op.parsedMap, new([]PropEntry)))
+	// SET n = {…}: replace all properties, in the one write that sets the new ones.
+	return editProps(op.mutator, &entityBinding{nodeKey: nodeKey}, &PropsEdit{Set: propEntries(op.parsedMap, new([]PropEntry)), Replace: true, CountReplaced: true})
 }
 
 // applyToRelationship applies the configured property mutation to the bound
@@ -545,31 +526,9 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 		// absent from the map untouched.
 		return setProps(op.mutator, &ent, propEntries(op.parsedMap, new([]PropEntry)))
 	}
-	// SET r = {…}: true openCypher REPLACE (#1687). Drop every existing
-	// property on the edge that is absent from the map before writing the
-	// new values, in lock-step on the per-pair store and (when a stable
-	// handle is resolvable) the by-handle store — mirroring the node path
-	// (applyToNode) and the SetAllProperties replace path. The deletions go
-	// through delRelProp → DelEdgeProperty / DelEdgePropertyByHandle, each a
-	// write of the statement's storage transaction, so a rolled-back statement
-	// restores the cleared values exactly.
-	keep := make(map[string]struct{}, len(op.parsedMap))
-	for _, p := range op.parsedMap {
-		keep[p.key] = struct{}{}
-	}
-	// The teardown enumerates the keys of the targeted instance's own slot, in
-	// the raw present and in this transaction's view (relClearKeys, #2502,
-	// #2943): the pair aggregate would also name keys only a parallel twin
-	// carries, and reads route to the instance's own slot.
-	for k := range relClearKeys(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle) {
-		if _, ok := keep[k]; ok {
-			continue
-		}
-		if err := op.delRelProp(ent, k); err != nil {
-			return err
-		}
-	}
-	return setProps(op.mutator, &ent, propEntries(op.parsedMap, new([]PropEntry)))
+	// SET r = {…}: true openCypher REPLACE (#1687). Every property of the relationship
+	// that is absent from the map goes, in the one write that sets the new ones.
+	return editProps(op.mutator, &ent, &PropsEdit{Set: propEntries(op.parsedMap, new([]PropEntry)), Replace: true})
 }
 
 // setRelProp writes key=value to the bound relationship alone: the cell of its
@@ -588,137 +547,6 @@ func (op *SetProperty) delRelProp(ent entityBinding, key string) error {
 // Close closes the child operator.
 func (op *SetProperty) Close() error {
 	return op.child.Close()
-}
-
-// setList is a run of SET items n.k1 = …, n.k2 = … on one variable, applied by one
-// operator: the values are written together, so a list of n items does not write, and
-// read back, the properties of the entity n times (rmp #4048).
-//
-// Its effect is that of the items one after the other. An item whose value could read
-// what an earlier one wrote is evaluated after that write.
-type setList struct {
-	items []setItem
-	// props are the values evaluated and not yet written, and keys their names.
-	props []PropEntry
-	keys  map[string]struct{}
-}
-
-type setItem struct {
-	key         string
-	valueExpr   string
-	valueEvalFn ValueEvalFn
-	// independent reports whether the value, over a row, is the same before and after
-	// the properties pending are written. nil says it is not.
-	independent SetIndependence
-}
-
-// SetIndependence reports whether the value of a SET item, evaluated over row, is the same
-// before and after a write of the properties named by pending to any entity.
-type SetIndependence func(row Row, pending map[string]struct{}) bool
-
-// Append makes next, an operator for SET n.k = … over the rows of op, a part of op, which
-// then does the work of both. It reports false, and changes nothing, when the two do not
-// set single properties of the same variable. independent may be nil.
-func (op *SetProperty) Append(next *SetProperty, independent SetIndependence) bool {
-	if op.propertyKey == "" || next.propertyKey == "" || op.entityVar != next.entityVar {
-		return false
-	}
-	if op.list == nil {
-		op.list = &setList{
-			items: []setItem{{key: op.propertyKey, valueExpr: op.valueExpr, valueEvalFn: op.valueEvalFn}},
-			keys:  map[string]struct{}{},
-		}
-	}
-	op.list.items = append(op.list.items, setItem{
-		key: next.propertyKey, valueExpr: next.valueExpr, valueEvalFn: next.valueEvalFn, independent: independent,
-	})
-	return true
-}
-
-// applyList applies the items of op.list to ent, the entity of row.
-func (op *SetProperty) applyList(ent *entityBinding, row Row) error {
-	l := op.list
-	l.props = l.props[:0]
-	clear(l.keys)
-	for i := range l.items {
-		it := &l.items[i]
-		if err := op.ctx.Err(); err != nil {
-			return err // the list can be as long as the statement
-		}
-		_, again := l.keys[it.key]
-		if len(l.props) > 0 && (again || it.independent == nil || !it.independent(row, l.keys)) {
-			if err := op.writeList(ent, row); err != nil {
-				return err
-			}
-		}
-		pv, isNull, ok, err := op.itemValue(it, row)
-		if err != nil || isNull {
-			// The items before it are done first: their error is the one of the statement.
-			if werr := op.writeList(ent, row); werr != nil {
-				return werr
-			}
-		}
-		switch {
-		case err != nil:
-			return err
-		case isNull: // SET n.k = null is a removal
-			if err := op.delProp(ent, it.key); err != nil {
-				return err
-			}
-			op.refreshCells(ent, row)
-		case ok:
-			l.props = append(l.props, PropEntry{Key: it.key, Value: pv})
-			l.keys[it.key] = struct{}{}
-		}
-	}
-	return op.writeList(ent, row)
-}
-
-// itemValue evaluates it as applyToNode and applyToRelationship evaluate the only item of
-// an operator.
-func (op *SetProperty) itemValue(it *setItem, row Row) (pv lpg.PropertyValue, isNull, ok bool, err error) {
-	if it.valueEvalFn != nil {
-		return it.valueEvalFn(row)
-	}
-	pv, err = parsePropValueWithParams(it.valueExpr, op.params)
-	if errors.Is(err, ErrPropertyValueIsNull) {
-		return pv, true, false, nil
-	}
-	return pv, false, err == nil, nil // a non-literal expression is a no-op for the current IR
-}
-
-// writeList writes the values evaluated so far, and refreshes the cells of row.
-func (op *SetProperty) writeList(ent *entityBinding, row Row) error {
-	l := op.list
-	if len(l.props) == 0 {
-		return nil
-	}
-	err := setProps(op.mutator, ent, l.props)
-	clear(l.props) // the values belong to the store now
-	l.props = l.props[:0]
-	clear(l.keys)
-	if err != nil {
-		return err
-	}
-	op.refreshCells(ent, row)
-	return nil
-}
-
-func (op *SetProperty) delProp(ent *entityBinding, key string) error {
-	if ent.isRel {
-		return op.delRelProp(*ent, key)
-	}
-	return op.mutator.DelNodeProperty(ent.nodeKey, key)
-}
-
-// refreshCells gives the cells of row that hold ent its properties as they now are.
-func (op *SetProperty) refreshCells(ent *entityBinding, row Row) {
-	if ent.isRel {
-		op.refreshRelRowProperties(row, *ent)
-		refreshRelCells(row, op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle)
-		return
-	}
-	refreshNodeCells(row, op.mutator, ent.nodeKey)
 }
 
 // refreshNodeRowProperties updates the row's NodeValue slot (when present)

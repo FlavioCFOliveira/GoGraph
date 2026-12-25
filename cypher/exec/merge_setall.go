@@ -93,9 +93,7 @@ func applyWholeEntityValueToNode(
 	if v == nil || expr.IsNull(v) {
 		// `SET n = null` clears all properties; `SET n += null` is a no-op.
 		if isReplace {
-			if err := clearNodeProps(mut, nodeKey); err != nil {
-				return err
-			}
+			return editNodeProps(mut, nodeKey, &PropsEdit{Replace: true, CountReplaced: true})
 		}
 		return nil
 	}
@@ -105,17 +103,7 @@ func applyWholeEntityValueToNode(
 		if err != nil {
 			return err
 		}
-		if isReplace {
-			if err := clearNodeProps(mut, nodeKey); err != nil {
-				return err
-			}
-		}
-		for _, k := range nullKeys {
-			if err := delNodeProp(mut, nodeKey, k); err != nil {
-				return err
-			}
-		}
-		return setNodeProps(mut, nodeKey, propEntries(props, new([]PropEntry)))
+		return editNodeProps(mut, nodeKey, &PropsEdit{Set: propEntries(props, new([]PropEntry)), Remove: nullKeys, Replace: isReplace, CountReplaced: true})
 	case expr.NodeValue, expr.RelationshipValue:
 		props, ok, err := entitySourceProps(mut, src)
 		if err != nil || !ok {
@@ -136,7 +124,7 @@ func applyWholeEntityValueToNode(
 // that runs whenever a MERGE pattern has an unbound endpoint, or an item other than
 // a property or an all-literal map of the relationship (rmp #2510).
 //
-// Each write names the instance ([setEdgeProps]) and counts one +properties. This is
+// Each write names the instance ([editEdgeProps]) and counts one +properties. This is
 // the rule [MergePattern.applyRelAction] and [SetAllProperties] use.
 func applyWholeEntityValueToEdge(
 	mut GraphMutator,
@@ -148,9 +136,7 @@ func applyWholeEntityValueToEdge(
 	if v == nil || expr.IsNull(v) {
 		// `SET r = null` clears all properties; `SET r += null` is a no-op.
 		if isReplace {
-			if err := clearEdgeProps(mut, srcKey, dstKey, handle); err != nil {
-				return err
-			}
+			return editEdgeProps(mut, srcKey, dstKey, handle, &PropsEdit{Replace: true, CountReplaced: true})
 		}
 		return nil
 	}
@@ -160,17 +146,7 @@ func applyWholeEntityValueToEdge(
 		if err != nil {
 			return err
 		}
-		if isReplace {
-			if err := clearEdgeProps(mut, srcKey, dstKey, handle); err != nil {
-				return err
-			}
-		}
-		for _, k := range nullKeys {
-			if err := delEdgeProp(mut, srcKey, dstKey, handle, k); err != nil {
-				return err
-			}
-		}
-		return setEdgeProps(mut, srcKey, dstKey, handle, propEntries(props, new([]PropEntry)))
+		return editEdgeProps(mut, srcKey, dstKey, handle, &PropsEdit{Set: propEntries(props, new([]PropEntry)), Remove: nullKeys, Replace: isReplace, CountReplaced: true})
 	case expr.NodeValue, expr.RelationshipValue:
 		props, ok, err := entitySourceProps(mut, src)
 		if err != nil || !ok {
@@ -234,40 +210,15 @@ func copyPropsToEdge(
 	for k, v := range srcProps {
 		snap = append(snap, PropEntry{Key: k, Value: v})
 	}
-	if isReplace {
-		if err := clearEdgeProps(mut, srcKey, dstKey, handle); err != nil {
-			return err
-		}
-	}
-	return setEdgeProps(mut, srcKey, dstKey, handle, snap)
+	return editEdgeProps(mut, srcKey, dstKey, handle, &PropsEdit{Set: snap, Replace: isReplace, CountReplaced: true})
 }
 
-// clearEdgeProps removes every property a whole-entity replace must tear down:
-// the keys of the targeted instance's own slot, or of the per-pair store for a
-// handle no slot carries ([relClearKeys]); the pair aggregate would also name
-// keys only a parallel twin carries (#2502).
-func clearEdgeProps(mut GraphMutator, srcKey, dstKey string, handle uint64) error {
-	for k := range relClearKeys(mut, srcKey, dstKey, handle) {
-		if err := delEdgeProp(mut, srcKey, dstKey, handle, k); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// delEdgeProp removes one property from the bound relationship alone, under
-// the rule of [setEdgeProps]; -properties is not counted for a key only a
-// parallel sibling carried (#2501).
-func delEdgeProp(mut GraphMutator, srcKey, dstKey string, handle uint64, key string) error {
-	return delRelPropByHandleOrPair(mut, srcKey, dstKey, handle, key)
-}
-
-// setEdgeProps writes props to the bound relationship alone: the cells of its own slot, or
-// the per-pair store for a handle-less slot (rmp #3137). Every entry counts one
-// +properties.
-func setEdgeProps(mut GraphMutator, srcKey, dstKey string, handle uint64, props []PropEntry) error {
+// editEdgeProps applies e to the bound relationship alone: the cells of its own slot, or the
+// per-pair store for a handle-less slot (rmp #3137). A key only a parallel relationship has
+// does not count as removed (#2501, #2502).
+func editEdgeProps(mut GraphMutator, srcKey, dstKey string, handle uint64, e *PropsEdit) error {
 	ent := entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: handle}
-	if err := setProps(mut, &ent, props); err != nil {
+	if err := editProps(mut, &ent, e); err != nil {
 		return fmt.Errorf("exec: MERGE ON action SetEdgeProperty: %w", err)
 	}
 	return nil
@@ -286,46 +237,14 @@ func copyPropsToNode(
 	for k, v := range srcProps {
 		snap = append(snap, PropEntry{Key: k, Value: v})
 	}
-	if isReplace {
-		if err := clearNodeProps(mut, nodeKey); err != nil {
-			return err
-		}
-	}
-	return setNodeProps(mut, nodeKey, snap)
+	return editNodeProps(mut, nodeKey, &PropsEdit{Set: snap, Replace: isReplace, CountReplaced: true})
 }
 
-// clearNodeProps removes every property from nodeKey. Each removal releases its
-// constrained value at the mutator choke point, so none leaks as a phantom
-// reservation (rmp #2358).
-//
-// The keys come from [nodeClearKeys], not the raw present; see its rmp #2943
-// commentary. It returns a fresh set, so deleting while ranging over it is safe.
-func clearNodeProps(mut GraphMutator, nodeKey string) error {
-	for k := range nodeClearKeys(mut, nodeKey) {
-		if err := delNodeProp(mut, nodeKey, k); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// delNodeProp removes one property from nodeKey. DelNodeProperty releases its
-// constrained value at the mutator choke point (rmp #2358), so this no longer
-// carries a registry — which is why it lost the "Constrained" suffix its old name
-// promised and no longer delivered.
-func delNodeProp(mut GraphMutator, nodeKey, key string) error {
-	if err := mut.DelNodeProperty(nodeKey, key); err != nil {
-		return err
-	}
-	return nil
-}
-
-// setNodeProps writes props to nodeKey. The write enforces UNIQUE — releasing the node's
-// own prior value before the check, so an idempotent self-set is not rejected as its own
-// duplicate — and this returns the violation as an error so the enclosing statement aborts
-// rather than silently skipping.
-func setNodeProps(mut GraphMutator, nodeKey string, props []PropEntry) error {
-	if serr := setProps(mut, &entityBinding{nodeKey: nodeKey}, props); serr != nil {
+// editNodeProps applies e to nodeKey. The write enforces UNIQUE — a value the node gives up
+// in it is free, so setting its own value again is no duplicate — and this returns the
+// violation as an error so the enclosing statement aborts rather than silently skipping.
+func editNodeProps(mut GraphMutator, nodeKey string, e *PropsEdit) error {
+	if serr := editProps(mut, &entityBinding{nodeKey: nodeKey}, e); serr != nil {
 		// A violation must reach the caller UNWRAPPED so errors.As recovers the
 		// typed *ConstraintViolationError; only a genuine write failure is wrapped.
 		if isConstraintViolation(serr) {

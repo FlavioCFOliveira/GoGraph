@@ -193,6 +193,7 @@ var dbHitsCensus = map[string]struct {
 	"DeleteRelationship": {classUnknown, "reads the relationship it deletes"},
 	"DetachDelete":       {classUnknown, "walks the node's adjacency to detach it"},
 	"SetProperty":        {classUnknown, "reads the entity and maintains indexes"},
+	"WriteList":          {classUnknown, "reads the entity and maintains indexes"},
 	"SetAllProperties":   {classUnknown, "reads the entity and maintains indexes"},
 	"SetLabels":          {classUnknown, "reads the node and maintains label sets"},
 	"RemoveLabels":       {classUnknown, "reads the node and maintains label sets"},

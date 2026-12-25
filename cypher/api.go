@@ -7672,9 +7672,7 @@ func buildOperatorWriteRec(
 		if err != nil {
 			return nil, err
 		}
-		if below, ok := p.Child.(*ir.SetProperty); !ok || below.EntityVar != p.EntityVar {
-			child = guardWriteTarget(child, p.EntityVar, schema, bopts) // else it is there
-		}
+		guard := writeTargetGuard(p.EntityVar, schema, bopts)
 		bopts.keepWidth(p)
 		var schemaCopy map[string]int
 		if p.ValueExpr != nil {
@@ -7770,17 +7768,14 @@ func buildOperatorWriteRec(
 				return pv, false, true, nil
 			})
 		}
-		if first, ok := child.(*exec.SetProperty); ok && first.Append(sp, setIndependence(p.ValueExpr, schema, bopts)) {
-			return first, nil
-		}
-		return sp, nil
+		return exec.JoinWrites(child, sp, setIndependence(p.ValueExpr, schema, bopts), guard), nil
 
 	case *ir.SetAllProperties:
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
+		guard := writeTargetGuard(p.EntityVar, schema, bopts)
 		bopts.keepWidth(p)
 		schemaCopy := columnsFor(schema, nil, p.EntityVar, p.SourceVar)
 		var sap *exec.SetAllProperties
@@ -7838,14 +7833,14 @@ func buildOperatorWriteRec(
 				}
 			}
 		}
-		return sap, nil
+		return exec.JoinWrites(child, sap, exec.Constant, guard), nil
 
 	case *ir.SetLabels:
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
+		guard := writeTargetGuard(p.NodeVar, schema, bopts)
 		bopts.keepWidth(p)
 		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		sl := exec.NewSetLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
@@ -7855,14 +7850,14 @@ func buildOperatorWriteRec(
 			// (rmp #2352).
 			sl.WithConstraints(constraintReg, idxMgr)
 		}
-		return sl, nil
+		return exec.JoinWrites(child, sl, exec.Constant, guard), nil
 
 	case *ir.RemoveProperty:
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		child = guardWriteTarget(child, p.EntityVar, schema, bopts)
+		guard := writeTargetGuard(p.EntityVar, schema, bopts)
 		bopts.keepWidth(p)
 		schemaCopy := columnsFor(schema, nil, p.EntityVar)
 		rp := exec.NewRemoveProperty(p.EntityVar, p.PropertyKey, schemaCopy, child, mutator)
@@ -7874,14 +7869,14 @@ func buildOperatorWriteRec(
 				rp.WithRelCols(exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol})
 			}
 		}
-		return rp, nil
+		return exec.JoinWrites(child, rp, exec.Constant, guard), nil
 
 	case *ir.RemoveLabels:
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
 		}
-		child = guardWriteTarget(child, p.NodeVar, schema, bopts)
+		guard := writeTargetGuard(p.NodeVar, schema, bopts)
 		bopts.keepWidth(p)
 		schemaCopy := columnsFor(schema, nil, p.NodeVar)
 		rl := exec.NewRemoveLabels(p.NodeVar, p.Labels, schemaCopy, child, mutator)
@@ -7890,7 +7885,7 @@ func buildOperatorWriteRec(
 			// this they would linger as phantoms (rmp #2352).
 			rl.WithConstraintRegistry(constraintReg)
 		}
-		return rl, nil
+		return exec.JoinWrites(child, rl, exec.Constant, guard), nil
 
 	case *ir.DeleteNode:
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
@@ -8136,6 +8131,7 @@ func buildOperatorWriteRec(
 			buildMergeActionEvals(p.OnCreateExprs, relSchema, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, relSchema, params, reg, mutator, bopts),
 		)
+		op = op.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, relSchema, bopts))
 		return op, nil
 
 	case *ir.MergePattern:
@@ -8260,6 +8256,7 @@ func buildOperatorWriteRec(
 			buildMergeActionEvals(p.OnCreateExprs, actionSchema, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, actionSchema, params, reg, mutator, bopts),
 		)
+		mp.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, actionSchema, bopts))
 		mp.WithSetAllActions(
 			buildMergeSetAllActions(p.OnCreateSetAll, actionSchema, params, reg, mutator, bopts),
 			buildMergeSetAllActions(p.OnMatchSetAll, actionSchema, params, reg, mutator, bopts),
@@ -8376,6 +8373,7 @@ func buildOperatorWriteRec(
 			buildMergeActionEvals(p.OnCreateExprs, schemaCopy, params, reg, mutator, bopts),
 			buildMergeActionEvals(p.OnMatchExprs, schemaCopy, params, reg, mutator, bopts),
 		)
+		m.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, schemaCopy, bopts))
 		m.WithSetAllActions(
 			buildMergeSetAllActions(p.OnCreateSetAll, schemaCopy, params, reg, mutator, bopts),
 			buildMergeSetAllActions(p.OnMatchSetAll, schemaCopy, params, reg, mutator, bopts),
@@ -9127,7 +9125,7 @@ func buildMergeSetAllActions(
 }
 
 // mergeTargetCheck returns the check a MERGE makes of an ON CREATE / ON MATCH target that
-// a preceding clause computed, as [guardWriteTarget] does for SET, or nil when schema has
+// a preceding clause computed, as [writeTargetGuard] does for SET, or nil when schema has
 // none. The columns from width up are those of the pattern itself.
 func mergeTargetCheck(schema map[string]int, width int, bopts *buildOpts) exec.MergeTargetCheck {
 	var cols map[string]int
@@ -11852,8 +11850,8 @@ func buildOperatorRec(
 	}
 }
 
-// guardWriteTarget makes a SET or REMOVE whose target variable holds a scalar
-// raise openCypher's InvalidArgumentType instead of writing to a node (rmp
+// writeTargetGuard returns the check that makes a SET or REMOVE whose target variable holds a
+// scalar raise openCypher's InvalidArgumentType instead of writing to a node (rmp
 // #3214).
 //
 // A row carries a node as the IntegerValue of its NodeID, so an integer the
@@ -11869,27 +11867,39 @@ func buildOperatorRec(
 // integer included — fails with InvalidArgumentType, the kind the compile-time
 // check raises for a literal target and the TCK uses for a non-entity write
 // target (Delete5 [x] `InvalidArgumentType`).
-func guardWriteTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts) exec.Operator {
-	return guardEntityTarget(child, varName, schema, bopts, false)
+func writeTargetGuard(varName string, schema map[string]int, bopts *buildOpts) func(exec.Row) error {
+	return entityTargetGuard(varName, schema, bopts, false)
 }
 
-// guardEntityTarget is [guardWriteTarget] with the target kinds made explicit:
+// guardEntityTarget is [writeTargetGuard] with the target kinds made explicit:
 // allowPath admits a path value too, which DELETE and DETACH DELETE accept
 // (they delete the path's relationships and nodes) and SET and REMOVE do not.
 func guardEntityTarget(child exec.Operator, varName string, schema map[string]int, bopts *buildOpts, allowPath bool) exec.Operator {
-	if bopts == nil {
-		return child
-	}
-	col, inSchema := schema[varName]
-	if !inSchema || !bopts.aliasHasScalarFact(varName) {
+	guard := entityTargetGuard(varName, schema, bopts, allowPath)
+	if guard == nil {
 		return child
 	}
 	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {
-		if col >= len(row) || row[col] == nil {
-			return expr.BoolValue(true), nil
-		}
-		return expr.BoolValue(true), checkEntityTarget(row[col], allowPath)
+		return expr.BoolValue(true), guard(row)
 	})
+}
+
+// entityTargetGuard returns the check of [guardEntityTarget], nil when there is nothing to
+// check.
+func entityTargetGuard(varName string, schema map[string]int, bopts *buildOpts, allowPath bool) func(exec.Row) error {
+	if bopts == nil {
+		return nil
+	}
+	col, inSchema := schema[varName]
+	if !inSchema || !bopts.aliasHasScalarFact(varName) {
+		return nil
+	}
+	return func(row exec.Row) error {
+		if col >= len(row) || row[col] == nil {
+			return nil
+		}
+		return checkEntityTarget(row[col], allowPath)
+	}
 }
 
 // checkEntityTarget returns nil when v may be the target of a write — null (a

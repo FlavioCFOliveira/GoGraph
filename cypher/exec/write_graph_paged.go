@@ -68,11 +68,27 @@ type NodeCreator interface {
 type ListWriter interface {
 	// SetNodeLabels has the effect of SetNodeLabel for each label, in order.
 	SetNodeLabels(n string, labels []string) error
-	// SetNodeProperties has the effect of SetNodeProperty for each entry, in order.
-	SetNodeProperties(n string, props []PropEntry) error
-	// SetEdgePropertiesByHandle has the effect of SetEdgePropertyByHandle for each entry,
-	// in order.
-	SetEdgePropertiesByHandle(src, dst string, handle uint64, props []PropEntry) error
+	// RemoveNodeLabels has the effect of RemoveNodeLabel for each label, in order.
+	RemoveNodeLabels(n string, labels []string) error
+	// UniqueProperties returns the properties under a UNIQUE constraint of one of labels, and
+	// for no labels those of every constraint, of relationship types too.
+	UniqueProperties(labels []string) ([]string, error)
+	// EditNodeProperties applies e to the properties of n.
+	EditNodeProperties(n string, e *PropsEdit) error
+	// EditEdgePropertiesByHandle applies e to the properties of the relationship handle.
+	EditEdgePropertiesByHandle(src, dst string, handle uint64, e *PropsEdit) error
+}
+
+// PropsEdit is a change of the properties of one entity, written at once.
+type PropsEdit struct {
+	// Set are the properties to set, in order: a repeated key keeps its last value. Each
+	// counts as one property set.
+	Set []PropEntry
+	// Remove are the keys to remove, before Set. One the entity has counts as removed.
+	Remove []string
+	// Replace removes every property before Set. Those Set gives a new value count as
+	// removed too when CountReplaced is true.
+	Replace, CountReplaced bool
 }
 
 // setNodeLabels adds labels to the node keyed key: in one write when mut can.
@@ -88,22 +104,63 @@ func setNodeLabels(mut GraphMutator, key string, labels []string) error {
 	return nil
 }
 
-// setProps sets props on ent: in one write when mut can. A relationship is written under
-// the rule of [setRelPropByHandleOrPair].
+// removeNodeLabels removes labels from the node keyed key: in one write when mut can.
+func removeNodeLabels(mut GraphMutator, key string, labels []string) error {
+	if w, ok := mut.(ListWriter); ok && len(labels) > 1 {
+		return w.RemoveNodeLabels(key, labels)
+	}
+	for _, l := range labels {
+		if err := mut.RemoveNodeLabel(key, l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setProps sets props on ent: see editProps.
 func setProps(mut GraphMutator, ent *entityBinding, props []PropEntry) error {
-	if w, ok := mut.(ListWriter); ok && len(props) > 1 {
+	return editProps(mut, ent, &PropsEdit{Set: props})
+}
+
+// editProps applies e to ent: in one write when mut can. A relationship is written under
+// the rule of [setRelPropByHandleOrPair].
+func editProps(mut GraphMutator, ent *entityBinding, e *PropsEdit) error {
+	if w, ok := mut.(ListWriter); ok && (e.Replace || len(e.Set)+len(e.Remove) > 1) {
 		switch {
 		case !ent.isRel:
-			return w.SetNodeProperties(ent.nodeKey, props)
+			return w.EditNodeProperties(ent.nodeKey, e)
 		case ent.relHandle != 0:
 			if !relHasSlot(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle) {
 				return nil
 			}
-			return w.SetEdgePropertiesByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, props)
+			return w.EditEdgePropertiesByHandle(ent.relSrcKey, ent.relDstKey, ent.relHandle, e)
 		}
 	}
-	for i := range props {
-		if err := setProp(mut, ent, props[i].Key, props[i].Value); err != nil {
+	if e.Replace {
+		var keys map[string]struct{}
+		if ent.isRel {
+			keys = relClearKeys(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle)
+		} else {
+			keys = nodeClearKeys(mut, ent.nodeKey)
+		}
+		if !e.CountReplaced {
+			for i := range e.Set {
+				delete(keys, e.Set[i].Key)
+			}
+		}
+		for k := range keys {
+			if err := delProp(mut, ent, k); err != nil {
+				return err
+			}
+		}
+	}
+	for _, k := range e.Remove {
+		if err := delProp(mut, ent, k); err != nil {
+			return err
+		}
+	}
+	for i := range e.Set {
+		if err := setProp(mut, ent, e.Set[i].Key, e.Set[i].Value); err != nil {
 			return err
 		}
 	}
@@ -113,7 +170,7 @@ func setProps(mut GraphMutator, ent *entityBinding, props []PropEntry) error {
 // setNewRelProps sets props on the relationship handle, which the caller has just created.
 func setNewRelProps(mut GraphMutator, src, dst string, handle uint64, props []propLiteral) error {
 	if w, ok := mut.(ListWriter); ok && len(props) > 1 {
-		return w.SetEdgePropertiesByHandle(src, dst, handle, propEntries(props, new([]PropEntry)))
+		return w.EditEdgePropertiesByHandle(src, dst, handle, &PropsEdit{Set: propEntries(props, new([]PropEntry))})
 	}
 	for _, p := range props {
 		if err := mut.SetEdgePropertyByHandle(src, dst, handle, p.key, p.value); err != nil {
@@ -121,6 +178,13 @@ func setNewRelProps(mut GraphMutator, src, dst string, handle uint64, props []pr
 		}
 	}
 	return nil
+}
+
+func delProp(mut GraphMutator, ent *entityBinding, key string) error {
+	if ent.isRel {
+		return delRelPropByHandleOrPair(mut, ent.relSrcKey, ent.relDstKey, ent.relHandle, key)
+	}
+	return mut.DelNodeProperty(ent.nodeKey, key)
 }
 
 func setProp(mut GraphMutator, ent *entityBinding, key string, v lpg.PropertyValue) error {

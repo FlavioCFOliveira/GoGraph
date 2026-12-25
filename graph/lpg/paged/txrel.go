@@ -110,7 +110,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 // encodeProps encodes props as the property block of record owner, values
 // too large to stay inline spilled to chains owned by owner.
 func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Property) ([]byte, error) {
-	out, err := t.sortedProps(ctx, props)
+	out, err := t.sortedProps(ctx, t.scratch.props[:0], props)
 	if err != nil {
 		return nil, err
 	}
@@ -124,10 +124,9 @@ func (t *Tx[N, W]) encodeProps(ctx context.Context, owner uint64, props []Proper
 	return b, nil
 }
 
-// sortedProps returns props with the tokens of their keys, created when new, strictly
-// ascending, in the props scratch.
-func (t *Tx[N, W]) sortedProps(ctx context.Context, props []Property) ([]record.Prop, error) {
-	ps := t.scratch.props[:0]
+// sortedProps appends props to ps, which is of the props scratch, with the tokens of their
+// keys, created when new, and returns the result strictly ascending in the scratch.
+func (t *Tx[N, W]) sortedProps(ctx context.Context, ps []record.Prop, props []Property) ([]record.Prop, error) {
 	for _, p := range props {
 		if p.Value.Kind() == 0 {
 			return nil, fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, p.Key)
@@ -246,22 +245,27 @@ func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v 
 	return err
 }
 
-// SetRelProperties sets props on relationship id as one record version. Its effect is
-// that of [Tx.SetRelProperty] for each, in order: a repeated key keeps its last value.
-func (t *Tx[N, W]) SetRelProperties(ctx context.Context, id uint64, props []Property) (err error) {
+// SetRelProperties is [Tx.SetNodeProperties] for relationship id.
+func (t *Tx[N, W]) SetRelProperties(ctx context.Context, id uint64, props []Property) error {
+	_, _, err := t.EditRelProperties(ctx, id, PropEdit{Set: props})
+	return err
+}
+
+// EditRelProperties is [Tx.EditNodeProperties] for relationship id.
+func (t *Tx[N, W]) EditRelProperties(ctx context.Context, id uint64, e PropEdit) (had, removed int, err error) {
 	defer t.endWrite(&err)
-	if err := t.validateProps(ctx, props); err != nil {
-		return err
+	if err := t.validateProps(ctx, e.Set); err != nil {
+		return 0, 0, err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
-		return err
+		return 0, 0, err
 	}
-	set, err := t.sortedProps(ctx, props)
-	if err != nil || len(set) == 0 {
-		return err
+	list, err := t.propsEditOf(ctx, &e)
+	if err != nil {
+		return 0, 0, err
 	}
-	_, err = t.writeRelProps(ctx, id, 0, value.PropertyValue{}, true, set)
-	return err
+	_, err = t.writeRelProps(ctx, id, 0, value.PropertyValue{}, true, list)
+	return list.had, list.removed, err
 }
 
 // RemoveRelProperty removes property key of relationship id; it reports false
@@ -279,11 +283,11 @@ func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string)
 }
 
 // writeRelProps writes a version of relationship id with property key set
-// to v (set) or removed, or with every property of all set, keeping its endpoints, type and weight. Like
+// to v (set) or removed, or edited by all when it is not nil, keeping its endpoints, type and weight. Like
 // writeNode it reads and rules on the newest version holding no latch,
 // prepares the new block (and any chain), and writes with a plan that accepts
 // only that version.
-func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v value.PropertyValue, set bool, all []record.Prop) (bool, error) {
+func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v value.PropertyValue, set bool, all *propsEdit) (bool, error) {
 	g := t.g
 	rbuf, charged := g.work.relBufs.get()
 	defer g.work.relBufs.put(rbuf, charged)
@@ -313,7 +317,7 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v v
 		nb                         []byte
 		changed, replaced, dropped bool
 	)
-	if len(all) > 0 {
+	if all != nil {
 		nb, changed, replaced, dropped, err = spliceProps(ctx, t.scratch.block[:0], old, all, t.spiller(id, old), &t.scratch.block)
 	} else {
 		nb, changed, replaced, dropped, err = spliceBlock(ctx, t.scratch.block[:0], old, key, v, set, t.spiller(id, old), &t.scratch.block)
@@ -356,8 +360,8 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v v
 	if err != nil {
 		return false, err
 	}
-	if len(all) > 0 {
-		return true, t.indexEntity(ctx, index.EntityRel, id, types[:], all)
+	if all != nil {
+		return true, t.indexEntity(ctx, index.EntityRel, id, types[:], all.set)
 	}
 	if set {
 		if err := t.indexValue(ctx, index.EntityRel, id, types[:], key, v); err != nil {

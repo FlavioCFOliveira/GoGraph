@@ -106,11 +106,12 @@ type nodeEdit struct {
 	propVal     value.PropertyValue
 	setProp     bool
 	removeProp  bool
-	// addLabels and setProps are the lists of an edit of several labels or properties,
-	// strictly ascending: one version carries them all, where one for each item would
-	// write the lists of the node as many times as they have items (rmp #4048).
-	addLabels []uint32
-	setProps  []record.Prop
+	// addLabels, removeLabels and props are the lists of an edit of several labels or
+	// properties, the labels strictly ascending: one version carries them all, where one
+	// for each item would write the lists of the node as many times as they have items
+	// (rmp #4048, #4058).
+	addLabels, removeLabels []uint32
+	list                    *propsEdit
 }
 
 // writeNode applies e to node id as one record version (format §8, §15.1).
@@ -316,6 +317,12 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 	if len(e.addLabels) > 0 {
 		slices.Sort(sc.newLbl)
 	}
+	for _, l := range e.removeLabels {
+		if i, found := slices.BinarySearch(sc.newLbl, l); found {
+			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
+			labelsChanged, purge = true, true
+		}
+	}
 	if e.removeLabel != 0 {
 		if i, found := slices.BinarySearch(sc.newLbl, e.removeLabel); found {
 			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
@@ -351,7 +358,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			spec.Props, spec.PropsChain = e.props, record.ChainRef{}
 		}
 	}
-	if e.setProp || e.removeProp || len(e.setProps) > 0 {
+	if e.setProp || e.removeProp || e.list != nil {
 		block, err := t.currentBlock(ctx, id, spec)
 		if err != nil {
 			return false, false, err
@@ -367,7 +374,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			}
 			// The entry of a replaced or removed indexed value is purge's
 			// (indexmaint.go).
-			if replaced && t.editIndexed(index.EntityNode, sc.oldLbl, e.propKey, e.setProps) {
+			if replaced && t.editIndexed(index.EntityNode, sc.oldLbl, e.propKey, e.list) {
 				purge = true
 			}
 			if record.NeedsBlockChain(len(nb)) {
@@ -407,8 +414,8 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
 func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
-	if len(e.setProps) > 0 {
-		return spliceProps(ctx, t.scratch.block[:0], old, e.setProps, t.spiller(owner, old), &t.scratch.block)
+	if e.list != nil {
+		return spliceProps(ctx, t.scratch.block[:0], old, e.list, t.spiller(owner, old), &t.scratch.block)
 	}
 	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner, old), &t.scratch.block)
 }
@@ -453,9 +460,22 @@ func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v value.Prope
 	return dst, changed, replaced, dropped, nil
 }
 
-// spliceProps is [spliceBlock] that sets every property of set, strictly ascending by
-// key, in one pass over old.
-func spliceProps(ctx context.Context, dst, old []byte, set []record.Prop, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
+// propsEdit is an edit of the properties of one entity in one version.
+type propsEdit struct {
+	// set are the properties the edit names, strictly ascending by key. One with a zero
+	// value is removed.
+	set []record.Prop
+	// replace removes every property set does not name.
+	replace bool
+	// had is the number of named properties the entity had and still has, removed that of
+	// the properties it had and has no more. [spliceProps] counts them.
+	had, removed int
+}
+
+// spliceProps is [spliceBlock] for the whole of e, in one pass over old.
+func spliceProps(ctx context.Context, dst, old []byte, e *propsEdit, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
+	e.had, e.removed = 0, 0
+	set := e.set
 	it := record.NewPropIter(old)
 	for it.Next() {
 		ent := it.Entry()
@@ -463,32 +483,52 @@ func spliceProps(ctx context.Context, dst, old []byte, set []record.Prop, sp rec
 		for n < len(set) && set[n].Key < ent.Key {
 			n++
 		}
-		same := n < len(set) && set[n].Key == ent.Key
-		if same {
+		named := n < len(set) && set[n].Key == ent.Key
+		if named {
 			n++ // in the place of ent
-			replaced = true
-			dropped = dropped || ent.OutOfLine
 		}
-		if n > 0 {
-			if dst, err = record.EncodeProps(ctx, dst, set[:n], sp); err != nil {
-				return nil, false, false, false, err
-			}
-			set = set[n:]
+		if dst, err = encodeSet(ctx, dst, set[:n], sp); err != nil {
+			return nil, false, false, false, err
 		}
-		if !same {
+		switch {
+		case !named && !e.replace:
 			dst = appendRawEntry(dst, ent)
+			set = set[n:]
+			continue
+		case named && set[n-1].Value.Kind() != 0:
+			e.had++
+		default:
+			e.removed++
 		}
+		set = set[n:]
+		replaced = true
+		dropped = dropped || ent.OutOfLine
 	}
 	if err := it.Err(); err != nil {
 		return nil, false, false, false, err
 	}
-	if len(set) > 0 {
-		if dst, err = record.EncodeProps(ctx, dst, set, sp); err != nil {
-			return nil, false, false, false, err
-		}
+	if dst, err = encodeSet(ctx, dst, set, sp); err != nil {
+		return nil, false, false, false, err
 	}
 	*keep = dst[:0]
 	return dst, !bytes.Equal(dst, old), replaced, dropped, nil
+}
+
+// encodeSet appends the properties of set to dst, without those of a zero value.
+func encodeSet(ctx context.Context, dst []byte, set []record.Prop, sp record.Spiller) (_ []byte, err error) {
+	for len(set) > 0 {
+		n := 0
+		for n < len(set) && set[n].Value.Kind() != 0 {
+			n++
+		}
+		if n > 0 {
+			if dst, err = record.EncodeProps(ctx, dst, set[:n], sp); err != nil {
+				return nil, err
+			}
+		}
+		set = set[min(n+1, len(set)):]
+	}
+	return dst, nil
 }
 
 // outOfLineBit marks a VE1 kind byte whose value lives in a chain (§8.4).
@@ -755,6 +795,41 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 	return true, t.relabelCounts(ctx, id)
 }
 
+// RemoveLabels removes labels from node id as one record version and returns the number of
+// them the node carried. Its effect is that of [Tx.RemoveLabel] for each.
+func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
+	defer t.endWrite(&err)
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	toks := make([]uint32, 0, len(labels))
+	for _, l := range labels {
+		tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenLabel, l)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			toks = append(toks, tok)
+		}
+	}
+	slices.Sort(toks)
+	toks = slices.Compact(toks)
+	if len(toks) == 0 {
+		return 0, nil
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, removeLabels: toks})
+	if err != nil || !changed {
+		return 0, err
+	}
+	n := 0
+	for _, l := range toks {
+		if _, had := slices.BinarySearch(t.scratch.oldLbl, l); had {
+			n++
+		}
+	}
+	return n, t.relabelCounts(ctx, id)
+}
+
 // SetNodeProperty sets property key of node id to v. The installed schema
 // validator (validate.go) runs before anything is written.
 func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v value.PropertyValue) (err error) {
@@ -768,26 +843,62 @@ func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v
 	return t.setNodeProperty(ctx, id, key, v)
 }
 
-// SetNodeProperties sets props on node id as one record version. Its effect is that of
-// [Tx.SetNodeProperty] for each, in order: a repeated key keeps its last value.
-func (t *Tx[N, W]) SetNodeProperties(ctx context.Context, id uint64, props []Property) (err error) {
+// PropEdit is a change of the properties of one entity, written as one record version by
+// [Tx.EditNodeProperties] and [Tx.EditRelProperties].
+type PropEdit struct {
+	// Set are the properties to set. A repeated key keeps its last value.
+	Set []Property
+	// Remove are the keys to remove, unless Set names them too.
+	Remove []string
+	// Replace removes every property Set does not name.
+	Replace bool
+}
+
+// EditNodeProperties applies e to node id as one record version. Its effect is that of
+// [Tx.RemoveNodeProperty] and [Tx.SetNodeProperty] for each property. had is the number of
+// properties of e.Set the node had before, removed that of the properties it has no more.
+func (t *Tx[N, W]) EditNodeProperties(ctx context.Context, id uint64, e PropEdit) (had, removed int, err error) {
 	defer t.endWrite(&err)
-	if err := t.validateProps(ctx, props); err != nil {
-		return err
+	if err := t.validateProps(ctx, e.Set); err != nil {
+		return 0, 0, err
 	}
 	if err := t.ensureWriter(ctx); err != nil {
-		return err
+		return 0, 0, err
 	}
-	set, err := t.sortedProps(ctx, props)
+	list, err := t.propsEditOf(ctx, &e)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
-	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, setProps: set})
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, list: list})
 	if err != nil || !changed {
-		return err
+		return list.had, list.removed, err
 	}
-	// writeNode left the node's labels in the newLbl scratch, and set in its own.
-	return t.indexEntity(ctx, index.EntityNode, id, t.scratch.newLbl, set)
+	// writeNode left the node's labels in the newLbl scratch, and the list in its own.
+	return list.had, list.removed, t.indexEntity(ctx, index.EntityNode, id, t.scratch.newLbl, list.set)
+}
+
+// SetNodeProperties sets props on node id as one record version: [Tx.EditNodeProperties]
+// that removes nothing.
+func (t *Tx[N, W]) SetNodeProperties(ctx context.Context, id uint64, props []Property) error {
+	_, _, err := t.EditNodeProperties(ctx, id, PropEdit{Set: props})
+	return err
+}
+
+// propsEditOf returns e with the tokens of its keys: those it sets are created when new, a
+// key without a token is on no entity.
+func (t *Tx[N, W]) propsEditOf(ctx context.Context, e *PropEdit) (*propsEdit, error) {
+	ps := t.scratch.props[:0]
+	for _, key := range e.Remove {
+		k, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			ps = append(ps, record.Prop{Key: k})
+		}
+	}
+	set, err := t.sortedProps(ctx, ps, e.Set)
+	return &propsEdit{set: set, replace: e.Replace}, err
 }
 
 // setNodeProperty is SetNodeProperty after validation; it still refuses a

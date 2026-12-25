@@ -165,7 +165,7 @@ var profileWriteCases = []struct {
 }{
 	{"CREATE node", "CREATE (n:Q {name: 'new', age: 99}) RETURN n.name AS name", "CreateNode"},
 	{"CREATE relationship", "MATCH (a:Person {age: 20}), (b:Person {age: 23}) CREATE (a)-[:LIKES {w: 1}]->(b)", "CreateRelationship"},
-	{"SET property and label", "MATCH (n:Person) WHERE n.age >= 21 SET n.w = n.age * 2, n:Tagged RETURN count(*) AS c", "SetProperty"},
+	{"SET property and label", "MATCH (n:Person) WHERE n.age >= 21 SET n.w = n.age * 2, n:Tagged RETURN count(*) AS c", "SetProperty+SetLabels"},
 	{"REMOVE property", "MATCH (n:Person) WHERE n.age < 22 REMOVE n.age", "RemoveProperty"},
 	{"REMOVE label", "MATCH (n:Person {age: 23}) REMOVE n:Person", "RemoveLabels"},
 	// DELETE of a relationship and of a node are both built as the DeleteNode

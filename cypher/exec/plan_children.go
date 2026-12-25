@@ -114,6 +114,9 @@ func (op *PagedRelListWalk) PlanChildren() []Operator { return []Operator{op.inp
 // PlanChildren reports the input whose rows name the entities it updates.
 func (op *SetProperty) PlanChildren() []Operator { return []Operator{op.child} }
 
+// PlanChildren reports the input whose rows it writes to.
+func (op *WriteList) PlanChildren() []Operator { return []Operator{op.child} }
+
 // PlanChildren reports the operator whose rows it searches paths from.
 func (op *ShortestPath) PlanChildren() []Operator { return []Operator{op.input} }
 

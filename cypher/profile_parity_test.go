@@ -454,6 +454,7 @@ var profileCorpusExcluded = map[string]string{
 	"SetAllProperties":   "write operator; outside the read corpus, gated by profile_write_test.go",
 	"SetLabels":          "write operator; outside the read corpus, gated by profile_write_test.go",
 	"SetProperty":        "write operator; outside the read corpus, gated by profile_write_test.go",
+	"WriteList":          "write operator; outside the read corpus, gated by profile_write_test.go",
 	"Eager":              "built only by the write planner (cypher/ir/writes.go) to break a read-write dependency",
 
 	// DDL is planned and executed outside the physical read plan: Engine.Profile

@@ -4,10 +4,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 )
 
 // setIndependence returns the test for the value e of a SET item that joins the items
-// before it ([exec.SetProperty.Append]), or nil when e may read what they write.
+// before it ([exec.JoinWrites]), or nil when e may read what they write.
 //
 // A write of property k changes only what reads k: `x.k`, or something that reads a whole
 // entity. So e qualifies when it is built of constants, functions of constants, operators,
@@ -60,9 +61,9 @@ func setIndependence(e ast.Expression, schema map[string]int, bopts *buildOpts) 
 	if !visit(e) {
 		return nil
 	}
-	return func(row exec.Row, pending map[string]struct{}) bool {
+	return func(row exec.Row, pending *exec.PendingKeys) bool {
 		for _, k := range keys {
-			if _, ok := pending[k]; ok {
+			if pending.Has(k) {
 				return false
 			}
 		}
@@ -78,4 +79,29 @@ func setIndependence(e ast.Expression, schema map[string]int, bopts *buildOpts) 
 		}
 		return true
 	}
+}
+
+// buildMergeIndependence returns [setIndependence] for the values of the ON CREATE and the
+// ON MATCH items, by the keys of their evaluators. The two lists share the keys: where both
+// have one, the test is that of both.
+func buildMergeIndependence(onCreate, onMatch []ir.MergeSetExpr, schema map[string]int, bopts *buildOpts) map[string]exec.SetIndependence {
+	if len(onCreate)+len(onMatch) < 2 {
+		return nil
+	}
+	out := make(map[string]exec.SetIndependence, len(onCreate)+len(onMatch))
+	for _, list := range [][]ir.MergeSetExpr{onCreate, onMatch} {
+		for _, e := range list {
+			key := exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)
+			test := setIndependence(e.Value, schema, bopts)
+			if other, both := out[key]; both {
+				one := test
+				test = nil
+				if one != nil && other != nil {
+					test = func(row exec.Row, pending *exec.PendingKeys) bool { return one(row, pending) && other(row, pending) }
+				}
+			}
+			out[key] = test
+		}
+	}
+	return out
 }

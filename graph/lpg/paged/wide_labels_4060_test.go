@@ -178,6 +178,11 @@ func work4060(ctx context.Context, r *rand.Rand, tx *paged.Tx[int, int64], nodes
 		return nodes, gone(err)
 	case op < 11:
 		id, from := pick(), r.IntN(pool4060)
+		if r.IntN(2) == 0 { // to and under the limit in one step
+			n := testfw.Pick(r, []int{2, 6, 33, pool4060})
+			_, err := tx.RemoveLabels(ctx, id, labels4060(r.IntN(pool4060-n+1), n))
+			return nodes, gone(err)
+		}
 		for i := range testfw.Pick(r, []int{1, 2, 6}) {
 			if _, err := tx.RemoveLabel(ctx, id, label4060((from+i)%pool4060)); err != nil {
 				return nodes, gone(err)

@@ -321,13 +321,19 @@ deprecated before.
   keys, of relationship types and of projected items over many variables no longer take memory with the square of
   their length, and a `RETURN` of 300,000 items no longer runs 30 s past its deadline. `cypher/ir.FromASTReserved`
   and `cypher/ir.IsWrite` are new, for the engine (rmp #4048).
-- A long list of writes no longer takes time and memory with the square of its length. `SET n.a = 1, n.b = 2, …`,
-  `SET n:A:B:…`, `SET n += {…}` and the pattern of a `MERGE` write the labels and the properties of an entity once for
-  the list, not once for each item: a `SET` of 100 KB allocated 3.9 GB. The result is that of the items in their order.
-  Pattern comprehensions and `CALL` subqueries over many variables hold one row, not one for each of them, and a scan
-  that has ended gives its page buffers back: 100 KB of either took 777 MB and 298 MB. `paged.Tx.AddLabels`,
-  `SetNodeProperties` and `SetRelProperties`, `exec.ListWriter`, `exec.SetProperty.Append` and `exec.SetIndependence`
-  are new, for the engine (rmp #4048).
+- A list of writes to an entity no longer takes time, memory, undo and log with the square of its length. All that a
+  clause, or a run of `SET` and `REMOVE` clauses, writes to one entity is written once for each entity and not once for
+  each item: single properties, labels, `SET n += {…}`, `SET n = …` of a map, a parameter or another entity with the
+  removal of the old keys, `REMOVE`, `= null`, the pattern of a `MERGE`, and its `ON CREATE SET` and `ON MATCH SET`; for
+  relationships too. `SET n = $map` over 8,192 other properties wrote 170 MB of log in 5.4 s, and a `SET` of 100 KB
+  allocated 3.9 GB. The result, the counters and the violations of constraints are those of the items in their order: an
+  item whose value can read what an earlier one wrote is evaluated after that write, so a list of such items still
+  takes a write for each. Pattern comprehensions and `CALL` subqueries over many variables hold one row, not one for
+  each of them, and a scan that has ended gives its page buffers back: 100 KB of either took 777 MB and 298 MB. New, for
+  the engine: `paged.PropEdit`, `paged.Tx.EditNodeProperties`, `EditRelProperties`, `SetNodeProperties`,
+  `SetRelProperties`, `AddLabels` and `RemoveLabels`, `exec.ListWriter`, `exec.PropsEdit`, `exec.WriteList`,
+  `exec.JoinWrites`, `exec.SetIndependence`, `exec.PendingKeys`, `exec.Constant`, and `WithActionIndependence` of the `MERGE` operators
+  (rmp #4048, #4058).
 - The text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
   statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
   `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its

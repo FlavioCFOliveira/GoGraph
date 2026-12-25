@@ -69,6 +69,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -976,6 +977,35 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 	return nil
 }
 
+// RemoveNodeLabels implements [exec.ListWriter]; see RemoveNodeLabel.
+func (a *pagedMutatorAdapter) RemoveNodeLabels(n string, labels []string) error {
+	for _, l := range labels {
+		if err := lpg.CheckToken("node label", l); err != nil {
+			return err
+		}
+	}
+	if a.countingOff {
+		return nil
+	}
+	id, ok, err := a.nodeOf(n)
+	if err != nil || !ok {
+		return err
+	}
+	removed, err := a.tx.RemoveLabels(a.ctx, id, labels)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil || removed == 0 {
+		return err
+	}
+	for range removed {
+		a.countLabelRemoved()
+	}
+	a.st.ops += removed
+	a.changedNode(id)
+	return nil
+}
+
 // RemoveNode implements [exec.GraphMutator]: the node's delete stamp. A node
 // the transaction does not see is left alone; any other failure fails the
 // statement.
@@ -1034,45 +1064,151 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	return nil
 }
 
-// SetNodeProperties implements [exec.ListWriter]; see SetNodeProperty.
-func (a *pagedMutatorAdapter) SetNodeProperties(n string, props []exec.PropEntry) error {
-	for i := range props {
-		if err := lpg.CheckToken("node property key", props[i].Key); err != nil {
+// UniqueProperties implements [exec.ListWriter]. Without a UNIQUE constraint it is one
+// atomic load.
+func (a *pagedMutatorAdapter) UniqueProperties(labels []string) (keys []string, err error) {
+	c := a.pg.Components().Constraints
+	if !c.AnyUnique() {
+		return nil, nil
+	}
+	ts := a.pg.Tokens()
+	var of []*pagedindex.Constraint
+	if labels == nil {
+		of = c.Since(0, nil)
+	}
+	for _, l := range labels {
+		tok, found, err := ts.Lookup(a.ctx, record.TokenLabel, l)
+		if err != nil {
+			return nil, fmt.Errorf("cypher: label token of %q: %w", l, err)
+		}
+		if found { // else no constraint names it
+			of = append(of, c.For(pagedindex.EntityNode, tok)...)
+		}
+	}
+	for _, k := range of {
+		if k.Index == nil {
+			continue // not UNIQUE
+		}
+		key, named, err := ts.Resolve(a.ctx, record.TokenPropKey, k.PropKey)
+		if err != nil {
+			return nil, fmt.Errorf("cypher: property key token %d: %w", k.PropKey, err)
+		}
+		if named {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+// EditNodeProperties implements [exec.ListWriter]; see SetNodeProperty and DelNodeProperty.
+func (a *pagedMutatorAdapter) EditNodeProperties(n string, e *exec.PropsEdit) error {
+	if err := checkEditKeys("node property key", e); err != nil {
+		return err
+	}
+	var id uint64
+	var err error
+	if len(e.Set) > 0 {
+		if id, err = a.ensureNode(n); err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		if id, ok, err = a.nodeOf(n); err != nil || !ok {
 			return err
 		}
 	}
-	id, err := a.ensureNode(n)
-	if err != nil {
-		return err
-	}
-	type write struct {
-		st      pagedStatsTarget
-		hadPrev bool
-	}
-	var tracked []write
-	for i := range props {
-		if st, ok := a.statsTarget(props[i].Key); ok {
-			tracked = append(tracked, write{st, a.hadValue(st, id)})
-		}
-	}
-	ps := a.storageProps(props)
-	err = a.tx.SetNodeProperties(a.ctx, id, ps)
-	clear(ps)
+	stats := a.editStats(id, e)
+	had, removed, err := a.tx.EditNodeProperties(a.ctx, id, a.storageEdit(e))
+	clear(a.pprops)
 	if errors.Is(err, paged.ErrNodeDeleted) {
 		return nil
 	}
 	if err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
-	a.st.ops += len(props)
-	for range props {
-		a.countPropertySet()
+	if a.countEdit(e, had, removed) {
+		a.changedNode(id)
 	}
-	a.changedNode(id)
-	for i := range tracked {
-		a.recordStatsWrite(tracked[i].st, id, tracked[i].hadPrev)
+	for i := range stats {
+		a.recordStatsWrite(stats[i].st, id, stats[i].hadPrev)
 	}
 	return nil
+}
+
+// statsWrite is one write a statistic tracks: hadPrev says that a value went.
+type statsWrite struct {
+	st      pagedStatsTarget
+	hadPrev bool
+}
+
+// editStats returns the writes of e to node id that a statistic tracks. It is called
+// before them: whether a value goes is read from the node as it is.
+func (a *pagedMutatorAdapter) editStats(id uint64, e *exec.PropsEdit) (writes []statsWrite) {
+	if c := a.eng.statsCollector.Load(); c == nil || !c.Tracking() {
+		return nil
+	}
+	set := make(map[string]struct{}, len(e.Set))
+	add := func(key string, isSet bool) {
+		if st, tracked := a.statsTarget(key); tracked {
+			if had := a.hadValue(st, id); had || isSet {
+				writes = append(writes, statsWrite{st, had})
+			}
+		}
+	}
+	for i := range e.Set {
+		if _, twice := set[e.Set[i].Key]; !twice {
+			set[e.Set[i].Key] = struct{}{}
+			add(e.Set[i].Key, true)
+		}
+	}
+	gone := e.Remove
+	if e.Replace {
+		_, props, _, err := a.nodeState(id, false, true)
+		a.readFail(err)
+		gone = slices.Collect(maps.Keys(props))
+	}
+	for _, key := range gone {
+		if _, ok := set[key]; !ok {
+			add(key, false)
+		}
+	}
+	return writes
+}
+
+// checkEditKeys is [lpg.CheckToken] for every key of e.
+func checkEditKeys(what string, e *exec.PropsEdit) error {
+	for i := range e.Set {
+		if err := lpg.CheckToken(what, e.Set[i].Key); err != nil {
+			return err
+		}
+	}
+	for _, key := range e.Remove {
+		if err := lpg.CheckToken(what, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storageEdit returns e for the store. Its properties are in the buffer of a.
+func (a *pagedMutatorAdapter) storageEdit(e *exec.PropsEdit) paged.PropEdit {
+	return paged.PropEdit{Set: a.storageProps(e.Set), Remove: e.Remove, Replace: e.Replace}
+}
+
+// countEdit counts the effects of e, and reports whether it had one: had of the properties
+// it set had a value before, and removed are gone.
+func (a *pagedMutatorAdapter) countEdit(e *exec.PropsEdit, had, removed int) bool {
+	if e.Replace && e.CountReplaced {
+		removed += had
+	}
+	a.st.ops += len(e.Set) + removed
+	for range e.Set {
+		a.countPropertySet()
+	}
+	for range removed {
+		a.countPropertyRemoved()
+	}
+	return len(e.Set)+removed > 0
 }
 
 // DelNodeProperty implements [exec.GraphMutator]. A NOT NULL constraint is not
@@ -1670,24 +1806,19 @@ func (a *pagedMutatorAdapter) SetEdgePropertyByHandle(_, _ string, handle uint64
 	return a.setRelProp(handle, key, value)
 }
 
-// SetEdgePropertiesByHandle implements [exec.ListWriter]; see setRelProp.
-func (a *pagedMutatorAdapter) SetEdgePropertiesByHandle(_, _ string, handle uint64, props []exec.PropEntry) error {
-	for i := range props {
-		if err := lpg.CheckToken("edge property key", props[i].Key); err != nil {
-			return err
-		}
+// EditEdgePropertiesByHandle implements [exec.ListWriter]; see setRelProp and delRelProp.
+func (a *pagedMutatorAdapter) EditEdgePropertiesByHandle(_, _ string, handle uint64, e *exec.PropsEdit) error {
+	if err := checkEditKeys("edge property key", e); err != nil {
+		return err
 	}
-	ps := a.storageProps(props)
-	err := a.tx.SetRelProperties(a.ctx, handle, ps)
-	clear(ps)
+	had, removed, err := a.tx.EditRelProperties(a.ctx, handle, a.storageEdit(e))
+	clear(a.pprops)
 	if err != nil {
 		return exec.FromPagedConstraintError(err, a.names())
 	}
-	a.st.ops += len(props)
-	for range props {
-		a.countPropertySet()
+	if a.countEdit(e, had, removed) {
+		a.changedRel(handle)
 	}
-	a.changedRel(handle)
 	return nil
 }
 

@@ -51,6 +51,9 @@ import (
 //
 // MergeRelationship is NOT safe for concurrent use.
 type MergeRelationship struct {
+	batch       writeBatch // of the ON CREATE and ON MATCH items
+	independent map[string]SetIndependence
+
 	child   Operator
 	mutator GraphMutator
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
@@ -245,6 +248,12 @@ func (op *MergeRelationship) WithOnCreate(relVar string, actions []MergeRelActio
 func (op *MergeRelationship) WithOnMatch(relVar string, actions []MergeRelAction) *MergeRelationship {
 	op.relVar = relVar
 	op.onMatchActions = actions
+	return op
+}
+
+// WithActionIndependence is [Merge.WithActionIndependence].
+func (op *MergeRelationship) WithActionIndependence(independent map[string]SetIndependence) *MergeRelationship {
+	op.independent = independent
 	return op
 }
 
@@ -573,11 +582,36 @@ func (op *MergeRelationship) emitRow(row Row, srcID, dstID graph.NodeID, srcKey,
 // mutate form (`SET r += {…}`) and single-property writes are additive: no
 // clear is performed.
 func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, handle uint64, actions []MergeRelAction, evals map[string]ValueEvalFn) error {
+	b := &op.batch
+	b.op = "MergeRelationship"
+	b.start(op.mutator, row)
+	ent := entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: handle}
 	for _, act := range actions {
+		if err := op.ctx.Err(); err != nil {
+			return b.fail(err) // the list can be as long as the statement
+		}
+		if act.key != "" {
+			err := b.action(&mergeAction{nodeVar: op.relVar, key: act.key, value: act.value, ord: act.ord}, mergeActionOf{
+				bind: func() (entityBinding, Row, bool) {
+					return ent, op.actionEvalRow(row, srcKey, dstKey, handle), true
+				},
+				refresh: func(Row, entityBinding) {},
+				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
+					return op.actionValue(act, evalRow, evals)
+				},
+			}, op.independent[MergeActionEvalKey(act.ord, op.relVar, act.key)])
+			if err != nil {
+				return b.fail(err)
+			}
+			continue
+		}
+		if err := b.flush(); err != nil {
+			return err
+		}
 		// Replace-map sentinel: key=="" && value=="" && replace. Clear every
 		// existing edge property absent from retainKeys before the per-key
 		// write actions that follow apply the new values.
-		if act.replace && act.key == "" && act.value == "" {
+		if act.replace && act.value == "" {
 			if err := op.clearRelPropsAbsent(srcKey, dstKey, handle, act.retainKeys); err != nil {
 				return err
 			}
@@ -587,89 +621,53 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 		// value. Resolve the variable to an entity in the current row and
 		// copy every property of it onto the relationship. The engine sends
 		// this form to [MergePattern] (rmp #3908).
-		if act.key == "" {
-			srcVar := act.value
-			if srcVar == "" {
-				continue
-			}
-			ent, ok := resolveRowEntity(srcVar, op.schema, nil, row, op.mutator)
-			if !ok {
-				continue
-			}
-			var props map[string]lpg.PropertyValue
-			var err error
-			if ent.isRel {
-				props, err = relSourceProps(op.mutator, ent)
-			} else {
-				props, err = nodeSourceProps(op.mutator, ent.nodeKey)
-			}
-			if err != nil {
-				return err
-			}
-			if err := copyPropsToEdge(op.mutator, props, srcKey, dstKey, handle, act.replace); err != nil {
-				return err
-			}
+		if act.value == "" {
 			continue
 		}
-		// Single-property write. Literal fast path first; on a non-literal
-		// RHS use the per-row evaluator so `ON MATCH SET r.n = r.n + 1` reads
-		// the edge's current value instead of erroring on a literal parse
-		// failure (#1965).
-		v, err := parsePropValue(act.value)
-		if err != nil {
-			if errors.Is(err, ErrPropertyValueIsNull) {
-				// A null removes the property, on its own (`SET r.k = null`) and
-				// in a map (`SET r += {k: null}`), as SET does (rmp #3908).
-				if err := op.delEdgeProp(srcKey, dstKey, handle, act.key); err != nil {
-					return err
-				}
-				continue
-			}
-			if isInvalidPropertyValueErr(err) {
-				// An unstorable literal (a nested collection, or a list with a
-				// null element) is refused, never deferred (rmp #2941).
-				return err
-			}
-			fn, has := evals[MergeActionEvalKey(act.ord, op.relVar, act.key)]
-			if !has {
-				return fmt.Errorf("exec: MergeRelationship: parse value %q: %w", act.value, err)
-			}
-			val, isNull, hasValue, evalErr := fn(op.actionEvalRow(row, srcKey, dstKey, handle))
-			if evalErr != nil {
-				return evalErr
-			}
-			if isNull {
-				// RHS evaluated to null → openCypher removes the property.
-				if err := op.delEdgeProp(srcKey, dstKey, handle, act.key); err != nil {
-					return err
-				}
-				continue
-			}
-			if !hasValue {
-				continue // eval error / unstorable type → no-op (matches regular SET)
-			}
-			v = val
+		src, ok := resolveRowEntity(act.value, op.schema, nil, row, op.mutator)
+		if !ok {
+			continue
 		}
-		if setErr := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); setErr != nil {
-			return fmt.Errorf("exec: MergeRelationship: SetEdgeProperty: %w", setErr)
+		var props map[string]lpg.PropertyValue
+		var err error
+		if src.isRel {
+			props, err = relSourceProps(op.mutator, src)
+		} else {
+			props, err = nodeSourceProps(op.mutator, src.nodeKey)
+		}
+		if err != nil {
+			return err
+		}
+		if err := copyPropsToEdge(op.mutator, props, srcKey, dstKey, handle, act.replace); err != nil {
+			return err
 		}
 	}
-	return nil
+	return b.flush()
 }
 
-// delEdgeProp removes key from the bound relationship: the cell of its own
-// slot when a slot carries handle, the per-pair store otherwise (rmp #3137). Used when an
-// ON CREATE / ON MATCH SET RHS evaluates to null (openCypher removes the
-// property), as the regular SET operator and the node MERGE path do.
-//
-// When a slot carries handle and the mutator implements [relInstancePropRemover],
-// the mutator removes the key from that slot alone, so -properties is gated on
-// the merge-bound instance's OWN cells rather than the per-pair aggregate
-// (#2501): on parallel edges the aggregate can carry a key a SIBLING wrote,
-// which the bound instance never had — removing it must count 0. A handle no
-// slot carries takes the pairwise path ([delRelPropByHandleOrPair]).
-func (op *MergeRelationship) delEdgeProp(srcKey, dstKey string, handle uint64, key string) error {
-	return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, key)
+// actionValue returns the value of a property item: the literal, or what the evaluator of a
+// non-literal one gives, so that `ON MATCH SET r.n = r.n + 1` reads the current value of the
+// relationship (#1965). ok is false for an item that does nothing, remove is true for one
+// that removes the property, on its own (`SET r.k = null`) and in a map
+// (`SET r += {k: null}`), as SET does (rmp #3908).
+func (op *MergeRelationship) actionValue(act MergeRelAction, evalRow Row, evals map[string]ValueEvalFn) (pv lpg.PropertyValue, ok, remove bool, err error) {
+	pv, err = parsePropValue(act.value)
+	switch {
+	case err == nil:
+		return pv, true, false, nil
+	case errors.Is(err, ErrPropertyValueIsNull):
+		return pv, false, true, nil
+	case isInvalidPropertyValueErr(err):
+		// An unstorable literal (a nested collection, or a list with a
+		// null element) is refused, never deferred (rmp #2941).
+		return pv, false, false, err
+	}
+	fn, has := evals[MergeActionEvalKey(act.ord, op.relVar, act.key)]
+	if !has {
+		return pv, false, false, fmt.Errorf("exec: MergeRelationship: parse value %q: %w", act.value, err)
+	}
+	pv, isNull, hasValue, err := fn(evalRow)
+	return pv, hasValue && !isNull && err == nil, isNull && err == nil, err
 }
 
 // actionEvalRow returns a row for a per-row RHS evaluator: a copy of the
@@ -723,15 +721,13 @@ func (op *MergeRelationship) clearRelPropsAbsent(srcKey, dstKey string, handle u
 	for _, k := range retain {
 		keep[k] = struct{}{}
 	}
+	var gone []string
 	for k := range existing {
-		if _, ok := keep[k]; ok {
-			continue
-		}
-		if err := op.delEdgeProp(srcKey, dstKey, handle, k); err != nil {
-			return err
+		if _, ok := keep[k]; !ok {
+			gone = append(gone, k)
 		}
 	}
-	return nil
+	return editProps(op.mutator, &entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: handle}, &PropsEdit{Remove: gone})
 }
 
 // Close closes the child operator.

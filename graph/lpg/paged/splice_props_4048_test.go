@@ -3,6 +3,7 @@ package paged
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -10,46 +11,63 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// TestSplicePropsEqualsSingleSplices sets random lists of properties in random blocks, at
-// once and one at a time: the block and what is reported of it are the same.
+// TestSplicePropsEqualsSingleSplices applies random edits to random blocks, at once and one
+// property at a time: the block and what is reported of it are the same.
 func TestSplicePropsEqualsSingleSplices(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	ctx := context.Background()
-	random := func() []record.Prop {
+	random := func(removals bool) []record.Prop {
 		var ps []record.Prop
 		for k := uint32(1); k < 12; k++ {
-			if r.IntN(3) == 0 {
+			switch r.IntN(4) {
+			case 0:
 				ps = append(ps, record.Prop{Key: k, Value: value.Int64Value(int64(r.IntN(3)))})
+			case 1:
+				if removals {
+					ps = append(ps, record.Prop{Key: k})
+				}
 			}
 		}
 		return ps
 	}
-	for range testfw.AtLeast(r, 500) {
-		old, err := record.EncodeProps(ctx, nil, random(), nil)
+	for range testfw.AtLeast(r, 1000) {
+		before := random(false)
+		old, err := record.EncodeProps(ctx, nil, before, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		set := random()
-		if len(set) == 0 {
-			continue
+		e := &propsEdit{set: random(true), replace: r.IntN(3) == 0}
+		single := append([]record.Prop(nil), e.set...)
+		had, removed := 0, 0
+		for _, p := range before {
+			i := slices.IndexFunc(e.set, func(q record.Prop) bool { return q.Key == p.Key })
+			switch {
+			case i < 0 && e.replace:
+				single = append(single, record.Prop{Key: p.Key})
+				removed++
+			case i >= 0 && e.set[i].Value.Kind() == 0:
+				removed++
+			case i >= 0:
+				had++
+			}
 		}
-		want, wantReplaced := old, false
-		for _, p := range set {
+		want := old
+		for _, p := range single {
 			var keep []byte
-			nb, _, replaced, _, err := spliceBlock(ctx, nil, want, p.Key, p.Value, true, nil, &keep)
+			want, _, _, _, err = spliceBlock(ctx, nil, want, p.Key, p.Value, p.Value.Kind() != 0, nil, &keep)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, wantReplaced = nb, wantReplaced || replaced
 		}
 		var keep []byte
-		got, changed, replaced, dropped, err := spliceProps(ctx, nil, old, set, nil, &keep)
+		got, changed, replaced, dropped, err := spliceProps(ctx, nil, old, e, nil, &keep)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(got, want) || changed == bytes.Equal(old, want) || replaced != wantReplaced || dropped {
-			t.Fatalf("%x with %v: %x, changed %t, replaced %t, dropped %t; want %x, replaced %t", old, set, got, changed, replaced, dropped, want, wantReplaced)
+		if !bytes.Equal(got, want) || changed == bytes.Equal(old, want) || dropped ||
+			replaced != (had+removed > 0) || e.had != had || e.removed != removed {
+			t.Fatalf("%x with %+v: %x, changed %t, replaced %t, dropped %t; want %x, had %d, removed %d", old, e, got, changed, replaced, dropped, want, had, removed)
 		}
 	}
 }

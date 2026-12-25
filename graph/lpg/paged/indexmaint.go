@@ -59,7 +59,7 @@ import (
 // indexEntity maintains the property indexes after a version of entity id
 // of kind e was written carrying tokens (labels, or the one relationship
 // type) and holding props (sorted by key, one entry per key: encodeProps's
-// output). It inserts, as writes of t, the entry of every value an index on
+// output; one of a zero value is a property removed). It inserts, as writes of t, the entry of every value an index on
 // one of tokens covers.
 func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, tokens []uint32, props []record.Prop) error {
 	if len(props) == 0 {
@@ -78,7 +78,7 @@ func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, t
 				}
 				return 0
 			})
-			if !found {
+			if !found || props[i].Value.Kind() == 0 {
 				continue
 			}
 			if err := t.insertEntry(ctx, p, props[i].Value, id); err != nil {
@@ -171,13 +171,15 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 	return false
 }
 
-// editIndexed is [Tx.keyIndexed] for the keys of an edit: those of set, or key when set
-// is empty.
-func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, set []record.Prop) bool {
-	if len(set) == 0 {
+// editIndexed is [Tx.keyIndexed] for the keys of an edit that replaced or removed values:
+// those of list, or key without one. For an edit that removes what it does not name it
+// reports true: purge then looks for entries.
+func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, list *propsEdit) bool {
+	if list == nil {
 		return t.keyIndexed(e, tokens, key)
 	}
-	return slices.ContainsFunc(set, func(p record.Prop) bool { return t.keyIndexed(e, tokens, p.Key) })
+	return list.replace && list.removed > 0 ||
+		slices.ContainsFunc(list.set, func(p record.Prop) bool { return t.keyIndexed(e, tokens, p.Key) })
 }
 
 // buildEntry is [Tx.insertEntry] as a write of its own for an index build, which adds

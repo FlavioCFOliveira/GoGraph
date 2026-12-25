@@ -249,12 +249,8 @@ func (op *RemoveLabels) Next(out *Row) (bool, error) {
 		return false, fmt.Errorf("exec: RemoveLabels: cannot resolve NodeID %d", nodeID)
 	}
 
-	for _, lbl := range op.labels {
-		// RemoveNodeLabel gives the reservation back, at the mutator choke point and
-		// before the write it guards (rmp #2358).
-		if err := op.mutator.RemoveNodeLabel(nodeKey, lbl); err != nil {
-			return false, err
-		}
+	if err := removeNodeLabels(op.mutator, nodeKey, op.labels); err != nil {
+		return false, err
 	}
 	refreshNodeCells(childRow, op.mutator, nodeKey)
 

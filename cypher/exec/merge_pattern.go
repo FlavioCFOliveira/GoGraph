@@ -173,6 +173,9 @@ func (h *mergePatternHop) directions() (checkForward, checkReverse bool) {
 // in which at least one node is not already bound. See the package doc
 // above for the full algorithm.
 type MergePattern struct {
+	batch       writeBatch // of the ON CREATE and ON MATCH items
+	independent map[string]SetIndependence
+
 	child   Operator
 	mutator GraphMutator
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
@@ -470,6 +473,12 @@ func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergeP
 func (op *MergePattern) WithActionItems(onCreate, onMatch []MergeItem) *MergePattern {
 	op.onCreateActions = mergeActionsOf(onCreate)
 	op.onMatchActions = mergeActionsOf(onMatch)
+	return op
+}
+
+// WithActionIndependence is [Merge.WithActionIndependence].
+func (op *MergePattern) WithActionIndependence(independent map[string]SetIndependence) *MergePattern {
+	op.independent = independent
 	return op
 }
 
@@ -1449,18 +1458,32 @@ func (op *MergePattern) emitRow(childRow Row, b binding) (Row, error) {
 // by a preceding clause by [refreshRowEntityValue]; a chain node is emitted as
 // a NodeID and read live.
 func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction) error {
-	return applyMergeItemsInOrder(actions, setAll,
+	batch := &op.batch
+	batch.op = "MergePattern"
+	batch.start(op.mutator, row)
+	err := applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
+			if err := op.ctx.Err(); err != nil {
+				return err // the list can be as long as the statement
+			}
 			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
 				return err
 			}
-			if err := op.applyAction(b, row, a, evals); err != nil {
-				return err
-			}
-			op.refreshWritten(row, b, a.nodeVar)
-			return nil
+			return batch.action(a, mergeActionOf{
+				bind: func() (entityBinding, Row, bool) {
+					ent, ok := op.actionTarget(b, row, a.nodeVar)
+					return ent, row, ok
+				},
+				refresh: func(row Row, _ entityBinding) { op.refreshWritten(row, b, a.nodeVar) },
+				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
+					return op.actionValue(a, evalRow, evals)
+				},
+			}, op.independent[MergeActionEvalKey(a.ord, a.nodeVar, a.key)])
 		},
 		func(a MergeSetAllAction) error {
+			if err := batch.flush(); err != nil {
+				return err
+			}
 			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
 				return err
 			}
@@ -1471,6 +1494,10 @@ func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, ev
 			return nil
 		},
 	)
+	if err != nil {
+		return batch.fail(err)
+	}
+	return batch.flush()
 }
 
 // refreshWritten refreshes the value row holds for varName after an item wrote
@@ -1540,59 +1567,33 @@ func (op *MergePattern) bindingEvalRow(childRow Row, b binding, nBound int) Row 
 	return row
 }
 
-// applyAction applies one pre-parsed ON CREATE / ON MATCH action to
-// whichever chain entity its nodeVar names — a fresh or bound node position,
-// or a hop's relationship variable — resolved against b.
-// evalRow is the schema-consistent row emitted for this binding (nodes as
-// IntegerValue at their output columns, relationships as RelationshipValue at
-// theirs); it feeds the per-row RHS evaluators in evals so an expression
-// action such as `ON MATCH SET n.num = n.num + 1` reads the entity's current
-// value instead of being dropped as a literal-parse failure (#1965).
-func (op *MergePattern) applyAction(b binding, evalRow Row, act *mergeAction, evals map[string]ValueEvalFn) error {
-	if idx, ok := op.nodeIndexByVar(act.nodeVar); ok {
+// actionTarget returns the entity the variable name of an action holds: a node or a
+// relationship of the pattern as b binds it, or one bound by a preceding clause, which is
+// still a legitimate target (rmp #2511). ok is false for a name that is no entity in scope,
+// or null: the action is skipped, as Merge does.
+func (op *MergePattern) actionTarget(b binding, row Row, name string) (ent entityBinding, ok bool) {
+	if idx, isNode := op.nodeIndexByVar(name); isNode {
 		key, ok := op.mutator.ResolveNodeLabel(b[idx].node)
-		if !ok {
-			return nil
-		}
-		if err := op.applyNodeAction(key, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+		return entityBinding{nodeKey: key}, ok
 	}
-	if hopIdx, ok := op.hopIndexByRelVar(act.nodeVar); ok {
+	if hopIdx, isHop := op.hopIndexByRelVar(name); isHop {
 		srcIdx, dstIdx := b.hopStorageOrder(hopIdx)
 		srcKey, ok1 := op.mutator.ResolveNodeLabel(b[srcIdx].node)
 		dstKey, ok2 := op.mutator.ResolveNodeLabel(b[dstIdx].node)
-		if !ok1 || !ok2 {
-			return nil
-		}
-		handle := b.hopHandle(hopIdx)
-		if err := op.applyRelAction(srcKey, dstKey, handle, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+		return entityBinding{isRel: true, relSrcKey: srcKey, relDstKey: dstKey, relHandle: b.hopHandle(hopIdx)}, ok1 && ok2
 	}
-	// Not a chain variable: a node or relationship bound by a preceding clause
-	// is still a legitimate target, and skipping it lost the write silently
-	// (rmp #2511). A relationship resolved here carries the row's own
-	// stable handle, so the write pins the bound instance.
-	if ent, ok := op.resolveOuterEntity(act.nodeVar, evalRow); ok {
-		if ent.isRel {
-			if err := op.applyRelAction(ent.relSrcKey, ent.relDstKey, ent.relHandle, act, evalRow, evals); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := op.applyNodeAction(ent.nodeKey, act, evalRow, evals); err != nil {
-			return err
-		}
-		return nil
+	return op.resolveOuterEntity(name, row)
+}
+
+// actionValue returns the value of a property item: see resolveNonLiteral. ok is false for
+// an item that does nothing, remove is true for one that removes the property.
+func (op *MergePattern) actionValue(act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) (pv lpg.PropertyValue, ok, remove bool, err error) {
+	pv, parseErr := parsePropValue(act.value)
+	if parseErr == nil {
+		return pv, true, false, nil
 	}
-	// act.nodeVar names no entity in scope — parseMergeActions only recognises
-	// the `var.key = value` and `var:Label` shapes, so an unbound, null, or
-	// unrecognised target is simply not one this operator can apply; skip
-	// rather than error, matching Merge's own tolerant behaviour.
-	return nil
+	remove, ok, pv, err = op.resolveNonLiteral(act, parseErr, evalRow, evals)
+	return pv, ok, remove, err
 }
 
 // nodeIndexByVar returns the chain position index whose variable name
@@ -1615,96 +1616,6 @@ func (op *MergePattern) hopIndexByRelVar(v string) (int, bool) {
 		}
 	}
 	return -1, false
-}
-
-// applyNodeAction applies one mergeAction (a property write or a label-set)
-// to the node identified by key. evalRow / evals feed the per-row RHS
-// evaluator for a non-literal expression (#1965); see [MergePattern.applyAction].
-func (op *MergePattern) applyNodeAction(key string, act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) error {
-	if len(act.setLabels) > 0 {
-		// Attaching a label puts the node under every UNIQUE constraint declared
-		// on that label, so reserve before writing — see
-		// cypher/exec/label_constraints.go. The pattern-MERGE action path is a
-		// distinct label-write site from both the SetLabels operator and the
-		// single-node MERGE action, and all three need the same enforcement or the
-		// duplicate simply commits through whichever one was left out (rmp #2352).
-		// Reserved inside the label write, at the mutator choke point (rmp #2358).
-		if err := setNodeLabels(op.mutator, key, act.setLabels); err != nil {
-			if isConstraintViolation(err) {
-				return err
-			}
-			return fmt.Errorf("exec: MergePattern: SetNodeLabel: %w", err)
-		}
-		return nil
-	}
-	v, parseErr := parsePropValue(act.value)
-	if parseErr != nil {
-		remove, resolved, val, evalErr := op.resolveNonLiteral(act, parseErr, evalRow, evals)
-		if evalErr != nil {
-			return evalErr
-		}
-		if remove {
-			// SET x.k = null (literal or expression→null) removes the property;
-			// DelNodeProperty releases its old constrained value, so a UNIQUE slot
-			// is not leaked as a phantom reservation (#1904, rmp #2358).
-			if err := op.mutator.DelNodeProperty(key, act.key); err != nil {
-				return err
-			}
-			return nil
-		}
-		if !resolved {
-			// Non-literal RHS with no evaluator, or an evaluator no-op (eval
-			// error / unstorable type — matching regular SET): no write.
-			return nil
-		}
-		v = val
-	}
-	// Released-then-reserved inside SetNodeProperty (rmp #2358), which is what stops
-	// the replaced value leaking as a permanent phantom reservation (#1904) and an
-	// idempotent self-set being rejected as its own duplicate.
-	if err := op.mutator.SetNodeProperty(key, act.key, v); err != nil {
-		if isConstraintViolation(err) {
-			return err
-		}
-		return fmt.Errorf("exec: MergePattern: SetNodeProperty: %w", err)
-	}
-	return nil
-}
-
-// applyRelAction applies one mergeAction to the relationship instance pinned by
-// (srcKey, dstKey, handle), where handle is 0 when no stable per-edge identity is
-// available. The caller resolves the handle because the two call sites know
-// different things: the chain-hop arm has only the resolved node pair, while an
-// outer relationship target carries its own handle in the row (rmp #2511).
-// Only the single-property write and label-set shapes are handled here; the
-// whole-entity forms travel [MergePattern.applySetAllAction].
-func (op *MergePattern) applyRelAction(srcKey, dstKey string, handle uint64, act *mergeAction, evalRow Row, evals map[string]ValueEvalFn) error {
-	if len(act.setLabels) > 0 {
-		// A relationship has no labels beyond its single type; SET r:Foo
-		// is rejected at compile time (sema), so this shape cannot occur
-		// for a relationship target. Defensive no-op.
-		return nil
-	}
-	v, parseErr := parsePropValue(act.value)
-	if parseErr != nil {
-		remove, resolved, val, evalErr := op.resolveNonLiteral(act, parseErr, evalRow, evals)
-		if evalErr != nil {
-			return evalErr
-		}
-		if remove {
-			// The merge-bound instance alone; -properties is gated on its own
-			// cells (#2501, rmp #3137).
-			return delRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key)
-		}
-		if !resolved {
-			return nil
-		}
-		v = val
-	}
-	if err := setRelPropByHandleOrPair(op.mutator, srcKey, dstKey, handle, act.key, v); err != nil {
-		return fmt.Errorf("exec: MergePattern: SetEdgeProperty: %w", err)
-	}
-	return nil
 }
 
 // resolveNonLiteral handles a MergePattern property-set action whose RHS did
