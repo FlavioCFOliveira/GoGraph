@@ -23,7 +23,8 @@ type hookCtx4078 struct {
 }
 
 func (c *hookCtx4078) Err() error {
-	if c.n--; c.n == 0 {
+	c.n--
+	if c.n == 0 {
 		c.hook()
 	}
 	return c.Context.Err()
