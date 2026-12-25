@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -222,8 +223,8 @@ type Indexes struct {
 	// counters move.
 	seam recheckSeam
 
-	tokCursors  sync.Pool // *TokenCursor
-	propCursors sync.Pool // *PropCursor
+	tokCursors  sync.Pool // *tokenScan
+	propCursors sync.Pool // *propScan
 	lookups     sync.Pool // *lookup
 	undone      sync.Pool // *undoneLog
 }
@@ -263,10 +264,22 @@ func New(ctx context.Context, cfg Config) (*Indexes, error) { //nolint:gocritic 
 	x.labels = TokenIndex{x: x, tree: lt, treeID: btree.TreeLabelIndex, entity: EntityNode}
 	x.types = TokenIndex{x: x, tree: rt, treeID: btree.TreeRelTypeIndex, entity: EntityRel}
 	x.cat.Store(&catalog{byTree: map[uint32]*PropIndex{}, byToken: [2]map[uint32][]*PropIndex{{}, {}}})
-	x.tokCursors.New = func() any { return new(TokenCursor) }
-	x.propCursors.New = func() any { return new(PropCursor) }
+	x.tokCursors.New = func() any { return new(tokenScan) }
+	x.propCursors.New = func() any { return new(propScan) }
 	x.lookups.New = func() any { return new(lookup) }
 	return x, nil
+}
+
+// errCursorClosed is the error of a closed [TokenCursor] or [PropCursor].
+var errCursorClosed = errors.New("index: cursor is closed")
+
+// readable returns why a cursor at s must not read on: ctx's error, or that the reader of s
+// has ended.
+func readable(ctx context.Context, s mvcc.Snapshot) error {
+	if s.Ended() {
+		return graph.ErrViewClosed
+	}
+	return ctx.Err()
 }
 
 // openSystemTree opens system tree id, creating it (one SMO record) the first

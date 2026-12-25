@@ -46,6 +46,9 @@ type synthBlock struct {
 // transaction's first write.
 func (t *Tx[N, W]) NextSynthKeyValue(ctx context.Context, seq *value.KeySequence) (_ uint64, err error) {
 	defer t.endWrite(&err)
+	if t.done.Load() {
+		return 0, ErrTxDone
+	}
 	if t.utx == nil {
 		if err := t.ensureWriter(ctx); err != nil {
 			return 0, err

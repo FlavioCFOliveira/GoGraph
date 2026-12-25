@@ -153,7 +153,7 @@ type Graph[N comparable, W any] struct {
 	admit *admission
 	work  workBuffers
 
-	txPool    sync.Pool // *Tx[N, W]
+	txPool    sync.Pool // *txWork[N, W]
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -214,7 +214,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 		// Components assembled outside Assemble carry no gate.
 		g.admit = newAdmission(admissionLimit(c.Status.Serving(), budgetShared(c.Budget)))
 	}
-	g.txPool.New = func() any { return newTx(g) }
+	g.txPool.New = func() any { return newTxWork(g) }
 	g.unacked, c.populating = c.populating, nil
 	g.unackedTurn = make(chan struct{}, 1)
 	return g, nil
@@ -420,7 +420,7 @@ func (g *Graph[N, W]) unpin(slot int) {
 func (g *Graph[N, W]) BeginRead() *Snapshot {
 	slot, s := g.pin()
 	st := &readState[N, W]{slot: slot}
-	st.view.g, st.view.snap, st.view.slot = g, s, slot
+	st.view.g, st.view.snap, st.view.slot = g, s.WithEnd(&st.view.closed), slot
 	st.snap = Snapshot{startTS: s.StartTS, state: st}
 	return &st.snap
 }
@@ -488,7 +488,9 @@ func (g *Graph[N, W]) View(ctx context.Context) (graph.View[N, W], error) {
 		return nil, err
 	}
 	slot, s := g.pin()
-	return &ReadView[N, W]{g: g, snap: s, slot: slot, owns: true}, nil
+	v := &ReadView[N, W]{g: g, slot: slot, owns: true}
+	v.snap = s.WithEnd(&v.closed)
+	return v, nil
 }
 
 // withRead runs fn on a view pinned for its duration.
@@ -623,8 +625,8 @@ func (g *Graph[N, W]) implicitWrite(ctx context.Context, fn func(tx *Tx[N, W]) e
 }
 
 // Begin starts an explicit write transaction: its snapshot is taken now and
-// it writes until [Tx.Commit] or [Tx.Rollback], which the caller must call
-// exactly once. A writer it blocks is refused at once rather than parked
+// it writes until [Tx.Commit] or [Tx.Rollback], one of which the caller must call. A
+// further call does nothing, so `defer tx.Rollback(ctx)` is a safe way to end it on every path. A writer it blocks is refused at once rather than parked
 // (mvcc.CommitStatus.MayWait): an explicit transaction may run caller code
 // across round-trips.
 //
@@ -646,7 +648,7 @@ func budgetShared(b *memtrack.Budget) int64 {
 	return b.Shared()
 }
 
-// begin takes a pooled transaction and starts it with txid flags and the
+// begin starts a transaction, on pooled working memory, with txid flags and the
 // wait queue it inherited. A bounded transaction is admitted first
 // ([admission]): it waits, in arrival order and bounded by ctx and
 // [DefaultAdmissionWait], while the
@@ -667,10 +669,11 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 			return nil, err
 		}
 	}
-	t, ok := g.txPool.Get().(*Tx[N, W])
+	w, ok := g.txPool.Get().(*txWork[N, W])
 	if !ok {
-		t = newTx(g)
+		w = newTxWork(g)
 	}
+	t := &Tx[N, W]{g: g, txWork: w}
 	t.admitted = bounded
 	t.start(flags, inherited)
 	return t, nil
@@ -687,7 +690,7 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // mvcc.ErrWaitBudgetExceeded. Any
 // other error of fn or of the commit is returned after the rollback. A panic of
 // fn rolls the transaction back and goes on to the caller. fn must
-// not keep tx after it returns and must be safe to run more than once.
+// not use tx after it returns and must be safe to run more than once.
 //
 // A commit is returned only once it is visible to new snapshots — once every
 // commit below its timestamp has been published too ([Graph.AwaitVisible]) —

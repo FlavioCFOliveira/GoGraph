@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 )
@@ -20,20 +21,23 @@ import (
 type CountCursor struct {
 	k   *Kernel
 	own *count.TxDeltas
-	ts  uint64
+	s   mvcc.Snapshot
 }
 
 // Counts returns the count cursor of snapshot s; own is the reader
 // transaction's uncommitted count deltas, nil for none.
 func (k *Kernel) Counts(s mvcc.Snapshot, own *count.TxDeltas) CountCursor {
-	return CountCursor{k: k, own: own, ts: s.StartTS}
+	return CountCursor{k: k, own: own, s: s}
 }
 
 // Count returns counter key at the cursor's snapshot and true, or false when
 // it must be computed by the exact path. Errors are those of the COUNTS tree
-// and ctx's.
+// and ctx's, and graph.ErrViewClosed once the reader of the snapshot has ended.
 func (c CountCursor) Count(ctx context.Context, key count.Key) (int64, bool, error) {
-	return c.k.counts.Count(ctx, key, c.ts, c.own)
+	if c.s.Ended() {
+		return 0, false, graph.ErrViewClosed
+	}
+	return c.k.counts.Count(ctx, key, c.s.StartTS, c.own)
 }
 
 // Nodes returns the number of nodes carrying label, or of all nodes for

@@ -21,6 +21,9 @@ import (
 // of its ctx and of the view's revocation.
 const scanCheckEvery = 1024
 
+// errTxViewEnded is the error of a read through the view of an ended transaction.
+var errTxViewEnded = fmt.Errorf("%w: %w", ErrTxDone, graph.ErrViewClosed)
+
 // ReadView is a read view of the store-backed graph at one snapshot: a reader
 // pinned in the horizon ([Graph.BeginRead], [Graph.View]) or a write
 // transaction's current statement ([Tx.View]). It is the Cypher paged read
@@ -60,9 +63,13 @@ func (v *ReadView[N, W]) PagedKernel() *kernel.Kernel { return v.g.c.Kernel }
 // view its start, its txid and its CURRENT statement cid, so a later call in
 // the same statement sees the writes of earlier statements only; for a
 // reader's view its start. A revoked revocable reader records
-// mvcc.ErrSnapshotTooOld as its read failure.
+// mvcc.ErrSnapshotTooOld as its read failure, and the view of an ended transaction
+// [ErrTxDone].
 func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
 	if v.tx != nil {
+		if v.tx.done.Load() {
+			v.PagedReadFailed(errTxViewEnded)
+		}
 		return v.tx.statementSnapshot()
 	}
 	if v.slot >= 0 && !v.closed.Load() && v.g.c.Horizon.Revoked(v.slot) {
@@ -75,7 +82,7 @@ func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
 func (v *ReadView[N, W]) PagedTokens() *record.TokenStore { return v.g.c.Tokens }
 
 // PagedCountDeltas returns the transaction's uncommitted count deltas, or nil
-// for a reader's view and a transaction that changed no counter.
+// for a reader's view and a transaction that changed no counter or has ended.
 func (v *ReadView[N, W]) PagedCountDeltas() *count.TxDeltas {
 	if v.tx == nil {
 		return nil
@@ -167,10 +174,13 @@ func (v *ReadView[N, W]) readErr(err error) error {
 }
 
 // check returns the error a read through the view starts with: ctx's, the
-// view closed, or a revoked snapshot.
+// view closed, its transaction ended, or a revoked snapshot.
 func (v *ReadView[N, W]) check(ctx context.Context) error {
 	if v.closed.Load() {
 		return graph.ErrViewClosed
+	}
+	if v.tx != nil && v.tx.done.Load() {
+		return errTxViewEnded
 	}
 	if err := ctx.Err(); err != nil {
 		return err

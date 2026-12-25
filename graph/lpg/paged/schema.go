@@ -111,6 +111,9 @@ func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ ui
 // version the transaction sees written (its own uncommitted CREATE
 // included), 0 for a definition without one; false when id has no entry.
 func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, error) {
+	if t.done.Load() {
+		return 0, false, ErrTxDone
+	}
 	v, ok, err := t.g.c.Schema.Head(ctx, id)
 	if err != nil || !ok {
 		return 0, false, storeerr.Map(err)

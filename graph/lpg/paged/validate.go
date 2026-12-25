@@ -53,6 +53,9 @@ func (t *Tx[N, W]) validateProps(ctx context.Context, props []Property) error {
 // does not exist at the transaction's view. It writes nothing.
 func (t *Tx[N, W]) ValidateNode(ctx context.Context, id uint64) (err error) {
 	defer func() { err = storeerr.Map(err) }()
+	if t.done.Load() {
+		return ErrTxDone
+	}
 	nv, ok := t.g.Validator().(value.NodeValidator)
 	if !ok {
 		return nil

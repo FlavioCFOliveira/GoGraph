@@ -704,7 +704,7 @@ func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created boo
 
 // NodeID returns the id of the node keyed key as the transaction sees it.
 func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
-	if t.done {
+	if t.done.Load() {
 		return 0, false, ErrTxDone
 	}
 	vb, charged := t.g.work.visBufs.get()
@@ -715,6 +715,10 @@ func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
 
 // NodeKey returns the user key of node id, or false for a node without one.
 func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
+	if t.done.Load() {
+		var zero N
+		return zero, false, ErrTxDone
+	}
 	key, ok, err := t.g.keys.KeyOf(ctx, id)
 	return key, ok, storeerr.Map(err)
 }

@@ -40,25 +40,46 @@ import (
 // statements only (gap analysis §13.7); the direct reads of this type
 // ([Tx.NodeID], [Tx.Snapshot]) see every own write.
 //
+// # End
+//
+// Commit or Rollback ends a Tx, and it is never used for another transaction: a second
+// Commit or Rollback returns [ErrTxDone] and does nothing, so `defer tx.Rollback(ctx)` after
+// [Graph.Begin] is safe. Every other method that can fail returns ErrTxDone too, and the views,
+// snapshots and kernel cursors taken from it read nothing any more.
+//
 // A Tx is owned by one goroutine; only its view's seam methods may be called
-// by the goroutines of its statement. It must not be used after Commit or
-// Rollback.
+// by the goroutines of its statement.
 type Tx[N comparable, W any] struct {
 	g *Graph[N, W]
+	// txWork is the working memory, taken from the graph's pool for the life of the
+	// transaction and nil once it has ended. The Tx itself is never pooled: the caller still
+	// holds it (rmp #4079).
+	*txWork[N, W]
 
+	startTS uint64
+	txid    atomic.Uint64
+	cid     atomic.Uint32
+	// done is set when the transaction ends. The snapshots of the transaction are bound to
+	// it (mvcc.Snapshot.WithEnd).
+	done atomic.Bool
+	// readErr is the first read failure recorded by the transaction's views;
+	// the transaction cannot commit once it is set.
+	readErr atomic.Pointer[error]
+	// doom is the conflict that doomed the transaction, once it has ended.
+	doom *mvcc.Conflict
+}
+
+// txWork is the state and the working memory of one transaction at a time.
+type txWork[N comparable, W any] struct {
 	flags     uint64
 	inherited mvcc.WaitQueue
 	entered   bool
 	// keepQ, when set ([Graph.UpdateTS] for a writer woken by a hand-off),
 	// receives the wait queue the transaction holds if it does not commit,
 	// instead of handing it on (task 3550): the writer keeps its place.
-	keepQ   *mvcc.WaitQueue
-	slot    int
-	startTS uint64
-	done    bool
+	keepQ *mvcc.WaitQueue
+	slot  int
 
-	txid atomic.Uint64
-	cid  atomic.Uint32
 	info *mvcc.CommitInfo
 	utx  *undo.Tx
 
@@ -66,14 +87,14 @@ type Tx[N comparable, W any] struct {
 	claims   *record.Claims
 	// denseSeen is what the transaction knows of the nodes with a dense adjacency it wrote to.
 	denseSeen record.DenseSeen
-	deltas    count.TxDeltas
+	// deltas are the count deltas; deltasLent reports that a caller got them
+	// ([Tx.CountDeltas]) and may still hold them when the transaction has ended.
+	deltas     *count.TxDeltas
+	deltasLent atomic.Bool
 	// creads is the read set of the count deltas, re-checked at commit
 	// (countreads.go, D593).
 	creads   countReads
 	prepared bool
-	// readErr is the first read failure recorded by the transaction's views;
-	// the transaction cannot commit once it is set.
-	readErr atomic.Pointer[error]
 	// writeErr is the first write failure that left a part of its change in
 	// the transaction; settled is utx.Writes() at the end of the last write
 	// that left none ([Tx.endWrite]).
@@ -101,9 +122,9 @@ type Tx[N comparable, W any] struct {
 	createdIDs []uint64
 }
 
-// newTx returns an unstarted transaction of g with its working memory.
-func newTx[N comparable, W any](g *Graph[N, W]) *Tx[N, W] {
-	t := &Tx[N, W]{g: g}
+// newTxWork returns the working memory of a transaction of g.
+func newTxWork[N comparable, W any](g *Graph[N, W]) *txWork[N, W] {
+	t := &txWork[N, W]{deltas: new(count.TxDeltas)}
 	t.claims = record.NewClaims(&t.claimant, g.c.Dense)
 	t.scratch.init()
 	return t
@@ -112,19 +133,17 @@ func newTx[N comparable, W any](g *Graph[N, W]) *Tx[N, W] {
 // start begins the transaction: register the snapshot (register before
 // reading the clock, mvcc.Horizon.EnterHolding), reset the claim state, cid 1.
 func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
-	t.flags, t.inherited, t.entered, t.done, t.keepQ = flags, inherited, false, false, nil
+	t.flags, t.inherited, t.entered, t.keepQ = flags, inherited, false, nil
 	t.slot = t.g.c.Horizon.EnterHolding()
 	t.startTS = t.g.c.Clock.ReadTS()
 	t.g.c.Horizon.Publish(t.slot, t.startTS)
 	t.claimant.Reset(t.g.c.Status, t.startTS)
 	t.claims.Reset(&t.claimant)
-	t.txid.Store(0)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared, t.pastLimit = nil, nil, false, false
-	t.readErr.Store(nil)
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
-	t.g.c.Counts.Bind(&t.deltas)
+	t.g.c.Counts.Bind(t.deltas)
 	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
@@ -153,7 +172,7 @@ func (t *Tx[N, W]) StartTS() uint64 { return t.startTS }
 // [ErrInvalidConfig] for a transaction that is not bounded: an explicit
 // transaction keeps one snapshot (snapshot isolation, first updater wins).
 func (t *Tx[N, W]) AdvanceSnapshot() (bool, error) {
-	if t.done {
+	if t.done.Load() {
 		return false, ErrTxDone
 	}
 	if t.flags&mvcc.BoundedTxBit == 0 {
@@ -182,26 +201,34 @@ func (t *Tx[N, W]) NextStatement() uint32 { return t.cid.Add(1) }
 // Snapshot returns the snapshot the transaction's own direct reads use: its
 // start, its txid and every own write.
 func (t *Tx[N, W]) Snapshot() mvcc.Snapshot {
-	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: mvcc.AllOwnWrites}
+	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: mvcc.AllOwnWrites}.WithEnd(&t.done)
 }
 
 // statementSnapshot is the snapshot of the current statement's reads: own
 // writes of earlier statements only.
 func (t *Tx[N, W]) statementSnapshot() mvcc.Snapshot {
-	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: t.cid.Load()}
+	return mvcc.Snapshot{StartTS: t.startTS, TxID: t.txid.Load(), CID: t.cid.Load()}.WithEnd(&t.done)
 }
 
 // CountDeltas returns the transaction's uncommitted count deltas, or nil when
-// it has none.
+// it has none or has ended. They are empty once the transaction has ended.
 func (t *Tx[N, W]) CountDeltas() *count.TxDeltas {
-	if t.deltas.Empty() {
+	if t.done.Load() || t.deltas.Empty() {
 		return nil
 	}
-	return &t.deltas
+	if !t.deltasLent.Load() {
+		t.deltasLent.Store(true) // the goroutines of a statement ask for them together
+	}
+	return t.deltas
 }
 
 // Doomed returns the conflict that doomed the transaction, or nil.
-func (t *Tx[N, W]) Doomed() *mvcc.Conflict { return t.claimant.Doomed() }
+func (t *Tx[N, W]) Doomed() *mvcc.Conflict {
+	if t.done.Load() {
+		return t.doom
+	}
+	return t.claimant.Doomed()
+}
 
 // View returns the read view of the transaction's current statement: the
 // Cypher paged read seam over the transaction's snapshot and cid. It stays
@@ -239,6 +266,13 @@ func (t *Tx[N, W]) ReadFailure() error {
 func (t *Tx[N, W]) endWrite(errp *error) { //nolint:gocritic // ptrToRefParam: a deferred call sets the named result
 	r := recover()
 	err := *errp
+	if t.done.Load() { // it ended before the write, which did nothing
+		if r != nil {
+			panic(r)
+		}
+		*errp = ErrTxDone
+		return
+	}
 	if r != nil {
 		err = fmt.Errorf("panic in a write: %v", r)
 	}
@@ -288,8 +322,11 @@ func (t *Tx[N, W]) writeFailure() error {
 }
 
 // AddDegree implements record.DegreeDeltas: the dense degree counters of
-// the transaction's adjacency writes.
+// the transaction's adjacency writes. It does nothing once the transaction has ended.
 func (t *Tx[N, W]) AddDegree(node uint64, relType uint32, d record.Dir, delta int64) {
+	if t.done.Load() {
+		return
+	}
 	t.deltas.Add(count.DegreeKey(node, relType, keyDir(d)), delta)
 }
 
@@ -307,7 +344,7 @@ func keyDir(d record.Dir) count.KeyDir {
 
 // checkUsable refuses a write of an ended, doomed or failed transaction.
 func (t *Tx[N, W]) checkUsable(ctx context.Context) error {
-	if t.done {
+	if t.done.Load() {
 		return ErrTxDone
 	}
 	if err := ctx.Err(); err != nil {
@@ -359,7 +396,7 @@ func init() {
 // a caller that takes a lock of its own around its writes calls it before that
 // lock, through internal/admitseam (rmp #4011).
 func (t *Tx[N, W]) admitWriter(ctx context.Context) error {
-	if t.done {
+	if t.done.Load() {
 		return ErrTxDone
 	}
 	if t.admitted {
@@ -466,7 +503,7 @@ func (t *Tx[N, W]) chainWrite(owner uint64) record.ChainWrite {
 // valid until the next spiller call. A version written from scratch may take
 // record.MaxPackedChains packed chains (keeps nil); one that keeps the
 // out-of-line values of the block keeps takes what that block leaves
-// (record.ChainTx.Keeps). It is a field of the pooled Tx rather
+// (record.ChainTx.Keeps). It is a field of the pooled working memory rather
 // than a composite literal: a &record.ChainTx{} literal escapes through the
 // record.Spiller interface and cost one allocation per property write
 // (task 3527). finish clears it.
@@ -514,8 +551,8 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // record is being written, which for a record of many count deltas is a write of
 // up to 16 MiB.
 //
-// The transaction ends whatever Commit returns. [Tx.CommitTS] is Commit
-// reporting the commit timestamp.
+// The transaction ends whatever Commit returns; a second call returns [ErrTxDone].
+// [Tx.CommitTS] is Commit reporting the commit timestamp.
 func (t *Tx[N, W]) Commit(ctx context.Context) error {
 	_, err := t.CommitTS(ctx)
 	return err
@@ -528,10 +565,13 @@ func (t *Tx[N, W]) Commit(ctx context.Context) error {
 // this one blocks then waits for it to end instead of being refused with a
 // serialization conflict, and reports the violation when it committed. A
 // caller that runs commit-time checks marks the transaction before them;
-// [Tx.CommitTS] marks it in any case. It is idempotent and a no-op for a
-// transaction that wrote nothing or has ended.
+// [Tx.CommitTS] marks it in any case. It is idempotent, a no-op for a
+// transaction that wrote nothing, and returns [ErrTxDone] for one that has ended.
 func (t *Tx[N, W]) MarkCommitting() error {
-	if t.done || t.utx == nil {
+	if t.done.Load() {
+		return ErrTxDone
+	}
+	if t.utx == nil {
 		return nil
 	}
 	return t.g.c.Status.MarkCommitting(t.txid.Load())
@@ -557,7 +597,7 @@ func (t *Tx[N, W]) MarkCommitting() error {
 // unknown the store fail-stops, as on a failed group commit. No panic leaves
 // the timestamp unfinished, which would park every later commit and Close.
 func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
-	if t.done {
+	if t.done.Load() {
 		return 0, ErrTxDone
 	}
 	defer t.finish()
@@ -605,7 +645,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if err := t.deltasErr(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
-	if err := g.c.Counts.Prepare(&t.deltas); err != nil {
+	if err := g.c.Counts.Prepare(t.deltas); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	t.prepared = true
@@ -663,7 +703,7 @@ const (
 // rolled back and the caller fail-stops the store.
 func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 	t.g.c.Clock.AbandonCommit(t.info, ts)
-	t.g.c.Counts.Abandon(&t.deltas)
+	t.g.c.Counts.Abandon(t.deltas)
 	t.prepared = false
 }
 
@@ -680,7 +720,7 @@ func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	if err := g.c.Status.Commit(txid, ts); err != nil {
 		return g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
-	g.c.Counts.Apply(t.utx.Stream(), ts, &t.deltas)
+	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
 	t.prepared = false
 	g.c.Clock.PublishCommit(t.info, ts)
 	t.utx.Release()
@@ -744,7 +784,7 @@ func (t *Tx[N, W]) settlePanickedCommit(ctx context.Context, stage int, ts uint6
 func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v value.PropertyValue, id uint64) (err error) {
 	defer t.endWrite(&err)
 	defer func() {
-		if err != nil && !t.done {
+		if err != nil && !t.done.Load() {
 			t.failWrite(err)
 		}
 	}()
@@ -760,9 +800,10 @@ func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v valu
 // waiters it blocked are released. When ctx ends first the rest of the
 // rollback is finished by the background pool and Rollback returns ctx's
 // error; the transaction stays invisible throughout. The transaction ends
-// whatever Rollback returns.
+// whatever Rollback returns. Once it has ended, by Commit too, Rollback returns
+// [ErrTxDone] and does nothing.
 func (t *Tx[N, W]) Rollback(ctx context.Context) error {
-	if t.done {
+	if t.done.Load() {
 		return ErrTxDone
 	}
 	defer t.finish()
@@ -773,7 +814,7 @@ func (t *Tx[N, W]) Rollback(ctx context.Context) error {
 func (t *Tx[N, W]) rollback(ctx context.Context) error {
 	g := t.g
 	if t.prepared {
-		g.c.Counts.Abandon(&t.deltas)
+		g.c.Counts.Abandon(t.deltas)
 		t.prepared = false
 	}
 	if d := t.claimant.Doomed(); d != nil {
@@ -832,10 +873,11 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 
 // finish releases the snapshot, hands an unused inherited wait queue on —
 // or moves it into keepQ, whose owner hands it on or enters its next attempt
-// with it — returns the admission slot and returns the transaction to the
-// pool.
+// with it — returns the admission slot and returns the working memory to the
+// pool. The Tx keeps what its methods answer after the end.
 func (t *Tx[N, W]) finish() {
-	t.done = true
+	t.doom = t.claimant.Doomed()
+	t.done.Store(true) // before the horizon lets go of what the snapshots read
 	if t.keepQ != nil {
 		*t.keepQ = t.keepQ.Concat(t.inherited)
 		t.keepQ = nil
@@ -850,10 +892,22 @@ func (t *Tx[N, W]) finish() {
 	}
 	t.scratch.trim()
 	t.deltas.Reset()
+	if t.deltasLent.Load() {
+		t.deltasLent.Store(false)
+		t.deltas = new(count.TxDeltas) // the caller may still read the old ones
+	}
 	t.denseSeen.Reset()
 	t.spill = record.ChainTx{}
-	t.g.txPool.Put(t)
+	w := t.txWork
+	t.txWork = nil
+	t.g.txPool.Put(w)
 }
 
-// CreatedNodes appends the ids of the nodes the transaction created to dst.
-func (t *Tx[N, W]) CreatedNodes(dst []uint64) []uint64 { return append(dst, t.createdIDs...) }
+// CreatedNodes appends the ids of the nodes the transaction created to dst; an ended
+// transaction appends nothing.
+func (t *Tx[N, W]) CreatedNodes(dst []uint64) []uint64 {
+	if t.done.Load() {
+		return dst
+	}
+	return append(dst, t.createdIDs...)
+}

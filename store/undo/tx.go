@@ -878,7 +878,10 @@ func (tx *Tx) checkActiveTxHdr(f uint32, off int) error {
 // published or its rollback ended; the caller then gives the stream up in the
 // commit-status table (mvcc.CommitStatus.Release / Abort), so the next owner
 // finds it free here. A prepared record is cancelled and the tail pin dropped.
-// The Tx must not be used afterwards. Release is idempotent.
+// The Tx must not be used afterwards, and its owner drops every reference to it: it goes to
+// a pool, and a second Release after the next [Store.Begin] would end the transaction that
+// has it then. It has one owner at a time, the write transaction (graph/lpg/paged) or the
+// [RollbackPool].
 func (tx *Tx) Release() {
 	s := tx.s
 	if s == nil {

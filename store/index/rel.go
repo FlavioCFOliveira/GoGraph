@@ -163,7 +163,7 @@ func (c *RelCursor) nextLookup() bool {
 	t := c.tc
 	x := t.t.x
 	for !t.done {
-		if err := t.ctx.Err(); err != nil {
+		if err := readable(t.ctx, t.s); err != nil {
 			return c.fail(err)
 		}
 		if t.bits == 0 {
@@ -196,21 +196,21 @@ func (c *RelCursor) nextLookup() bool {
 func (c *RelCursor) nextProp() bool {
 	pc := c.pc
 	for !pc.done {
-		if err := pc.ctx.Err(); err != nil {
+		if err := readable(pc.ctx, pc.s); err != nil {
 			return c.fail(err)
 		}
-		if pc.bc == nil {
+		if !pc.open {
 			if pc.ri >= pc.nr {
 				pc.done = true
 				return c.fail(nil)
 			}
 			r := &pc.ranges[pc.ri]
-			pc.bc = pc.p.tree.Seek(pc.ctx, pc.bytesOf(r.treeLo), pc.bytesOf(r.treeHi))
+			pc.bc, pc.open = *pc.p.tree.Seek(pc.ctx, pc.bytesOf(r.treeLo), pc.bytesOf(r.treeHi)), true
 		}
 		if !pc.bc.Next() {
 			err := pc.bc.Err()
 			pc.bc.Close()
-			pc.bc = nil
+			pc.open = false
 			pc.ri++
 			if err != nil {
 				return c.fail(err)

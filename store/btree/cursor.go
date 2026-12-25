@@ -152,8 +152,13 @@ func copyWords(w []uint64, img *[PageSize]byte, from, to int) {
 //
 // A Cursor is owned by one goroutine and is not safe for concurrent use. Key,
 // Value and Flags are valid until the next call to Next or Close. Next
-// allocates nothing.
-type Cursor struct {
+// allocates nothing. A closed cursor returns no entry, its Err is not nil, and a
+// second Close does nothing: what Close gives back for another cursor is the state, never
+// the Cursor the caller holds (rmp #4079).
+type Cursor struct{ *scan }
+
+// scan is the state of a [Cursor], pooled by its tree's env.
+type scan struct {
 	img   [PageSize]byte
 	loBuf [maxKeyBuf]byte
 	hiBuf [maxKeyBuf]byte
@@ -194,17 +199,24 @@ const (
 	cursorDone
 )
 
-// scan is the pooled cursor type.
-type scan = Cursor
+// errCursorClosed is the error of a [Cursor] that was closed.
+var errCursorClosed = errors.New("btree: cursor is closed")
+
+// closedScan is the state of every closed cursor. Nothing writes to it.
+var closedScan = &scan{err: errCursorClosed, state: cursorDone}
 
 // Seek returns a cursor over the entries with lo <= key < hi; a nil lo means
 // from the first entry, a nil hi up to the last. Bounds are validated as keys
 // (an invalid bound makes the first Next fail with the error). The cursor
 // holds no latch between calls; Close returns it to the tree's pool.
 func (t *Tree) Seek(ctx context.Context, lo, hi []byte) *Cursor {
-	c, _ := t.env.scans.Get().(*Cursor)
+	return &Cursor{t.seek(ctx, lo, hi)} // small enough to inline, so a cursor that stays local is not allocated
+}
+
+func (t *Tree) seek(ctx context.Context, lo, hi []byte) *scan {
+	c, _ := t.env.scans.Get().(*scan)
 	if c == nil {
-		c = new(Cursor)
+		c = new(scan)
 	}
 	// A copy, so that a caller's sub-tree handle ([Forest.Subtree]) does not
 	// escape: one allocation per seek (rmp #3535). A Tree never changes.
@@ -231,7 +243,7 @@ func (t *Tree) Seek(ctx context.Context, lo, hi []byte) *Cursor {
 
 // Next advances to the next entry and reports whether there is one. It
 // returns false at the end of the range or on an error (see Err).
-func (c *Cursor) Next() bool {
+func (c *scan) Next() bool {
 	if c.state == cursorDone {
 		return false
 	}
@@ -295,7 +307,7 @@ func (c *Cursor) Next() bool {
 // the seek read: only then is the copy the entry of that leaf version. A torn
 // read can only produce offsets the clamps keep inside the page; it then fails
 // the validation.
-func (c *Cursor) loadEntry(i int) bool {
+func (c *scan) loadEntry(i int) bool {
 	t := c.t
 	if t.desc.Layout == LayoutFixed {
 		w := t.desc.widthAt(c.n.level)
@@ -318,7 +330,7 @@ func (c *Cursor) loadEntry(i int) bool {
 }
 
 // fail records err and ends the cursor.
-func (c *Cursor) fail(err error) bool {
+func (c *scan) fail(err error) bool {
 	c.err, c.state = err, cursorDone
 	c.key, c.val = nil, nil
 	return false
@@ -326,7 +338,7 @@ func (c *Cursor) fail(err error) bool {
 
 // seekLeaf copies the leaf covering key (nil: the first leaf) and positions
 // at its first entry >= key, or > key when after is set.
-func (c *Cursor) seekLeaf(key []byte, after bool) error {
+func (c *scan) seekLeaf(key []byte, after bool) error {
 	t, e := c.t, c.t.env
 	var p path
 	var failed waitFrame
@@ -417,7 +429,7 @@ func (c *Cursor) seekLeaf(key []byte, after bool) error {
 // page) also changes the leaf, so an unchanged leaf whose right sibling does
 // not link back is a broken chain. Two concurrent modifications in a row can
 // make the same right page fail twice; that is not corruption.
-func (c *Cursor) moveRight() error {
+func (c *scan) moveRight() error {
 	t, e := c.t, c.t.env
 	right := c.n.right
 	if right == 0 {
@@ -468,27 +480,29 @@ func (c *Cursor) moveRight() error {
 }
 
 // hasLastKey reports whether the cursor has returned an entry yet.
-func (c *Cursor) hasLastKey() bool { return c.key != nil }
+func (c *scan) hasLastKey() bool { return c.key != nil }
 
 // Key returns the current entry's key; it aliases the cursor's copy.
-func (c *Cursor) Key() []byte { return c.key }
+func (c *scan) Key() []byte { return c.key }
 
 // Value returns the current entry's value; it aliases the cursor's copy.
-func (c *Cursor) Value() []byte { return c.val }
+func (c *scan) Value() []byte { return c.val }
 
 // Flags returns the current entry's flags (0 for FIXED trees).
-func (c *Cursor) Flags() EntryFlags { return c.flags }
+func (c *scan) Flags() EntryFlags { return c.flags }
 
 // Err returns the error that ended the iteration, or nil.
-func (c *Cursor) Err() error { return c.err }
+func (c *scan) Err() error { return c.err }
 
-// Close ends the iteration and returns the cursor to its tree's pool. The
-// cursor must not be used afterwards.
+// Close ends the iteration and returns its state to the tree's pool. Closing a closed or
+// zero cursor does nothing.
 func (c *Cursor) Close() {
-	if c.t == nil {
+	s := c.scan
+	if s == nil || s == closedScan {
 		return
 	}
-	e := c.t.env
-	c.t, c.ctx, c.key, c.val, c.err, c.lw = nil, nil, nil, nil, nil, nil
-	e.scans.Put(c)
+	c.scan = closedScan
+	e := s.t.env
+	s.t, s.ctx, s.key, s.val, s.err, s.lw = nil, nil, nil, nil, nil, nil
+	e.scans.Put(s)
 }

@@ -470,9 +470,8 @@ func (g *Graph[N, W]) tokenNames(ctx context.Context, kind record.TokenKind, tok
 // relationship handles are relationship ids. Its reads see every write the
 // transaction made ([Tx.Snapshot]). Like Tx, it is driven by one goroutine.
 //
-// ended is set by Commit and Rollback: the Tx returns to the graph's pool when
-// it ends and may then serve another transaction, so every later use of x is
-// refused with [ErrTxDone] without touching t.
+// ended is set by Commit and Rollback: every later use of x is refused with
+// [ErrTxDone] without touching t.
 type lpgTx[N comparable, W any] struct {
 	t     *Tx[N, W]
 	ended bool

@@ -161,6 +161,14 @@ func seekGroup(v value.PropertyValue) (group, value.TemporalKind, bool) {
 // lists have many encodings, and with an error wrapping
 // record.ErrInvalidValue for a value the property store refuses.
 func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*PropCursor, error) {
+	c, err := p.seekEqual(ctx, v, s)
+	if err != nil {
+		return nil, err
+	}
+	return &PropCursor{c}, nil // inlined, as btree.Tree.Seek is
+}
+
+func (p *PropIndex) seekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*propScan, error) {
 	c := p.cursor(ctx, s)
 	var err error
 	switch v.Kind() {
@@ -183,7 +191,7 @@ func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc
 		elems, _ := v.List()
 		for _, e := range elems {
 			if k := e.Kind(); k == value.PropInt64 || k == value.PropFloat64 || zoned(e) {
-				c.Close()
+				c.release()
 				return nil, ErrUnsupportedSeek
 			}
 		}
@@ -198,7 +206,7 @@ func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc
 		err = c.addPoint(v)
 	}
 	if err != nil {
-		c.Close()
+		c.release()
 		return nil, err
 	}
 	return c, nil
@@ -214,6 +222,14 @@ func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc
 // fails with ErrUnsupportedSeek for a bound of a kind openCypher does not
 // order (byte arrays, lists, points, durations).
 func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot) (*PropCursor, error) {
+	c, err := p.seekRange(ctx, lo, hi, s)
+	if err != nil {
+		return nil, err
+	}
+	return &PropCursor{c}, nil // inlined, as btree.Tree.Seek is
+}
+
+func (p *PropIndex) seekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot) (*propScan, error) {
 	c := p.cursor(ctx, s)
 	if lo == nil && hi == nil {
 		c.ranges[0] = seekRange{}
@@ -228,7 +244,7 @@ func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapsho
 		}
 		bg, btk, ok := seekGroup(b.Value)
 		if !ok {
-			c.Close()
+			c.release()
 			return nil, ErrUnsupportedSeek
 		}
 		if g != groupNone && (bg != g || btk != tk) {
@@ -243,7 +259,7 @@ func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapsho
 		err = c.addClassRange(lo, hi)
 	}
 	if err != nil {
-		c.Close()
+		c.release()
 		return nil, err
 	}
 	return c, nil
@@ -254,11 +270,18 @@ func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapsho
 // key range.
 //
 // A PropCursor is owned by one goroutine and is not safe for concurrent use.
-// ID is valid after a Next that returned true.
-type PropCursor struct {
+// ID is valid after a Next that returned true. A closed cursor returns nothing, its Err is
+// not nil, and a second Close does nothing ([btree.Cursor]).
+type PropCursor struct{ *propScan }
+
+// closedPropScan is the state of every closed cursor. Nothing writes to it.
+var closedPropScan = &propScan{err: errCursorClosed, done: true}
+
+// propScan is the pooled state of a [PropCursor].
+type propScan struct {
 	p      *PropIndex
 	ctx    context.Context //nolint:containedctx // the seek's context, checked by every Next
-	bc     *btree.Cursor
+	bc     btree.Cursor    // set while open
 	lk     *lookup
 	err    error
 	buf    []byte
@@ -266,21 +289,22 @@ type PropCursor struct {
 	ranges [maxSeekRanges]seekRange
 	id     uint64
 	nr, ri int
+	open   bool
 	done   bool
 }
 
 // cursor takes a pooled cursor for a seek of p at s.
-func (p *PropIndex) cursor(ctx context.Context, s mvcc.Snapshot) *PropCursor {
-	c, _ := p.x.propCursors.Get().(*PropCursor)
+func (p *PropIndex) cursor(ctx context.Context, s mvcc.Snapshot) *propScan {
+	c, _ := p.x.propCursors.Get().(*propScan)
 	if c == nil {
-		c = new(PropCursor)
+		c = new(propScan)
 	}
 	lk, _ := p.x.lookups.Get().(*lookup)
 	if lk == nil {
 		lk = new(lookup)
 	}
 	buf := c.buf[:0]
-	*c = PropCursor{p: p, ctx: ctx, s: s, lk: lk, buf: buf}
+	*c = propScan{p: p, ctx: ctx, s: s, lk: lk, buf: buf}
 	return c
 }
 
@@ -288,14 +312,14 @@ func (p *PropIndex) cursor(ctx context.Context, s mvcc.Snapshot) *PropCursor {
 const twoTo63 = 9223372036854775808.0
 
 // push appends b to the cursor's scratch and returns its span.
-func (c *PropCursor) push(b []byte) span {
+func (c *propScan) push(b []byte) span {
 	off := len(c.buf)
 	c.buf = append(c.buf, b...)
 	return span{off: off, n: len(b), set: true}
 }
 
 // bytesOf returns the bytes of sp.
-func (c *PropCursor) bytesOf(sp span) []byte {
+func (c *propScan) bytesOf(sp span) []byte {
 	if !sp.set {
 		return nil
 	}
@@ -306,7 +330,7 @@ func (c *PropCursor) bytesOf(sp span) []byte {
 // with its exclusivity): the tree scans from lo's 256-byte prefix to the
 // successor of hi's, so an oversize entry whose prefix overlaps the bounds is
 // visited, and every entry is then filtered on its full encoding.
-func (c *PropCursor) addEncRange(lo, hi []byte, loExcl, hiExcl bool) {
+func (c *propScan) addEncRange(lo, hi []byte, loExcl, hiExcl bool) {
 	if c.nr == maxSeekRanges {
 		return
 	}
@@ -327,7 +351,7 @@ func (c *PropCursor) addEncRange(lo, hi []byte, loExcl, hiExcl bool) {
 }
 
 // addIntRange adds the Int64 range [lo, hi] when it is not empty.
-func (c *PropCursor) addIntRange(lo, hi int64) {
+func (c *propScan) addIntRange(lo, hi int64) {
 	if lo > hi {
 		return
 	}
@@ -337,7 +361,7 @@ func (c *PropCursor) addIntRange(lo, hi int64) {
 
 // addFloatRange adds the Float64 range [lo, hi] when it is not empty; neither
 // end is NaN.
-func (c *PropCursor) addFloatRange(lo, hi float64) {
+func (c *propScan) addFloatRange(lo, hi float64) {
 	if lo > hi {
 		return
 	}
@@ -346,7 +370,7 @@ func (c *PropCursor) addFloatRange(lo, hi float64) {
 }
 
 // addPoint adds the equality range of v's encoding.
-func (c *PropCursor) addPoint(v value.PropertyValue) error {
+func (c *propScan) addPoint(v value.PropertyValue) error {
 	mark := len(c.buf)
 	enc, err := appendKeyVia(c.buf, &c.lk.val, v)
 	if err != nil {
@@ -374,7 +398,7 @@ func (c *PropCursor) addPoint(v value.PropertyValue) error {
 
 // addClassRange adds the range of a non-numeric class between the encodings
 // of lo and hi; an unbounded end stops at the class boundary.
-func (c *PropCursor) addClassRange(lo, hi *Bound) error {
+func (c *propScan) addClassRange(lo, hi *Bound) error {
 	var class byte
 	var loEnc, hiEnc []byte
 	mark := len(c.buf)
@@ -464,7 +488,7 @@ func instantEnd(enc []byte, after bool) []byte {
 // addNumericRange adds one Int64 and one Float64 range admitting exactly the
 // numbers between lo and hi (openCypher compares integers and floats as
 // numbers); an unbounded end spans its kind, NaN excluded.
-func (c *PropCursor) addNumericRange(lo, hi *Bound) {
+func (c *propScan) addNumericRange(lo, hi *Bound) {
 	iLo, iHi := int64(math.MinInt64), int64(math.MaxInt64)
 	fLo, fHi := math.Inf(-1), math.Inf(1)
 	intOK, floatOK := true, true
@@ -618,7 +642,7 @@ func cmpIntFloat(i int64, f float64) int {
 }
 
 // admits reports whether the full encoding enc lies within r's exact bounds.
-func (c *PropCursor) admits(r *seekRange, enc []byte) bool {
+func (c *propScan) admits(r *seekRange, enc []byte) bool {
 	if r.lo.set {
 		if cmp := bytes.Compare(enc, c.bytesOf(r.lo)); cmp < 0 || (cmp == 0 && r.loExcl) {
 			return false
@@ -634,23 +658,23 @@ func (c *PropCursor) admits(r *seekRange, enc []byte) bool {
 
 // Next advances to the next admitted entity and reports whether there is
 // one. It returns false at the end of the seek or on an error (see Err).
-func (c *PropCursor) Next() bool {
+func (c *propScan) Next() bool {
 	for !c.done {
-		if err := c.ctx.Err(); err != nil {
+		if err := readable(c.ctx, c.s); err != nil {
 			return c.fail(err)
 		}
-		if c.bc == nil {
+		if !c.open {
 			if c.ri >= c.nr {
 				c.done = true
 				return false
 			}
 			r := &c.ranges[c.ri]
-			c.bc = c.p.tree.Seek(c.ctx, c.bytesOf(r.treeLo), c.bytesOf(r.treeHi))
+			c.bc, c.open = *c.p.tree.Seek(c.ctx, c.bytesOf(r.treeLo), c.bytesOf(r.treeHi)), true
 		}
 		if !c.bc.Next() {
 			err := c.bc.Err()
 			c.bc.Close()
-			c.bc = nil
+			c.open = false
 			c.ri++
 			if err != nil {
 				return c.fail(err)
@@ -681,30 +705,38 @@ func (c *PropCursor) Next() bool {
 }
 
 // fail ends the iteration with err.
-func (c *PropCursor) fail(err error) bool {
+func (c *propScan) fail(err error) bool {
 	c.err, c.done = err, true
 	return false
 }
 
 // ID returns the current entity id.
-func (c *PropCursor) ID() uint64 { return c.id }
+func (c *propScan) ID() uint64 { return c.id }
 
 // Err returns the error that ended the iteration, or nil.
-func (c *PropCursor) Err() error { return c.err }
+func (c *propScan) Err() error { return c.err }
 
-// Close ends the iteration and returns the cursor to its pool. The cursor
-// must not be used afterwards.
-func (c *PropCursor) Close() {
-	x := c.p.x
-	if c.bc != nil {
-		c.bc.Close()
+// Close ends the iteration and returns its state to the pool. Closing a closed or zero
+// cursor does nothing.
+func (h *PropCursor) Close() {
+	c := h.propScan
+	if c == nil || c == closedPropScan {
+		return
 	}
+	h.propScan = closedPropScan
+	c.release()
+}
+
+// release returns c to the pool.
+func (c *propScan) release() {
+	x := c.p.x
+	c.bc.Close()
 	c.lk.trim()
 	x.lookups.Put(c.lk)
 	buf := c.buf[:0]
 	if cap(buf) > maxRetainedBytes {
 		buf = nil
 	}
-	*c = PropCursor{buf: buf}
+	*c = propScan{buf: buf}
 	x.propCursors.Put(c)
 }
