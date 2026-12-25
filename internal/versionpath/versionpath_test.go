@@ -93,8 +93,15 @@ func TestPathsAreBounded(t *testing.T) {
 			t.Fatalf("%d steps kept, %d counted, at most %d wanted", n, p.n, maxSteps)
 		}
 	}
-	walk(&p, 99, maxSteps+10, 1, 0)
-	if _, _, ok := p.Superseder(rec(99, 5, 5)); ok {
-		t.Error("a path longer than the bound was kept")
+	for _, longer := range []int{maxSteps + 10, 5*maxSteps/2 + 3} { // its oldest part is kept
+		walk(&p, 99, longer, 1, 0)
+		for _, n := range []int{1, 5, maxSteps - 1} {
+			if ptr, _, ok := p.Superseder(rec(99, n, n)); !ok || ptr != rec(99, n+1, n+1).Ptr {
+				t.Errorf("a walk of %d: the record that replaced %d is %#x, %t", longer, n, ptr, ok)
+			}
+		}
+		if _, _, ok := p.Superseder(rec(99, maxSteps+1, maxSteps+1)); ok {
+			t.Error("more than the bound was kept")
+		}
 	}
 }

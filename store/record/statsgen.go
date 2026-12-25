@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -69,8 +68,6 @@ const (
 	// statsCleanupBatch bounds the entries one cleanup step reads before it
 	// retires them.
 	statsCleanupBatch = 128
-	// statsRetireBatch bounds the pages one SYS PAGE_RETIRE record marks.
-	statsRetireBatch = reclaimBatch
 )
 
 // Errors of the statistics store.
@@ -715,7 +712,7 @@ func (s *StatsStore) retireEntry(ctx context.Context, d *statsDoomed, pages []ui
 		if err != nil {
 			return pages, err
 		}
-		if err := s.retirePages(ctx, pages); err != nil {
+		if err := s.env.retireProps(ctx, pages); err != nil {
 			return pages, err
 		}
 	}
@@ -753,7 +750,7 @@ func (s *StatsStore) retirePending(ctx context.Context, keep uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := s.retirePages(ctx, pages); err != nil {
+	if err := s.env.retireProps(ctx, pages); err != nil {
 		return err
 	}
 	if err := s.env.logMetaSetOf(ctx, pagefile.FileKindProps, statsMetaSlotPending, head, 0); err != nil {
@@ -804,106 +801,4 @@ func (s *StatsStore) walkPending(ctx context.Context, head, keep uint64) ([]uint
 		page = sc.words[chainNextOff/8]
 	}
 	return pages, nil
-}
-
-// retirePages marks pages of props.bin RETIRED in SYS PAGE_RETIRE records,
-// one per space-map page and at most statsRetireBatch pages each; a page
-// already RETIRED is skipped (a retirement a crash interrupted), any state
-// but ALLOCATED or RETIRED is corruption.
-func (s *StatsStore) retirePages(ctx context.Context, pages []uint64) error {
-	sorted := slices.Clone(pages)
-	slices.Sort(sorted)
-	sorted = slices.Compact(sorted)
-	for i := 0; i < len(sorted); {
-		_, mp, _, ok := pagefile.SpaceMapLocate(pagefile.FileKindProps, sorted[i])
-		if !ok {
-			return chainCorrupt(sorted[i], "chain page outside the space map")
-		}
-		j := i + 1
-		for j < len(sorted) && j-i < statsRetireBatch {
-			if _, m, _, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, sorted[j]); m != mp {
-				break
-			}
-			j++
-		}
-		if err := s.retireGroup(ctx, mp, sorted[i:j]); err != nil {
-			return err
-		}
-		i = j
-	}
-	return nil
-}
-
-// retireGroup marks pages, all on SPACE_MAP page mp, RETIRED in one SYS
-// PAGE_RETIRE record: credits first, then the map page's exclusive latch,
-// every field checked before any change.
-func (s *StatsStore) retireGroup(ctx context.Context, mp uint64, pages []uint64) error {
-	env := &s.env
-	var cr wal.Credits
-	if err := env.wal.AcquireCredits(ctx, &cr, pageFreeCredits); err != nil {
-		return err
-	}
-	defer env.wal.ReleaseCredits(&cr)
-	mf, err := env.latchX(ctx, pagefile.FileKindProps, mp)
-	if err != nil {
-		return err
-	}
-	defer env.frames.ExclusiveRelease(mf)
-	w := env.arena.Words(mf)
-	change := pages[:0:0]
-	for i, p := range pages {
-		g, _, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, p)
-		if i == 0 {
-			if err := checkMapHeader(w, pagefile.FileKindProps, mp, g); err != nil {
-				return err
-			}
-		}
-		word, shift, ok := pagefile.SpaceMapField(idx)
-		if !ok {
-			return chainCorrupt(mp, "space-map field out of range")
-		}
-		switch pagefile.SpaceCodeAt(atomic.LoadUint64(&w[word]), shift) {
-		case pagefile.SpaceAllocated:
-			change = append(change, p)
-		case pagefile.SpaceRetired:
-		default:
-			return chainCorrupt(p, "statistics chain page is not ALLOCATED in the space map")
-		}
-	}
-	if len(change) == 0 {
-		return nil
-	}
-	var ops wal.OpBuffer
-	type saved struct {
-		word int
-		old  uint64
-	}
-	undo := make([]saved, 0, len(change))
-	env.logger.BeginChange(mf)
-	for _, p := range change {
-		_, _, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, p)
-		word, shift, _ := pagefile.SpaceMapField(idx)
-		old := atomic.LoadUint64(&w[word])
-		undo = append(undo, saved{word: word, old: old})
-		atomic.StoreUint64(&w[word], pagefile.WithSpaceCode(old, shift, pagefile.SpaceRetired))
-		ops.MapSet(idx, uint8(pagefile.SpaceRetired))
-	}
-	restore := func() {
-		for i := len(undo) - 1; i >= 0; i-- {
-			atomic.StoreUint64(&w[undo[i].word], undo[i].old)
-		}
-	}
-	b, err := ops.Bytes()
-	if err != nil {
-		restore()
-		return err
-	}
-	changes := [1]pagecache.PageChange{{Frame: mf, Ops: b}}
-	rec := pagecache.PageRecord{Type: wal.RecSys, Main: wal.AppendSysMain(nil, wal.SysPageRetire, nil), Changes: changes[:]}
-	var buf pagecache.LogBuffer
-	if _, err := env.logger.LogWith(&cr, &buf, &rec); err != nil {
-		restore()
-		return fmt.Errorf("record: log statistics page retirement: %w", err)
-	}
-	return nil
 }

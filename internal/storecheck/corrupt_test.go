@@ -428,6 +428,29 @@ func crossRefRows() []corruptRow {
 				return "", 0, nil
 			}},
 		orphanRunRow(),
+		{name: "live-chain-page-retired", level: LevelCrossRef, kind: KindProperty,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				// Purge retires the chains of dead versions only (§15.6).
+				for i := range c.s2.nodes {
+					r := &c.s2.nodes[i]
+					if _, live := c.s3.nodes[r.id]; !live {
+						continue
+					}
+					for pg, owner := range c.s3.chainPages {
+						if owner != r.id {
+							continue
+						}
+						_, mp, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, pg)
+						w, shift, _ := pagefile.SpaceMapField(idx)
+						editPage(t, c, b, pagefile.FileKindProps, mp, true, func(p *page) {
+							putU64(p, 8*w, pagefile.WithSpaceCode(getU64(p, 8*w), shift, pagefile.SpaceRetired))
+						})
+						return nodesFile, r.page, nil
+					}
+				}
+				t.Fatal("no live node with a chain")
+				return "", 0, nil
+			}},
 		{name: "node-stamp-never-minted", level: LevelCrossRef, kind: KindMVCC,
 			apply: func(t *testing.T, env *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
 				for i := range c.s2.nodes {

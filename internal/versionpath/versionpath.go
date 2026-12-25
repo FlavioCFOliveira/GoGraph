@@ -112,18 +112,20 @@ func (p *Paths) Visit(r *undo.Record) {
 	if p.head != 0 && mvcc.SameTx(p.head, r.TxID) {
 		return
 	}
+	if len(p.walk) == 2*maxSteps {
+		p.walk = p.walk[:copy(p.walk, p.walk[maxSteps:])]
+	}
 	p.walk = append(p.walk, step{ptr: r.Ptr, tx: r.TxID})
 }
 
-// Reached ends a walk that met rec, the record being purged, and keeps its path.
+// Reached ends a walk that met rec, the record being purged, and keeps its path, or the
+// oldest maxSteps of it: purge asks for the oldest first.
 func (p *Paths) Reached(rec *undo.Record) {
 	if len(p.walk) < minSteps {
 		return
 	}
 	p.Visit(rec)
-	if len(p.walk) > maxSteps {
-		return
-	}
+	p.walk = p.walk[max(0, len(p.walk)-maxSteps):]
 	if p.n+len(p.walk) > maxSteps {
 		clear(p.kept)
 		p.n = 0

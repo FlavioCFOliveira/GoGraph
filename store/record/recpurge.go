@@ -75,8 +75,24 @@ import (
 // into the slot, and would bring back the link the cut removes (rmp #3942). The cut
 // is the idempotency marker: a re-run finds no record naming R. Purge runs in
 // commit order, so every version above V1 belongs to a transaction not yet
-// purged and the walk reads only live undo records; it is bounded by
-// MaxSupersedeWalk records (a longer chain is skipped and counted).
+// purged and the walk reads only live undo records. It has no other bound: a chain
+// that was skipped would keep what the version references for ever (rmp #4057).
+//
+// # Large versions (rmp #4057)
+//
+// A version may reference any number of chains of any length, and one WAL record holds a
+// bounded number of blocks. When the chain pages to be freed are more than
+// maxPurgeChainPages, or lie on more than maxPurgeMapPages space-map pages, they are
+// marked RETIRED first, the record above then changes the slot, or cuts the back-link,
+// and frees the runs only, and the pages are freed last (retire.go). The set of pages
+// depends only on versions that nothing changes any more, so purge finds the same set
+// when a crash or an error makes it start again; a page already RETIRED counts as done.
+// What a crash leaves RETIRED after the reference is gone, the next open finds in the
+// space maps. The reclaimer frees it only when purge has passed every transaction that
+// was committed at the open ([PageReclaimer.Recover]): until then a version that purge
+// has yet to finish may still name it.
+// The memory for it is one reference per chain, and the pages of one batch of whole
+// chains: maxPurgeChainPages and one chain (2 MiB of page numbers for a value of 4 GiB).
 //
 // # Empty dynamic pages (DECISION 542, FINDING 4596)
 //
@@ -87,19 +103,19 @@ import (
 
 // Purge bounds.
 const (
-	// MaxPurgeChains bounds the overflow chains one record version
-	// references for purge.
-	MaxPurgeChains = 4096
-	// MaxPurgeChainPages bounds the chain pages one PURGE REMOVE record
-	// frees (1 GiB of chain payload).
-	MaxPurgeChainPages = 1 << 16
+	// maxPurgeChainPages is the most chain pages one PURGE REMOVE record frees
+	// (64 MiB of chain payload); the pages of a larger version are freed in steps
+	// (see "Large versions" above).
+	maxPurgeChainPages = 4096
 	// maxPurgeRuns is the most runs one record frees: the tombstone's and the
 	// before-image's bodies, and the head runs of the packed chains of both
 	// versions (§10.5: at most MaxPackedChains each).
 	maxPurgeRuns = 2 + 2*MaxPackedChains
-	// maxPurgeMapPages bounds the space-map blocks of one record: the WAL
-	// block count minus the leaf, record and dynamic pages.
-	maxPurgeMapPages = wal.MaxBlocks - 2 - maxPurgeRuns
+	// maxPurgeMapPages is the most space-map pages, of 1 GiB of props.bin each, on
+	// which the chain pages of one record lie. With maxPurgeRuns run pages, as many map
+	// pages for them, the leaf and the record page, a record has at most 102 blocks of
+	// the 255 the WAL allows, and fits in half of the smallest WAL buffer.
+	maxPurgeMapPages = 32
 	// purgeBlockCredits is the WAL credit of one block: a full-page image or
 	// an op stream of a page, plus its reference.
 	purgeBlockCredits = pagefile.PageSize + 64 + wal.BlockRefBytes
@@ -108,17 +124,10 @@ const (
 	// maxPurgeAttempts bounds the re-reads of a record that changed between
 	// its read and its latch.
 	maxPurgeAttempts = 64
-	// MaxSupersedeWalk bounds the undo records purge reads from the head to
-	// find the record that superseded a purged version.
-	MaxSupersedeWalk = 1 << 16
 )
 
 // Errors of record purge.
 var (
-	// ErrPurgeTooLarge reports a record version whose chains exceed
-	// MaxPurgeChains, MaxPurgeChainPages or the space-map blocks of one WAL
-	// record. Purge fail-stops: the frees must be atomic with the slot change.
-	ErrPurgeTooLarge = errors.New("record: purge of one record exceeds the bounds of one PURGE record")
 	// ErrPurgeUnsupported reports an undo record of a target kind no
 	// configured purger handles.
 	ErrPurgeUnsupported = errors.New("record: no purger for the undo record's target kind")
@@ -214,6 +223,9 @@ type SlotPurgerConfig struct {
 	// head's stamp (txid → commit timestamp or FrozenTS, §7.4, [HintStamp]);
 	// nil applies no hint, which changes no answer of any reader.
 	Status *mvcc.CommitStatus
+	// Reclaim is the page reclaimer, which holds RETIRED pages it found at the open;
+	// nil when none was given to recovery.
+	Reclaim *PageReclaimer
 }
 
 // PurgeStats is a point-in-time view of a [SlotPurger]. It is a plain
@@ -224,11 +236,10 @@ type PurgeStats struct {
 	Removed, Skipped uint64
 	// Slots counts slots cleared; Released ids returned; Runs runs freed;
 	// ChainPages chain pages freed; Retired empty dynamic pages returned to
-	// FREE; Cuts back-links cut for superseded versions; WalkLimit superseded
-	// versions skipped because their chain exceeded MaxSupersedeWalk;
+	// FREE; Cuts back-links cut for superseded versions;
 	// DenseRemoved dense entries of deleted relationships removed before
 	// their ids were released.
-	Slots, Released, Runs, ChainPages, Retired, Cuts, WalkLimit, DenseRemoved uint64
+	Slots, Released, Runs, ChainPages, Retired, Cuts, DenseRemoved uint64
 	// Hinted counts head stamps rewritten by the §7.4 hint.
 	Hinted uint64
 	// Walked counts the undo records read to find what replaced a version. It
@@ -255,24 +266,33 @@ type SlotPurger struct {
 	// Scratch, owned by the calling goroutine.
 	head, prev PurgeVersion
 	freeChains []ChainRef
-	chainPages []uint64
-	runs       [maxPurgeRuns]purgeRun
-	nruns      int
-	maps       []purgeMap
-	ops        []wal.OpBuffer
-	changes    []pagecache.PageChange
-	frames     []uint32
-	log        pagecache.LogBuffer
-	main       []byte
-	credits    wal.Credits
-	rb         undo.ReadBuffer
-	paths      versionpath.Paths
-	cut        undo.BackLinkCut
-	retiredPgs [maxPurgeRuns]uint64
-	nretired   int
+	chainPages []uint64 // freed by the PURGE REMOVE record
+	inSteps    bool     // the version is large: the pages of freeChains are RETIRED, not in chainPages
+	stepsFor   undo.Ptr // the undo record whose purge inSteps is about, 0 for none
+	// toFree are chains, owned by toFreeOwner, whose pages are RETIRED and named by
+	// nothing; unfreed are such pages of chains taken off toFree.
+	toFree      []ChainRef
+	toFreeOwner uint64
+	unfreed     []uint64
+	free1       freeScratch
+	reclaim     *PageReclaimer // nil: no page is held for an open
+	runs        [maxPurgeRuns]purgeRun
+	nruns       int
+	maps        []purgeMap
+	ops         []wal.OpBuffer
+	changes     []pagecache.PageChange
+	frames      []uint32
+	log         pagecache.LogBuffer
+	main        []byte
+	credits     wal.Credits
+	rb          undo.ReadBuffer
+	paths       versionpath.Paths
+	cut         undo.BackLinkCut
+	retiredPgs  [maxPurgeRuns]uint64
+	nretired    int
 
 	removed, skipped, slots, released, runsFreed, chainFreed atomic.Uint64
-	retiredN, cuts, walkLimit, denseRemoved, hinted, walked  atomic.Uint64
+	retiredN, cuts, denseRemoved, hinted, walked             atomic.Uint64
 }
 
 // purgeRun is one run a PURGE REMOVE record frees: a record body (the
@@ -294,11 +314,12 @@ type purgeMap struct {
 
 // NewSlotPurger returns the record purger over cfg. It fails with an error
 // wrapping [ErrInvalidConfig] for a missing required field.
-func NewSlotPurger(cfg SlotPurgerConfig) (*SlotPurger, error) {
+func NewSlotPurger(cfg SlotPurgerConfig) (*SlotPurger, error) { //nolint:gocritic // hugeParam: published signature, called once per store open
 	if cfg.Nodes == nil || cfg.Chains == nil || cfg.Free == nil || cfg.Undo == nil {
 		return nil, fmt.Errorf("%w: record purger needs the node store, chain store, free-id trees and undo store", ErrInvalidConfig)
 	}
-	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next, status: cfg.Status}
+	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next, status: cfg.Status,
+		reclaim: cfg.Reclaim}
 	p.node = nodeTarget{s: cfg.Nodes, cs: cfg.Chains, buf: new(NodeBuffer)}
 	return p, nil
 }
@@ -308,13 +329,17 @@ func (p *SlotPurger) Stats() PurgeStats {
 	return PurgeStats{
 		Removed: p.removed.Load(), Skipped: p.skipped.Load(), Slots: p.slots.Load(),
 		Released: p.released.Load(), Runs: p.runsFreed.Load(), ChainPages: p.chainFreed.Load(),
-		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(), WalkLimit: p.walkLimit.Load(),
+		Retired: p.retiredN.Load(), Cuts: p.cuts.Load(),
 		DenseRemoved: p.denseRemoved.Load(), Hinted: p.hinted.Load(), Walked: p.walked.Load(),
 	}
 }
 
 // PurgeRecord implements [undo.RecordPurger].
 func (p *SlotPurger) PurgeRecord(ctx context.Context, tx undo.PurgeTx, rec *undo.Record) (undo.ReleasedID, error) {
+	p.inSteps, p.stepsFor = false, 0
+	if err := p.freeDropped(ctx); err != nil { // what an earlier call left
+		return undo.ReleasedID{}, err
+	}
 	var t PurgeTarget
 	switch rec.TargetKind {
 	case undo.TargetNode:
@@ -432,10 +457,10 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 		if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		if err := p.collect(ctx, t, id, deleting); err != nil {
+		if err := p.collect(ctx, t, rec, deleting); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		if !deleting && p.nruns == 0 && len(p.chainPages) == 0 {
+		if !deleting && p.nothingToFree() {
 			// Nothing of this layer to free: the version chain is left as it
 			// is (readers never follow it below the horizon).
 			p.skipped.Add(1)
@@ -465,13 +490,21 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 		case err != nil:
 			return undo.ReleasedID{}, err
 		}
+		var released undo.ReleasedID
 		if deleting {
 			p.released.Add(1)
-			return undo.ReleasedID{Kind: idKind, ID: id}, nil
+			released = undo.ReleasedID{Kind: idKind, ID: id}
 		}
-		return undo.ReleasedID{}, nil
+		return released, p.dropped(ctx, id)
 	}
-	return undo.ReleasedID{}, fmt.Errorf("record: purge of %d: the record kept changing under purge", id)
+	return undo.ReleasedID{}, errKeepsChanging(id)
+}
+
+// errKeepsChanging reports that writers changed record id at every attempt to purge a
+// version of it. The pass ends as at a busy latch, and the next one tries again: it is no
+// reason to stop purge (rmp #4057).
+func errKeepsChanging(id uint64) error {
+	return fmt.Errorf("record: purge of %d: the record kept changing: %w", id, pagecache.ErrWouldBlock)
 }
 
 // purgeRolledBackInsert sets the free bit of an id whose insert was rolled
@@ -527,7 +560,7 @@ func (p *SlotPurger) purgeRolledBackInsert(ctx context.Context, t PurgeTarget, t
 		p.released.Add(1)
 		return undo.ReleasedID{Kind: idKind, ID: id}, nil
 	}
-	return undo.ReleasedID{}, fmt.Errorf("record: purge of %d: the record kept changing under purge", id)
+	return undo.ReleasedID{}, errKeepsChanging(id)
 }
 
 // wal returns the WAL writer of the records.
@@ -553,8 +586,16 @@ func (p *SlotPurger) takeCredits(ctx context.Context, blocks int) error {
 // collect computes the runs and chain pages the record frees: for a delete
 // everything the head and the before-image reference; for an overwrite what
 // the before-image references and the head does not. Chain pages are walked
-// holding no latch and grouped by space-map page.
-func (p *SlotPurger) collect(ctx context.Context, t PurgeTarget, id uint64, deleting bool) error {
+// holding no latch and grouped by space-map page; the pages of a large version
+// are only marked RETIRED, and p.inSteps is set.
+func (p *SlotPurger) collect(ctx context.Context, t PurgeTarget, rec *undo.Record, deleting bool) error {
+	if p.inSteps && p.stepsFor == rec.Ptr {
+		// The slot changed while the large version was retired. What rec's version names
+		// alone is the same, whatever the head is now.
+		_, err := p.groupMaps()
+		return err
+	}
+	id := rec.TargetID
 	p.nruns = 0
 	_, _, bodyKind := t.PurgeKinds()
 	var rerr error
@@ -568,13 +609,13 @@ func (p *SlotPurger) collect(ctx context.Context, t PurgeTarget, id uint64, dele
 			}
 		}
 		if p.nruns == maxPurgeRuns {
-			rerr = fmt.Errorf("%w: more than %d runs", ErrPurgeTooLarge, maxPurgeRuns)
+			rerr = corrupt("record versions with more packed chains than a version may have")
 			return
 		}
 		p.runs[p.nruns] = purgeRun{ref: r, kind: kind}
 		p.nruns++
 	}
-	p.freeChains = p.freeChains[:0]
+	p.freeChains, p.inSteps = p.freeChains[:0], false
 	if deleting {
 		addRun(p.head.Run, bodyKind)
 		addRun(p.prev.Run, bodyKind)
@@ -596,36 +637,56 @@ func (p *SlotPurger) collect(ctx context.Context, t PurgeTarget, id uint64, dele
 	}
 	slices.SortFunc(p.runs[:p.nruns], func(a, b purgeRun) int { return cmpU64(uint64(a.ref), uint64(b.ref)) })
 
+	most, _ := p.oneRecord()
 	p.chainPages = p.chainPages[:0]
-	var werr error
 	for _, c := range p.freeChains {
-		err := p.chains.WalkChain(ctx, c, id, func(page uint64) bool {
-			if len(p.chainPages) == MaxPurgeChainPages {
-				werr = fmt.Errorf("%w: more than %d chain pages", ErrPurgeTooLarge, MaxPurgeChainPages)
-				return false
-			}
+		if err := p.chains.WalkChain(ctx, c, id, func(page uint64) bool {
 			p.chainPages = append(p.chainPages, page)
 			return true
-		})
+		}); err != nil {
+			return err
+		}
+		if len(p.chainPages) > most {
+			p.inSteps = true
+			if err := p.retireBatch(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	if !p.inSteps {
+		if err := p.sortChainPages(); err != nil {
+			return err
+		}
+		if fits, err := p.groupMaps(); fits || err != nil {
+			return err
+		}
+		p.inSteps = true // too many space-map pages
+	}
+	if err := p.retireBatch(ctx); err != nil {
+		return err
+	}
+	// The pages are walked once more when the head runs are gone.
+	kept := p.freeChains[:0]
+	for _, c := range p.freeChains {
+		pages, ok, err := p.chains.wholePages(ctx, c, id)
 		if err != nil {
 			return err
 		}
-		if werr != nil {
-			return werr
+		if ok {
+			kept = append(kept, pages)
 		}
 	}
-	slices.Sort(p.chainPages)
-	for i := 1; i < len(p.chainPages); i++ {
-		if p.chainPages[i] == p.chainPages[i-1] {
-			return chainCorrupt(p.chainPages[i], "chain page shared by two chains")
-		}
-	}
-	return p.groupMaps()
+	p.freeChains, p.stepsFor = kept, rec.Ptr
+	_, err := p.groupMaps() // the runs alone always fit
+	return err
 }
 
 // groupMaps builds p.maps: the distinct props.bin SPACE_MAP pages of the
-// chain pages and of the dynamic pages of the freed runs, ascending.
-func (p *SlotPurger) groupMaps() error {
+// chain pages and of the dynamic pages of the freed runs, ascending. fits is
+// false when the chain pages lie on too many of them for one record.
+func (p *SlotPurger) groupMaps() (fits bool, err error) {
+	errMany := errors.New("record: too many space-map pages")
+	_, most := p.oneRecord()
 	p.maps = p.maps[:0]
 	add := func(page uint64, chainIdx int) error {
 		g, mp, _, ok := pagefile.SpaceMapLocate(pagefile.FileKindProps, page)
@@ -643,8 +704,8 @@ func (p *SlotPurger) groupMaps() error {
 				return nil
 			}
 		}
-		if len(p.maps) == maxPurgeMapPages {
-			return fmt.Errorf("%w: more than %d space-map pages", ErrPurgeTooLarge, maxPurgeMapPages)
+		if chainIdx >= 0 && len(p.maps) == most {
+			return errMany
 		}
 		m := purgeMap{page: mp, group: g, frame: pagecache.UnmappedFrame}
 		if chainIdx >= 0 {
@@ -655,17 +716,19 @@ func (p *SlotPurger) groupMaps() error {
 	}
 	// Chain pages are sorted, so the pages of one map page are contiguous.
 	for i, page := range p.chainPages {
-		if err := add(page, i); err != nil {
-			return err
+		if err := add(page, i); errors.Is(err, errMany) {
+			return false, nil
+		} else if err != nil {
+			return false, err
 		}
 	}
 	for i := range p.nruns {
 		if err := add(p.runs[i].ref.Page(), -1); err != nil {
-			return err
+			return false, err
 		}
 	}
 	slices.SortFunc(p.maps, func(a, b purgeMap) int { return cmpU64(a.page, b.page) })
-	return nil
+	return true, nil
 }
 
 // distinctRunPages returns the number of distinct dynamic pages of p.runs.
@@ -730,8 +793,22 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 			r2, found = r, true
 		}
 	}
-	p.paths.Start(p.head.Header.Stamp)
-	for n := 0; !found && n < MaxSupersedeWalk; n++ {
+	stamp := p.head.Header.Stamp
+	if p.status != nil && p.head.Header.Uncommitted() {
+		// A committed head does not roll back, whatever the form of its stamp: its steps
+		// belong to the path, all of them when one transaction wrote the versions.
+		if st, _ := p.status.Resolve(stamp); st == mvcc.StatusCommitted || st == mvcc.StatusAbsent {
+			stamp = 0
+		}
+	}
+	p.paths.Start(stamp)
+	for n := int64(0); !found; n++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n > p.undo.RecordBound() {
+			return corrupt("version chain longer than the undo history: a cycle")
+		}
 		if ptr == 0 {
 			return errPurgeSkip
 		}
@@ -742,15 +819,11 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 		p.walked.Add(1)
 		p.paths.Visit(&r)
 		if r.BackLink() == rec.Ptr {
-			r2, found = r, true
+			r2 = r
 			p.paths.Reached(rec)
 			break
 		}
 		ptr = r.BackLink()
-	}
-	if !found {
-		p.walkLimit.Add(1)
-		return errPurgeSkip
 	}
 	// V1: the version r2 replaced (its prevHeader and before-image, which
 	// alias p.rb); then V0, rec's before-image (purge's own buffer).
@@ -785,17 +858,113 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	if err := t.PurgeImage(ctx, id, HeaderFromWords(rec.PrevHeader), rec.Image, &p.prev); err != nil {
 		return err
 	}
-	if err := p.collect(ctx, t, id, false); err != nil {
+	if err := p.collect(ctx, t, rec, false); err != nil {
 		return err
 	}
-	if p.nruns == 0 && len(p.chainPages) == 0 {
+	if p.nothingToFree() {
 		return errPurgeSkip
 	}
 	if err := p.takeCredits(ctx, 1+p.distinctRunPages()+len(p.maps)); err != nil {
 		return err
 	}
 	defer p.wal().ReleaseCredits(&p.credits)
-	return p.apply(ctx, t, tx, id, applySuperseded, nil, &cut)
+	if err := p.apply(ctx, t, tx, id, applySuperseded, nil, &cut); err != nil {
+		return err
+	}
+	return p.dropped(ctx, id)
+}
+
+// oneRecord returns the most chain pages, and space-map pages of them, that one PURGE
+// REMOVE record frees: maxPurgeChainPages and maxPurgeMapPages, or less in a test.
+func (p *SlotPurger) oneRecord() (pages, maps int) {
+	if l := p.nodes.dyn.purgeLimits.Load(); l != nil {
+		return l[0], l[1]
+	}
+	return maxPurgeChainPages, maxPurgeMapPages
+}
+
+// nothingToFree reports whether collect found neither runs nor chain pages.
+func (p *SlotPurger) nothingToFree() bool {
+	return p.nruns == 0 && len(p.chainPages) == 0 && !p.inSteps
+}
+
+// retireBatch marks p.chainPages RETIRED, sorted, and forgets them: the first step of a
+// large version (see recpurge.go).
+func (p *SlotPurger) retireBatch(ctx context.Context) error {
+	io := &p.nodes.io
+	env := sysEnv{pager: io.pager, frames: io.frames, arena: io.arena, logger: p.nodes.logger, wal: p.wal()}
+	if err := p.sortChainPages(); err != nil {
+		return err
+	}
+	if _, err := eachMapGroup(p.chainPages, func(mapPage uint64, group []uint64) error {
+		p.nodes.dyn.at(stepRetire, 0)
+		return env.retireGroup(ctx, mapPage, group)
+	}); err != nil {
+		return err
+	}
+	p.chainPages = p.chainPages[:0]
+	return nil
+}
+
+// sortChainPages sorts p.chainPages. A page in two chains is corruption.
+func (p *SlotPurger) sortChainPages() error {
+	slices.Sort(p.chainPages)
+	for i := 1; i < len(p.chainPages); i++ {
+		if p.chainPages[i] == p.chainPages[i-1] {
+			return chainCorrupt(p.chainPages[i], "chain page shared by two chains")
+		}
+	}
+	return nil
+}
+
+// dropped takes the chains of a large version over for freeing, once the record that
+// drops the last reference to them is logged, and frees them.
+func (p *SlotPurger) dropped(ctx context.Context, id uint64) error {
+	if !p.inSteps {
+		return nil
+	}
+	p.inSteps = false
+	p.toFree, p.freeChains = p.freeChains, p.toFree[:0]
+	p.toFreeOwner = id
+	return p.freeDropped(ctx)
+}
+
+// freeDropped frees the pages of p.toFree, which are RETIRED and named by nothing any
+// more: the last step of a large version. It walks the chains again instead of keeping
+// their pages, so it holds the pages of some whole chains at a time. What an error leaves
+// is freed by the next call of PurgeRecord, or by the reclaimer after the next open.
+func (p *SlotPurger) freeDropped(ctx context.Context) error {
+	most, _ := p.oneRecord()
+	for len(p.unfreed) > 0 || len(p.toFree) > 0 {
+		for len(p.unfreed) < most && len(p.toFree) > 0 {
+			n := len(p.unfreed)
+			if err := p.chains.WalkChain(ctx, p.toFree[len(p.toFree)-1], p.toFreeOwner, func(page uint64) bool {
+				p.unfreed = append(p.unfreed, page)
+				return true
+			}); err != nil {
+				p.unfreed = p.unfreed[:n]
+				return err
+			}
+			p.toFree = p.toFree[:len(p.toFree)-1]
+		}
+		slices.Sort(p.unfreed)
+		if p.reclaim != nil {
+			p.reclaim.forgetHeld(p.unfreed)
+		}
+		rest, err := eachMapGroup(p.unfreed, func(mapPage uint64, group []uint64) error {
+			p.nodes.dyn.at(stepFree, 0)
+			if err := freeRetiredGroup(ctx, &p.nodes.io, p.nodes.logger, p.wal(), p.chains.alloc, &p.free1, mapPage, group); err != nil {
+				return err
+			}
+			p.chainFreed.Add(uint64(len(group)))
+			return nil
+		})
+		p.unfreed = p.unfreed[:copy(p.unfreed, rest)]
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // purgeRunPage is one dynamic page of a PURGE REMOVE record: its latched
@@ -982,11 +1151,12 @@ func (p *SlotPurger) latchRunPages(ctx context.Context, id uint64, rps []purgeRu
 }
 
 // latchMapPages latches the space-map pages of p.maps, ascending, and checks
-// every field the record changes: chain pages ALLOCATED, dynamic pages OPEN or
-// ALLOCATED.
+// every field the record changes: chain pages ALLOCATED, or RETIRED by a purge
+// that took steps and was interrupted; dynamic pages OPEN or ALLOCATED.
 func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) error {
 	io := &p.nodes.io
 	ext := p.chains.alloc.Extent()
+	retired := false
 	for mi := range p.maps {
 		m := &p.maps[mi]
 		f, err := io.latchX(ctx, pagefile.FileKindProps, m.page)
@@ -1005,7 +1175,9 @@ func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) erro
 			}
 			_, _, idx, _ := pagefile.SpaceMapLocate(pagefile.FileKindProps, cp)
 			fw, shift, _ := pagefile.SpaceMapField(idx)
-			if pagefile.SpaceCodeAt(atomic.LoadUint64(&w[fw]), shift) != pagefile.SpaceAllocated {
+			if c := pagefile.SpaceCodeAt(atomic.LoadUint64(&w[fw]), shift); c == pagefile.SpaceRetired {
+				retired = true
+			} else if c != pagefile.SpaceAllocated {
 				return chainCorrupt(cp, "chain page is not ALLOCATED in the space map")
 			}
 		}
@@ -1017,6 +1189,9 @@ func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) erro
 		if c := pagefile.SpaceCodeAt(atomic.LoadUint64(&io.arena.Words(m.frame)[fw]), shift); c != pagefile.SpaceOpen && c != pagefile.SpaceAllocated {
 			return dynCorrupt(r.page, "dynamic page with runs is not OPEN or ALLOCATED")
 		}
+	}
+	if retired && p.reclaim != nil {
+		p.reclaim.forgetHeld(p.chainPages)
 	}
 	return nil
 }
@@ -1113,7 +1288,7 @@ func (p *SlotPurger) applyMapPage(m *purgeMap, rps []purgeRunPage, ops *wal.OpBu
 			return p.nodes.fail(err)
 		}
 	}
-	p.chainFreed.Add(uint64(m.n)) //nolint:gosec // G115: m.n <= MaxPurgeChainPages
+	p.chainFreed.Add(uint64(m.n)) //nolint:gosec // G115: m.n is a count of pages
 	for _, r := range rps {
 		if p.mapOf(r.page) != m {
 			continue
@@ -1181,19 +1356,28 @@ func (p *SlotPurger) mapOf(page uint64) *purgeMap {
 // appendChainSet appends to dst every chain of add that is neither in dst
 // nor in minus (compared by first page).
 func appendChainSet(dst, add, minus []ChainRef) []ChainRef {
-next:
+	if len(add)*(len(dst)+len(add)+len(minus)) > 1<<12 { // beyond some 64 chains a map is cheaper
+		seen := make(map[PagePtr]struct{}, len(dst)+len(add)+len(minus))
+		for _, have := range [...][]ChainRef{dst, minus} {
+			for _, c := range have {
+				seen[c.Ptr] = struct{}{}
+			}
+		}
+		for _, c := range add {
+			if _, ok := seen[c.Ptr]; !ok {
+				seen[c.Ptr] = struct{}{}
+				dst = append(dst, c)
+			}
+		}
+		return dst
+	}
+	same := func(c ChainRef) func(ChainRef) bool {
+		return func(o ChainRef) bool { return o.Ptr == c.Ptr }
+	}
 	for _, c := range add {
-		for _, m := range minus {
-			if m.Ptr == c.Ptr {
-				continue next
-			}
+		if !slices.ContainsFunc(minus, same(c)) && !slices.ContainsFunc(dst, same(c)) {
+			dst = append(dst, c)
 		}
-		for _, d := range dst {
-			if d.Ptr == c.Ptr {
-				continue next
-			}
-		}
-		dst = append(dst, c)
 	}
 	return dst
 }
@@ -1283,14 +1467,10 @@ func (t *nodeTarget) bodyChains(ctx context.Context, id uint64, d NodeDescriptor
 		return err
 	}
 	if c, ok := nb.LabelChain(); ok {
-		if v.Chains, err = appendPurgeChain(v.Chains, c); err != nil {
-			return err
-		}
+		v.Chains = append(v.Chains, c)
 	}
 	if c, ok := nb.PropsChain(); ok {
-		if v.Chains, err = appendPurgeChain(v.Chains, c); err != nil {
-			return err
-		}
+		v.Chains = append(v.Chains, c)
 		v.Chains, err = t.cs.AppendChainedBlockChains(ctx, c, id, v.Chains)
 		return err
 	}
@@ -1298,25 +1478,14 @@ func (t *nodeTarget) bodyChains(ctx context.Context, id uint64, d NodeDescriptor
 	return err
 }
 
-// appendPurgeChain appends c to dst within MaxPurgeChains.
-func appendPurgeChain(dst []ChainRef, c ChainRef) ([]ChainRef, error) {
-	if len(dst) >= MaxPurgeChains {
-		return dst, fmt.Errorf("%w: more than %d chains", ErrPurgeTooLarge, MaxPurgeChains)
-	}
-	return append(dst, c), nil
-}
-
 // AppendBlockChains appends to dst the chain of every out-of-line value of
-// the property block block (§8.4), within [MaxPurgeChains]. A malformed
+// the property block block (§8.4). A malformed
 // entry returns an error wrapping [ErrCorrupt].
 func AppendBlockChains(block []byte, dst []ChainRef) ([]ChainRef, error) {
 	it := NewPropIter(block)
 	for it.Next() {
 		if e := it.Entry(); e.OutOfLine {
-			var err error
-			if dst, err = appendPurgeChain(dst, e.Chain); err != nil {
-				return dst, err
-			}
+			dst = append(dst, e.Chain)
 		}
 	}
 	return dst, it.Err()
@@ -1329,7 +1498,7 @@ const maxPropEntryBytes = 5 + 1 + BigValueBytes + ChainRefBytes
 
 // AppendChainedBlockChains appends to dst the chain of every out-of-line
 // value of the property block stored whole in the chain ref (PROPS_CHAIN,
-// §8.3), owned by record owner, within [MaxPurgeChains]. The block is parsed
+// §8.3), owned by record owner. The block is parsed
 // as a stream, one chain page at a time, through a window of one page plus
 // one entry: memory does not grow with the block.
 func (s *ChainStore) AppendChainedBlockChains(ctx context.Context, ref ChainRef, owner uint64, dst []ChainRef) ([]ChainRef, error) {
@@ -1347,10 +1516,7 @@ func (s *ChainStore) AppendChainedBlockChains(ctx context.Context, ref ChainRef,
 				return false
 			}
 			if e.OutOfLine {
-				if dst, err = appendPurgeChain(dst, e.Chain); err != nil {
-					perr = err
-					return false
-				}
+				dst = append(dst, e.Chain)
 			}
 			off += m
 		}

@@ -600,13 +600,14 @@ func (p *RollbackPool) walk(ctx context.Context, j *rollbackJob, b *rollbackBuff
 	s, tx := p.s, j.tx
 	lg := &b.lg
 	lg.bind(tx)
-	limit := s.maxTxBytes/FrameBytes + 1
 	for n := int64(0); ; n++ {
 		if j.next == tx.txHdr {
 			return p.end(ctx, j)
 		}
-		if n > limit {
-			return s.fail(corruptPtr(j.next, "rollback walk exceeds the transaction undo bound"))
+		// Not MaxTxUndoBytes: a transaction of an earlier open may be larger than the bound
+		// of this one (rmp #4057).
+		if n > s.RecordBound() {
+			return s.fail(corruptPtr(j.next, "rollback walk longer than the undo history: a cycle"))
 		}
 		if err := ctx.Err(); err != nil {
 			return err

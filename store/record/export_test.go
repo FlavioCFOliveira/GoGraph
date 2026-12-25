@@ -36,7 +36,13 @@ const (
 	StepPurge   = stepPurge
 	StepRelRun  = stepRelRun
 	StepChain   = stepChain
+	StepRetire  = stepRetire
+	StepFree    = stepFree
 )
+
+// SetPurgeLimits makes the purge over s take steps for a version with more than pages
+// chain pages, or chain pages on more than maps space-map pages (rmp #4057).
+func SetPurgeLimits(s *DynStore, pages, maps int) { s.purgeLimits.Store(&[2]int{pages, maps}) }
 
 // SetOnStep installs f as s's step hook, called at each step with the id of the
 // node or relationship concerned, holding no page latch. A nil f removes it.

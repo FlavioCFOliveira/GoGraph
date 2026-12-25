@@ -621,7 +621,9 @@ func (c *checker) committedRel(r *relRec) (relVersion, bool) {
 }
 
 // nodeData decodes the labels and properties of a node version. claim
-// records chain ownership (the latest committed version only).
+// records chain ownership (the latest committed version only). Purge may have
+// marked the chains of a version that another committed one has replaced, and
+// of a deleted record, RETIRED before it drops the version (§15.6).
 func (c *checker) nodeData(id uint64, v nodeVersion, claim bool) (record.NodeBody, []uint32, []record.Prop, string) {
 	if v.body == nil {
 		return record.NodeBody{}, nil, nil, "body unreadable"
@@ -630,7 +632,7 @@ func (c *checker) nodeData(id uint64, v nodeVersion, claim bool) (record.NodeBod
 	if err != nil {
 		return nb, nil, nil, err.Error()
 	}
-	cr := chainReader{c: c, claim: claim}
+	cr := chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(v.slot.Header)}
 	var labels []uint32
 	if ref, chained := nb.LabelChain(); chained {
 		b, err := cr.ReadChain(c.ctx, ref, id, nil)
@@ -705,7 +707,7 @@ func (c *checker) relData(id uint64, v *relVersion, claim bool) ([]byte, []recor
 		}
 		block = body
 	}
-	cr := chainReader{c: c, claim: claim}
+	cr := chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(s.Header)}
 	if s.Flags&record.RelPropsChain != 0 {
 		ref, err := record.DecodeChainRef(block)
 		if err != nil || len(block) != record.ChainRefBytes {

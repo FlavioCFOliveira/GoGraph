@@ -115,8 +115,8 @@
 // Every key and value read from a tree, an undo record or a record version is
 // checked before use; a failed check is a corruption error wrapping
 // store/record.ErrCorrupt (and so pagefile.ErrCorrupt). Seeks hold at most two
-// key ranges; the purge walk is bounded by store/record.MaxSupersedeWalk
-// versions; pooled scratch larger than 64 KiB is released after use. Values of
+// key ranges; the purge walk is bounded by the records undo.bin
+// has room for; pooled scratch larger than 64 KiB is released after use. Values of
 // any size are accepted: an encoding longer than [MaxInlineValueBytes] is
 // stored in the D21 form and its candidates are confirmed on the full value.
 package index

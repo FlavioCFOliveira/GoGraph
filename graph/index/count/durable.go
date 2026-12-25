@@ -688,8 +688,8 @@ func (c *Counts) Count(ctx context.Context, k Key, snapshotTS uint64, own *TxDel
 // directly: after recovery no snapshot older than the largest replayed commit
 // exists, so no log is needed. Replay runs on one goroutine before the store
 // opens; it fails with a corruption error for an invalid timestamp or key,
-// with memtrack.ErrPoolExhausted (wrapped) when the account refuses the
-// counter, and with tree and ctx errors.
+// and with tree and ctx errors. The memory the account refuses is recorded as
+// overdraft, as by [Counts.Apply].
 func (c *Counts) Replay(ctx context.Context, v wal.CommitView) error {
 	ts := v.CommitTS()
 	if ts == mvcc.FrozenTS || ts >= mvcc.TxIDBase {
@@ -739,7 +739,9 @@ func (c *Counts) replayDelta(ctx context.Context, k Key, ts uint64, delta int64)
 		charge += sc
 		if charge > 0 {
 			if err := c.acct.Reserve(charge); err != nil {
-				return fmt.Errorf("count: replaying counter deltas: %w", err)
+				// As in Apply: the commit is durable, and the open must not depend on
+				// the memory of its deltas (rmp #4057).
+				c.debt.Add(charge)
 			}
 		}
 		st.mu.Lock()

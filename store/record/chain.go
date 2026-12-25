@@ -628,6 +628,31 @@ func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, 
 	return s.walkParts(ctx, sc, ref, owner, nil, func(page uint64, _ int) bool { return yield(page) })
 }
 
+// wholePages returns the part of the chain ref, owned by record owner, that whole pages
+// hold, as a chain of its own: ref itself, or what follows the head run of a packed chain
+// (§10.5). ok is false when there is none.
+func (s *ChainStore) wholePages(ctx context.Context, ref ChainRef, owner uint64) (pages ChainRef, ok bool, err error) {
+	if !ref.Packed() {
+		return ref, true, nil
+	}
+	if err := ref.check(); err != nil {
+		return ref, false, err
+	}
+	sc := s.scratch()
+	defer s.pool.Put(sc)
+	n, _ := PackedHeadBytes(ref.Total)
+	var dh [dynHeadWords]uint64
+	if _, err := s.dyn.readRun(ctx, nil, ref.Ptr, owner, OwnerChain, 8+n, &dh, sc.run.words[:]); err != nil {
+		return ref, false, err
+	}
+	next, rest := sc.run.words[DynRunHeaderBytes/8], ref.Total-uint64(n) //nolint:gosec // G115: n < ChainPayloadBytes
+	if rest == 0 {
+		return ref, false, nil
+	}
+	pages, err = s.pageRef(next, rest)
+	return pages, err == nil, err
+}
+
 // AllocOwner returns the owner id stored in the chain page or head run that first,
 // the page pointer of a CHAINALLOC undo record, names. ok is false when first names
 // neither: [ChainStore.RollbackAlloc] reports that. The id may be that of a node or a

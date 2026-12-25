@@ -281,6 +281,13 @@ func (s *Store) fail(cause error) error {
 	return s.Err()
 }
 
+// RecordBound returns a number of undo records that no walk along the records of one
+// transaction, or the versions of one entity, exceeds: more than undo.bin has room for. A
+// walk beyond it is in a cycle.
+func (s *Store) RecordBound() int64 {
+	return int64(s.alloc.Extent()) * int64(maxRecordsPerPage) //nolint:gosec // G115: the extent is bounded by the file size
+}
+
 // checkPage reports whether page may be followed as an undo page: not a
 // reserved position (§5.3) and inside the file's extent (§1.4 rule 5).
 func (s *Store) checkPage(page uint64) error {

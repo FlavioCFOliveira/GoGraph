@@ -168,7 +168,7 @@ type PagedConfig struct {
 	// passes every allocator it built.
 	Allocators []*pagefile.Allocator
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
-	// tracking, undo-page positions, kept count deltas) and released when
+	// tracking, undo-page positions) and released when
 	// RecoverPaged returns.
 	Acct *memtrack.Account
 }
@@ -299,12 +299,13 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		err error
 	)
 	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
-	if cfg.LogFS != nil {
-		log, err = wal.OpenLogFSWithOptions(cfg.LogFS, cfg.WALPath, opts)
-	} else {
-		log, err = wal.OpenLogWithOptions(cfg.WALPath, opts)
+	openLog := func() (*wal.Log, error) {
+		if cfg.LogFS != nil {
+			return wal.OpenLogFSWithOptions(cfg.LogFS, cfg.WALPath, opts)
+		}
+		return wal.OpenLogWithOptions(cfg.WALPath, opts)
 	}
-	if err != nil {
+	if log, err = openLog(); err != nil {
 		if isContainerCorruption(err) {
 			return nil, fmt.Errorf("%w: open WAL: %w", ErrPagedCorrupt, err)
 		}
@@ -364,7 +365,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err != nil {
 		return nil, fmt.Errorf("recovery: open count store: %w", err)
 	}
-	if err := sc.replayCounts(ctx, counts); err != nil {
+	if err := sc.replayCounts(ctx, counts, openLog); err != nil {
 		return nil, err
 	}
 	// Step 7: losers.

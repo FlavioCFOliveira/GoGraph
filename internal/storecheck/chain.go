@@ -28,7 +28,8 @@ var errChain = errors.New("storecheck: chain invalid")
 type chainReader struct {
 	c     *checker
 	claim bool
-	// retiredOK accepts RETIRED chain pages (statistics chains, §12.8).
+	// retiredOK accepts RETIRED chain pages (statistics chains, §12.8; versions that
+	// purge is dropping, §15.6).
 	retiredOK bool
 }
 

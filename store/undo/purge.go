@@ -257,6 +257,8 @@ type ReleasedID struct {
 // latch; purge runs under pagecache.TryOnly, format §15.1) make purge retry
 // the record at its next pass; any other error fail-stops purge.
 //
+// An id that this call freed is returned also with an error: the retry finds it free.
+//
 // The data-side implementation belongs to the record and index layers (tasks
 // 3436 slot free, epoch, chain and page frees; 3425 version guard; 3438 index
 // entries). Implementations are called by one goroutine at a time.
@@ -1875,6 +1877,12 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 		return nil
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)
+	if rel.Kind.Valid() { // also with an error: the retry finds the id free and does not name it again
+		p.ids.Add(1)
+		for _, h := range p.hooks {
+			h.IDReleased(rel.Kind, rel.ID)
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, pagecache.ErrWouldBlock) {
 			return err // retried at the next pass, from this record
@@ -1882,12 +1890,6 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 		return p.failWith(fmt.Errorf("purge record %#x of %#x: %w", uint64(r.Ptr), tx.TxID, err))
 	}
 	p.actionsN.Add(1)
-	if rel.Kind.Valid() {
-		p.ids.Add(1)
-		for _, h := range p.hooks {
-			h.IDReleased(rel.Kind, rel.ID)
-		}
-	}
 	crashpoint.Breakpoint(CrashpointRecordPurged)
 	return nil
 }

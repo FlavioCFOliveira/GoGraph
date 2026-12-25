@@ -94,9 +94,7 @@ func (t *relTarget) PurgeImage(ctx context.Context, id uint64, prev Header, imag
 func (t *relTarget) chains(ctx context.Context, id uint64, rec *RelRecord, v *PurgeVersion) error {
 	var err error
 	if !rec.PropsChain.Ptr.IsNull() {
-		if v.Chains, err = appendPurgeChain(v.Chains, rec.PropsChain); err != nil {
-			return err
-		}
+		v.Chains = append(v.Chains, rec.PropsChain)
 		v.Chains, err = t.cs.AppendChainedBlockChains(ctx, rec.PropsChain, id, v.Chains)
 		return err
 	}

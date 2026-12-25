@@ -266,6 +266,10 @@ func Assemble(ctx context.Context, dir string, opts *Options) (*Components, erro
 	}
 	c := &Components{Dir: dir, WALPath: filepath.Join(dir, WALFileName), commitHooks: o.CommitHooks, ended: make(chan struct{})}
 	if err := c.assemble(ctx, &o); err != nil {
+		if o.MemoryBudgetBytes > 0 && errors.Is(err, memtrack.ErrPoolExhausted) {
+			err = fmt.Errorf("paged: the memory budget is too small to open the store: raise MemoryBudgetBytes (%d), of which the page cache takes %d and the WAL buffer %d: %w",
+				o.MemoryBudgetBytes, o.PageCacheBytes, o.WALBufferBytes, err)
+		}
 		return nil, errors.Join(err, c.release())
 	}
 	return c, nil
@@ -745,7 +749,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: schema purger: %w", err)
 	}
-	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget, Next: schemaPurger, Status: c.Status})
+	slots, err := record.NewSlotPurger(record.SlotPurgerConfig{Nodes: c.Nodes, Chains: c.Chains, Free: c.FreeIDs, Undo: c.Undo, Rels: relTarget, Next: schemaPurger, Status: c.Status, Reclaim: c.Reclaimer})
 	if err != nil {
 		return fmt.Errorf("paged: slot purger: %w", err)
 	}

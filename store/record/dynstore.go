@@ -90,6 +90,9 @@ type DynStore struct {
 	// called at each [step]. Nil in production: one atomic load.
 	onStep atomic.Pointer[func(at step, id uint64)]
 	homes  [pagefile.MaxUndoStreams]atomic.Uint64
+	// purgeLimits lowers what one purge record frees ([SlotPurger.oneRecord]): chain
+	// pages and space-map pages. Set by tests only.
+	purgeLimits atomic.Pointer[[2]int]
 }
 
 // step names a point of [DynStore.onStep]; the id it is called with is the node
@@ -108,6 +111,10 @@ const (
 	// stepChain: a read of an overflow chain, before its first page or head
 	// run; the id is the chain's owner.
 	stepChain
+	// stepRetire and stepFree: one record of the first and the last step of a large
+	// version's purge (recpurge.go), before its latch; the id is 0.
+	stepRetire
+	stepFree
 )
 
 // at calls the test seam onStep, if set.

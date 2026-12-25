@@ -41,7 +41,8 @@ const (
 	// SpaceOpen: a DYNAMIC page with at least 1/4 of its units free.
 	SpaceOpen SpaceCode = 2
 	// SpaceRetired: a B+tree page (dense.bin, index.bin) unlinked from its
-	// tree and not yet free (§6 amendment, D542). The allocator takes FREE
+	// tree, or a chain page (props.bin) of a statistics generation or a large
+	// record version that is being dropped, and not yet free (§6). The allocator takes FREE
 	// pages only, so it never hands out a RETIRED page.
 	SpaceRetired SpaceCode = 3
 )

@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -27,12 +26,10 @@ import (
 // depend on the length of the log tail or of the checkpoint window.
 
 // Charges of the recovery-time tables against PagedConfig.Acct: fixed tables
-// are charged at their array sizes; a map entry and a kept delta byte at
-// estimates of their footprint.
+// are charged at their array sizes.
 const (
 	streamTrackBytes = 10*8 + 8
 	attEntryBytes    = 40
-	undoLowerBytes   = 32
 	scratchBytes     = 2 * pagefile.PageSize
 	ctxCheckEvery    = 256
 )
@@ -74,10 +71,10 @@ type pagedScan struct {
 	ckptHW    []uint64       // the checkpoint's per-stream high-waters
 	capPos    []uint64       // the checkpoint's per-shard capture positions
 	undoLower map[uint64]uint16
-	deltas    []byte   // main data of the COMMIT records that carry deltas
-	deltaLens []uint32 // length of each, in order
-	rd        *redoer
-	stats     PagedStats
+	// deltaCommits counts the COMMIT records that carry count deltas (replayCounts).
+	deltaCommits uint64
+	rd           *redoer
+	stats        PagedStats
 
 	p0, end     uint64
 	maxCommitTS uint64
@@ -102,6 +99,12 @@ func newPagedScan(cfg *PagedConfig, p0 uint64) (*pagedScan, error) {
 	sc.rd = &redoer{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, stats: &sc.stats}
 	return sc, nil
 }
+
+// The budget that was enough before a crash has to be enough after it, so what recovery
+// charges must not grow with the log (rmp #4057). It charges the fixed tables, which every
+// open needs. undoLower grows, by some 32 bytes for each undo page of 16 KiB in the log
+// tail, and is not charged; the count deltas are read from the log a second time instead
+// of being kept (replayCounts).
 
 // charge reserves n bytes on the account, when one is configured.
 func (sc *pagedScan) charge(n int64) error {
@@ -251,9 +254,7 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		sc.stats.Commits++
 		sc.maxCommitTS = max(sc.maxCommitTS, v.CommitTS())
 		if v.DeltaCount() > 0 {
-			if err := sc.keepDeltas(main); err != nil {
-				return err
-			}
+			sc.deltaCommits++
 		}
 		return sc.endTx(stream, txid, pos)
 	case wal.RecEnd:
@@ -324,7 +325,8 @@ func (sc *pagedScan) trackUndo(b wal.BlockView, txid, pos uint64) (uint64, appen
 			if !ok {
 				state = appendUnknown
 			}
-			return ptr, state, sc.setLower(page, lower, had)
+			sc.undoLower[page] = lower
+			return ptr, state, nil
 		}
 		delete(sc.undoLower, page)
 		return 0, appendNone, nil
@@ -368,7 +370,8 @@ func (sc *pagedScan) trackUndo(b wal.BlockView, txid, pos uint64) (uint64, appen
 		}
 		return ptr, state, nil
 	}
-	return ptr, state, sc.setLower(page, lower, had)
+	sc.undoLower[page] = lower
+	return ptr, state, nil
 }
 
 // chainAllocOfImage returns the last undo record of the undo page image in b, whose
@@ -388,37 +391,6 @@ func chainAllocOfImage(b wal.BlockView, lower uint16, txid uint64) (ptr uint64, 
 		return 0, false
 	}
 	return uint64(undo.MakePtr(b.PageNo, uint16(off))), true
-}
-
-// setLower records the free offset of an undo page, charging a new entry.
-func (sc *pagedScan) setLower(page uint64, lower uint16, had bool) error {
-	if !had {
-		if err := sc.charge(undoLowerBytes); err != nil {
-			return err
-		}
-	}
-	sc.undoLower[page] = lower
-	return nil
-}
-
-// keepDeltas keeps a COMMIT record's main data for the count replay that
-// follows redo.
-func (sc *pagedScan) keepDeltas(main []byte) error {
-	if uint64(len(main)) > math.MaxUint32 {
-		return fmt.Errorf("%w: COMMIT main data of %d bytes", ErrPagedCorrupt, len(main))
-	}
-	if need := len(sc.deltas) + len(main); need > cap(sc.deltas) {
-		grown := max(need, 2*cap(sc.deltas))
-		if err := sc.charge(int64(grown - cap(sc.deltas))); err != nil {
-			return err
-		}
-		next := make([]byte, len(sc.deltas), grown)
-		copy(next, sc.deltas)
-		sc.deltas = next
-	}
-	sc.deltas = append(sc.deltas, main...)
-	sc.deltaLens = append(sc.deltaLens, uint32(len(main))) //nolint:gosec // G115: len(main) <= MaxUint32, checked above
-	return nil
 }
 
 // checkpoint loads the CHECKPOINT record whose redo LSN is P0. Every
@@ -584,21 +556,51 @@ func (sc *pagedScan) highWaters() []uint64 {
 	return hw
 }
 
-// replayCounts replays the kept COMMIT deltas into counts, in log order
-// (§15.7 step 6).
-func (sc *pagedScan) replayCounts(ctx context.Context, counts *count.Counts) error {
-	off := 0
-	for _, n := range sc.deltaLens {
-		main := sc.deltas[off : off+int(n)]
-		off += int(n)
-		v, err := wal.DecodeCommitMain(main)
+// replayCounts replays the COMMIT deltas into counts, in log order (§15.7 step 6). It reads
+// the log once more, from P0 to the end the scan found: nothing has been written to it since.
+func (sc *pagedScan) replayCounts(ctx context.Context, counts *count.Counts, openLog func() (*wal.Log, error)) error {
+	if sc.deltaCommits == 0 {
+		return nil
+	}
+	log, err := openLog()
+	if err != nil {
+		return fmt.Errorf("recovery: read the log again: %w", err)
+	}
+	defer func() { _ = log.Close() }() // releases nothing (wal.Log.Close)
+	var n, replayed uint64
+	for f := range log.Frames() {
+		if f.Pos < sc.p0 {
+			continue
+		}
+		if f.Pos >= sc.end {
+			break
+		}
+		n++
+		if n%ctxCheckEvery == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rv, err := wal.DecodeRecord(f.Payload)
 		if err != nil {
-			return fmt.Errorf("%w: kept COMMIT main data: %w", ErrPagedCorrupt, err)
+			return pagedCorrupt(f.Pos, "v5 record", err)
+		}
+		if rv.Type() != wal.RecCommit {
+			continue
+		}
+		v, err := wal.DecodeCommitMain(rv.Main())
+		if err != nil {
+			return pagedCorrupt(f.Pos, "COMMIT main data", err)
+		}
+		if v.DeltaCount() == 0 {
+			continue
 		}
 		if err := counts.Replay(ctx, v); err != nil {
 			return fmt.Errorf("recovery: replay count deltas of commit %d: %w", v.CommitTS(), err)
 		}
+		replayed++
 		sc.stats.CountReplays++
+	}
+	if replayed != sc.deltaCommits {
+		return fmt.Errorf("recovery: read the log again: %d commits with count deltas, %d before: %w", replayed, sc.deltaCommits, errors.Join(log.TailError(), ErrPagedCorrupt))
 	}
 	return nil
 }

@@ -74,9 +74,11 @@ import (
 // read to reach the version below. A writer the commit-status table no longer
 // knows was purged or ran before the restart: its version is visible to every
 // reader too, and the walk ends there. A version of a writer whose rollback
-// has ended, which no chain should hold, ends the walk keeping the entry, as
-// does a chain longer than record.MaxSupersedeWalk: a kept entry is a
+// has ended, which no chain should hold, ends the walk keeping the entry: a kept entry is a
 // candidate the recheck rejects.
+
+// chainCycle describes a version chain with more versions than there are undo records.
+const chainCycle = "version chain longer than the undo history: a cycle"
 
 // Purger implements [undo.RecordPurger]: it removes the stale index entries of
 // the node and relationship versions purge retires, then passes every record
@@ -112,7 +114,7 @@ type Purger struct {
 	lg      btree.RecordLogger
 	credits wal.Credits
 
-	visited, bits, entries, unreachable, walkLimit, walked atomic.Uint64
+	visited, bits, entries, unreachable, walked atomic.Uint64
 }
 
 // cand is one index entry a retired version justified.
@@ -132,9 +134,8 @@ type PurgerStats struct {
 	// Visited counts the node and relationship records examined; Bits the
 	// token bits cleared; Entries the property-index entries removed;
 	// Unreachable the records whose version chain no longer reached the
-	// purged version; WalkLimit the records skipped because their chain
-	// exceeded record.MaxSupersedeWalk versions.
-	Visited, Bits, Entries, Unreachable, WalkLimit uint64
+	// purged version.
+	Visited, Bits, Entries, Unreachable uint64
 	// Walked counts the undo records read to learn whether the chain reaches the
 	// purged version and which entries the newer versions hold: a few for each purged
 	// version, however long the chain is (rmp #3959, #4018).
@@ -154,7 +155,7 @@ func NewPurger(x *Indexes, next undo.RecordPurger) (*Purger, error) {
 func (p *Purger) Stats() PurgerStats {
 	return PurgerStats{
 		Visited: p.visited.Load(), Bits: p.bits.Load(), Entries: p.entries.Load(),
-		Unreachable: p.unreachable.Load(), WalkLimit: p.walkLimit.Load(), Walked: p.walked.Load(),
+		Unreachable: p.unreachable.Load(), Walked: p.walked.Load(),
 	}
 }
 
@@ -302,9 +303,8 @@ func (p *Purger) reach(ctx context.Context, rec *undo.Record, e Entity, id uint6
 		case h.Has(record.FlagInserted) || h.UndoPtr.IsNull():
 			p.unreachable.Add(1)
 			return hv, false, nil
-		case steps >= record.MaxSupersedeWalk:
-			p.walkLimit.Add(1)
-			return hv, false, nil
+		case int64(steps) > p.x.undo.RecordBound():
+			return hv, false, corrupt(chainCycle)
 		}
 		if err := ctx.Err(); err != nil {
 			return hv, false, err
@@ -376,9 +376,8 @@ func (p *Purger) walk(ctx context.Context, rec *undo.Record, e Entity, id uint64
 			p.unreachable.Add(1)
 			return false, nil
 		}
-		if steps >= record.MaxSupersedeWalk {
-			p.walkLimit.Add(1)
-			return false, nil
+		if int64(steps) > p.x.undo.RecordBound() {
+			return false, corrupt(chainCycle)
 		}
 		if !p.g.on && !p.anyLive() {
 			return false, nil
@@ -917,9 +916,8 @@ func (p *Purger) walkAll(ctx context.Context, e Entity, id, floor uint64) (bool,
 			}
 			break
 		}
-		if steps >= record.MaxSupersedeWalk {
-			p.walkLimit.Add(1)
-			return false, nil
+		if int64(steps) > p.x.undo.RecordBound() {
+			return false, corrupt(chainCycle)
 		}
 		p.x.seam.reads.Add(1)
 		if h, err = p.older(ctx, e, id, head.h, h); err != nil {
