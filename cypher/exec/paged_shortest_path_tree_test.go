@@ -271,13 +271,14 @@ func TestPagedShortestPathTree_OneBFSPerSource(t *testing.T) {
 			}
 		}
 		// Each node is expanded once; undirected, each relationship is read
-		// from both of its endpoints.
-		limit := int64(n - 1)
+		// from both of its endpoints. The first row is a search of its own, from both ends
+		// (rmp #4019), before the operator knows that the source repeats.
+		limit := int64(2 * (n - 1))
 		if dir == DirBoth {
-			limit = 2 * int64(n-1)
+			limit *= 2
 		}
 		if reads > limit {
-			t.Fatalf("dir %d: %d relationships read for %d rows sharing a source, want <= %d (one BFS)", dir, reads, len(rows), limit)
+			t.Fatalf("dir %d: %d relationships read for %d rows sharing a source, want <= %d (one BFS after the first row)", dir, reads, len(rows), limit)
 		}
 	}
 }

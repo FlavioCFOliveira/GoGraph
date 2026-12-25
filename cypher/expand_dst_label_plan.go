@@ -97,7 +97,7 @@ package cypher
 // pre-change answer.
 
 import (
-	"context"
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -165,18 +165,10 @@ func makeExpandDstLabelAdmit(
 	}
 	ps := pagedOf(g)
 	// Paged engine (task 3456): each destination's labels are read through a
-	// node cursor at the statement's snapshot. A read failure is recorded on
+	// node cursor at the statement's snapshot, once when there are many. A read failure is recorded on
 	// the view, which fails the statement, and rejects the slot.
-	want := make([]string, len(labels))
-	copy(want, labels)
-	return func(dst graph.NodeID) bool {
-		ok, err := pagedNodeMatches(context.Background(), ps, uint64(dst), want, nil)
-		if err != nil {
-			ps.PagedReadFailed(err)
-			return false
-		}
-		return ok
-	}
+	m := &nodeLabelMemo{ps: ps, labels: slices.Clone(labels)}
+	return func(dst graph.NodeID) bool { return m.holds(uint64(dst)) }
 }
 
 // pushDstLabelIntoExpand applies the far-endpoint label push to the row-mode

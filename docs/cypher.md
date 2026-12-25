@@ -2124,7 +2124,7 @@ build in which profiling does not exist.
 >
 >   **`shortestPath` and `allShortestPaths`** measure too, and their rows say even
 >   less about the walk: on a node with a 100-way fan of which one edge continues to
->   the destination, `shortestPath` reports 101 db-hits for **one** row. Both count
+>   the destination, `shortestPath` reports 102 db-hits for **one** row. Both count
 >   the adjacency slots every one of their searches read — the two-sided BFS, the
 >   forward-only search it falls back to, the two cycle searches, and the exhaustive
 >   search a `WHERE` over the path variable triggers — so the figure does not move on

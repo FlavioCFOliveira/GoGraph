@@ -128,12 +128,24 @@ func pagedNodeHolds(ctx context.Context, ps exec.PagedSource, id uint64, labels 
 	k := ps.PagedKernel()
 	nc := k.NodeCursor()
 	defer nc.Close()
-	ok, err := pagedNodeHasLabels(ctx, nc, ps.PagedSnapshot(), id, labels)
-	if err != nil || !ok {
-		return false, err
-	}
 	if props == nil {
-		return true, nil
+		return pagedNodeHasLabels(ctx, nc, ps.PagedSnapshot(), id, labels)
+	}
+	exists, err := nc.Single(ctx, ps.PagedSnapshot(), id)
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
+	}
+	if !exists {
+		return false, nil
+	}
+	for _, t := range labels {
+		has, err := nc.HasLabel(t)
+		if err != nil {
+			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, err)
+		}
+		if !has {
+			return false, nil
+		}
 	}
 	ts := ps.PagedTokens()
 	pc := k.PropertyCursor()
@@ -566,24 +578,22 @@ func pagedOutDegree(ps exec.PagedSource, anchor graph.NodeID, relType string, ty
 	return int64(n), true
 }
 
-// pagedNodeHasLabels positions nc on node id at snap and reports whether it
-// exists and carries every label token of labels.
-func pagedNodeHasLabels(ctx context.Context, nc *kernel.NodeCursor, snap mvcc.Snapshot, id uint64, labels []uint32) (bool, error) {
-	exists, err := nc.Single(ctx, snap, id)
-	if err != nil {
-		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-	}
-	if !exists {
-		return false, nil
+// pagedNodeHasLabels reports whether node id exists at snap and carries every label token of
+// labels. It reads the slot and the label section of the node, never its properties or adjacency
+// ([kernel.NodeCursor.ExistsWithLabel]), and leaves nc without a position.
+func pagedNodeHasLabels(ctx context.Context, nc *kernel.NodeCursor, snap mvcc.Snapshot, id uint64, labels []uint32) (ok bool, err error) {
+	if len(labels) == 0 {
+		ok, err = nc.Exists(ctx, snap, id)
 	}
 	for _, t := range labels {
-		has, herr := nc.HasLabel(t)
-		if herr != nil {
-			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, herr)
-		}
-		if !has {
-			return false, nil
+		var exists bool
+		if exists, ok, err = nc.ExistsWithLabel(ctx, snap, id, t); err != nil || !exists || !ok {
+			ok = false
+			break
 		}
 	}
-	return true, nil
+	if err != nil {
+		return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, err)
+	}
+	return ok, nil
 }

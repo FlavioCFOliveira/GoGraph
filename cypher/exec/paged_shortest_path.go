@@ -12,21 +12,18 @@ package exec
 // documents:
 //
 //   - src != dst: level-synchronous BFS; a single predecessor per node for
-//     shortestPath, every shortest predecessor for allShortestPaths. Without a
-//     predicate, shortestPath keeps the BFS of the last source across input
-//     rows (rmp #3584, see [pagedSourceTree]);
+//     shortestPath, every shortest predecessor for allShortestPaths. shortestPath searches
+//     from both ends (rmp #4019, paged_shortest_path_bidir.go) and, without a
+//     predicate, keeps the BFS of a source that several input
+//     rows share (rmp #3584, see [pagedSourceTree]);
 //   - src == dst with MinHops >= 1, directed: the closing-arc BFS (#1779);
 //   - src == dst with MinHops >= 1, undirected: the Itai–Rodeh branch-collision
 //     search (#1785), and its multi-predecessor form for allShortestPaths;
 //   - a fused whole-path predicate: the exhaustive enumeration of
 //     relationship-unique paths in non-decreasing length.
 //
-// Two optimisations of the CSR operator are not carried over: the two-sided BFS
-// (shortest_path_bidir.go) and the single-source anchor tree
-// (shortest_path_tree.go). Both change which of several equal-length paths
-// shortestPath returns, which openCypher leaves unspecified, and neither
-// changes a length or an allShortestPaths set; they are performance work to be
-// measured on the paged engine first.
+// Which of several shortest paths shortestPath returns is not specified by openCypher. Here it
+// is the first one of the one-sided BFS, whichever of the searches answers the row.
 //
 // # Paged engine
 //
@@ -125,6 +122,8 @@ const pagedDFSFrameBytes = 16
 type pagedPathSearch struct {
 	t   pagedTraversal
 	dir record.Direction
+	// revDir crosses, from the far node, the relationships that dir crosses.
+	revDir record.Direction
 	// undirected is set for DirBoth.
 	undirected bool
 
@@ -137,8 +136,13 @@ type pagedPathSearch struct {
 	pathPred         func(Row) (bool, error)
 	elem             *elemFilter
 
-	// tree is the single-source BFS that answers predicate-free rows.
+	// tree is the single-source BFS that answers predicate-free rows of a repeated source.
 	tree pagedSourceTree
+	// back is the target side of the two-sided search.
+	back pagedBackSide
+	// lastSrc is the source of the previous predicate-free row, if haveLast is set.
+	lastSrc  uint64
+	haveLast bool
 
 	// Reusable search structures, charged at their high-water marks.
 	pred      map[uint64]pagedPred
@@ -170,9 +174,17 @@ func newPagedPathSearch(src PagedSource, types []string, dir Direction, srcCol, 
 	if dir == 0 {
 		dir = DirOut
 	}
+	rev := dir
+	switch dir {
+	case DirOut:
+		rev = DirIn
+	case DirIn:
+		rev = DirOut
+	}
 	return pagedPathSearch{
 		t:             pagedTraversal{src: src, names: append([]string(nil), types...)},
 		dir:           pagedDirection(dir),
+		revDir:        pagedDirection(rev),
 		undirected:    dir == DirBoth,
 		srcCol:        srcCol,
 		dstCol:        dstCol,
@@ -194,6 +206,7 @@ func (s *pagedPathSearch) begin(ctx context.Context) error {
 	}
 	// The tree was built at the previous Init's snapshot.
 	s.tree.valid = false
+	s.haveLast = false
 	return nil
 }
 
@@ -203,7 +216,7 @@ func (s *pagedPathSearch) drop() {
 	s.links, s.frontier, s.next, s.chain, s.chainFr, s.chainNext, s.hops, s.frames = nil, nil, nil, nil, nil, nil, nil, nil
 	s.predN, s.levelsN, s.branchesN, s.linksN, s.frontierN, s.nextN = 0, 0, 0, 0, 0, 0
 	s.chainN, s.chainFrN, s.chainNxN, s.hopsN, s.framesN = 0, 0, 0, 0, 0
-	s.tree = pagedSourceTree{}
+	s.tree, s.back = pagedSourceTree{}, pagedBackSide{}
 }
 
 // end is the search part of the operator's Close.
@@ -1790,7 +1803,7 @@ func (op *PagedShortestPath) search(row Row) (expr.Value, bool, error) {
 func (op *PagedShortestPath) plain(src, dst uint64) (expr.Value, bool, error) {
 	s := &op.s
 	if src != dst {
-		return s.treePair(src, dst)
+		return s.pair(src, dst)
 	}
 	if s.minHops == 0 {
 		return expr.ListValue{expr.IntegerValue(int64(src))}, true, nil
@@ -1821,7 +1834,7 @@ func (op *PagedShortestPath) pruned(src, dst uint64, row Row) (expr.Value, bool,
 			return nil, false, err
 		}
 		if okSrc && okDst {
-			path, found, err = s.bfsPair(src, dst, true)
+			path, found, err = s.admittedPair(src, dst)
 		}
 	} else {
 		path, found, err = firstPath(s.exhaustive(src, dst, row, f, f.rest, false))
