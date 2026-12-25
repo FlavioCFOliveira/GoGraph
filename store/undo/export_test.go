@@ -1,6 +1,10 @@
 package undo
 
-import "github.com/FlavioCFOliveira/GoGraph/store/wal"
+import (
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
 
 // SetPurgeLoadFault installs f as the purge worker's page-load fault: every
 // undo page purge copies afterwards first calls f and fails with its error.
@@ -79,3 +83,17 @@ func FillQueue(p *RollbackPool) { p.queue = make(chan rollbackJob) }
 
 // ClearFailure makes a store that has failed serve again.
 func ClearFailure(s *Store) { s.failed.Store(nil) }
+
+// SetPurgePassEnd installs f as the end of every purge pass: it runs when the work of the pass is
+// done, before the pass says which readers it waits for. A nil f removes it. Test-only seam (rmp #4019).
+func SetPurgePassEnd(p *Purger, f func()) {
+	if f == nil {
+		p.passEnd.Store(nil)
+		return
+	}
+	p.passEnd.Store(&f)
+}
+
+// SetPurgeIdle makes the worker wait d after a pass that ran to its end, so that only a wake
+// begins the next one. Test-only seam (rmp #4019).
+func SetPurgeIdle(p *Purger, d time.Duration) { p.idle.Store(int64(d)) }

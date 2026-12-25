@@ -269,8 +269,8 @@ func nonNegative(n int64) uint64 {
 
 // resolve returns the node id of key at the view's snapshot.
 func (v *ReadView[N, W]) resolve(ctx context.Context, key N) (uint64, bool, error) {
-	var vb record.VisBuffer
-	return v.g.keys.Resolve(ctx, key, v.Snapshot(), &vb)
+	id, ok, err := v.g.nodeIDAt(ctx, v.Snapshot(), key)
+	return uint64(id), ok, err
 }
 
 // HasEdge implements graph.View: whether a relationship from src to dst exists

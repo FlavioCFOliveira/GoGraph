@@ -329,7 +329,9 @@ func (c *propScan) bytesOf(sp span) []byte {
 // addEncRange adds the range of full encodings [lo, hi] (each end optional,
 // with its exclusivity): the tree scans from lo's 256-byte prefix to the
 // successor of hi's, so an oversize entry whose prefix overlaps the bounds is
-// visited, and every entry is then filtered on its full encoding.
+// visited, and every entry is then filtered on its full encoding. An exclusive end of at
+// most 256 bytes leaves out the entries of its own value, which are the keys that start
+// with it (no encoding is a prefix of another).
 func (c *propScan) addEncRange(lo, hi []byte, loExcl, hiExcl bool) {
 	if c.nr == maxSeekRanges {
 		return
@@ -337,12 +339,19 @@ func (c *propScan) addEncRange(lo, hi []byte, loExcl, hiExcl bool) {
 	r := seekRange{loExcl: loExcl, hiExcl: hiExcl}
 	if lo != nil {
 		r.lo = c.push(lo)
-		r.treeLo = c.push(lo[:min(len(lo), PrefixBytes)])
+		var stack [PrefixBytes]byte
+		if succ, ok := prefixSuccessor(stack[:0], lo[:min(len(lo), PrefixBytes)]); ok && loExcl && len(lo) <= PrefixBytes {
+			r.treeLo = c.push(succ)
+		} else {
+			r.treeLo = c.push(lo[:min(len(lo), PrefixBytes)])
+		}
 	}
 	if hi != nil {
 		r.hi = c.push(hi)
 		var stack [PrefixBytes]byte
-		if succ, ok := prefixSuccessor(stack[:0], hi[:min(len(hi), PrefixBytes)]); ok {
+		if hiExcl && len(hi) <= PrefixBytes {
+			r.treeHi = c.push(hi)
+		} else if succ, ok := prefixSuccessor(stack[:0], hi[:min(len(hi), PrefixBytes)]); ok {
 			r.treeHi = c.push(succ)
 		}
 	}

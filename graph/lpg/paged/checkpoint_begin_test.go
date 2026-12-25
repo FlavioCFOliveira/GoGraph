@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,13 +17,15 @@ import (
 )
 
 // atNewUndoPage is a metrics backend that calls do once, when a transaction has logged its new
-// undo page and not yet its TX_BEGIN.
-type atNewUndoPage struct{ do func() }
+// undo page and not yet its TX_BEGIN. The goroutines of the store count too.
+type atNewUndoPage struct{ do atomic.Pointer[func()] }
 
 func (b *atNewUndoPage) IncCounter(name string, _ uint64) {
-	if do := b.do; name == "undo.pages.allocated" && do != nil {
-		b.do = nil
-		do()
+	if name != "undo.pages.allocated" {
+		return
+	}
+	if do := b.do.Swap(nil); do != nil {
+		(*do)()
 	}
 }
 func (*atNewUndoPage) ObserveLatency(string, time.Duration) {}
@@ -57,12 +60,12 @@ func TestCheckpointBeforeTxBegin(t *testing.T) {
 	var open4 []*paged.Tx[int, int64]
 	for k := 100; hit == 0 && len(open4) < 4; k++ {
 		taken := false
-		hook.do = func() {
+		hook.do.Store(new(func() {
 			taken = true
 			if err := g.Components().Checkpoint.RunOnce(ctx); err != nil {
 				t.Error(err)
 			}
-		}
+		}))
 		tx, err := g.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)

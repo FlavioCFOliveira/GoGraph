@@ -317,6 +317,14 @@ func (g *Graph[N, W]) bPropsByID(s *Snapshot, pv any, id graph.NodeID) map[strin
 
 // bProp is the lossy read of property key of the node keyed n.
 func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue, bool) {
+	if r, isReader := pv.(BackendReader[N]); isReader {
+		// A view is at hand: no closure, and so nothing of this frame on the heap.
+		v, found, err := bNodeProp(context.Background(), r, n, key)
+		if err != nil {
+			return PropertyValue{}, false
+		}
+		return v, found
+	}
 	var (
 		out PropertyValue
 		ok  bool
@@ -332,6 +340,13 @@ func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue
 
 // bPropByID is the lossy read of property key of node id.
 func (g *Graph[N, W]) bPropByID(s *Snapshot, pv any, id graph.NodeID, key string) (PropertyValue, bool) {
+	if r, isReader := pv.(BackendReader[N]); isReader {
+		v, found, err := r.NodePropertyOf(context.Background(), id, key)
+		if err != nil {
+			return PropertyValue{}, false
+		}
+		return v, found
+	}
 	var (
 		out PropertyValue
 		ok  bool

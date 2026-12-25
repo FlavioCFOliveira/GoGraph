@@ -2,6 +2,7 @@ package btree
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -410,15 +411,14 @@ func (r *fref) u16At(off int) uint16 {
 	return lo16(r.load(off/8) >> (8 * uint(off%8)))
 }
 
-// beChunk returns bytes [8j, 8j+8) of key as a big-endian word, zero-padded.
-func beChunk(key []byte, j int) uint64 {
-	if 8*j+8 <= len(key) {
-		return uint64(key[8*j])<<56 | uint64(key[8*j+1])<<48 | uint64(key[8*j+2])<<40 | uint64(key[8*j+3])<<32 |
-			uint64(key[8*j+4])<<24 | uint64(key[8*j+5])<<16 | uint64(key[8*j+6])<<8 | uint64(key[8*j+7])
+// beWord returns the first 8 bytes of key as a big-endian word, zero-padded.
+func beWord(key []byte) uint64 {
+	if len(key) >= 8 {
+		return binary.BigEndian.Uint64(key)
 	}
 	var v uint64
-	for i := 8 * j; i < len(key) && i < 8*j+8; i++ {
-		v |= uint64(key[i]) << (56 - 8*uint(i-8*j))
+	for i, c := range key {
+		v |= uint64(c) << (56 - 8*uint(i))
 	}
 	return v
 }
@@ -427,10 +427,17 @@ func beChunk(key []byte, j int) uint64 {
 // off with key (§11.4). Page padding is zero, so zero-padded chunk compares
 // followed by the length compare give memcmp order.
 func cmpBytesFrame(r *fref, off, klen int, key []byte) int {
-	n := (min(klen, len(key)) + 7) / 8
-	for j := range n {
-		a, b := bits.ReverseBytes64(r.load(off/8+j)), beChunk(key, j)
-		if a != b {
+	at, both := off/8, min(klen, len(key))
+	for ; both >= 8 && len(key) >= 8; at, both, key, klen = at+1, both-8, key[8:], klen-8 {
+		if a, b := bits.ReverseBytes64(r.load(at)), binary.BigEndian.Uint64(key); a != b {
+			if a < b {
+				return -1
+			}
+			return 1
+		}
+	}
+	if both > 0 { // the last word of the shorter key
+		if a, b := bits.ReverseBytes64(r.load(at)), beWord(key); a != b {
 			if a < b {
 				return -1
 			}

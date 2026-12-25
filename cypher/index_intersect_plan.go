@@ -83,6 +83,7 @@ package cypher
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -105,8 +106,8 @@ var indexIntersectBuildCount atomic.Uint64
 // how the range-seek extractors recognise it.
 func equalFoldAnd(op string) bool { return strings.EqualFold(op, "AND") }
 
-// indexRangeConjunct is one indexed conjunct's contribution: the property it
-// constrains, the index to probe, the bounds, and the EXACT number of index
+// indexRangeConjunct is one indexed property's contribution: the property the conjuncts
+// constrain, the index to probe, the bounds, and the number of index
 // entries in that range (used both to order the AND and to gate it).
 type indexRangeConjunct struct {
 	index   exec.IndexRangePart
@@ -145,6 +146,56 @@ func tryIndexIntersectionSeek(
 	if !isBinary || !equalFoldAnd(bo.Operator) {
 		return nil, false
 	}
+	// One entry per DISTINCT property, with the tightest bounds its conjuncts state, as
+	// the single-property seeks merge them. Every bound is a necessary condition of the
+	// conjunction, so the probe stays a superset. The bounds are merged BEFORE any count:
+	// `n.a >= $x AND n.a < $y` is one narrow range, while each of its sides alone may
+	// be most of the label. A string and a numeric comparison of one property do not merge:
+	// the first one stands, the other is left to the residual Filter.
+	//
+	// The spine is walked ITERATIVELY over stack-resident arrays, with no closure and
+	// no slice handed to another function. That shape is deliberate and was arrived at
+	// by measurement, in three steps: materialising the spine into a slice cost one
+	// allocation per predicate inspected; hoisting that behind an AND pre-check still
+	// left three, because a visitor CLOSURE capturing a growable accumulator forces
+	// both to the heap; only a closure-free walk over fixed local arrays is actually
+	// free. The curated suite measured each step — IC4/IC9 at 315, then 314, against a
+	// 311 baseline — because this probe runs on every Selection the planner sees, so
+	// "free when it does not apply" has to be literal.
+	//
+	// The bounds are generous for real predicates and are treated as limits, not
+	// assumptions: a spine or property list deeper than these simply composes the
+	// parts found so far and leaves the rest to the residual Filter, which is always
+	// sound because every retained bound is a necessary condition.
+	var stack [8]ast.Expression
+	var rangeBuf [8]indexedRange
+	ranges := rangeBuf[:0]
+	stack[0] = sel.PredicateExpr
+	top := 1
+	for top > 0 {
+		top--
+		e := stack[top]
+		if inner, isOp := e.(*ast.BinaryOp); isOp && equalFoldAnd(inner.Operator) {
+			if top+2 <= len(stack) {
+				stack[top] = inner.Left
+				stack[top+1] = inner.Right
+				top += 2
+			}
+			continue
+		}
+		r, recognised := indexedRangeOf(e, nodeVar, lblScan.Label, idxMgr, params, prefixSeek)
+		if !recognised {
+			continue
+		}
+		if i := slices.IndexFunc(ranges, func(o indexedRange) bool { return o.propKey == r.propKey }); i >= 0 {
+			ranges[i].narrow(&r)
+		} else if len(ranges) < len(rangeBuf) {
+			ranges = append(ranges, r)
+		}
+	}
+	if len(ranges) < 2 {
+		return nil, false
+	}
 	// The gate's own ceiling, derived ONCE for the whole predicate and then handed
 	// to every conjunct's count so no count can run away (#2266). Two cheap checks
 	// are hoisted ahead of all counting by doing it here:
@@ -162,53 +213,9 @@ func tryIndexIntersectionSeek(
 	if !aboveFloor {
 		return nil, false
 	}
-	// One entry per DISTINCT property, first-recognised-bounds-win. Keeping only
-	// the first conjunct per property is sound because every bound retained is a
-	// necessary condition of the conjunction, so the probe stays a superset; any
-	// further conjunct on the same property is simply left to the residual Filter.
-	//
-	// The spine is walked ITERATIVELY over stack-resident arrays, with no closure and
-	// no slice handed to another function. That shape is deliberate and was arrived at
-	// by measurement, in three steps: materialising the spine into a slice cost one
-	// allocation per predicate inspected; hoisting that behind an AND pre-check still
-	// left three, because a visitor CLOSURE capturing a growable accumulator forces
-	// both to the heap; only a closure-free walk over fixed local arrays is actually
-	// free. The curated suite measured each step — IC4/IC9 at 315, then 314, against a
-	// 311 baseline — because this probe runs on every Selection the planner sees, so
-	// "free when it does not apply" has to be literal.
-	//
-	// The bounds are generous for real predicates and are treated as limits, not
-	// assumptions: a spine or property list deeper than these simply composes the
-	// parts found so far and leaves the rest to the residual Filter, which is always
-	// sound because every retained bound is a necessary condition.
-	var stack [8]ast.Expression
-	var partBuf [4]indexRangeConjunct
-	parts := partBuf[:0]
-	stack[0] = sel.PredicateExpr
-	top := 1
-	for top > 0 {
-		top--
-		e := stack[top]
-		if inner, isOp := e.(*ast.BinaryOp); isOp && equalFoldAnd(inner.Operator) {
-			if top+2 <= len(stack) {
-				stack[top] = inner.Left
-				stack[top+1] = inner.Right
-				top += 2
-			}
-			continue
-		}
-		part, recognised := recogniseIndexedConjunct(ctx, e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pagedOf(g))
-		if !recognised || len(parts) == len(partBuf) {
-			continue
-		}
-		duplicate := false
-		for i := range parts {
-			if parts[i].propKey == part.propKey {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
+	parts := make([]indexRangeConjunct, 0, len(ranges))
+	for i := range ranges {
+		if part, admitted := ranges[i].conjunct(ctx, lblScan.Label, budget, pagedOf(g)); admitted {
 			parts = append(parts, part)
 		}
 	}
@@ -216,7 +223,7 @@ func tryIndexIntersectionSeek(
 		return nil, false
 	}
 
-	// Ascending exact count: the cheapest bitmap is built first and the AND shrinks
+	// Ascending count: the cheapest bitmap is built first and the AND shrinks
 	// from there, the same ordering rule the label intersection uses. Ties break on
 	// the property key so the plan is stable run to run.
 	sort.SliceStable(parts, func(a, b int) bool {
@@ -251,87 +258,94 @@ func tryIndexIntersectionSeek(
 	return op, true
 }
 
-// recogniseIndexedConjunct maps ONE conjunct to an index probe: a single-property
+// indexedRange is the range the conjuncts of one property state together, and the bound
+// index that covers the property. Exactly one of strIdx and numIdx is set.
+type indexedRange struct {
+	strIdx  boundStringRange
+	numIdx  boundNumericRange
+	propKey string
+	str     stringRangePred
+	num     numericRangePred
+}
+
+// indexedRangeOf maps ONE conjunct to the range it states: a single-property
 // comparison (string or numeric, including the STARTS WITH prefix form) whose
-// property carries a covering bound index, and whose exact in-range count passes
-// the shipped range-seek gate.
+// property carries a covering bound index.
+func indexedRangeOf(
+	e ast.Expression,
+	nodeVar, label string,
+	idxMgr *index.Manager,
+	params map[string]expr.Value,
+	prefixSeek bool,
+) (indexedRange, bool) {
+	// String / prefix conjunct over a bound string btree.
+	if pred, ok := extractSingleStringCmp(e, nodeVar, params, prefixSeek); ok {
+		sub, found := findBoundStringBTree(idxMgr, label, pred.propKey)
+		return indexedRange{strIdx: sub, propKey: pred.propKey, str: pred}, found
+	}
+	// Numeric conjunct over the unified float64 companion.
+	if pred, ok := extractSingleNumericCmp(e, nodeVar, params); ok {
+		sub, found := findBoundNumericRange(idxMgr, label, pred.propKey)
+		return indexedRange{numIdx: sub, propKey: pred.propKey, num: pred}, found
+	}
+	return indexedRange{}, false
+}
+
+// narrow adds the bounds of o, a range on the same property, to r.
+func (r *indexedRange) narrow(o *indexedRange) {
+	switch {
+	case r.strIdx != nil && o.strIdx != nil:
+		r.str.narrow(o.str)
+	case r.numIdx != nil && o.numIdx != nil:
+		r.num.narrow(o.num)
+	}
+}
+
+// conjunct returns the index probe of r, when its in-range count passes the shipped
+// range-seek gate.
 //
 // budget is the ceiling [rangeSeekBudget] derived for the label, already known to
 // be above the population floor. It is BOTH the value the count is compared
-// against and the early-exit limit the count is taken with, so a conjunct too
+// against and the early-exit limit the count is taken with, so a range too
 // broad to be admitted is refused after O(budget) cardinality probes instead of
 // after walking its whole range (#2266).
 //
 // ps is the paged read seam of the build's view, nil on the in-memory engine.
 // On the paged engine the catalogued index is an empty descriptor, so the
-// in-range count is the paged index's at the reader's snapshot (task 3458); a
-// count the paged index cannot give exactly declines the conjunct.
-func recogniseIndexedConjunct(
-	ctx context.Context,
-	e ast.Expression,
-	nodeVar, label string,
-	idxMgr *index.Manager,
-	budget uint64,
-	params map[string]expr.Value,
-	prefixSeek bool,
-	ps exec.PagedSource,
-) (indexRangeConjunct, bool) {
-	// String / prefix conjunct over a bound string btree.
-	if pred, ok := extractSingleStringCmp(e, nodeVar, params, prefixSeek); ok {
-		if sub, found := findBoundStringBTree(idxMgr, label, pred.propKey); found {
-			lo, hi := boundsOf(pred.lo, pred.hi)
-			var count uint64
-			var exact bool
-			if ps != nil {
-				plo, okLo := pagedStringRangeBound(pred.lo)
-				phi, okHi := pagedStringRangeBound(pred.hi)
-				if okLo && okHi {
-					count, exact = pagedRangeCountFn(ctx, ps, label, pred.propKey, plo, phi)(budget)
-				}
-			} else {
-				count, exact = budgetedStringRangeCount(sub, pred, budget)
+// in-range count is the paged index's at the reader's snapshot (task 3458), old versions
+// included; a count that stops at the budget declines the range.
+func (r *indexedRange) conjunct(ctx context.Context, label string, budget uint64, ps exec.PagedSource) (indexRangeConjunct, bool) {
+	var count uint64
+	var exact bool
+	var part exec.IndexRangePart
+	if r.strIdx != nil {
+		lo, hi := boundsOf(r.str.lo, r.str.hi)
+		part = exec.IndexRangePart{Index: exec.NewStringRangeIndex(r.strIdx), Lo: lo, Hi: hi}
+		if ps != nil {
+			plo, okLo := pagedStringRangeBound(r.str.lo)
+			phi, okHi := pagedStringRangeBound(r.str.hi)
+			if okLo && okHi {
+				count, exact = pagedRangeCountFn(ctx, ps, label, r.propKey, plo, phi)(budget)
 			}
-			if rangeCountWithinBudget(count, exact, budget) {
-				return indexRangeConjunct{
-					propKey: pred.propKey,
-					count:   count,
-					index: exec.IndexRangePart{
-						Index: exec.NewStringRangeIndex(sub), Lo: lo, Hi: hi,
-					},
-				}, true
-			}
+		} else {
+			count, exact = budgetedStringRangeCount(r.strIdx, r.str, budget)
+		}
+	} else {
+		part.Index = exec.NewFloat64RangeIndex(r.numIdx)
+		if r.num.lo != nil {
+			part.Lo = exec.RangeBound{Value: r.num.lo.exact, Include: true}
+		}
+		if r.num.hi != nil {
+			part.Hi = exec.RangeBound{Value: r.num.hi.exact, Include: true}
+		}
+		if ps != nil {
+			count, exact = pagedRangeCountFn(ctx, ps, label, r.propKey, pagedNumericBound(r.num.lo), pagedNumericBound(r.num.hi))(budget)
+		} else {
+			lo, hi := rangeBoundFloats(r.num)
+			count, exact = r.numIdx.RangeCount(lo, hi, budget)
 		}
 	}
-	// Numeric conjunct over the unified float64 companion.
-	if pred, ok := extractSingleNumericCmp(e, nodeVar, params); ok {
-		if sub, found := findBoundNumericRange(idxMgr, label, pred.propKey); found {
-			var count uint64
-			var exact bool
-			if ps != nil {
-				count, exact = pagedRangeCountFn(ctx, ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(budget)
-			} else {
-				lo, hi := rangeBoundFloats(pred)
-				count, exact = sub.RangeCount(lo, hi, budget)
-			}
-			if rangeCountWithinBudget(count, exact, budget) {
-				loB, hiB := exec.RangeBound{}, exec.RangeBound{}
-				if pred.lo != nil {
-					loB = exec.RangeBound{Value: pred.lo.exact, Include: true}
-				}
-				if pred.hi != nil {
-					hiB = exec.RangeBound{Value: pred.hi.exact, Include: true}
-				}
-				return indexRangeConjunct{
-					propKey: pred.propKey,
-					count:   count,
-					index: exec.IndexRangePart{
-						Index: exec.NewFloat64RangeIndex(sub), Lo: loB, Hi: hiB,
-					},
-				}, true
-			}
-		}
-	}
-	return indexRangeConjunct{}, false
+	return indexRangeConjunct{propKey: r.propKey, count: count, index: part}, rangeCountWithinBudget(count, exact, budget)
 }
 
 // budgetedStringRangeCount returns the number of index entries the predicate's

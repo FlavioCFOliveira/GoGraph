@@ -408,10 +408,11 @@ func (g *Graph[N, W]) pin() (int, mvcc.Snapshot) {
 	return slot, mvcc.Snapshot{StartTS: ts}.WithSlot(slot)
 }
 
-// unpin releases a horizon slot and lets purge advance.
+// unpin releases a horizon slot and wakes purge if the slot's reader held it back.
 func (g *Graph[N, W]) unpin(slot int) {
+	startTS, _ := g.c.Horizon.SlotState(slot)
 	g.c.Horizon.Leave(slot)
-	g.c.Purger.Notify()
+	g.c.Purger.ReaderEnded(startTS)
 }
 
 // BeginRead implements Backend: a snapshot of the newest committed state,

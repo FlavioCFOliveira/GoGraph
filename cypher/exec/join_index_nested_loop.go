@@ -59,7 +59,9 @@ package exec
 //	                        openCypher `=`, so the nested loop emits nothing
 //	                        either ([isUnjoinableKey], shared with the hash join).
 //	numeric key           → seek the companion. Exact, Θ(log N).
-//	any other kind        → drive the inner arm and apply the equality filter for
+//	any other kind        → on the paged engine, whose index holds the values of
+//	                        every kind, seek the value itself; otherwise
+//	                        drive the inner arm and apply the equality filter for
 //	                        THAT ROW ONLY. This is precisely the nested loop, so
 //	                        the answer is right by construction and the cost is
 //	                        what the query would have paid anyway.
@@ -326,6 +328,15 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		if op.provenNumericCoverage && !isOversizedInteger(key) {
 			op.ids = op.ids[:0]
 			op.haveOuter = true
+			return nil
+		}
+		// The paged index holds the values of every kind: no scan is needed.
+		if p, ok := op.idx.(PagedNumericPoint); ok {
+			ids, err := p.lookupValue(op.ctx, key, op.idbuf[:0])
+			if err != nil {
+				return err
+			}
+			op.ids, op.verifySeekHits, op.haveOuter = ids, true, true
 			return nil
 		}
 		// Serve this row from the inner arm — the nested loop, for one row.

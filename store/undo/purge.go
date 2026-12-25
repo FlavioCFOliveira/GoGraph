@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"runtime/pprof"
 	"slices"
 	"sync"
@@ -142,7 +143,8 @@ const (
 // One purge worker per store (3390 C13), labelled gograph=undo-purge and
 // store=<PurgeConfig.Label>, started by [Purger.Start] and stopped by
 // [Purger.Close] or its context. It wakes on
-// [Purger.Notify] (the commit path, space pressure) and otherwise backs off
+// [Purger.Notify] (the commit path, space pressure), at the end of a reader that held it back
+// ([Purger.ReaderEnded]), and otherwise backs off
 // from 1 ms to 100 ms between passes that freed nothing (a pass that only
 // re-deferred an advance frees nothing), the bounds of the
 // current engine's vacuum (graph/lpg/mvcc_vacuum.go). A pass is bounded by
@@ -435,6 +437,9 @@ type Purger struct {
 
 	wake        chan struct{}
 	wakePending atomic.Bool
+	// wakeBelow makes the end of a reader wake the worker when the reader started below it
+	// ([Purger.ReaderEnded]). Written by the passes only.
+	wakeBelow atomic.Uint64
 
 	lifeMu  sync.Mutex
 	started bool
@@ -465,6 +470,12 @@ type Purger struct {
 	isBehind atomic.Bool
 
 	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
+
+	// passEnd is a test seam (export_test.go): when set, a pass calls it once its work is done,
+	// before it says which readers it waits for. idle, when above 0, is the wait after a
+	// pass that ran to its end. Unset outside tests.
+	passEnd atomic.Pointer[func()]
+	idle    atomic.Int64
 
 	// loadFault is a test seam (export_test.go): when set, loadPage calls it
 	// before copying a page and returns its error. Nil outside tests.
@@ -766,6 +777,39 @@ func (p *Purger) Notify() {
 	}
 }
 
+// ReaderEnded wakes the worker when the reader that began at startTS, and has just left the
+// horizon, may have kept a pass from history. The end of any other reader costs one atomic load:
+// without history, readers come and go without a wake.
+//
+// No wake is lost. While a pass is on, and after one that an error or a busy latch stopped, the
+// end of every reader wakes the worker ([Purger.pass] sets wakeBelow to the greatest value before
+// it reads the horizon). A pass that ran to its end sets it last, above the start of
+// every reader that it found in the horizon and that holds anything back. So a reader that the pass
+// saw, and that leaves after it, either finds the greatest value or the one the pass
+// computed with that reader still there; and a reader that left before the pass read the horizon held
+// nothing back.
+//
+// It is for the packages of the engine, not for programs that use a store.
+func (p *Purger) ReaderEnded(startTS uint64) {
+	if startTS < p.wakeBelow.Load() {
+		p.Notify()
+	}
+}
+
+// waitFor returns the timestamp below which a reader holds back a pass that read frontier and then
+// horizon, and has just ended: 0 when no reader does. All that has ended up to frontier waits for
+// the readers below it, not only as history: pages and trees are freed when the purged-through
+// timestamp reaches theirs. What ends later wakes the worker itself.
+func waitFor(horizon, frontier uint64) uint64 {
+	switch {
+	case horizon >= frontier:
+		return 0
+	case horizon == 0:
+		return math.MaxUint64 // perhaps a reader that has not published its start yet
+	}
+	return frontier
+}
+
 // Err returns nil while purge is healthy, and its fail-stop error (wrapping
 // [ErrPurgeFailed] and the cause) once it has stopped on a failure. A transient
 // failure does not stop it ([Purger.Retrying]).
@@ -944,7 +988,8 @@ func (p *Purger) run(ctx context.Context) {
 		start := time.Now()
 		progress, more, err := p.pass(ctx)
 		metrics.ObserveLatency("undo.purge.pass", time.Since(start))
-		if errors.Is(err, pagecache.ErrWouldBlock) {
+		busy := errors.Is(err, pagecache.ErrWouldBlock)
+		if busy {
 			// A page latch was busy: the pass stopped holding nothing, at a
 			// position it resumes from (format §15.1 try-acquisition).
 			p.busy.Add(1)
@@ -990,7 +1035,11 @@ func (p *Purger) run(ctx context.Context) {
 			// Writers wait for this worker, so no commit wakes it.
 			backoff = purgeMinBackoff
 		}
-		timer.Reset(backoff)
+		if d := p.idle.Load(); d > 0 && !busy {
+			timer.Reset(time.Duration(d))
+		} else {
+			timer.Reset(backoff)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -1020,6 +1069,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	if err := p.s.Err(); err != nil {
 		return false, false, err
 	}
+	p.wakeBelow.Store(math.MaxUint64) // before the horizon is read ([Purger.ReaderEnded])
 	frontier := p.clock.ReadTS()
 	horizon := p.horizon.Oldest(frontier)
 	p.noteHeld(horizon, frontier)
@@ -1149,6 +1199,10 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	if p.ret != nil && !more && !blocked && p.ret.enforce(p.ringsNearlyFull()) {
 		more = true
 	}
+	if f := p.passEnd.Load(); f != nil {
+		(*f)()
+	}
+	p.wakeBelow.Store(waitFor(horizon, frontier))
 	return progress, more, nil
 }
 

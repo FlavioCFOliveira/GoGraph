@@ -301,6 +301,44 @@ func (c *scan) Next() bool {
 	}
 }
 
+// SkipLeaf moves on to the last entry of the current leaf that lies in the range, and
+// returns how many entries it passed: 0 before the first Next, or when the leaf changed
+// since it was read, and Next then goes on as usual. A caller that only counts entries
+// alternates it with Next, and reads a few entries of each leaf instead of all.
+//
+// It is for the packages of the engine, not for programs that use a store.
+func (c *scan) SkipLeaf() int {
+	if c.state != cursorOnLeaf || !c.hasLastKey() {
+		return 0
+	}
+	entry := func(i int) (key, val []byte, flags EntryFlags, ok bool) {
+		if c.lazy && !c.loadEntry(i) {
+			return nil, nil, 0, false
+		}
+		return c.t.imgEntry(&c.img, &c.n, i)
+	}
+	from, to := c.idx, int(c.n.count) // the entries before from are in the range, those at to and after are not
+	lastKey, lastVal, lastFlags := c.key, c.val, c.flags
+	for step := to - 1; from < to; step = int(uint(from+to) >> 1) {
+		key, val, flags, ok := entry(step) // the last entry first: most leaves are in the range as a whole
+		if !ok {
+			return 0
+		}
+		if c.hasHi && c.t.cmpKeys(key, c.hiBuf[:c.hiN]) >= 0 {
+			to = step
+			continue
+		}
+		from = step + 1
+		lastKey, lastVal, lastFlags = key, val, flags
+	}
+	n := from - c.idx
+	if n > 0 {
+		c.key, c.val, c.flags, c.idx = lastKey, lastVal, lastFlags, from
+		c.lastN = copy(c.last[:], lastKey)
+	}
+	return n
+}
+
 // loadEntry copies entry i of the lazily read leaf — its slot word and entry
 // (SLOTTED) or its fixed-width entry (FIXED) — into the private image at its
 // page offsets, and reports whether the leaf's frame is still at the version

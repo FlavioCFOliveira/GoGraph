@@ -304,11 +304,11 @@ func buildSeekSetOperator(
 }
 
 // pagedPostingCountWithinBudget is [mergedPostingCountWithinBudget] on the
-// paged engine: the exact count of each distinct string key is the paged node
-// index's equality count on (label, prop) at the reader's snapshot, every
-// candidate rechecked (D9a), and the running total stops past budget. The
-// keys are on one property, so their counts are disjoint and the sum is the
-// merged result's exact size. An index the paged store has not registered
+// paged engine: the count of each distinct string key is the paged node
+// index's equality count on (label, prop) at the reader's snapshot, old versions
+// included ([exec.PagedPropIndex.CountRange]), and the running total stops past budget. The
+// keys are on one property, so their sum is an upper bound of the
+// merged result's size, and the number of entries the seek reads. An index the paged store has not registered
 // declines the seek — a cost decision, never a correctness one: the scan answers
 // instead. A read failure ends the statement ([planReadFailed]).
 func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {

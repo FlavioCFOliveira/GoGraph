@@ -295,8 +295,9 @@ func (p *PagedPropIndex) SeekRangeAppend(ctx context.Context, lo, hi *index.Boun
 	return p.appendSeek(ctx, false, lpg.PropertyValue{}, lo, hi, dst)
 }
 
-// CountRange counts the entities between lo and hi at the current snapshot,
-// stopping past budget; see index.PropIndex.CountRange. A missing token
+// CountRange returns an upper bound of the number of entities between lo and hi at the
+// current snapshot, stopping past budget; see index.PropIndex.CountRangeBound. It serves
+// the choice of a plan, never an answer. A missing token
 // counts zero; an index not usable at the snapshot reports an inexact count
 // and no error.
 func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, budget uint64) (uint64, bool, error) {
@@ -309,7 +310,7 @@ func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, bu
 	if err != nil || !ok {
 		return 0, err == nil, err
 	}
-	return idx.CountRange(ctx, lo, hi, p.src.PagedSnapshot(), budget)
+	return idx.CountRangeBound(ctx, lo, hi, p.src.PagedSnapshot(), budget)
 }
 
 // Candidates implements [MergeIndexProbe] for a node index: the ids whose value
@@ -356,6 +357,12 @@ func (n PagedNumericPoint) LookupAppend(value float64, dst []uint64) []uint64 {
 // the read failure.
 func (n PagedNumericPoint) LookupAppendContext(ctx context.Context, value float64, dst []uint64) ([]uint64, error) {
 	return n.idx.appendSeek(ctx, true, lpg.Float64Value(value), nil, nil, dst)
+}
+
+// lookupValue is [PagedNumericPoint.LookupAppendContext] for a key of any kind: the ids
+// whose value equals key under openCypher equality.
+func (n PagedNumericPoint) lookupValue(ctx context.Context, key expr.Value, dst []uint64) ([]uint64, error) {
+	return n.idx.LookupAppendContext(ctx, key, dst)
 }
 
 // RelHitsEqual returns the relationships of a relationship property index whose

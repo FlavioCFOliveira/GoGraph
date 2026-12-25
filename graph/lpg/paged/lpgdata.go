@@ -191,8 +191,9 @@ func (v *ReadView[N, W]) PropertyKeysInUse(ctx context.Context) ([]string, error
 
 // nodeIDAt resolves user key n at s.
 func (g *Graph[N, W]) nodeIDAt(ctx context.Context, s mvcc.Snapshot, n N) (graph.NodeID, bool, error) {
-	var vb record.VisBuffer
-	id, ok, err := g.keys.Resolve(ctx, n, s, &vb)
+	vb, charged := g.work.visBufs.get()
+	defer g.work.visBufs.put(vb, charged)
+	id, ok, err := g.keys.Resolve(ctx, n, s, vb)
 	return graph.NodeID(id), ok, err
 }
 

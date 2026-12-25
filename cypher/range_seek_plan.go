@@ -436,8 +436,8 @@ func rangeCountWinsFn(
 }
 
 // pagedRangeCountFn is the budgeted in-range count of the paged node index on
-// (label, prop) over [lo, hi] at the reader's snapshot, every candidate
-// rechecked (D9a). An index the paged store has not registered reports a count
+// (label, prop) over [lo, hi] at the reader's snapshot, old versions included
+// ([exec.PagedPropIndex.CountRange]): the number of entries the seek reads. An index the paged store has not registered reports a count
 // that is not exact, which keeps the scan — a cost decision, never a correctness
 // one. A read failure ends the statement ([planReadFailed]).
 func pagedRangeCountFn(ctx context.Context, ps exec.PagedSource, label, prop string, lo, hi *sindex.Bound) func(budget uint64) (uint64, bool) {
@@ -568,13 +568,18 @@ func collectStringRange(e ast.Expression, nodeVar string, params map[string]expr
 	if !ok {
 		return true // a comparison this extractor cannot bound is residual
 	}
+	acc.narrow(c)
+	return true
+}
+
+// narrow keeps the tighter of the bounds of acc and c, two ranges on one property.
+func (acc *stringRangePred) narrow(c stringRangePred) {
 	if c.lo != nil && (acc.lo == nil || tighterStringLo(c.lo, acc.lo)) {
 		acc.lo = c.lo
 	}
 	if c.hi != nil && (acc.hi == nil || tighterStringHi(c.hi, acc.hi)) {
 		acc.hi = c.hi
 	}
-	return true
 }
 
 // tighterStringLo reports whether lower bound a admits strictly fewer keys than b.
@@ -1039,6 +1044,12 @@ func collectNumericRange(e ast.Expression, nodeVar string, params map[string]exp
 	if !ok {
 		return true // a comparison this extractor cannot bound is residual
 	}
+	acc.narrow(c)
+	return true
+}
+
+// narrow keeps the tighter of the bounds of acc and c, two ranges on one property.
+func (acc *numericRangePred) narrow(c numericRangePred) {
 	if c.lo != nil && (acc.lo == nil || c.lo.value > acc.lo.value ||
 		(c.lo.value == acc.lo.value && !c.lo.include && acc.lo.include)) {
 		acc.lo = c.lo
@@ -1047,7 +1058,6 @@ func collectNumericRange(e ast.Expression, nodeVar string, params map[string]exp
 		(c.hi.value == acc.hi.value && !c.hi.include && acc.hi.include)) {
 		acc.hi = c.hi
 	}
-	return true
 }
 
 // extractSingleNumericCmp extracts one comparison "nodeVar.prop <op> numeric"

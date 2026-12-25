@@ -310,6 +310,17 @@ func checkRange(ctx context.Context, t *rapid.T, p *index.PropIndex, lo, hi *ind
 	if want := modelIDs(vals, keep); !slices.Equal(got, want) {
 		t.Fatalf("SeekRange(%v, %v) = %v, oracle %v", lo, hi, got, want)
 	}
+	bound, whole, err := p.CountRangeBound(ctx, lo, hi, s, math.MaxUint64)
+	if err != nil || !whole || bound < uint64(len(got)) {
+		t.Fatalf("CountRangeBound(%v, %v) = %d, %v, %v; the range holds %d", lo, hi, bound, whole, err, len(got))
+	}
+	if bound > 0 {
+		// Purge may take an old entry away between the two counts.
+		n, whole, err := p.CountRangeBound(ctx, lo, hi, s, bound-1)
+		if err != nil || !whole && n != bound || whole && (n >= bound || n < uint64(len(got))) {
+			t.Fatalf("CountRangeBound(%v, %v) with budget %d = %d, %v, %v", lo, hi, bound-1, n, whole, err)
+		}
+	}
 	if cand, ok := ref.candidatesRange(lo, hi); ok {
 		if want := filterIDs(cand, vals, keep); !slices.Equal(got, want) {
 			t.Fatalf("SeekRange(%v, %v) = %v, current engine (filtered) %v", lo, hi, got, want)
