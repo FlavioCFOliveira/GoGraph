@@ -160,12 +160,12 @@ func seekGroup(v value.PropertyValue) (group, value.TemporalKind, bool) {
 // ErrUnsupportedSeek for a list holding numbers, DateTime or Time, whose equal
 // lists have many encodings, and with an error wrapping
 // record.ErrInvalidValue for a value the property store refuses.
-func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*PropCursor, error) {
-	c, err := p.seekEqual(ctx, v, s)
-	if err != nil {
-		return nil, err
+func (p *PropIndex) SeekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (c *PropCursor, err error) {
+	var h PropCursor
+	if h.propScan, err = p.seekEqual(ctx, v, s); err == nil {
+		c = &h
 	}
-	return &PropCursor{c}, nil // inlined, as btree.Tree.Seek is
+	return // small enough to be inlined, as btree.Tree.Seek is
 }
 
 func (p *PropIndex) seekEqual(ctx context.Context, v value.PropertyValue, s mvcc.Snapshot) (*propScan, error) {
@@ -221,12 +221,12 @@ func (p *PropIndex) seekEqual(ctx context.Context, v value.PropertyValue, s mvcc
 // nothing. Each candidate is rechecked against the version s sees (D9a). It
 // fails with ErrUnsupportedSeek for a bound of a kind openCypher does not
 // order (byte arrays, lists, points, durations).
-func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot) (*PropCursor, error) {
-	c, err := p.seekRange(ctx, lo, hi, s)
-	if err != nil {
-		return nil, err
+func (p *PropIndex) SeekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot) (c *PropCursor, err error) {
+	var h PropCursor
+	if h.propScan, err = p.seekRange(ctx, lo, hi, s); err == nil {
+		c = &h
 	}
-	return &PropCursor{c}, nil // inlined, as btree.Tree.Seek is
+	return // small enough to be inlined, as btree.Tree.Seek is
 }
 
 func (p *PropIndex) seekRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot) (*propScan, error) {
