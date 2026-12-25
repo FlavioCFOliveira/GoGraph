@@ -543,20 +543,31 @@ func TestRun_NodesOnlyImport(t *testing.T) {
 	}
 }
 
-// TestRun_CreatesMissingParents pins that missing parent directories of the
-// store are created.
-func TestRun_CreatesMissingParents(t *testing.T) {
+// TestRun_RefusesAMissingParent: the import creates no parent of the store. It could not make its
+// name durable in every case, and would then report a store that a power failure takes away
+// (rmp #4095). It refuses before it reads the files, and leaves nothing.
+func TestRun_RefusesAMissingParent(t *testing.T) {
 	t.Parallel()
 	work := t.TempDir()
 	nodes := writeFile(t, work, "nodes.csv", "id\nn1\n")
-	dir := filepath.Join(work, "a", "b", "store")
-	if err := run([]string{"-store", dir, "-nodes", nodes}, io.Discard); err != nil {
-		t.Fatalf("run: %v", err)
+	file := writeFile(t, work, "file", "")
+	for _, tc := range []struct{ name, store, want string }{
+		{"one missing", filepath.Join(work, "a", "store"), filepath.Join(work, "a")},
+		{"two missing", filepath.Join(work, "a", "b", "store"), filepath.Join(work, "a", "b")},
+		{"with a slash", filepath.Join(work, "a", "store") + "/", filepath.Join(work, "a")},
+		{"a file", filepath.Join(file, "store"), "file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := run([]string{"-store", tc.store, "-nodes", nodes}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("run = %v, want a refusal that names %s", err, tc.want)
+			}
+			if tc.name != "a file" && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("run = %v, want ErrNotExist", err)
+			}
+		})
 	}
-	if n, _ := openStore(t, dir).order(t); n != 1 {
-		t.Fatalf("order %d, want 1", n)
-	}
-	assertNoLeftovers(t, filepath.Join(work, "a", "b"), "store")
+	assertNoLeftovers(t, work, "nodes.csv", "file")
 }
 
 // TestPropertyValue_Inference pins the inference table directly, so a change

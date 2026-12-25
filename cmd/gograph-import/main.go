@@ -20,8 +20,8 @@
 //	gograph-import -store DIR -nodes nodes.csv -edges edges.csv [flags]
 //
 // The store directory must not exist, or must exist and be empty. Importing into
-// a directory that already holds data is refused, not merged. Missing parent
-// directories are created.
+// a directory that already holds data is refused, not merged. Its parent must
+// exist.
 //
 // # CSV format
 //
@@ -149,7 +149,7 @@ func run(args []string, out io.Writer) (err error) {
 	if err := requireEmptyTarget(cfg.store); err != nil {
 		return err
 	}
-	if err := mkdirParents(cfg.store); err != nil {
+	if err := requireParent(cfg.store); err != nil {
 		return err
 	}
 	scratch, err := os.MkdirTemp(filepath.Dir(filepath.Clean(cfg.store)), ".gograph-import-*")
@@ -219,36 +219,20 @@ func requireEmptyTarget(dir string) error {
 	return nil
 }
 
-// mkdirParents creates the missing ancestors of dir (bulk.Build creates dir
-// itself and requires its parent) and makes every directory entry it created
-// durable: deepest first, each created directory's parent is fsynced.
-func mkdirParents(dir string) error {
+// requireParent refuses a store directory whose parent does not exist. The import does not create
+// it: when the fsync that makes such a directory durable fails, or the process is killed in it, a
+// rerun finds the directory and cannot know that a power failure takes it away, with the store in
+// it (rmp #4095).
+func requireParent(dir string) error {
 	parent := filepath.Dir(filepath.Clean(dir))
-	var created []string
-	for d := parent; ; d = filepath.Dir(d) {
-		_, err := os.Lstat(d)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect %q: %w", d, err)
-		}
-		created = append(created, d)
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	if len(created) == 0 {
-		return nil
-	}
-	if err := os.MkdirAll(parent, 0o750); err != nil {
-		return fmt.Errorf("create %q: %w", parent, err)
-	}
-	osfs := pagefile.NewOSFS(nil)
-	for _, d := range created {
-		if err := osfs.SyncDir(filepath.Dir(d)); err != nil {
-			return fmt.Errorf("sync parent of %q: %w", d, err)
-		}
+	fi, err := os.Stat(parent)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("the parent %q of the store directory: %w; create it first", parent, err)
+	case err != nil:
+		return fmt.Errorf("inspect the parent of the store directory: %w", err)
+	case !fi.IsDir():
+		return fmt.Errorf("the parent %q of the store directory is not a directory", parent)
 	}
 	return nil
 }
@@ -257,7 +241,7 @@ func parseFlags(args []string) (config, error) {
 	var cfg config
 	var labels string
 	fs := flag.NewFlagSet("gograph-import", flag.ContinueOnError)
-	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty)")
+	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty; its parent must exist)")
 	fs.StringVar(&cfg.nodesPath, "nodes", "", "CSV file of node records")
 	fs.StringVar(&cfg.edgesPath, "edges", "", "CSV file of edge records (optional)")
 	fs.StringVar(&cfg.keyCol, "key", "id", "nodes column holding the node key")

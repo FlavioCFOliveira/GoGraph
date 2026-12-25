@@ -2,6 +2,8 @@ package migrate
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
@@ -35,3 +37,21 @@ func ReplayOps[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], c
 	}
 	return r.commit(ctx)
 }
+
+// MarkComplete marks the staging store of dir as [Migrate] does, as made from the store in original.
+func MarkComplete(dir, original string) error {
+	of, err := printOf(original)
+	if err != nil {
+		return err
+	}
+	return os.Mkdir(filepath.Join(dir+StagingSuffix, markComplete+of), 0o700)
+}
+
+// Plan returns what a run would do in dir, by name, or its error.
+func Plan(dir string) (string, error) {
+	act, err := newPublisher().plan(dir)
+	return [...]string{"none", "start", "both renames", "last rename", "renew"}[act], err
+}
+
+// PrintOf returns the print of an old store.
+func PrintOf(dir string) (string, error) { return printOf(dir) }

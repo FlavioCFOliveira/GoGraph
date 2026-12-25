@@ -38,19 +38,3 @@ func releaseLock(f *os.File) error {
 	uerr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return errors.Join(uerr, f.Close())
 }
-
-// syncDir makes the entries of directory path durable.
-func syncDir(path string) error {
-	d, err := os.Open(path) //nolint:gosec // G304: a directory of the migration (the source's parent)
-	if err != nil {
-		return fmt.Errorf("migrate: open directory %q for fsync: %w", path, err)
-	}
-	serr := d.Sync()
-	if cerr := d.Close(); serr == nil {
-		serr = cerr
-	}
-	if serr != nil {
-		return fmt.Errorf("migrate: fsync directory %q: %w", path, serr)
-	}
-	return nil
-}

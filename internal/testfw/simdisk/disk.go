@@ -1386,6 +1386,9 @@ func (d *Disk) Rename(oldPath, newPath string) error {
 	// rename symmetric with [Disk.undoRenameLocked], which already re-roots
 	// them on the way back, and it stops the source path from keeping an entry
 	// whose subtree has left (see [Disk.removeSubtreeLocked]).
+	// The records that this rename pins make names durable, so they come first.
+	rec.dirRename = true
+	pin()
 	var movedDirs map[string]bool
 	for dp, dur := range d.dirs {
 		if strings.HasPrefix(dp, prefix) {
@@ -1395,8 +1398,6 @@ func (d *Disk) Rename(oldPath, newPath string) error {
 			movedDirs[newPath+"/"+dp[len(prefix):]] = dur
 		}
 	}
-	rec.dirRename = true
-	pin()
 	// Capture the destination subtree BEFORE replace semantics drop it, so a
 	// rolled-back rename can put it back.
 	rec.replacedFiles, rec.replacedDirs = d.captureSubtreeLocked(newPath)
@@ -1608,7 +1609,7 @@ func (d *Disk) dropDirentUndoPrefixLocked(last int) {
 		return
 	}
 	for i := 0; i <= last; i++ {
-		d.hardenDurableDirentLocked(&d.direntUndos[i])
+		d.hardenDurableDirentLocked(&d.direntUndos[i], d.direntUndos[i+1:])
 	}
 	d.direntUndos = append(d.direntUndos[:0:0], d.direntUndos[last+1:]...)
 }
@@ -1623,21 +1624,28 @@ func (d *Disk) dropDirentUndoPrefixLocked(last int) {
 // its components, and a publish rename surviving never implies the component
 // creates did. For an unlink there is nothing to harden: the name is absent, and
 // a durable unlink is exactly an absence the crash can no longer undo. The caller
-// holds d.mu.
-func (d *Disk) hardenDurableDirentLocked(rec *direntUndo) {
+// holds d.mu. later are the records after rec that are in effect: a directory that one of them
+// renamed has taken the name with it.
+func (d *Disk) hardenDurableDirentLocked(rec *direntUndo, later []direntUndo) {
 	if rec.kind != direntUndoRename {
 		return
 	}
+	path := rec.rename.newPath
+	for i := range later {
+		if u := &later[i]; u.kind == direntUndoRename && u.rename.dirRename {
+			path = movedPath(path, u.rename.oldPath, u.rename.newPath)
+		}
+	}
 	if rec.rename.dirRename {
-		if _, tracked := d.dirs[rec.rename.newPath]; tracked {
-			d.dirs[rec.rename.newPath] = true
-			d.forgetLostLocked(rec.rename.newPath)
+		if _, tracked := d.dirs[path]; tracked {
+			d.dirs[path] = true
+			d.forgetLostLocked(path)
 		}
 		return
 	}
-	if f, ok := d.files[rec.rename.newPath]; ok {
+	if f, ok := d.files[path]; ok {
 		f.direntDurable = true
-		d.forgetLostLocked(rec.rename.newPath)
+		d.forgetLostLocked(path)
 	}
 }
 
@@ -2688,6 +2696,17 @@ func (d *Disk) dirSyncLocked(dir, child string) error {
 			}
 		}
 	}
+	if len(d.lostDirents) > 0 {
+		// A name that was changed since its change was lost is durable as it is now, also when it is
+		// not there now.
+		for i := range d.direntUndos {
+			for _, name := range d.direntUndos[i].names() {
+				if pathpkg.Dir(name) == dir {
+					d.forgetLostLocked(name)
+				}
+			}
+		}
+	}
 	// A mutation that has reached stable storage can no longer be reversed.
 	d.pruneDurableDirentUndosLocked(dir)
 	return nil
@@ -2913,7 +2932,7 @@ func (d *Disk) rollbackDirentUndosLocked() {
 	// model exists to eliminate. It is the same hardening a record gets when it
 	// leaves the log through a pin or a prune, so the three paths cannot drift.
 	for i := 0; i < keep; i++ {
-		d.hardenDurableDirentLocked(&d.direntUndos[i])
+		d.hardenDurableDirentLocked(&d.direntUndos[i], d.direntUndos[i+1:keep])
 	}
 	d.direntUndos = nil
 }
@@ -2957,6 +2976,7 @@ func (d *Disk) undoUnlinkLocked(rec *unlinkUndo) {
 // d.mu.
 func (d *Disk) undoRenameLocked(rec *renameUndo) {
 	if rec.dirRename {
+		d.moveLostRecordsLocked(rec.newPath, rec.oldPath)
 		files, dirs := d.captureSubtreeLocked(rec.newPath)
 		d.removeSubtreeLocked(rec.newPath)
 		if !rec.revokeBoth && !rec.oldRenewed {

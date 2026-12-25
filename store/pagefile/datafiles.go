@@ -28,6 +28,11 @@ const (
 	// CopyDir is an empty directory that marks a store that a backup or a repair is still
 	// writing. Without a WAL control file beside it the copy was never finished.
 	CopyDir = ".unfinished-copy"
+	// MigrationMark begins the name of an empty directory that marks a store which a migration
+	// has not published yet, or whose name may not be durable. An open refuses such a store.
+	MigrationMark = ".migration-"
+	// MigrationBuilding marks one that is not complete. It is there before the store is built.
+	MigrationBuilding = MigrationMark + "building"
 	// UnsyncedDir holds the progress of the first open of a copy while it makes the files and
 	// their names durable.
 	UnsyncedDir = ".unsynced-copy"

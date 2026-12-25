@@ -286,6 +286,7 @@ func TestMigrateFrozenFixtures(t *testing.T) {
 var legacySentinels = []error{
 	migrate.ErrBudget, migrate.ErrSourceInvalid, migrate.ErrScratchCorrupt, migrate.ErrStoreLocked,
 	migrate.ErrNotFound, migrate.ErrAlreadyMigrated, migrate.ErrBackupExists, migrate.ErrInconsistentLayout,
+	migrate.ErrStoreInTheWay,
 	migrate.ErrInsufficientSpace, migrate.ErrInvalidConfig, migrate.ErrTailNotClean, migrate.ErrTailNeedsOldRecovery,
 	migrate.ErrTailChanged, migrate.ErrLegacyMirrorConflict, migrate.ErrSourceIncomplete, migrate.ErrTornTail, migrate.ErrLogMismatch, migrate.ErrConstraintViolated, txn.ErrNotSupportedByPagedStore,
 	snapshot.ErrCSRCorrupted, snapshot.ErrConstraintsCorrupted, snapshot.ErrCorrupted, snapshot.ErrEdgeHandlesCorrupted,

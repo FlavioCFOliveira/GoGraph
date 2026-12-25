@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -101,6 +102,20 @@ func (e *UncommittedStoreError) Error() string {
 // Unwrap returns [ErrUncommittedStore].
 func (e *UncommittedStoreError) Unwrap() error { return ErrUncommittedStore }
 
+// ErrMigrationUnfinished reports a store that gograph-migrate has made and not finished: its name
+// may not be on the disk, and a power failure would then take the commits made since. The open has
+// written nothing. Another run of gograph-migrate finishes it.
+var ErrMigrationUnfinished = errors.New("store: the migration of this store has not reported success")
+
+// ErrDataBeside is wrapped by [*DataBesideError]. Test for it with errors.Is.
+var ErrDataBeside = claimdir.ErrDataBeside
+
+// DataBesideError reports that an open created no store in a directory that is absent or holds
+// none, because DIR.migrating, DIR.v2-backup or DIR.restoring stands beside it: a migration, a
+// rollback or a restore was interrupted, or still runs, and an empty store would hide its data.
+// The open has written nothing; the message says what to do.
+type DataBesideError = claimdir.DataBesideError
+
 // UncleanPagedError reports that an open refused a paged store whose WAL does
 // not end cleanly: its scan stopped at a frame that failed its checksum or
 // could not be decoded, or at a damaged segment set (a benign torn final
@@ -148,11 +163,18 @@ const (
 	formatLostControl
 	// formatUnfinishedCopy: a backup or a repair that was cut before its commit.
 	formatUnfinishedCopy
+	// formatRemainder: of a store only the file wal, without a record in it.
+	formatRemainder
+	// formatMigration: a store that a migration has not finished.
+	formatMigration
 )
 
 // inspectFormatWith classifies dir, reading through p, without writing anything.
 // version is the WAL control file's version, 0 when there is none.
 func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
+	if marked, err := p.migrating(dir); err != nil || marked {
+		return formatMigration, 0, err
+	}
 	walPath := filepath.Join(dir, walFileName)
 	ctl, ok, err := p.readControl(walPath)
 	if err != nil {
@@ -212,10 +234,22 @@ func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, 
 	if err != nil {
 		return 0, 0, err
 	}
-	if legacy {
-		return formatLegacy, 0, nil
+	if !legacy {
+		return formatEmpty, 0, nil
 	}
-	return formatEmpty, 0, nil
+	for _, name := range [2]string{"snapshot", "snapshot.bak"} {
+		if ok, err := p.dataExists(filepath.Join(dir, name)); err != nil || ok {
+			return formatLegacy, 0, err
+		}
+	}
+	none, err := p.logWithoutRecords(walPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	if none {
+		return formatRemainder, 0, nil
+	}
+	return formatLegacy, 0, nil
 }
 
 // inspectSettled is [inspectFormatWith], repeated under the lock of the directory when
@@ -232,11 +266,32 @@ func inspectSettled(dir string, p formatProbe) (f dirFormat, version uint16, err
 		return f, version, err
 	}
 	l, err := wal.LockDir(walPath)
+	if errors.Is(err, fs.ErrNotExist) { // a migration has moved the directory away since
+		return inspectFormatWith(dir, p)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: open %q: %w", dir, err)
 	}
 	defer l.Unlock()
 	return inspectFormatWith(dir, p)
+}
+
+// inspectForOpen is [inspectSettled]; a directory without a store is an error too when the data
+// of one stands beside it (rmp #4081).
+func inspectForOpen(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
+	f, version, err = inspectSettled(dir, p)
+	if err != nil || f != formatEmpty {
+		return f, version, err
+	}
+	beside := claimdir.CheckBeside(p.dataExists, dir)
+	if beside == nil {
+		return f, version, nil
+	}
+	// The migration or the restore may have ended between the two looks.
+	if f, version, err = inspectSettled(dir, p); err != nil || f != formatEmpty {
+		return f, version, err
+	}
+	return 0, 0, beside
 }
 
 // errFormat returns the error for a directory of format f that holds something, and no store
@@ -251,6 +306,11 @@ func errFormat(dir string, f dirFormat, version uint16, p formatProbe) error {
 		return &UncommittedStoreError{Dir: dir, Copy: true}
 	case formatLostControl:
 		return errLostControl(dir, p)
+	case formatMigration:
+		return fmt.Errorf("store: open %q: %w: run gograph-migrate -store %s again before anything else", dir, ErrMigrationUnfinished, strings.TrimSuffix(filepath.Clean(dir), claimdir.MigratingSuffix))
+	case formatRemainder:
+		return fmt.Errorf("store: open %q: %w: of a store there is only the file %s, and no record can be read in it. An interrupted copy leaves that: copy the whole store again into an empty directory. Do not migrate it; a store of v0.19.0 in which nothing was ever committed can look the same, and holds no data",
+			dir, ErrCorruption, walFileName)
 	case formatLostData:
 		return fmt.Errorf("store: open %q: %w: WAL control file version 4 without the %s directory", dir, ErrCorruption, pagefile.PagesDir)
 	}
@@ -259,11 +319,14 @@ func errFormat(dir string, f dirFormat, version uint16, p formatProbe) error {
 
 // CheckFormat runs the format gate of [OpenPagedCtx] on dir and writes nothing. It returns nil
 // when dir holds a store of this format, an error that satisfies errors.Is(err, fs.ErrNotExist)
-// when it holds none, and otherwise the error with which an open refuses it. A nil error says
-// nothing about the content of the store.
+// when it holds none and an open would create one, and otherwise the error with which an open
+// refuses it. A nil error says nothing about the content of the store.
+//
+// A program that must not create a store calls it before the open: a wrong path, or a disk that
+// is not mounted, is then an error and not an empty store.
 func CheckFormat(dir string) error {
 	p := probeOf(&paged.Options{})
-	f, version, err := inspectSettled(dir, p)
+	f, version, err := inspectForOpen(dir, p)
 	if err != nil {
 		return err
 	}
@@ -333,7 +396,12 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //   - an unfinished backup or repaired copy: refused with an
 //     [*UncommittedStoreError] whose Copy is set;
 //   - control version 4 without pages/, or pages/ or wal.d/ of a committed
-//     store without the control file: refused as corruption ([ErrCorruption]);
+//     store without the control file, or only the file wal without a record:
+//     refused as corruption ([ErrCorruption]);
+//   - the mark of a migration that has not reported success: refused with
+//     [ErrMigrationUnfinished];
+//   - nothing, while DIR.migrating, DIR.v2-backup or DIR.restoring stands
+//     beside the directory: refused with a [*DataBesideError];
 //   - nothing: a new, empty store is created by the bulk builder
 //     (store/bulk.Build with no input), which writes and checkpoints every
 //     system tree before its commit point, then opened. A directory holding
@@ -397,7 +465,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", dir, err)
 	}
-	f, version, err := inspectSettled(dir, probeOf(&po))
+	f, version, err := inspectForOpen(dir, probeOf(&po))
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +480,7 @@ func openPaged[N comparable, W any](ctx context.Context, dir string, opts Option
 		if werr != nil {
 			return nil, fmt.Errorf("store: open %q: weight codec: %w", dir, werr)
 		}
-	case formatLegacy, formatUncommitted, formatUnfinishedCopy, formatLostControl, formatLostData:
+	case formatLegacy, formatUncommitted, formatUnfinishedCopy, formatLostControl, formatLostData, formatRemainder, formatMigration:
 		return nil, errFormat(dir, f, version, probeOf(&po))
 	default: // formatEmpty
 		if werr != nil {

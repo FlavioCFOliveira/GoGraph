@@ -189,14 +189,16 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 | State found | Meaning | Action |
 |---|---|---|
+| a directory `.migration-*`, whatever else is there | a store that a migration has not published, or whose name may not be durable [rmp #4093] | refused with an error wrapping `store.ErrMigrationUnfinished`; another run of `cmd/gograph-migrate` finishes it |
 | control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/`, `.bulk-build/` or `.unfinished-copy/` is removed once every check has passed. When `.bulk-build/` or `.unfinished-copy/` is there, the process that published `wal.control` may have died in the fsync of its name, so Open first publishes the control file anew, with the same content [rmp #4053] |
 | control v3, or `formatMajor` 1 in page 0 | store of a development build before format 2.0; no released version wrote one [rmp #3996] | refused with `*store.LegacyFormatError`, which says that no conversion exists |
 | control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
 | control absent + `.unfinished-copy/` | a backup or a repaired copy that was cut (§15.10) [rmp #4045] | refused with `*store.UncommittedStoreError`, whose `Copy` is set |
 | control absent + `wal.d/` while `.bulk-build/wal.control` is absent too, or + `pages/` without `.bulk-build/` [rmp #3995] | lost control file of a committed store: step 4 of §3.2 moves the control file last, and `.bulk-build/` is durable before `pages/` exists | refused with an error wrapping `store.ErrCorruption` that says what is missing |
 | control v4 + no `pages/` | lost data files | refused with an error wrapping `store.ErrCorruption` |
-| control v1/v2, or the single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
-| none of the above | no store | an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |
+| control absent + `wal` that is empty, cut in its first frame, or begins with the seal, without `snapshot/` | the remainder of an interrupted copy: every segmented store has a sealed `wal` beside `wal.control` and `wal.d/` [rmp #4081] | refused with an error wrapping `store.ErrCorruption` |
+| control v1/v2, or any other single-file WAL without a control file | legacy store (snapshot + WAL ≤ v4) | refused with `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`), whose message names `cmd/gograph-migrate` |
+| none of the above | no store | while `DIR.migrating`, `DIR.v2-backup` or `DIR.restoring` stands beside it: refused with `*store.DataBesideError` (wraps `store.ErrDataBeside`) [rmp #4081]; an absent or empty directory: a new, empty store is created (§3.2); any other content: refused with `bulk.ErrTargetNotEmpty` |
 
 When the directory holds an incomplete store and a lock file, the gate classifies it again under the lock; a creation that is still running gives `wal.ErrWALLocked` [rmp #3993].
 

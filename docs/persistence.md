@@ -125,17 +125,22 @@ The format gate runs first and writes nothing (format §3.3):
 
 | Directory holds | Result |
 |---|---|
-| absent or empty | a new, empty store is created by `bulk.Build` with no input, then opened |
+| the mark of a migration, `.migration-*` | error wrapping `store.ErrMigrationUnfinished`: run `gograph-migrate -store DIR` again ([`migration-v1.md`](migration-v1.md)) |
+| nothing (absent or empty), and `DIR.migrating`, `DIR.v2-backup` or `DIR.restoring` stands beside it | `*store.DataBesideError` (wraps `store.ErrDataBeside`): a migration, a rollback or a restore was interrupted, or still runs. The message says what to do. For a new, empty store, move away what stands beside it |
+| absent or empty, otherwise | a new, empty store is created by `bulk.Build` with no input, then opened |
 | `wal.control` v4 and `pages/` | the store is opened and recovered (§7) |
 | a store created with other codecs | `*store.CodecMismatchError` (wraps `store.ErrFormat`), see below |
 | a store of a newer format or with a feature this build does not know | error wrapping `store.ErrFormat` |
 | `wal.control` v1/v2, or a single-file WAL without control file | `*store.LegacyFormatError` (wraps `store.ErrLegacyFormat`); its message names `cmd/gograph-migrate` |
 | a creation that never committed: `.bulk-build/` or `pages.tmp/` without `wal.control` | `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired: remove the directory and create the store again |
 | `wal.control` v4 without `pages/`, or `pages/` or `wal.d/` of a committed store without `wal.control` | error wrapping `store.ErrCorruption` that names what is missing; keep the directory and restore the missing part or the whole directory from a backup |
+| of a store only the file `wal`, in which no record can be read | error wrapping `store.ErrCorruption`: an interrupted copy leaves that; copy the whole store again, and do not migrate it |
 | a store that another process has open or is creating | error wrapping `wal.ErrWALLocked` |
 | anything else | `bulk.ErrTargetNotEmpty` |
 
 An open that refuses a store has written nothing.
+
+**A program that must not create a store** calls `store.CheckFormat(dir)` before the open. The error matches `fs.ErrNotExist` when there is no store, so a wrong path or a disk that is not mounted stops the start instead of giving an empty store. [`production.md`](production.md#2-a-complete-server) has a program that creates a store only when it is told to.
 
 **Codecs.** A store records the names of its key and weight codecs when it is created (`codec.Named`) and opens only with codecs of the same names. The built-in codecs have names that describe the bytes, so a store written with `codec.Int()` opens with `codec.Int64()`. **Give a codec of your own a name before you create a store with it.** Two codecs without names cannot be told apart: the wrong one can read keys as other values, or add keys in another form, without an error. The name, or its absence, cannot be changed later. A caller of `bulk.Build` passes the names in `BuildOptions.Codecs`; without them the build fails at once with `bulk.ErrUnnamedCodec`, unless `BuildOptions.UnnamedCodecs` states that the codecs have none.
 
@@ -314,7 +319,7 @@ Bolt status codes: `bolt/server/errors.go` and format §17.
 
 ## 10. Bulk creation
 
-`bulk.Build(ctx, dir, …)` creates a paged store in an absent or empty directory from streams of nodes (keys, labels, properties) and relationships (types, weights, properties), with indexes and constraints, outside the transactional write path; `cmd/gograph-import` runs it. On error nothing it created remains; on success the store is committed with an empty redo tail.
+`bulk.Build(ctx, dir, …)` creates a paged store in an absent or empty directory from streams of nodes (keys, labels, properties) and relationships (types, weights, properties), with indexes and constraints, outside the transactional write path; `cmd/gograph-import` runs it. The parent of the directory must exist: neither creates it, nor do `store.OpenCtx`, `BackupDir` and `gograph-check cut-log`. On error nothing it created remains; on success the store is committed with an empty redo tail.
 
 ## 11. Backup and restore
 
@@ -428,15 +433,17 @@ Compare the figures with those of the store at the time of the backup.
 ### Restore
 
 1. Stop every process that has the store open.
-2. Move the damaged directory away, and copy the backup into its place:
+2. Copy the backup beside the store, move the damaged directory away, and give the copy its name. `store.restoring` and `store.damaged` must not exist before:
 
    ```bash
-   mv /var/lib/gograph/store /var/lib/gograph/store.damaged
-   cp -Rp /backup/gograph-2026-12-24 /var/lib/gograph/store
-   sync
+   cp -Rp /backup/gograph-2026-12-24 /var/lib/gograph/store.restoring && sync &&
+   mv /var/lib/gograph/store /var/lib/gograph/store.damaged &&
+   mv /var/lib/gograph/store.restoring /var/lib/gograph/store && sync
    ```
 
-   Until `sync` or the first open has returned, a power failure can leave a part of the copy, or nothing: then copy again. The first open reads every page and then makes the files durable itself, which can take as long as writing them. A process that is killed meanwhile, by a limit on its start for example, loses nothing: the next open goes on after the files that are done, and writes the one that was in progress again. An open refuses the copy, with an error that matches `store.ErrIOFailure`, when parts of it may be lost: an fsync of the names of the files failed, or the process was killed in these fsyncs, which take milliseconds; or the file that was in progress, or the log, is not what it was. The last also happens when another copy was written over an interrupted one, with `rsync` for example. Then copy the store again from its source into an empty directory. When the refused directory is the only copy left, copy it without the directories `.unsynced-copy` and `.unfinished-copy` in it, and check the new copy with `gograph-check verify -cross` before it is used: what is lost may be missing there too. The process needs permission to read the directory that holds the store.
+   Leave the second line out when there is no store any more. The copy needs the name of the store with `.restoring`: while it stands there and the store does not, an open fails with `store.ErrDataBeside` instead of creating an empty store (§3). When the copy was interrupted, delete `store.restoring` and begin again; when only a rename is missing, do the rename.
+
+   Until the last `sync` or the first open has returned, a power failure can take the copy or a part of it: then restore again. The first open reads every page and then makes the files durable itself, which can take as long as writing them. A process that is killed meanwhile, by a limit on its start for example, loses nothing: the next open goes on after the files that are done, and writes the one that was in progress again. An open refuses the copy, with an error that matches `store.ErrIOFailure`, when parts of it may be lost: an fsync of the names of the files failed, or the process was killed in these fsyncs, which take milliseconds; or the file that was in progress, or the log, is not what it was. The last also happens when another copy was written over an interrupted one, with `rsync` for example. Then copy the store again from its source into an empty directory. When the refused directory is the only copy left, copy it without the directories `.unsynced-copy` and `.unfinished-copy` in it, and check the new copy with `gograph-check verify -cross` before it is used: what is lost may be missing there too. The process needs permission to read the directory that holds the store.
 
 3. Open the store with the codecs it was created with. Commits made after the backup are not in it.
 
@@ -524,7 +531,7 @@ To recover, close the store and open it again. `Close` returns the cause; that i
 
 1. Close the store and take a backup (§11). It is the only way back that does not depend on the new build.
 2. Start the new build, and check the store (§12) and its counts.
-3. To roll back, stop the new build, restore the backup, and start the old build. Commits made under the new build are lost.
+3. To roll back, stop the new build, restore the backup (§11), and start the old build. Commits made under the new build are lost.
 
 ---
 

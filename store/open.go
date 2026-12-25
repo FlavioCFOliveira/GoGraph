@@ -200,7 +200,8 @@ func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], e
 }
 
 // OpenCtx opens the paged store in dir, creating it when dir is absent or
-// empty, exactly as [OpenPagedCtx] with nil paged options does. The format
+// empty, exactly as [OpenPagedCtx] with nil paged options does; [CheckFormat]
+// says before whether there is a store. The format
 // gate (storage format §3.3) runs first and writes nothing; a store in the
 // legacy snapshot + WAL format is refused with a [*LegacyFormatError]
 // wrapping [ErrLegacyFormat], whose message names cmd/gograph-migrate, the

@@ -21,6 +21,11 @@ because no release had it.
 - `store.Open` and `store.OpenCtx` refuse a store of v0.19.0 or earlier with `*store.LegacyFormatError`
   (`store.ErrLegacyFormat`) and write nothing to it. `cmd/gograph-migrate` converts it offline and keeps the original as
   `<store>.v2-backup`.
+- No open and no `store/bulk.Build` creates a store in an absent or empty directory `DIR` while `DIR.migrating`,
+  `DIR.v2-backup` or `DIR.restoring` stands beside it: the error is a `*store.DataBesideError` (`store.ErrDataBeside`).
+  An empty store hid the data of an interrupted migration, rollback or restore (rmp #4081).
+- An open refuses a store whose migration has not reported success with `store.ErrMigrationUnfinished`; another run of
+  `cmd/gograph-migrate` finishes it (rmp #4093).
 - v0.19.0 cannot open a paged store. The way back is the backup, without the later commits.
 - The conversion assigns new ids: `id(n)` and `id(r)` change. A relationship has exactly one type; one that v0.19.0
   reported with several types becomes one relationship per type.
@@ -138,6 +143,9 @@ no second type on a relationship. Address a relationship by its handle.
   accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
   `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
   of more than 262,144 cells (rmp #4030).
+- `gograph-import` refuses a `-store` whose parent directory does not exist; it created it. After a failed fsync, or a
+  kill at that moment, a second import reported a store that a power failure could take away. Create the parent first
+  (rmp #4095).
 - The writers of `graph/io` refuse what their readers would refuse: a line of JSON Lines or an element of GraphML of more
   than 128 MiB (`jsonl.MaxLineBytes`, `graphml.MaxElementBytes`), a CSV row over `csv.Options.MaxRecordBytes`, and a
   list nested deeper than the reader accepts. `ReadWithProps` of GraphML and JSON Lines has no limit for the whole file
@@ -321,7 +329,8 @@ deprecated before.
 2. Build the converter: `go build -o gograph-migrate ./cmd/gograph-migrate` in a checkout of this version. It converts
    stores with `string` keys and `float64` weights.
 3. Run `gograph-migrate -store STORE`. Its first line names the kept original; its second line counts the nodes,
-   relationships, labels, properties, constraints and indexes of the new store.
+   relationships, labels, properties, constraints and indexes of the new store. When it was interrupted, run it again
+   before a program opens the store.
 4. When it refuses with `the old WAL tail needs the previous engine's recovery`, nothing has changed. That is the normal
    answer for a store whose constraints were created after its last checkpoint. Take one checkpoint with v0.19.0, using
    the program in [docs/migration-v1.md](docs/migration-v1.md#tails-that-need-the-previous-engine), and repeat step 3.
@@ -333,7 +342,7 @@ deprecated before.
    constraints, schema or recovery; no `store/checkpoint` wiring; `Opened.PagedRecovery` in place of `Opened.Recovery`.
 6. Open the store, and compare the second line of step 3 with the counts of the old store
    ([docs/migration-v1.md](docs/migration-v1.md#verification) has the statements).
-7. To go back: `mv STORE STORE.migrated`, `mv STORE.v2-backup STORE`, and start the program built with v0.19.0.
+7. To go back: `mv STORE STORE.migrated && mv STORE.v2-backup STORE`, and start the program built with v0.19.0.
 
 ### Security
 

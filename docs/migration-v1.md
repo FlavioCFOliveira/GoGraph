@@ -148,13 +148,24 @@ with GoGraph v0.19.0 before the migration
 | 4. Identity | `migrate.identity` | Assign paged node ids; translate relationship endpoints. |
 | 5. Build | `migrate.build` | `store/bulk` builds the paged store into `<store>.migrating`. |
 | 6. Replay | `migrate.replay` | Open the staged store, raise its commit-timestamp floor, replay the WAL tail, make a checkpoint durable, close. |
-| 7. Publish | `migrate.publish` | Rename `<store>` to `<store>.v2-backup`, then `<store>.migrating` to `<store>`; fsync the parent directory. |
+| 7. Publish | `migrate.publish` | Mark `<store>.migrating` as complete and fsync it. Rename `<store>` to `<store>.v2-backup`, then `<store>.migrating` to `<store>`; fsync the parent directory; remove the mark. |
 
 Until the first rename of step 7 the source is untouched. A crash before it
 leaves a discardable `<store>.migrating`; the rerun deletes it and starts over.
-A crash between the two renames leaves `<store>.v2-backup` and
-`<store>.migrating` without `<store>`; the rerun completes the publication and
-prints `completed the interrupted publication of …`.
+A crash later, or an error of step 7, leaves the names of the directories in between, or not yet on
+the disk. **A migration that has not reported success is run again before anything else**; the rerun
+completes the publication and prints `completed the interrupted publication of …`. Until then an open
+fails with `store.ErrDataBeside` or `store.ErrMigrationUnfinished` and creates nothing.
+
+The rerun publishes only a store that is complete, beside the very original it was made from. When it
+finds something else, it changes nothing and says what to do: a program built with v0.19.0 that went on
+with the old store, a store made by mistake in the gap, or copies under the names `<store>.migrating` and
+`<store>.v2-backup`. **It asks you to move a directory away, never to delete one.** Compare it with the
+migrated store before you delete it.
+
+After a power failure soon after a migration, an open can fail once more with
+`store.ErrMigrationUnfinished`, also when the migration had reported success. Run it again; nothing is
+lost.
 
 **Scratch files after a kill.** A run that is killed (SIGKILL, a power failure) leaves its folder
 `gograph-migrate-<random>`, up to three times the size of the snapshot. In the default directory
@@ -198,9 +209,10 @@ text, and `errors.Is` matches it.
 |---|---|---|
 | `ErrInvalidConfig` | `<store>` is not a directory. (A missing `-store` or an out-of-range `-memory-mib` is refused by the command before `migrate.Migrate` runs, with a plain message.) | Correct the command line. |
 | `ErrNotFound` | `<store>` does not exist, or holds neither a snapshot nor a WAL. | Check the path. |
-| `ErrAlreadyMigrated` | `<store>` already holds a paged store (`<store>/pages/` exists). | None; open it with `store.OpenCtx`. |
-| `ErrBackupExists` | `<store>.v2-backup` exists beside a non-paged `<store>`. | Move the old backup away; rerun. |
-| `ErrInconsistentLayout` | `<store>.v2-backup` exists without `<store>` and without `<store>.migrating`. | Inspect the directories by hand; the backup is the source. |
+| `ErrAlreadyMigrated` | `<store>` already holds a paged store, and no migration of it is unfinished. | None; open it with `store.OpenCtx`. |
+| `ErrStoreInTheWay` | A store in `<store>` or in `<store>.migrating` keeps the run from going on: two different stores, an old store that has changed since, or one that no migration is building. | Follow the message: it says which directory to move away. Keep it until you have compared it with the migrated store. |
+| `ErrBackupExists` | `<store>.v2-backup` exists beside an old `<store>`. | Move the old backup away; rerun. |
+| `ErrInconsistentLayout` | The directories do not fit together: the original is missing or has changed, or the migrated store is not complete. | Follow the message; in most cases, give the original the name `<store>` again and rerun. |
 | `ErrStoreLocked` | Another process holds `<store>/wal.lock`. | Stop that process; rerun. |
 | `ErrInsufficientSpace` | Free space below the [estimate](#disk-space). | Free space, or put `-scratch` on another filesystem. |
 | `ErrSourceIncomplete` | A part of the store is missing; the message names it. | See [Incomplete stores](#incomplete-stores). |
@@ -386,6 +398,8 @@ func main() {
 |---|---|
 | `*store.LegacyFormatError` (`store.ErrLegacyFormat`) | The directory is still in the previous format. |
 | `*store.UncommittedStoreError` (`store.ErrUncommittedStore`) | A creation that never committed. |
+| `*store.DataBesideError` (`store.ErrDataBeside`) | There is no store in the directory, and `<store>.migrating` or `<store>.v2-backup` stands beside it: the migration or a rollback was interrupted. The message says what to do. |
+| `store.ErrMigrationUnfinished` | The migration of this store has not reported success, or a power failure followed it. Run `gograph-migrate -store STORE` again. |
 | `store.ErrCorruption` | A part of a committed store is missing; the message names it. Keep the directory. |
 | `wal.ErrWALLocked` | Another process has the store open or is creating it. |
 | `*store.UncleanPagedError` (`store.ErrUncleanRecovery`) | The paged WAL does not end cleanly. |
@@ -395,9 +409,13 @@ func main() {
 Before the backup is deleted, with no process using the store:
 
 ```bash
-mv STORE STORE.migrated
-mv STORE.v2-backup STORE
+mv STORE STORE.migrated && mv STORE.v2-backup STORE
 ```
+
+`STORE.migrated` must not exist before. Between the two renames there is no
+`STORE`: when only the first was done, do the second before a program built
+with v0.19.0 starts, because it would create an empty store. This release
+refuses that with `store.ErrDataBeside`.
 
 Do not open a migrated store with v0.19.0. It refuses it with `recovery did not
 complete cleanly` and `wal: control file is corrupt`; the store is not damaged.

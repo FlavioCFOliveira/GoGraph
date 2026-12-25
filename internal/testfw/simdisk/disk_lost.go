@@ -173,6 +173,7 @@ func (d *Disk) loseDirentsLocked(dir string) {
 // moveLostDirsLocked follows the rename of a directory: its own name is a new one, and the lost
 // names in it move along. The caller holds d.mu.
 func (d *Disk) moveLostDirsLocked(oldPath, newPath string) {
+	d.moveLostRecordsLocked(oldPath, newPath)
 	delete(d.lostDirs, oldPath)
 	for dp := range d.lostDirs {
 		if dp == newPath || strings.HasPrefix(dp, newPath+"/") {
@@ -185,6 +186,55 @@ func (d *Disk) moveLostDirsLocked(oldPath, newPath string) {
 			d.lostDirs[newPath+"/"+rest] = struct{}{}
 		}
 	}
+}
+
+// moveLostRecordsLocked lets the lost changes of names in the directory oldPath, and below it,
+// follow it to newPath: they are in the directory, wherever it is. The caller holds d.mu.
+func (d *Disk) moveLostRecordsLocked(oldPath, newPath string) {
+	files := func(m map[string]*simFile) map[string]*simFile {
+		out := make(map[string]*simFile, len(m))
+		for p, f := range m {
+			out[movedPath(p, oldPath, newPath)] = f
+		}
+		return out
+	}
+	dirs := func(m map[string]bool) map[string]bool {
+		out := make(map[string]bool, len(m))
+		for p, durable := range m {
+			out[movedPath(p, oldPath, newPath)] = durable
+		}
+		return out
+	}
+	for i := range d.lostDirents {
+		u := &d.lostDirents[i]
+		if u.kind == direntUndoUnlink {
+			if l := &u.unlink; movedPath(l.path, oldPath, newPath) != l.path {
+				l.path, l.files, l.dirs, l.prunedDirs = movedPath(l.path, oldPath, newPath), files(l.files), dirs(l.dirs), dirs(l.prunedDirs)
+			}
+			continue
+		}
+		if r := &u.rename; movedPath(r.newPath, oldPath, newPath) != r.newPath {
+			r.newPath, r.replacedFiles, r.replacedDirs, r.prunedDirs = movedPath(r.newPath, oldPath, newPath), files(r.replacedFiles), dirs(r.replacedDirs), dirs(r.prunedDirs)
+			r.oldPath = movedPath(r.oldPath, oldPath, newPath)
+		}
+	}
+}
+
+// movedPath returns where path is after the rename of the directory oldPath to newPath. The
+// directory itself is not in itself: its own name is another matter.
+func movedPath(path, oldPath, newPath string) string {
+	if rest, ok := strings.CutPrefix(path, oldPath+"/"); ok {
+		return newPath + "/" + rest
+	}
+	return path
+}
+
+// names returns the paths whose directory entries the record changed.
+func (u *direntUndo) names() []string {
+	if u.kind == direntUndoUnlink {
+		return []string{u.unlink.path}
+	}
+	return []string{u.rename.newPath, u.rename.oldPath}
 }
 
 // name returns the path whose directory entry the record changed.

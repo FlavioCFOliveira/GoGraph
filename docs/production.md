@@ -26,7 +26,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -49,6 +51,8 @@ func main() {
 }
 
 func run() error {
+	create := flag.Bool("create", false, "create the store when there is none")
+	flag.Parse()
 	env := map[string]string{}
 	for _, name := range []string{"GOGRAPH_STORE", "GOGRAPH_BACKUPS", "GOGRAPH_USER", "GOGRAPH_PASSWORD", "GOGRAPH_TLS_CERT", "GOGRAPH_TLS_KEY"} {
 		if env[name] = os.Getenv(name); env[name] == "" {
@@ -70,6 +74,11 @@ func run() error {
 	tlsConfig := server.DefaultTLSConfig()
 	tlsConfig.GetCertificate = certs.GetCertificate
 
+	// OpenCtx creates a store where there is none. Here only -create may: a wrong path, a disk that
+	// is not mounted or a restore that is not finished must stop the start, not serve an empty store.
+	if err := store.CheckFormat(env["GOGRAPH_STORE"]); err != nil && !(*create && errors.Is(err, fs.ErrNotExist)) {
+		return err
+	}
 	opened, err := store.OpenCtx(ctx, env["GOGRAPH_STORE"], store.Options[string, float64]{
 		Codec:             txn.NewStringCodec(),
 		WeightCodec:       txn.NewFloat64WeightCodec(),
@@ -148,17 +157,18 @@ func run() error {
 }
 ```
 
-Build it, give it a certificate, and start it:
+Build it, give it a certificate, and start it, the first time with `-create`:
 
 ```bash
 go build -o graphd .
 export GOGRAPH_STORE=/var/lib/gograph/store GOGRAPH_BACKUPS=/backup
 export GOGRAPH_USER=neo4j GOGRAPH_PASSWORD='a long random password'
 export GOGRAPH_TLS_CERT=/etc/gograph/cert.pem GOGRAPH_TLS_KEY=/etc/gograph/key.pem
-GOMEMLIMIT=5GiB ./graphd
+GOMEMLIMIT=5GiB ./graphd -create   # only the first time; later: GOMEMLIMIT=5GiB ./graphd
 ```
 
-The store directory is created when it does not exist; the backup directory must exist. The certificate needs a
+**Leave `-create` out of the service definition.** With it the program creates an empty store when the directory is absent
+or empty; without it that is an error. The backup directory must exist. The certificate needs a
 `subjectAltName` with the name the clients use. The endpoint on port 9090 has no password, so it listens on the loopback
 address only.
 
@@ -279,15 +289,18 @@ whose process was killed, with `-cross` too. A finding marked `(harmless)` does 
 Keep it. `stale-index-entry` is such a finding: a write that was rolled back while the disk was full left an entry in an
 index. Queries reject it; [persistence.md §11](persistence.md#check-and-repair) says how to remove it.
 
-**Restore** with the server stopped, into a directory that does not exist:
+**Restore** with the server stopped. Copy the backup beside the store, then rename. `store.restoring` and `store.damaged`
+must not exist before:
 
 ```bash
-mv /var/lib/gograph/store /var/lib/gograph/store.damaged
-cp -Rp /backup/20261224T030000Z /var/lib/gograph/store
-sync
+cp -Rp /backup/20261224T030000Z /var/lib/gograph/store.restoring && sync &&
+mv /var/lib/gograph/store /var/lib/gograph/store.damaged &&
+mv /var/lib/gograph/store.restoring /var/lib/gograph/store && sync
 ```
 
-Commits after the backup are not in it. Practise this before you need it.
+Leave the second line out when there is no store any more. Use the name `store.restoring`, the name of the store with
+`.restoring`: while it stands there, no open creates an empty store in the place of a missing one. When the copy was
+interrupted, delete `store.restoring` and begin again; when only a rename is missing, do the rename. Commits after the backup are not in it. Practise this before you need it.
 
 **Without a backup**, a store with a damaged log can be cut at the damage with `gograph-check cut-log DIR NEW-DIR`. The
 copy can lack acknowledged commits. Details: [persistence.md §11](persistence.md#11-backup-and-restore).
@@ -307,6 +320,7 @@ The store has to be converted, offline, and the program needs changes.
 1. Try it with a copy of the store first.
 2. Stop the program, copy the store directory, and count nodes and relationships with v0.19.0.
 3. `gograph-migrate -store STORE`. It keeps the original as `STORE.v2-backup` and prints the counts of the new store.
+   When it was interrupted, run it again before anything else.
 4. Compare the counts, start the new program, and take a backup.
 5. To go back, put `STORE.v2-backup` in the place of the store and start the old program. Later commits are lost.
 

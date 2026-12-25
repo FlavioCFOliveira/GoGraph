@@ -139,6 +139,9 @@ var (
 	// ErrTargetNotEmpty reports a target that exists and is not an empty
 	// directory (a symbolic link included). Nothing was written.
 	ErrTargetNotEmpty = errors.New("bulk: build target is not an empty directory")
+	// ErrDataBeside is store.ErrDataBeside: the target holds no store, but the data of one
+	// stands beside it, left by a migration or a restore that was interrupted. Nothing was written.
+	ErrDataBeside = claimdir.ErrDataBeside
 	// ErrBuildBudget reports a memory budget too small for the build: the
 	// page cache, a sort buffer, the token dictionary or a single record does
 	// not fit (D11a/D14a). It wraps memtrack.ErrPoolExhausted.
@@ -400,7 +403,7 @@ type BuildStats struct {
 // directory where another build runs, or whose store is open, fails with
 // wal.ErrWALLocked and changes nothing.
 //
-// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrUnnamedCodec, ErrInvalidInput (and ErrDuplicateKey), a
+// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrDataBeside, ErrUnnamedCodec, ErrInvalidInput (and ErrDuplicateKey), a
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.

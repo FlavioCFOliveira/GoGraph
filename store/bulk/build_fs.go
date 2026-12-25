@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -95,6 +96,15 @@ func (f createFS) SyncDir(dir string) error {
 	return f.FS.SyncDir(dir)
 }
 
+// exists reports whether path exists, without following a link.
+func (f *buildFS) exists(path string) (bool, error) { return claimdir.Exists(f.data, path) }
+
+// list lists dir without the mark of a migration, which is there before the build.
+func (f *buildFS) list(dir string) ([]string, error) {
+	names, err := f.dirs.ReadDir(dir)
+	return slices.DeleteFunc(names, func(n string) bool { return n == pagefile.MigrationBuilding }), err
+}
+
 // target is the locked directory of a build.
 type target struct {
 	lock *wal.DirLock // nil through a WAL filesystem, which has no lock
@@ -108,10 +118,16 @@ type target struct {
 // the build keeps until it ends. A creation that is running, or a store that is open,
 // in dir fails with wal.ErrWALLocked. The directory is empty while the lock is held:
 // whatever the build removes when it fails is its own (rmp #3993). A target that is a
-// file or a symbolic link is refused with ErrTargetNotEmpty.
+// file or a symbolic link is refused with ErrTargetNotEmpty, and one beside which the data of
+// a store stands with [ErrDataBeside].
 func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 	lockPath := wal.LockPath(filepath.Join(dir, walBaseName))
-	names, err := f.dirs.ReadDir(dir)
+	names, err := f.list(dir)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && (len(names) == 0 || len(names) == 1 && names[0] == filepath.Base(lockPath)) {
+		if err := claimdir.CheckBeside(f.exists, dir); err != nil {
+			return t, fmt.Errorf("bulk: build target: %w", err)
+		}
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		parent := filepath.Dir(filepath.Clean(dir))
@@ -142,7 +158,7 @@ func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 		return t, fmt.Errorf("bulk: build target %s: %w", dir, err)
 	}
 	// Only now does nobody else change the directory.
-	names, err = f.dirs.ReadDir(dir)
+	names, err = f.list(dir)
 	if err != nil {
 		err = fmt.Errorf("bulk: build target: %w", err)
 	} else if len(names) > 1 || len(names) == 1 && names[0] != filepath.Base(lockPath) {

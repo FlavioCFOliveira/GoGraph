@@ -32,8 +32,3 @@ func releaseLock(f *os.File) error {
 	name := f.Name()
 	return errors.Join(f.Close(), os.Remove(name))
 }
-
-// syncDir is a no-op: these platforms offer no directory fsync through the
-// os package, and store/wal makes no directory-durability claim on them
-// either.
-func syncDir(string) error { return nil }

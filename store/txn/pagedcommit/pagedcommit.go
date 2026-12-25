@@ -892,7 +892,7 @@ func (b *Backend[N, W]) Joins(ctx context.Context, src, dst N, id uint64) (bool,
 	})
 }
 
-// RelRef is a relationship and its type.
+// RelRef is a relationship and its type: a plain value, safe for concurrent reads.
 type RelRef struct {
 	Type string
 	ID   uint64

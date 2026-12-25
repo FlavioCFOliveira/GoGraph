@@ -71,7 +71,11 @@ func TestFormatGate(t *testing.T) {
 			}},
 		{name: "legacy-wal-file", prepare: func(_ context.Context, t *testing.T, dir string) {
 			mkdir(t, dir)
-			writeFile(t, walOf(dir), []byte("legacy log"))
+			b, err := os.ReadFile(frozenWAL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, walOf(dir), b)
 		}, refused: func(t *testing.T, _ string, err error) { requireLegacy(t, err, 0) }},
 		{name: "segments-without-control", prepare: func(_ context.Context, t *testing.T, dir string) {
 			mkdir(t, wal.SegmentDir(walOf(dir)))

@@ -13,6 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snapstream"
@@ -45,13 +46,12 @@ import (
 //  6. Replay ([CrashpointReplay]): the staged store opened, the clock floor
 //     raised, the tail replayed ([ReplayTail]), the store counted, a checkpoint made durable,
 //     the store closed.
-//  7. Publish ([CrashpointPublish]): <dir> renamed to <dir>.v2-backup,
-//     <dir>.migrating to <dir>, the parent directory fsynced.
+//  7. Publish ([CrashpointPublish], publish.go): the staging store marked as complete, durably;
+//     <dir> renamed to <dir>.v2-backup, <dir>.migrating to <dir>; the parent directory fsynced;
+//     the mark removed.
 //
-// Atomicity: until step 7's first rename the source is untouched and the
-// staging directory is discardable; a rerun removes it and starts over. A
-// crash between the two renames leaves <dir>.v2-backup and <dir>.migrating
-// without <dir>; a rerun detects it and completes the publication.
+// Atomicity: until step 7's first rename the source is untouched. What a rerun does after an
+// interruption is in the package comment, "The states of the publication".
 
 // Crashpoints of the migration (internal/crashpoint), for the crash-injection
 // battery: each fires after its step completed.
@@ -63,14 +63,16 @@ const (
 	CrashpointBuild    = "migrate.build"
 	CrashpointReplay   = "migrate.replay"
 	CrashpointPublish  = "migrate.publish"
+	// CrashpointRenamed is between the two renames of step 7.
+	CrashpointRenamed = "migrate.renamed"
 )
 
 // Directory names of the migration, relative to the source directory <dir>.
 const (
 	// StagingSuffix names the staging directory <dir>.migrating.
-	StagingSuffix = ".migrating"
+	StagingSuffix = claimdir.MigratingSuffix
 	// BackupSuffix names the published source, <dir>.v2-backup.
-	BackupSuffix = ".v2-backup"
+	BackupSuffix = claimdir.OriginalSuffix
 	// ScratchSuffix names the default scratch directory <dir>.migrate-scratch.
 	ScratchSuffix = ".migrate-scratch"
 	// scratchPrefix begins the name of a run's own folder in the scratch directory; the
@@ -121,12 +123,15 @@ var (
 	// ErrAlreadyMigrated reports a directory that already holds a paged
 	// store.
 	ErrAlreadyMigrated = errors.New("migrate: the directory already holds a paged store")
+	// ErrStoreInTheWay reports a store in <dir> or in <dir>.migrating that keeps a run from going
+	// on, and that the run must not remove (rmp #4081). Nothing was changed.
+	ErrStoreInTheWay = errors.New("migrate: a store stands in the way")
 	// ErrBackupExists reports a <dir>.v2-backup beside a source that is not a
 	// paged store: an earlier migration's backup the operator must move away.
 	ErrBackupExists = errors.New("migrate: a backup directory of an earlier migration exists")
-	// ErrInconsistentLayout reports a <dir>.v2-backup without <dir> and
-	// without <dir>.migrating: the publication cannot be completed.
-	ErrInconsistentLayout = errors.New("migrate: backup present but neither the store nor its staging directory")
+	// ErrInconsistentLayout reports directories from which no run can go on by itself; the message
+	// says what to do. Nothing was changed.
+	ErrInconsistentLayout = errors.New("migrate: the directories of an earlier migration do not fit together")
 	// ErrInsufficientSpace reports a filesystem without the free space the
 	// migration needs.
 	ErrInsufficientSpace = errors.New("migrate: insufficient free disk space")
@@ -190,7 +195,9 @@ type Report struct {
 // Migrate converts the old store in cfg.Dir to a paged store, offline. On
 // success cfg.Dir holds the paged store and cfg.Dir + [BackupSuffix] the
 // untouched source. On any error before the publication the source is
-// unchanged and nothing is published; a rerun starts over. See the file
+// unchanged and nothing is published; a rerun starts over. After an interruption
+// between the two renames a rerun completes the publication, or fails with
+// [ErrStoreInTheWay] when somebody has made cfg.Dir since. See the file
 // comment for the steps.
 //
 // Errors: [ErrInvalidConfig], [ErrNotFound], [ErrAlreadyMigrated],
@@ -233,7 +240,8 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	}
 	staging, backup := dir+StagingSuffix, dir+BackupSuffix
 	rep = &Report{Dir: dir, BackupDir: backup}
-	if done, err := resume(dir, staging, backup); err != nil || done {
+	pub := newPublisher()
+	if done, err := pub.resume(dir, lockOldStore); err != nil || done {
 		rep.Resumed = done
 		rep.Duration = time.Since(start)
 		return rep, err
@@ -248,6 +256,12 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 			err = errors.Join(err, releaseLock(lock))
 		}
 	}()
+	// Another run may have ended between the look and the lock.
+	if act, err := pub.plan(dir); err != nil {
+		return nil, err
+	} else if act != actStart {
+		return nil, ErrStoreLocked
+	}
 	scratch := cfg.ScratchDir
 	if scratch == "" {
 		scratch = dir + ScratchSuffix
@@ -269,13 +283,13 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 			_ = os.Remove(scratch) // the default scratch root, removed when empty; a non-empty one is the operator's
 		}
 	}()
-	if err := os.RemoveAll(staging); err != nil {
-		return nil, fmt.Errorf("migrate: remove stale staging: %w", err)
+	if err := pub.begin(staging); err != nil {
+		return nil, err
 	}
 	published := false
 	defer func() {
 		if err != nil && !published {
-			_ = os.RemoveAll(staging) // best effort: a rerun removes it too
+			_ = pub.discard(staging) // best effort: a rerun removes it too
 		}
 	}()
 
@@ -309,21 +323,18 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	cfg.Logger.Info("migrate: tail replayed and checkpointed", "txns", g.tail.Txns)
 	crashpoint.Breakpoint(CrashpointReplay)
 
-	// Step 7: publish.
+	// Step 7: publish. The mark first: a rerun publishes nothing that is not marked complete.
+	if err := pub.complete(dir); err != nil {
+		return nil, err
+	}
 	if !holdLockAcrossRename {
 		locked = false
 		if err := releaseLock(lock); err != nil {
 			return nil, err
 		}
 	}
-	if err := os.Rename(dir, backup); err != nil {
-		return nil, fmt.Errorf("migrate: rename the source to the backup: %w", err)
-	}
-	published = true // the source is now the backup: the staging must stay
-	if err := os.Rename(staging, dir); err != nil {
-		return nil, fmt.Errorf("migrate: rename the staging store into place (rerun to complete): %w", err)
-	}
-	if err := syncDir(filepath.Dir(dir)); err != nil {
+	published = true // from here on the staging store may be all there is under a name of its own
+	if err := pub.publish(dir); err != nil {
 		return nil, err
 	}
 	crashpoint.Breakpoint(CrashpointPublish)
@@ -352,54 +363,21 @@ func removeStaleScratch(scratch string) {
 	}
 }
 
+// lockOldStore takes the lock of the old store in dir.
+func lockOldStore(dir string) (release func() error, err error) {
+	f, err := acquireLock(filepath.Join(dir, "wal.lock"))
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return releaseLock(f) }, nil
+}
+
 // weightEncoder returns c as a record.WeightEncoder, nil for a nil codec.
 func weightEncoder[W any](c txn.WeightCodec[W]) record.WeightEncoder[W] {
 	if c == nil {
 		return nil
 	}
 	return c
-}
-
-// resume inspects the directory layout. done reports a publication it
-// completed (a crash between the two renames of step 7).
-func resume(dir, staging, backup string) (done bool, err error) {
-	dirFI, dirErr := os.Lstat(dir)
-	_, bkErr := os.Lstat(backup)
-	if bkErr == nil {
-		switch {
-		case errors.Is(dirErr, fs.ErrNotExist):
-			if _, err := os.Lstat(staging); err != nil {
-				return false, fmt.Errorf("%w: %s", ErrInconsistentLayout, backup)
-			}
-			if err := os.Rename(staging, dir); err != nil {
-				return false, fmt.Errorf("migrate: complete the publication: %w", err)
-			}
-			return true, syncDir(filepath.Dir(dir))
-		case dirErr != nil:
-			return false, fmt.Errorf("migrate: stat %q: %w", dir, dirErr)
-		case isPaged(dir):
-			return false, ErrAlreadyMigrated
-		default:
-			return false, fmt.Errorf("%w: %s", ErrBackupExists, backup)
-		}
-	}
-	switch {
-	case errors.Is(dirErr, fs.ErrNotExist):
-		return false, fmt.Errorf("%w: %s", ErrNotFound, dir)
-	case dirErr != nil:
-		return false, fmt.Errorf("migrate: stat %q: %w", dir, dirErr)
-	case !dirFI.IsDir():
-		return false, fmt.Errorf("%w: %s is not a directory", ErrInvalidConfig, dir)
-	case isPaged(dir):
-		return false, ErrAlreadyMigrated
-	}
-	return false, nil
-}
-
-// isPaged reports whether dir holds a paged store's data-file directory.
-func isPaged(dir string) bool {
-	fi, err := os.Lstat(filepath.Join(dir, "pages"))
-	return err == nil && fi.IsDir()
 }
 
 // gate is the outcome of step 1: the snapshot to stream and the tail to
@@ -419,6 +397,11 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 	}
 	if src == nil && !hasWAL(dir) {
 		return nil, fmt.Errorf("%w: %s holds neither a snapshot nor a WAL", ErrNotFound, dir)
+	}
+	if src == nil {
+		if err := checkRemainder(dir); err != nil {
+			return nil, err
+		}
 	}
 	g := &gate[N, W]{
 		src: src,
@@ -483,6 +466,25 @@ func hasWAL(dir string) bool {
 		}
 	}
 	return false
+}
+
+// checkRemainder refuses a directory that holds, of a store, only an empty or cut file wal: an
+// interrupted copy leaves that, and it would migrate to an empty store (rmp #4081).
+func checkRemainder(dir string) error {
+	for _, name := range [...]string{"wal.control", "wal.d"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, fs.ErrNotExist) {
+			return err // nil when there is one: ScanTail judges the log
+		}
+	}
+	f, err := os.Open(filepath.Join(dir, "wal")) //nolint:gosec // G304: the source the operator named
+	if err != nil {
+		return fmt.Errorf("migrate: open the log: %w", err)
+	}
+	defer func() { _ = f.Close() }()                                    // read only
+	if none, sealed := claimdir.LogWithoutRecords(f); none && !sealed { // ScanTail refuses a sealed one
+		return fmt.Errorf("%w: of a store there is only the file wal, and no record can be read in it. An interrupted copy leaves that: copy the whole store again. A store in which nothing was ever committed can look the same, and holds no data", ErrSourceIncomplete)
+	}
+	return nil
 }
 
 // openSnapshot opens the snapshot in snapDir; nil without error when the
