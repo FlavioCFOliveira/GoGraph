@@ -842,17 +842,18 @@ func (e *Engine) runShowPagedConstraints(ctx context.Context, pg *paged.Graph[st
 // pagedStatisticsCollector returns the statistics collector of a store-backed
 // engine, publishing the store's persisted set into it on the first call
 // ([stats.Store.EnsureLoaded]: one atomic load afterwards). A failed load is
-// counted and retried by the next call; the collector is returned either way,
-// and a lookup it cannot answer makes the planner fall back.
-func (e *Engine) pagedStatisticsCollector(ctx context.Context) *statsCollector {
+// counted, returned and retried by the next call; the collector is returned either
+// way, and a lookup it cannot answer makes the planner fall back.
+func (e *Engine) pagedStatisticsCollector(ctx context.Context) (*statsCollector, error) {
 	if e.pagedStats == nil {
-		return e.statsCollector.Load()
+		return e.statsCollector.Load(), nil
 	}
 	c := e.statsCollectorOrInit()
-	if err := e.pagedStats.EnsureLoaded(ctx, c); err != nil {
+	err := e.pagedStats.EnsureLoaded(ctx, c)
+	if err != nil {
 		cmetrics.IncCounter("cypher.stats.paged.load_errors", 1)
 	}
-	return c
+	return c, err
 }
 
 // refreshPagedStatistics rebuilds the statistics of a store-backed engine from

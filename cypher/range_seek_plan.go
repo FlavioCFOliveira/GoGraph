@@ -210,7 +210,7 @@ func buildRangeSeekIfEnabled(
 	if bopts.selectionUncovered(sel, idxMgr) {
 		return nil, false
 	}
-	op, ok := tryBuildRangeSeekChild(sel, idxMgr, g, params,
+	op, ok := tryBuildRangeSeekChild(bopts.context(), sel, idxMgr, g, params,
 		bopts.prefixSeekEnabled, bopts.bitmapIntersectEnabled, bopts.hints)
 	if !ok {
 		return nil, false
@@ -253,6 +253,7 @@ func labelBitmapOf(g *lpg.ReadView[string, float64], label string) func() *roari
 }
 
 func tryBuildRangeSeekChild(
+	ctx context.Context,
 	sel *ir.Selection,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
@@ -294,18 +295,18 @@ func tryBuildRangeSeekChild(
 	// shipped gate, and the residual Filter is retained as always, so a declined
 	// composition falls straight through to the single-property paths below.
 	if intersectSeek && hint == nil {
-		if op, ok := tryIndexIntersectionSeek(sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
+		if op, ok := tryIndexIntersectionSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek); ok {
 			return op, true
 		}
 	}
 	// Try the string-btree path first (a string range over a string-typed
 	// index). When the predicate is not a string range — typically a numeric
 	// range n.age > 30 — fall through to the unified numeric companion.
-	if op, ok := tryStringRangeSeek(sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
+	if op, ok := tryStringRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, prefixSeek, hint); ok {
 		hints.claim(hintIdx)
 		return op, true
 	}
-	op, ok := tryNumericRangeSeek(sel, idxMgr, g, lblScan, nodeVar, params, hint)
+	op, ok := tryNumericRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, hint)
 	if !ok {
 		return nil, false
 	}
@@ -318,6 +319,7 @@ func tryBuildRangeSeekChild(
 // in-range count is a selective win. See [tryBuildRangeSeekChild] for the
 // shared preconditions (label scan, residual filter).
 func tryStringRangeSeek(
+	ctx context.Context,
 	sel *ir.Selection,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
@@ -358,7 +360,7 @@ func tryStringRangeSeek(
 		if !okLo || !okHi {
 			return nil, false
 		}
-		countFn = pagedRangeCountFn(ps, lblScan.Label, pred.propKey, lo, hi)
+		countFn = pagedRangeCountFn(ctx, ps, lblScan.Label, pred.propKey, lo, hi)
 	} else if pred.hi != nil {
 		hiKey := ""
 		if sv, okSv := pred.hi.Value.(expr.StringValue); okSv {
@@ -368,7 +370,7 @@ func tryStringRangeSeek(
 	} else {
 		countFn = func(b uint64) (uint64, bool) { return sub.RangeCountFrom(loKey, b) }
 	}
-	if hint == nil && !rangeCountWinsFn(g, lblScan.Label, countFn) {
+	if hint == nil && !rangeCountWinsFn(ctx, g, lblScan.Label, countFn) {
 		return nil, false
 	}
 
@@ -405,12 +407,13 @@ func tryStringRangeSeek(
 // exclusive), which only makes the gate marginally more conservative; the
 // residual Selection Filter re-checks every row regardless.
 func rangeCountWins[K any](
+	ctx context.Context,
 	g *lpg.ReadView[string, float64],
 	label string,
 	rangeCount func(lo, hi K, budget uint64) (uint64, bool),
 	lo, hi K,
 ) bool {
-	return rangeCountWinsFn(g, label, func(b uint64) (uint64, bool) { return rangeCount(lo, hi, b) })
+	return rangeCountWinsFn(ctx, g, label, func(b uint64) (uint64, bool) { return rangeCount(lo, hi, b) })
 }
 
 // rangeCountWinsFn is the closure form of the selectivity/population gate: it
@@ -419,11 +422,12 @@ func rangeCountWins[K any](
 // between the bounded [lo,hi] count and the open-ended RangeCountFrom for an
 // unbounded-above range (#F-CY1); the generic [rangeCountWins] delegates here.
 func rangeCountWinsFn(
+	ctx context.Context,
 	g *lpg.ReadView[string, float64],
 	label string,
 	rangeCount func(budget uint64) (uint64, bool),
 ) bool {
-	budget, ok := rangeSeekBudget(g, label)
+	budget, ok := rangeSeekBudget(ctx, g, label)
 	if !ok {
 		return false
 	}
@@ -433,14 +437,15 @@ func rangeCountWinsFn(
 
 // pagedRangeCountFn is the budgeted in-range count of the paged node index on
 // (label, prop) over [lo, hi] at the reader's snapshot, every candidate
-// rechecked (D9a). A read failure, or an index the paged store has not
-// registered, reports a count that is not exact, which keeps the scan — a cost
-// decision, never a correctness one.
-func pagedRangeCountFn(ps exec.PagedSource, label, prop string, lo, hi *sindex.Bound) func(budget uint64) (uint64, bool) {
+// rechecked (D9a). An index the paged store has not registered reports a count
+// that is not exact, which keeps the scan — a cost decision, never a correctness
+// one. A read failure ends the statement ([planReadFailed]).
+func pagedRangeCountFn(ctx context.Context, ps exec.PagedSource, label, prop string, lo, hi *sindex.Bound) func(budget uint64) (uint64, bool) {
 	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
 	return func(budget uint64) (uint64, bool) {
-		n, exact, err := idx.CountRange(context.Background(), lo, hi, budget)
+		n, exact, err := idx.CountRange(ctx, lo, hi, budget)
 		if err != nil {
+			planReadFailed(ps, err)
 			return 0, false
 		}
 		return n, exact
@@ -457,10 +462,10 @@ func pagedRangeCountFn(ps exec.PagedSource, label, prop string, lo, hi *sindex.B
 // conjunct's count, instead of counting without a bound and comparing afterwards
 // (#2266). Sharing the derivation is what keeps the two paths from drifting: the
 // population floor and the selectivity ceiling are defined here and nowhere else.
-func rangeSeekBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
+func rangeSeekBudget(ctx context.Context, g *lpg.ReadView[string, float64], label string) (uint64, bool) {
 	ps := pagedOf(g)
 	// Paged engine (task 3456): the durable N(label) counter.
-	return pagedLabelBudget(ps, label)
+	return pagedLabelBudget(ctx, ps, label)
 }
 
 // rangeCountWithinBudget is the selectivity half of the shipped gate, applied to
@@ -883,6 +888,7 @@ func stringOperand(e ast.Expression, params map[string]expr.Value) (expr.StringV
 // missing or non-numeric parameter declines the seek (the scan+filter path is
 // correct).
 func tryNumericRangeSeek(
+	ctx context.Context,
 	sel *ir.Selection,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
@@ -904,11 +910,11 @@ func tryNumericRangeSeek(
 	if ps := pagedOf(g); ps != nil {
 		// Paged engine (task 3456): the in-range count is the paged index's over
 		// the exact numeric bounds, at the reader's snapshot.
-		countFn := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
-		if hint == nil && !rangeCountWinsFn(g, lblScan.Label, countFn) {
+		countFn := pagedRangeCountFn(ctx, ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
+		if hint == nil && !rangeCountWinsFn(ctx, g, lblScan.Label, countFn) {
 			return nil, false
 		}
-	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(g, lblScan.Label, sub.RangeCount, lo, hi) {
+	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(ctx, g, lblScan.Label, sub.RangeCount, lo, hi) {
 		return nil, false
 	}
 

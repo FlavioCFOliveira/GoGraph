@@ -108,9 +108,9 @@ func (e *Engine) execPagedStatement(
 	snap := lpg.NewBackendSnapshot(a.tx.StartTS(), a.tx.TxID(), nil)
 	wv := e.g.ReadAtBackendView(snap, &a.src)
 	queryReg = pagedStatementRegistry(queryReg, wv)
-	walker, labelSrc := a.buildScratch.bind(wv)
 	var evals writeEvalScaffold
 	ctx = endAtReadFailure(ctx, &a.src, &evals.readCtx)
+	walker, labelSrc := a.buildScratch.bind(ctx, wv)
 	evals.init(ctx, e, wv, walker, labelSrc, queryReg)
 	// The constraint registry is nil: the paged store enforces its own
 	// constraints through the adapter, and the in-memory registry describes

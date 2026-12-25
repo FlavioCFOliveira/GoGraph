@@ -342,8 +342,8 @@ func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
 // snapshot, over its numeric key ranges — every INTEGER, then every FLOAT from
 // −∞ to +∞ (the two classes are distinct ranges of the ordered key, D10a).
 // NaN is not counted, which can only make the proof fail. An index the paged
-// store cannot serve at the snapshot, or a read failure, reports no coverage,
-// which keeps the hash join.
+// store cannot serve at the snapshot reports no coverage, which keeps the hash
+// join. A read failure ends the statement ([planReadFailed]).
 func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label, prop string, scanRows int) bool {
 	if scanRows <= 0 {
 		return false
@@ -352,7 +352,11 @@ func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label
 	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
 	ints, exact, err := idx.CountRange(ctx,
 		&sindex.Bound{Value: lpg.Int64Value(math.MinInt64)}, &sindex.Bound{Value: lpg.Int64Value(math.MaxInt64)}, budget)
-	if err != nil || !exact {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !exact {
 		return false
 	}
 	if ints >= uint64(scanRows) {
@@ -360,7 +364,11 @@ func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label
 	}
 	floats, exact, err := idx.CountRange(ctx,
 		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, budget-ints)
-	if err != nil || !exact {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !exact {
 		return false
 	}
 	return ints+floats >= uint64(scanRows)

@@ -42,11 +42,11 @@ func pagedSeamOf(src any) exec.PagedSource {
 // (:start)-[:relType]->(:end) at ps's snapshot: E(relType) with both labels
 // empty, the degree sum of the one named endpoint, or T(start, relType, end). A
 // label or type the store never tokenised has no relationship, so the count is
-// an exact zero. A counter that declines (D24) or a read failure yields
-// estFallback, which keeps the planner on its default plan.
-func pagedRelCountEstimate(ps exec.PagedSource, start, relType, end string) estimate {
+// an exact zero. A counter that declines (D24) yields estFallback, which keeps
+// the planner on its default plan. So does a read failure, which ends the
+// statement ([planReadFailed]).
+func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, start, relType, end string) estimate {
 	cmetrics.IncCounter(countMetricLookup, 1) // observability (#2087)
-	ctx := context.Background()
 	ts := ps.PagedTokens()
 	resolve := func(kind record.TokenKind, name string) (tok uint32, exists bool, err error) {
 		if name == "" {
@@ -56,20 +56,26 @@ func pagedRelCountEstimate(ps exec.PagedSource, start, relType, end string) esti
 	}
 	s, okS, err := resolve(record.TokenLabel, start)
 	if err != nil {
+		planReadFailed(ps, err)
 		return estimate{source: estFallback}
 	}
 	e, okE, err := resolve(record.TokenLabel, end)
 	if err != nil {
+		planReadFailed(ps, err)
 		return estimate{source: estFallback}
 	}
 	t, okT, err := ts.Lookup(ctx, record.TokenRelType, relType)
 	if err != nil {
+		planReadFailed(ps, err)
 		return estimate{source: estFallback}
 	}
 	if !okS || !okE || !okT {
 		return estimate{rows: 0, source: estExact}
 	}
 	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, s, t, e)
+	if err != nil {
+		planReadFailed(ps, err)
+	}
 	if err != nil || !exact {
 		cmetrics.IncCounter(countMetricLookupVeto, 1) // observability (#2087)
 		return estimate{source: estFallback}

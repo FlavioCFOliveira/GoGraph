@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -32,6 +33,7 @@ type readFaultFS struct {
 	hits  *atomic.Int64
 	all   *atomic.Bool
 	who   *failedReaders
+	watch *atomic.Pointer[func(callers []string)] // called before each read, when set
 }
 
 // failedReaders keeps the callers of the failed reads.
@@ -50,11 +52,14 @@ func (f readFaultFS) OpenFile(path string, flag int, mode pagefile.IOMode) (page
 	if err != nil || filepath.Ext(path) != ".bin" {
 		return file, err
 	}
-	return readFaultFile{file, f}, nil
+	return &readFaultFile{file, f}, nil
 }
 
-func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
+func (f *readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 	f.fs.reads.Add(1)
+	if w := f.fs.watch.Load(); w != nil && !readOfTheStore() {
+		(*w)(readers())
+	}
 	if f.fs.all.Load() && readOfTheStore() {
 		return f.File.ReadAt(p, off)
 	}
@@ -96,21 +101,18 @@ func readers() (names []string) {
 }
 
 type readFaultStore struct {
+	g   *lpg.Graph[string, float64]
 	eng *cypher.Engine
 	fs  readFaultFS
 }
 
-// failedReads names, for each failed read since it was last called, who made it, and counts those
-// that the statement needed. It does not need the estimates of the planner, which goes on without
-// an index that it cannot estimate.
+// failedReads names, for each failed read since it was last called, who made it, and counts them.
 func (s *readFaultStore) failedReads() (who string, needed int) {
 	s.fs.who.mu.Lock()
 	defer s.fs.who.mu.Unlock()
 	var b strings.Builder
 	for _, fs := range s.fs.who.calls {
-		if !slices.ContainsFunc(fs, func(f string) bool { return strings.HasSuffix(f, "/exec.(*PagedPropIndex).CountRange") }) {
-			needed++
-		}
+		needed++
 		b.WriteString("\n\t")
 		for _, f := range fs {
 			f = f[strings.LastIndex(f, "/GoGraph/")+len("/GoGraph/"):]
@@ -125,14 +127,15 @@ func (s *readFaultStore) failedReads() (who string, needed int) {
 
 func openReadFault(t *testing.T, dir string, cache int64, o *cypher.EngineOptions) *readFaultStore {
 	t.Helper()
-	s := &readFaultStore{fs: readFaultFS{pagefile.NewOSFS(nil), new(atomic.Int64), new(atomic.Int64), new(atomic.Int64), new(atomic.Bool), new(failedReaders)}}
+	s := &readFaultStore{fs: readFaultFS{pagefile.NewOSFS(nil), new(atomic.Int64), new(atomic.Int64), new(atomic.Int64), new(atomic.Bool), new(failedReaders), new(atomic.Pointer[func([]string)])}}
 	s.fs.left.Store(-1)
 	db, err := store.OpenPaged(dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()},
 		&paged.Options{NoSync: true, FS: s.fs, PageCacheBytes: cache})
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.eng = cypher.NewEngineWithOptions(db.Graph(), *o)
+	s.g = db.Graph()
+	s.eng = cypher.NewEngineWithOptions(s.g, *o)
 	t.Cleanup(func() {
 		s.fs.left.Store(-1)
 		s.fs.all.Store(false)

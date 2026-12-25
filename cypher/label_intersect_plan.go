@@ -65,7 +65,6 @@ package cypher
 // DisableMinLabelScan so the differential can vary exactly one thing.
 
 import (
-	"context"
 	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -279,7 +278,7 @@ func pickLabelIntersection(
 	// the paged gate admits whenever the bound does not exceed the smallest
 	// label, and vetoes only when stale candidates push the bound above it.
 	ps := pagedOfLabelSrc(labelSrc)
-	inter, gateOK := pagedLabelsCountBound(ps, names)
+	inter, gateOK := pagedLabelsCountBound(resolverContext(labelSrc), ps, names)
 	if !gateOK || inter > uint64(cands[0].count) {
 		return "", nil, false
 	}
@@ -385,8 +384,9 @@ func parallelIntersectionSource(
 	if !picked || nodeVar != leafVar {
 		return nil, 0, false
 	}
-	bm, err := pagedLabelBitmap(context.Background(), ps, ordered)
+	bm, err := pagedLabelBitmap(bopts.context(), ps, ordered)
 	if err != nil {
+		planReadFailed(ps, err)
 		return nil, 0, false
 	}
 	card = bm.GetCardinality()

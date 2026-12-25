@@ -113,7 +113,7 @@ func scanEstimate(plan ir.LogicalPlan, labelSrc *lpgLabelResolver, g *lpg.ReadVi
 		ps := pagedOf(g)
 		// Paged engine (D575): the durable node counter at the view's
 		// snapshot; a declined counter (D24) renders no annotation.
-		n, ok := pagedNodeCount(context.Background(), ps, "")
+		n, ok := pagedNodeCount(resolverContext(labelSrc), ps, "")
 		if !ok {
 			return estimate{}, "", false
 		}
@@ -363,7 +363,7 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 				if !okLo || !okHi {
 					return 0, false
 				}
-				cnt, exact := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, lo, hi)(fullBudget)
+				cnt, exact := pagedRangeCountFn(context.Background(), ps, lblScan.Label, pred.propKey, lo, hi)(fullBudget)
 				return int64(cnt), exact
 			}
 			lo := ""
@@ -390,7 +390,7 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 	if pred, okPred := extractNumericRangePred(sel.PredicateExpr, lblScan.NodeVar, params); okPred {
 		if sub, okSub := findBoundNumericRange(idxMgr, lblScan.Label, pred.propKey); okSub {
 			if ps != nil {
-				cnt, exact := pagedRangeCountFn(ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(fullBudget)
+				cnt, exact := pagedRangeCountFn(context.Background(), ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(fullBudget)
 				return int64(cnt), exact
 			}
 			lo, hi := rangeBoundFloats(pred)

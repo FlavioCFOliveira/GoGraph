@@ -138,6 +138,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/widthseam"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -3039,6 +3040,14 @@ func (e *Engine) buildReadPhysicalNotes(
 			*notes = hn
 		}
 	}
+	if v, ok := pagedOf(rv).(pagedViewErr); ok && err == nil {
+		// The plan was chosen without what could not be read ([planReadFailed]): it is
+		// neither run nor rendered.
+		if verr := v.Err(); verr != nil {
+			_ = op.Close() // it never ran
+			return nil, nil, verr
+		}
+	}
 	if err == nil && estimates != nil {
 		// A rendering build reads exact statistics populations through the
 		// collector's resolver, which DEMOTES an estimate rather than fail when the
@@ -3112,7 +3121,10 @@ func (e *Engine) ExplainCtx(ctx context.Context, query string, params map[string
 	if !queryHasWritingClause(query) {
 		return e.explainPhysical(ctx, entry, params)
 	}
-	plan := e.explainLogical(entry, params)
+	plan, err := e.explainLogical(entry, params)
+	if err != nil {
+		return "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -3410,7 +3422,7 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 	}
 	defer in.close()
 	plan := in.render(params)
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(ctx.Err(), in.readErr()); err != nil {
 		return "", err
 	}
 	return e.planText(ctx, plan)
@@ -3421,10 +3433,19 @@ func (e *Engine) ExplainLogicalCtx(ctx context.Context, query string, params map
 // estimates. It backs [Engine.ExplainLogical] and is what [Engine.Explain] falls
 // back to for a writing statement, whose physical tree is unreachable outside a
 // transaction.
-func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Value) string {
+func (e *Engine) explainLogical(entry *planCacheEntry, params map[string]expr.Value) (string, error) {
 	in := e.explainInputsFor(entry, params)
 	defer in.close()
-	return in.render(params)
+	return in.render(params), in.readErr()
+}
+
+// readErr returns the failure of a read that the rendering of the inputs needed: the
+// rendered plan is then not the one a statement gets ([planReadFailed]).
+func (in *explainInputs) readErr() error {
+	if v, ok := pagedOf(in.graph).(pagedViewErr); ok {
+		return v.Err()
+	}
+	return nil
 }
 
 // render renders the logical plan the inputs describe as a tree.
@@ -3659,7 +3680,7 @@ func explainWithIndexesNode(
 			// seek does — both replace the Selection and its scan child — so it
 			// renders in the Selection's place (#2183).
 			opName = "NodeByIndexSeekSet"
-		} else if _, fired := tryBuildRangeSeekChild(sel, idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
+		} else if _, fired := tryBuildRangeSeekChild(context.Background(), sel, idxMgr, explainGraph, params, prefixSeek, true, nil); fired {
 			// A range seek REPLACES the scan child but the original Selection
 			// Filter is retained on top, so the node renders as Selection over
 			// NodeByIndexRangeScan (not subsumed like the equality seek).
@@ -6661,7 +6682,7 @@ func newLabelWalker(labelName string, labelSrc labelResolverIface) (*lpgLabelWal
 	// Paged engine (task 3451): the cardinality that gates the parallel leaf is
 	// the durable counter; a declined counter keeps the serial build rather
 	// than paying a whole label scan to decide.
-	n, exact := pagedNodeCount(context.Background(), ps, labelName)
+	n, exact := pagedNodeCount(resolverContext(labelSrc), ps, labelName)
 	if !exact {
 		return nil, 0, false
 	}
@@ -6726,7 +6747,10 @@ func (s *lpgLabelResolver) Statistics() *statsCollector {
 	if s.eng == nil {
 		return nil
 	}
-	c := s.eng.pagedStatisticsCollector(s.resolverCtx())
+	c, err := s.eng.pagedStatisticsCollector(s.resolverCtx())
+	if pagecache.Transient(err) && !errors.Is(err, stats.ErrStatsBudget) {
+		planReadFailed(pagedOf(s.g), err) // a set that can never be loaded is as good as none
+	}
 	if c == nil || c.Size() == 0 {
 		return nil
 	}
@@ -6778,6 +6802,14 @@ func (s *lpgLabelResolver) resolverCtx() context.Context {
 	return s.ctx
 }
 
+// resolverContext is [lpgLabelResolver.resolverCtx] of src when it is such a resolver.
+func resolverContext(src any) context.Context {
+	if s, ok := src.(*lpgLabelResolver); ok && s != nil {
+		return s.resolverCtx()
+	}
+	return context.Background()
+}
+
 // pagedTokenID resolves name to its token of kind in the paged store; ok is
 // false for a name never created or a token read that failed (recorded on the
 // view, which fails the statement).
@@ -6795,8 +6827,8 @@ func (s *lpgLabelResolver) pagedTokenID(ps exec.PagedSource, kind record.TokenKi
 // otherwise the cardinality of the label's rechecked token-index scan, read
 // under ctx. It never declines; ctx's error or a read failure is returned.
 func (s *lpgLabelResolver) pagedExactLabelCount(ctx context.Context, ps exec.PagedSource, name string) (int64, bool, error) {
-	if n, ok := pagedNodeCount(ctx, ps, name); ok {
-		return n, true, nil
+	if n, ok, err := readNodeCount(ctx, ps, name); ok || err != nil {
+		return n, ok, err
 	}
 	bm, err := pagedLabelBitmap(ctx, ps, []string{name})
 	if err != nil {
@@ -6936,9 +6968,13 @@ func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
 	ps := pagedOf(s.g)
 	// Paged engine (task 3458): the durable counter, or — when it declines
 	// (its RAM log was trimmed above the snapshot, D24, which is rare) — the
-	// exact count of the label's token-index scan; a scan that fails or is
-	// cancelled reports an unbounded, inexact figure.
+	// exact count of the label's token-index scan; a read that fails or is
+	// cancelled reports an unbounded, inexact figure and ends the statement
+	// ([planReadFailed]).
 	n, ok, err := s.pagedExactLabelCount(s.resolverCtx(), ps, name)
+	if err != nil {
+		planReadFailed(ps, err)
+	}
 	if err != nil || !ok {
 		return math.MaxInt64, false
 	}
@@ -7011,7 +7047,7 @@ func useParallelScan(walker nodeWalkerIface, bopts *buildOpts) bool {
 	ps := pagedOf(lw.g)
 	// The paged gate reads the durable node count (task 3451); a declined
 	// counter keeps the serial path.
-	n, exact := pagedNodeCount(context.Background(), ps, "")
+	n, exact := pagedNodeCount(bopts.context(), ps, "")
 	return exact && n > 0 && useParallelScanForRows(uint64(n), bopts)
 }
 
@@ -20374,13 +20410,13 @@ type buildScratch struct {
 // bind points the scratch at wv — this statement's writer view — and returns the
 // two interfaces the builder takes. It is called once per statement, at the top
 // of the bracket, before anything reads through either.
-func (s *buildScratch) bind(wv *lpg.ReadView[string, float64]) (nodeWalkerIface, labelResolverIface) {
+func (s *buildScratch) bind(ctx context.Context, wv *lpg.ReadView[string, float64]) (nodeWalkerIface, labelResolverIface) {
 	s.walker.g = wv
 	// eng stays nil: the count-estimate provider (#2083) is consulted only on
 	// the read path, so the write-path resolver is deliberately lean. Assigned
 	// explicitly because the scratch is REUSED across the statements of an
 	// explicit transaction and must not inherit a previous statement's field.
-	s.labelSrc.g, s.labelSrc.eng = wv, nil
+	s.labelSrc.g, s.labelSrc.eng, s.labelSrc.ctx = wv, nil, ctx
 	return &s.walker, &s.labelSrc
 }
 

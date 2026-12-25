@@ -148,7 +148,7 @@ func planRelIndexSite(site relIndexSite, idxMgr *index.Manager, params map[strin
 	if relHint != nil && relHint.label != ex.RelTypes[0] {
 		return relSeekPlan{}, -1, false
 	}
-	plan, ok := chooseRelSeek(bopts.idxSnap.paged, idxMgr, ex.RelVar, ex.RelTypes[0], site.leafLabel, site.pred, params, relHint)
+	plan, ok := chooseRelSeek(bopts.context(), bopts.idxSnap.paged, idxMgr, ex.RelVar, ex.RelTypes[0], site.leafLabel, site.pred, params, relHint)
 	return plan, relHintIdx, ok
 }
 
@@ -259,7 +259,7 @@ func withInnerFilters(op exec.Operator, inner []*ir.Selection, schema map[string
 //
 // ps, non-nil on the paged engine, makes the chosen plan fetch through the paged
 // relationship indexes; the catalogue (idxMgr) still decides which index exists.
-func chooseRelSeek(ps exec.PagedSource, idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value, hint *planHint) (relSeekPlan, bool) {
+func chooseRelSeek(ctx context.Context, ps exec.PagedSource, idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value, hint *planHint) (relSeekPlan, bool) {
 	var lookup *relprop.Index
 	scanHint := hint != nil && hint.kind == hintScan
 	indexHint := hint != nil && hint.kind == hintIndex
@@ -283,7 +283,7 @@ func chooseRelSeek(ps exec.PagedSource, idxMgr *index.Manager, relVar, relType, 
 			continue
 		}
 		if ps != nil {
-			if p, ok := pagedRelPropertySeek(ps, idx, name, relVar, relType, prop, sel, params, indexHint); ok {
+			if p, ok := pagedRelPropertySeek(ctx, ps, idx, name, relVar, relType, prop, sel, params, indexHint); ok {
 				return p, true
 			}
 			continue
@@ -369,9 +369,8 @@ func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Sele
 // (relType, prop) with exact openCypher equality and exact open or closed
 // range ends (NOTE 4706); the range selectivity gate reads the durable E(type)
 // counter and the index's budgeted CountRange ([pagedRelRangeSelective]).
-func pagedRelPropertySeek(ps exec.PagedSource, idx *relprop.Index, name, relVar, relType, prop string, sel *ir.Selection, params map[string]expr.Value, hinted bool) (relSeekPlan, bool) {
+func pagedRelPropertySeek(ctx context.Context, ps exec.PagedSource, idx *relprop.Index, name, relVar, relType, prop string, sel *ir.Selection, params map[string]expr.Value, hinted bool) (relSeekPlan, bool) {
 	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
-	ctx := context.Background()
 	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
 		if np.lo != nil && np.hi != nil && np.lo.sameExact(np.hi) {
 			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,

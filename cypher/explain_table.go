@@ -30,6 +30,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -288,7 +289,7 @@ func (e *Engine) ExplainTableCtx(ctx context.Context, query string, params map[s
 			Vars:     l.varsCell(&cells),
 		})
 	}, params)
-	if err := ctx.Err(); err != nil {
+	if err := errors.Join(ctx.Err(), in.readErr()); err != nil {
 		return "", err
 	}
 	return e.planText(ctx, explain.FormatPlanTable(rows))

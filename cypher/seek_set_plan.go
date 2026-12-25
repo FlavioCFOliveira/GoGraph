@@ -162,7 +162,7 @@ func tryBuildIndexSeekSetFromSelection(
 		if hint != nil && hint.label != label {
 			continue
 		}
-		budget, ok := seekSetBudget(g, label)
+		budget, ok := seekSetBudget(bopts.context(), g, label)
 		if hint != nil {
 			budget, ok = math.MaxUint64/2, true
 		}
@@ -188,7 +188,7 @@ func tryBuildIndexSeekSetFromSelection(
 			return nil, false
 		}
 		guard.admit = admit
-		if op, ok := buildSeekSetOperator(idxMgr, label, propKey, keys, budget, &guard); ok {
+		if op, ok := buildSeekSetOperator(bopts.context(), idxMgr, label, propKey, keys, budget, &guard); ok {
 			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true
@@ -240,11 +240,11 @@ const maxSeekSetDisjuncts = 1 << 20
 //
 // This is the plan-time half of the gate; [exec.NodeByIndexSeekSet] enforces the
 // budget itself once the exact count is known.
-func seekSetBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool) {
+func seekSetBudget(ctx context.Context, g *lpg.ReadView[string, float64], label string) (uint64, bool) {
 	ps := pagedOf(g)
 	// Paged engine (task 3456): the population is the durable N(label)
 	// counter; a declined counter declines the seek (a cost decision).
-	return pagedLabelBudget(ps, label)
+	return pagedLabelBudget(ctx, ps, label)
 }
 
 // buildSeekSetOperator finds a hash index covering (label, propKey) and builds the
@@ -257,6 +257,7 @@ func seekSetBudget(g *lpg.ReadView[string, float64], label string) (uint64, bool
 // posting list built for a set that is about to be rejected, and with no estimate
 // anywhere in the decision.
 func buildSeekSetOperator(
+	ctx context.Context,
 	idxMgr *index.Manager,
 	label, propKey string,
 	keys []expr.Value,
@@ -276,7 +277,7 @@ func buildSeekSetOperator(
 			// Paged engine (task 3456): the catalogue entry decides the plan shape;
 			// the merged posting count is the paged index's, at the reader's
 			// snapshot, and an index the paged store has not registered declines.
-			if !pagedPostingCountWithinBudget(ps, guard.label, guard.key, keys, budget) {
+			if !pagedPostingCountWithinBudget(ctx, ps, guard.label, guard.key, keys, budget) {
 				return nil, false
 			}
 			// The paged index rechecks the label and every leaf label per
@@ -307,11 +308,10 @@ func buildSeekSetOperator(
 // index's equality count on (label, prop) at the reader's snapshot, every
 // candidate rechecked (D9a), and the running total stops past budget. The
 // keys are on one property, so their counts are disjoint and the sum is the
-// merged result's exact size. A read failure, or an index the paged store has
-// not registered, declines the seek — a cost decision, never a correctness
-// one: the scan answers instead.
-func pagedPostingCountWithinBudget(ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {
-	ctx := context.Background()
+// merged result's exact size. An index the paged store has not registered
+// declines the seek — a cost decision, never a correctness one: the scan answers
+// instead. A read failure ends the statement ([planReadFailed]).
+func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, keys []expr.Value, budget uint64) bool {
 	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
 	var total uint64
 	seen := make(map[string]struct{}, len(keys))
@@ -327,7 +327,11 @@ func pagedPostingCountWithinBudget(ps exec.PagedSource, label, prop string, keys
 		seen[s] = struct{}{}
 		b := &sindex.Bound{Value: lpg.StringValue(s)}
 		n, exact, err := idx.CountRange(ctx, b, b, budget-total)
-		if err != nil || !exact {
+		if err != nil {
+			planReadFailed(ps, err)
+			return false
+		}
+		if !exact {
 			return false
 		}
 		total += n
@@ -339,8 +343,8 @@ func pagedPostingCountWithinBudget(ps exec.PagedSource, label, prop string, keys
 // engine: the durable N(label) counter at the reader's snapshot, the shared
 // population floor and selectivity ceiling applied. ok is false when the
 // counter declines (D24) or the label is too small for a seek to win.
-func pagedLabelBudget(ps exec.PagedSource, label string) (uint64, bool) {
-	n, exact := pagedNodeCount(context.Background(), ps, label)
+func pagedLabelBudget(ctx context.Context, ps exec.PagedSource, label string) (uint64, bool) {
+	n, exact := pagedNodeCount(ctx, ps, label)
 	if !exact || n < int64(rangeSeekMinLabelPopulation) {
 		return 0, false
 	}

@@ -689,43 +689,61 @@ func pagedWalkLabel(ps exec.PagedSource, label string, fn func(graph.NodeID) boo
 // pagedNodeCount returns the number of nodes carrying label ("" for every node)
 // at ps's current snapshot when the durable counter is exact for it, and false
 // when it declines (D24) or the label does not exist yet (then the count is 0
-// and exact).
+// and exact). A failed read declines too and is recorded on the view, which ends
+// the statement ([planReadFailed]).
 func pagedNodeCount(ctx context.Context, ps exec.PagedSource, label string) (int64, bool) {
+	n, exact, err := readNodeCount(ctx, ps, label)
+	if err != nil {
+		planReadFailed(ps, err)
+	}
+	return n, exact
+}
+
+// planReadFailed records err, the failure of a read that decides on a plan, on the view of the
+// statement, which ends with it. The alternative to what could not be read is often a scan of a
+// whole label, and when the read failed for want of a page frame, that scan takes many more of
+// them (rmp #4096).
+func planReadFailed(ps exec.PagedSource, err error) {
+	ps.PagedReadFailed(fmt.Errorf("cypher: choose the plan: %w", err))
+}
+
+// readNodeCount is [pagedNodeCount] for a caller that returns the read failure.
+func readNodeCount(ctx context.Context, ps exec.PagedSource, label string) (int64, bool, error) {
 	tok := count.AnyLabel
 	if label != "" {
 		t, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenLabel, label)
 		if err != nil {
-			return 0, false
+			return 0, false, err
 		}
 		if !ok {
-			return 0, true
+			return 0, true, nil
 		}
 		tok = t
 	}
 	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Nodes(ctx, tok)
 	if err != nil || !exact {
-		return 0, false
+		return 0, false, err
 	}
-	return n, true
+	return n, true, nil
 }
 
 // pagedLabelsCountBound is the label-intersection gate's cardinality on the
 // paged engine: an upper bound of the nodes carrying every label of names,
 // from the token index alone ([kernel.Kernel.LabelsCountBound]). A label never
 // created makes the conjunction empty, (0, true); ok is false when the token
-// lookup or the index read fails, and the planner then keeps its default
-// plan. At most 8 names are read (the gate's own limit); more decline.
-func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
+// lookup or the index read fails, which ends the statement ([planReadFailed]).
+// At most 8 names are read (the gate's own limit); more decline.
+func pagedLabelsCountBound(ctx context.Context, ps exec.PagedSource, names []string) (uint64, bool) {
 	var buf [8]uint32
 	if len(names) > len(buf) {
 		return 0, false
 	}
-	ctx := pagedReadContext(ps)
 	ts := ps.PagedTokens()
 	toks := buf[:0]
 	for _, l := range names {
 		t, ok, err := ts.Lookup(ctx, record.TokenLabel, l)
 		if err != nil {
+			planReadFailed(ps, err)
 			return 0, false
 		}
 		if !ok {
@@ -735,6 +753,7 @@ func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
 	}
 	n, err := ps.PagedKernel().LabelsCountBound(ctx, toks)
 	if err != nil {
+		planReadFailed(ps, err)
 		return 0, false
 	}
 	return n, true

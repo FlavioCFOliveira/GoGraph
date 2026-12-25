@@ -82,6 +82,7 @@ package cypher
 // handling therefore never arises here.
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -121,6 +122,7 @@ type indexRangeConjunct struct {
 // distinct properties have a covering bound index whose range passes the shipped
 // gate, or when the child is not a label scan.
 func tryIndexIntersectionSeek(
+	ctx context.Context,
 	sel *ir.Selection,
 	idxMgr *index.Manager,
 	g *lpg.ReadView[string, float64],
@@ -156,7 +158,7 @@ func tryIndexIntersectionSeek(
 	// This is the same budget the single-property range seeks use, from the same
 	// derivation, so a conjunct admitted here is admitted on exactly the terms
 	// [tryStringRangeSeek] and [tryNumericRangeSeek] would admit it on.
-	budget, aboveFloor := rangeSeekBudget(g, lblScan.Label)
+	budget, aboveFloor := rangeSeekBudget(ctx, g, lblScan.Label)
 	if !aboveFloor {
 		return nil, false
 	}
@@ -195,7 +197,7 @@ func tryIndexIntersectionSeek(
 			}
 			continue
 		}
-		part, recognised := recogniseIndexedConjunct(e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pagedOf(g))
+		part, recognised := recogniseIndexedConjunct(ctx, e, nodeVar, lblScan.Label, idxMgr, budget, params, prefixSeek, pagedOf(g))
 		if !recognised || len(parts) == len(partBuf) {
 			continue
 		}
@@ -265,6 +267,7 @@ func tryIndexIntersectionSeek(
 // in-range count is the paged index's at the reader's snapshot (task 3458); a
 // count the paged index cannot give exactly declines the conjunct.
 func recogniseIndexedConjunct(
+	ctx context.Context,
 	e ast.Expression,
 	nodeVar, label string,
 	idxMgr *index.Manager,
@@ -283,7 +286,7 @@ func recogniseIndexedConjunct(
 				plo, okLo := pagedStringRangeBound(pred.lo)
 				phi, okHi := pagedStringRangeBound(pred.hi)
 				if okLo && okHi {
-					count, exact = pagedRangeCountFn(ps, label, pred.propKey, plo, phi)(budget)
+					count, exact = pagedRangeCountFn(ctx, ps, label, pred.propKey, plo, phi)(budget)
 				}
 			} else {
 				count, exact = budgetedStringRangeCount(sub, pred, budget)
@@ -305,7 +308,7 @@ func recogniseIndexedConjunct(
 			var count uint64
 			var exact bool
 			if ps != nil {
-				count, exact = pagedRangeCountFn(ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(budget)
+				count, exact = pagedRangeCountFn(ctx, ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))(budget)
 			} else {
 				lo, hi := rangeBoundFloats(pred)
 				count, exact = sub.RangeCount(lo, hi, budget)

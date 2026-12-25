@@ -157,20 +157,33 @@ func pagedRelAdmit(ps exec.PagedSource, label string) func(graph.NodeID) bool {
 // pagedRelRangeSelective is relRangeSelective on the paged engine: the type's
 // population is the durable relationship counter E(type) (relprop's Count has
 // no paged counterpart, NOTE 4706), and the in-range count is the paged index's
-// budgeted CountRange. A declined counter or a read failure declines the seek,
-// which keeps the scan — a cost decision, never a correctness one.
+// budgeted CountRange. A declined counter declines the seek, which keeps the scan
+// — a cost decision, never a correctness one. A read failure ends the statement
+// ([planReadFailed]).
 func pagedRelRangeSelective(ctx context.Context, ps exec.PagedSource, relType, prop string, lo, hi *sindex.Bound) bool {
 	tok, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenRelType, relType)
-	if err != nil || !ok {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !ok {
 		return false
 	}
 	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
-	if err != nil || !exact || n < int64(rangeSeekMinLabelPopulation) {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !exact || n < int64(rangeSeekMinLabelPopulation) {
 		return false
 	}
 	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
 	_, within, err := exec.NewPagedRelIndex(ps, relType, prop).CountRange(ctx, lo, hi, budget)
-	return err == nil && within
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	return within
 }
 
 // pagedMergeProber is the [exec.MergeIndexProber] of the paged engine (task
