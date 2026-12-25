@@ -690,6 +690,10 @@ deprecated before.
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
   least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
   were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
+- `bolt/server`: a panic of the host's metrics backend or logger in a goroutine of a connection could end the process.
+  It now ends that connection only, and what can still report it does: the counter `bolt.server.conn.panics`, or a log
+  record with the stack. The transaction, the connection slot and the memory of the connection are given back
+  (rmp #4097).
 - `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
   descriptor. It now waits and tries again (rmp #3991).
 - GraphML: the writer gave one `<key>` id to a property with several kinds and to another whose name ended

@@ -307,11 +307,11 @@ func (d *Decoder) ReleaseInboundBudget() {
 // releaseShared returns poolHeld bytes to the shared budget and zeroes the
 // local counters. It does not detach d.shared (Reset/ReleaseInboundBudget do).
 func (d *Decoder) releaseShared() {
-	if d.shared != nil && d.poolHeld > 0 {
-		d.shared.release(d.poolHeld)
+	held := d.poolHeld
+	d.poolHeld, d.poolAvail = 0, 0 // first: the release can panic, and is not repeated
+	if d.shared != nil {
+		d.shared.release(held)
 	}
-	d.poolHeld = 0
-	d.poolAvail = 0
 }
 
 // reserveShared charges cost bytes against the shared budget, drawing more from

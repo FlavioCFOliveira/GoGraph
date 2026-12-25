@@ -293,10 +293,13 @@ func (s *Server) untrack(c *peerConn, remote string) {
 	delete(s.conns, c)
 	s.mu.Unlock()
 	r := closeReason(c.reason.Load())
-	metrics.IncCounterLabelled(metricConnClosures, closeReasonLabel[r], 1)
-	s.log.Debug("bolt: connection ended",
-		slog.String("remote", remote),
-		slog.String("reason", closeReasonName[r]))
+	const in = "accounting of the connection"
+	s.contain(in, c, func() { metrics.IncCounterLabelled(metricConnClosures, closeReasonLabel[r], 1) })
+	s.contain(in, c, func() {
+		s.log.Debug("bolt: connection ended",
+			slog.String("remote", remote),
+			slog.String("reason", closeReasonName[r]))
+	})
 }
 
 // closeConns closes every connection still open once the drain has run out of
@@ -311,7 +314,9 @@ func (s *Server) closeConns() {
 	}
 	s.mu.Unlock()
 	if n > 0 {
-		s.log.Warn("bolt: connections closed because they did not end in time during shutdown", slog.Int("connections", n))
+		s.contain("shutdown", nil, func() { // it can be on the goroutine of a timer
+			s.log.Warn("bolt: connections closed because they did not end in time during shutdown", slog.Int("connections", n))
+		})
 	}
 }
 

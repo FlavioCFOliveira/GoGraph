@@ -82,11 +82,13 @@ func (s *Session) afterStreamEnd(next State) State {
 // no cursor: every parked cursor is one of tx.results, which Tx.Commit and
 // Tx.Rollback close. The backing array is kept for the next transaction.
 func (s *Session) resetTxStreams() {
+	var charge int64
 	for i := range s.parked {
-		s.inbound.Release(s.parked[i].charge)
+		charge += s.parked[i].charge
 	}
 	clear(s.parked)
 	s.parked = s.parked[:0]
 	s.nextQID = 0
 	s.latestQID = -1
+	s.inbound.Release(charge) // last: it can panic in the metrics backend of the host
 }

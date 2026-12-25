@@ -595,6 +595,10 @@ still be called with a stand-in for the value that was not read, before the stat
 the error of the read. The result of that call is never given out or stored, but what the function did
 elsewhere is not undone. Neither is it undone when a transaction rolls back.
 
+A host function must not write through the engine that calls it. The write is a transaction of its own. When it
+is called by a writing statement and a schema change waits for that statement to end, the inner write waits
+behind the schema change, and the statement waits for the function: nothing goes on until a context ends.
+
 ## Writing data
 
 Write queries must be executed through `Engine.RunInTx` (or via an explicit

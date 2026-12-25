@@ -391,7 +391,8 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 //
 // The pinned snapshot registers with the version-reclamation horizon for the
 // transaction's lifetime, so finish the handle promptly: an abandoned read
-// transaction pins version memory until it is torn down.
+// transaction pins version memory until it is torn down, or until undo retention
+// revokes it: its statements then fail with [mvcc.ErrSnapshotTooOld].
 //
 // If ctx is already cancelled or its deadline has elapsed, BeginReadTx returns
 // promptly with an error wrapping the context error (matchable via [errors.Is]

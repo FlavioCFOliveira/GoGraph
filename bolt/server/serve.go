@@ -1298,7 +1298,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 			// Refused because the MaxConnections semaphore is full. Count it so an
 			// operator can correlate a connection flood: a rejected connection never
 			// becomes live, so the accepted/closed gauge alone cannot reveal it.
-			incCounter(metricConnRejected)
+			s.contain("accept loop", conn, func() { incCounter(metricConnRejected) })
 			// The COUNTER is exact and unsampled: it is the operator's ground
 			// truth for how many connections were refused, and nothing below
 			// touches it.
@@ -1319,14 +1319,16 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 			// unreachable when the level is off. And it leaves the limiter
 			// untouched in that case, so its suppressed tally is not silently
 			// reset by a line that was never written.
-			if s.log.Enabled(acceptCtx, slog.LevelWarn) {
-				if emit, suppressed := s.rejectLog.allow(time.Now().UnixNano(), rejectLogInterval); emit {
-					s.log.Warn("bolt: max connections reached, rejecting (log rate-limited)",
-						slog.String("remote", conn.RemoteAddr().String()),
-						slog.Uint64("suppressed_since_last_line", suppressed),
-						slog.Duration("log_interval", rejectLogInterval))
+			s.contain("accept loop", conn, func() {
+				if s.log.Enabled(acceptCtx, slog.LevelWarn) {
+					if emit, suppressed := s.rejectLog.allow(time.Now().UnixNano(), rejectLogInterval); emit {
+						s.log.Warn("bolt: max connections reached, rejecting (log rate-limited)",
+							slog.String("remote", conn.RemoteAddr().String()),
+							slog.Uint64("suppressed_since_last_line", suppressed),
+							slog.Duration("log_interval", rejectLogInterval))
+					}
 				}
-			}
+			})
 			_ = conn.Close() // best-effort close on rejection path
 			continue
 		}
@@ -1335,38 +1337,44 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		// goroutine below. Count it as accepted; the matching closed increment in
 		// the goroutine's deferred cleanup balances the live-connection derivation
 		// (accepted − closed) back to zero on every exit path.
-		incCounter(metricConnAccepted)
-		noteSlots(s.sem)
+		welcome := s.contain("accept loop", conn, func() {
+			incCounter(metricConnAccepted)
+			noteSlots(s.sem)
 
-		// Liveness. Since rmp #2807 the per-message read deadline is disabled by
-		// default, so TCP keep-alive is what reclaims a connection whose peer has
-		// gone. It is configured on the RAW connection, before handleConn wraps
-		// it, because the socket options live on the underlying *net.TCPConn.
-		s.configureKeepAlive(conn)
+			// Liveness. Since rmp #2807 the per-message read deadline is disabled by
+			// default, so TCP keep-alive is what reclaims a connection whose peer has
+			// gone. It is configured on the RAW connection, before handleConn wraps
+			// it, because the socket options live on the underlying *net.TCPConn.
+			s.configureKeepAlive(conn)
+		})
+		// release undoes the admission. It pairs the accepted increment: the
+		// live-connection gauge is derived as accepted − closed, so it runs on EVERY
+		// exit (clean close, read/write error, idle timeout, recovered panic) to keep
+		// the derivation balanced and free of a phantom live connection.
+		release := func() {
+			s.contain("accounting of the connection", conn, func() { incCounter(metricConnClosed) })
+			<-s.sem
+			s.contain("accounting of the connection", conn, func() { noteSlots(s.sem) })
+		}
+		if !welcome {
+			_ = conn.Close() // the peer learns it from the closed connection
+			release()
+			continue
+		}
 
 		// Directly before the goroutine that calls endHandler: a panic between the
-		// two, of the host's metrics backend for example, would leave a connection
-		// counted that nobody ends, and Serve would wait for it for ever.
+		// two would leave a connection counted that nobody ends, and Serve would wait
+		// for it for ever.
 		if !s.addHandler() {
 			// Accepted just before Shutdown closed the listener. Nothing was read
 			// from it, and Shutdown does not wait for it.
 			_ = conn.Close() // the peer learns it from the closed connection
-			incCounter(metricConnClosed)
-			<-s.sem
-			noteSlots(s.sem)
+			release()
 			return nil
 		}
 		go func(c net.Conn) {
-			defer func() {
-				// Pair the accepted increment: the live-connection gauge is derived
-				// as accepted − closed, so this runs on EVERY exit (clean close,
-				// read/write error, idle timeout, recovered panic) to keep the
-				// derivation balanced and free of a phantom live connection.
-				incCounter(metricConnClosed)
-				<-s.sem
-				noteSlots(s.sem)
-				s.endHandler()
-			}()
+			defer s.endHandler()
+			defer release()
 			s.handleConn(acceptCtx, c)
 		}(conn)
 	}
@@ -1502,12 +1510,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// and the Cypher parser.
 	defer func() {
 		if r := recover(); r != nil {
-			incCounter(metricConnPanics)
 			peer.note(closePanic)
-			s.log.Error("bolt: recovered panic in connection handler; closing connection",
-				slog.String("remote", remote),
-				slog.Any("panic", r),
-				slog.String("stack", string(debug.Stack())))
+			s.panicked(r, "connection handler", remote)
 		}
 	}()
 
@@ -1723,12 +1727,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 		defer close(readerDone)
 		defer func() {
 			if r := recover(); r != nil {
-				incCounter(metricConnPanics)
 				peer.note(closePanic)
-				s.log.Error("bolt: recovered panic in connection reader; closing connection",
-					slog.String("remote", remote),
-					slog.Any("panic", r),
-					slog.String("stack", string(debug.Stack())))
+				s.panicked(r, "connection reader", remote)
 				cancelConn()
 			}
 		}()

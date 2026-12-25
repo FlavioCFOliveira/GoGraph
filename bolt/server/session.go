@@ -930,11 +930,13 @@ func (s *Session) acquireTxQuota() error {
 		return nil
 	}
 	principal := s.identity.Principal
+	// Before acquire, which can take the slot and then panic in the metrics backend of
+	// the host: the teardown gives it back.
+	s.txQuotaHeld, s.txQuotaPrincipal = true, principal
 	if err := s.txQuota.acquire(principal); err != nil {
+		s.txQuotaHeld, s.txQuotaPrincipal = false, ""
 		return err
 	}
-	s.txQuotaHeld = true
-	s.txQuotaPrincipal = principal
 	return nil
 }
 
@@ -967,13 +969,14 @@ func (s *Session) txClosed() {
 	// The quota slot, the registry entry and the idle deadline are released
 	// unconditionally, not under the txAccounted guard: they must be freed even on
 	// a path where the metric was already counted, and all three release
-	// operations are idempotent.
-	s.releaseTxQuota()
+	// operations are idempotent. The quota comes last: it reports to the metrics
+	// backend of the host, which can panic.
 	s.unregisterTx()
 	s.txIdleDeadline = time.Time{}
 	// The transaction's parked streams end with it; their cursors are closed by
 	// Tx.Commit/Rollback, which close every one of tx.results (rmp #3716).
 	s.resetTxStreams()
+	s.releaseTxQuota()
 	if !s.txAccounted {
 		return
 	}
@@ -988,18 +991,25 @@ func (s *Session) txClosed() {
 // and rolling back an already-finished engine transaction returns promptly. After
 // abortTx the session holds no transaction and the engine writer serialisation is
 // released.
+//
+// Each step runs also when the one before panics: all three report to the metrics
+// backend of the host.
 func (s *Session) abortTx() {
+	defer func() {
+		// Count the transaction closed (idempotent: a no-op when a prior COMMIT/
+		// ROLLBACK/RESET/GOODBYE already counted it). This keeps the open-transaction
+		// gauge balanced when abortTx is the path that ends the transaction (a FAILED
+		// reclaim or a connection teardown that found the transaction still open).
+		s.txActive = false
+		s.txClosed()
+	}()
+	defer func() {
+		if tx := s.tx; tx != nil {
+			s.tx = nil
+			_ = tx.Rollback() // best-effort rollback on failure/teardown; error not actionable
+		}
+	}()
 	s.drainResult()
-	if s.tx != nil {
-		_ = s.tx.Rollback() // best-effort rollback on failure/teardown; error not actionable
-		s.tx = nil
-	}
-	// Count the transaction closed (idempotent: a no-op when a prior COMMIT/
-	// ROLLBACK/RESET/GOODBYE already counted it). This keeps the open-transaction
-	// gauge balanced when abortTx is the path that ends the transaction (a FAILED
-	// reclaim or a connection teardown that found the transaction still open).
-	s.txClosed()
-	s.txActive = false
 }
 
 // Close tears the session down on connection teardown: it drains any open cursor
@@ -1019,10 +1029,10 @@ func (s *Session) abortTx() {
 // goes through [Session.abortTx] directly and is an in-session state change, not
 // a disconnect, so it is not counted abandoned.
 func (s *Session) Close() {
+	defer s.abortTx() // also when the metrics backend of the host panics
 	if s.tx != nil {
 		incCounter(metricTxAbandoned)
 	}
-	s.abortTx()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1937,6 +1947,8 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		}}, nil
 	}
 
+	s.tx = tx // from here on Close ends it, also after a panic of a hook of the host
+
 	// Reserve this principal's open-transaction slot now that the transaction is
 	// genuinely OPEN. The order matters: reserving BEFORE newTx would count BEGINs
 	// merely QUEUED on the writer serialisation, which is a different quantity
@@ -1945,6 +1957,7 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 	// slot is released by txClosed, which every teardown path reaches.
 	if qerr := s.acquireTxQuota(); qerr != nil {
 		_ = tx.Rollback() // best-effort cleanup; error not actionable
+		s.tx = nil
 		incCounter(metricTxQuotaRejected)
 		s.log.Warn("bolt: BEGIN refused; principal is at its open-transaction cap",
 			slog.String("session", s.id), slog.String("err", qerr.Error()))
@@ -1972,12 +1985,12 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		// leaked on the (unreachable in practice) illegal-transition path, and give
 		// back the quota slot with it.
 		_ = tx.Rollback() // best-effort cleanup; error not actionable
+		s.tx = nil
 		s.releaseTxQuota()
 		return s.failTransition(m)
 	}
 	s.state = next
 	s.txActive = true
-	s.tx = tx
 	// qids restart at 0 in every transaction (rmp #3716).
 	s.resetTxStreams()
 	// Record the transaction's absolute wall-clock deadline so the serve loop can
@@ -2186,6 +2199,18 @@ func (s *Session) abortStream(err error) ([]any, error) {
 // drainResult closes and nils the current result cursor if one is open. It
 // also discards any pre-fetched peek row.
 func (s *Session) drainResult() {
+	defer func() { // also when Close panics in the metrics backend of the host
+		charge := s.resultCharge
+		s.resultCharge = 0 // first: the release can panic, and is not repeated
+		defer s.inbound.Release(charge)
+		// Fire the autocommit statement's deadline cancel now that the cursor is
+		// closed (the statement — RUN plus its drain/commit — is complete). Idempotent
+		// and safe when nil (explicit-tx statements install no per-statement cancel).
+		if s.resultCancel != nil {
+			s.resultCancel()
+			s.resultCancel = nil
+		}
+	}()
 	s.peeked = nil
 	if s.result != nil {
 		_ = s.result.Close() // best-effort drain; error is not actionable here
@@ -2195,15 +2220,6 @@ func (s *Session) drainResult() {
 		s.result = nil
 		s.resultStreamed = false
 		s.columns = nil
-	}
-	s.inbound.Release(s.resultCharge)
-	s.resultCharge = 0
-	// Fire the autocommit statement's deadline cancel now that the cursor is
-	// closed (the statement — RUN plus its drain/commit — is complete). Idempotent
-	// and safe when nil (explicit-tx statements install no per-statement cancel).
-	if s.resultCancel != nil {
-		s.resultCancel()
-		s.resultCancel = nil
 	}
 }
 

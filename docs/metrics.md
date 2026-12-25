@@ -901,7 +901,7 @@ under the name of that variant:
 | --- | --- |
 | `bolt.server.conn.accepted` / `bolt.server.conn.closed` | Counter: connections admitted, and those of them that ended. |
 | `bolt.server.conn.rejected` | Counter: connections refused because `Options.MaxConnections` were open. |
-| `bolt.server.conn.panics` | Counter: panics contained in the handler of a connection. |
+| `bolt.server.conn.panics` | Counter: panics contained in the goroutines of a connection, in the accept loop and at shutdown, a panic of the host's metrics backend or logger included. |
 | `bolt.server.tx.opened` / `bolt.server.tx.closed` | Counter: explicit transactions opened, and ended in any way. |
 | `bolt.server.tx.abandoned` | Counter: transactions still open when their connection ended. Part of `closed`, as are the next three. |
 | `bolt.server.tx.timedout` | Counter: transactions rolled back at their total time limit. |

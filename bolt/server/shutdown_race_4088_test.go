@@ -304,9 +304,9 @@ func (b *panickyBackend) SetGauge(string, float64) {
 }
 func (*panickyBackend) ObserveLatency(string, time.Duration) {}
 
-// TestAcceptLoopPanic: a panic in the accept loop reaches the caller of Serve. Serve does
-// not wait for the handler of a connection that never got one, the store is closed, and a
-// Shutdown afterwards succeeds.
+// TestAcceptLoopPanic: a panic of the metrics backend in the accept loop closes the connection
+// it was about, and the next one is served (rmp #4097). Serve does not wait for the handler of a
+// connection that never got one, and the store is closed.
 func TestAcceptLoopPanic(t *testing.T) {
 	testfw.Begin(t)
 	for _, atGauge := range []bool{false, true} {
@@ -314,20 +314,16 @@ func TestAcceptLoopPanic(t *testing.T) {
 		srv, ln := quietServer(t, cypher.NewEngine(lpgtest.StringFloat64(t)), closer), newPipeListener()
 		backend := &panickyBackend{atGauge: atGauge}
 		cmetrics.SetBackend(backend)
-		got := make(chan any, 1)
-		go func() {
-			defer func() { got <- recover() }()
-			_ = srv.Serve(context.Background(), ln)
-		}()
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(context.Background(), ln) }()
 		conn := ln.connect(t)
-		select {
-		case p := <-got:
-			if p != "metrics backend" {
-				t.Errorf("at the gauge %t: Serve ended with the panic %v", atGauge, p)
-			}
-		case <-time.After(20 * time.Second):
-			t.Errorf("at the gauge %t: Serve hangs", atGauge)
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := conn.Read(make([]byte, 1)); err == nil || isTimeoutErr(err) || !backend.fired.Load() {
+			t.Errorf("at the gauge %t: the connection is not closed: %v", atGauge, err)
 		}
+		next := ln.connect(t)
+		boltHandshake(t, next)
+		_ = next.Close()
 		cmetrics.SetBackend(nil)
 		_ = conn.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -335,6 +331,9 @@ func TestAcceptLoopPanic(t *testing.T) {
 			t.Errorf("at the gauge %t: Shutdown: %v", atGauge, err)
 		}
 		cancel()
+		if err := ended(t, done, "Serve"); err != nil {
+			t.Errorf("at the gauge %t: Serve: %v", atGauge, err)
+		}
 		if n := closer.n.Load(); n != 1 {
 			t.Errorf("at the gauge %t: the store was closed %d times", atGauge, n)
 		}

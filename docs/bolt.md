@@ -225,9 +225,10 @@ connection lives. Reads go on. There are two ways:
   After 65,536 write transactions (256 for each undo stream), or at `UndoSpaceLimit`
   (8 GiB by default), whichever comes first, every write fails with
   `Neo.TransientError.Request.ResourceExhaustion`, until the transaction ends
-  ([persistence.md §5.5](persistence.md#55-undo-space-and-retention)). An
-  explicit transaction is never revoked to make room; the stream of an autocommit
-  statement is.
+  ([persistence.md §5.5](persistence.md#55-undo-space-and-retention)). A
+  write transaction (`BEGIN` without mode `r`) is never revoked to make room. A
+  read-only one and the stream of an autocommit statement are, unless
+  `UndoRetentionBytes` is negative.
 * **Write admission.** A write transaction holds one of the slots of the store from its
   first write to its end: 256 by default, fewer with a memory budget
   ([persistence.md §5.2](persistence.md#52-admission)). A client that opens that many
@@ -829,7 +830,7 @@ leak:
 | `bolt.server.tx.idlereaped` | Explicit transactions reaped for **silence** — no inbound message for `MaxTxIdleTime`. Separated from `tx.timedout` so an abandoned `BEGIN` is distinguishable from a legitimately long transaction. A strict subset of `tx.closed`. |
 | `bolt.server.tx.quotarejected` | `BEGIN`s refused because the authenticated principal already held `MaxOpenTxPerPrincipal` open transactions. A rising count means one principal is monopolising transactions. |
 | `bolt.server.tx.terminated` | Explicit transactions rolled back because an operator called `Server.TerminateTransaction`. Kept separate from the automatic reaps: only this one means a human had to intervene. A strict subset of `tx.closed`. |
-| `bolt.server.conn.panics` | Recovered panics in a connection handler goroutine (defence-in-depth boundary). |
+| `bolt.server.conn.panics` | Panics that ended a connection, or the report of its end: of the server, or of the host's `AuthHandler`, metrics backend or `Options.Logger`. Each is counted here and logged with its stack; when the backend or the logger is what panics, the other one still reports it. The other connections and the process go on. |
 
 The three server-initiated endings — `tx.timedout`, `tx.idlereaped`, and
 `tx.terminated` — are mutually **disjoint**: exactly one of them counts any given
@@ -964,7 +965,7 @@ The rules are tested in the order below; the first match wins.
 | `cypher.ErrInTransactionsNotAutocommit` (`CALL { … } IN TRANSACTIONS` outside an autocommit statement) | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
 | `context.DeadlineExceeded` | `Neo.ClientError.Transaction.TransactionTimedOut` |
 | `context.Canceled` | `Neo.ClientError.Transaction.Terminated` |
-| `store.ErrStoreUnavailable` (the store has stopped and must be closed and opened again) | `Neo.TransientError.General.DatabaseUnavailable` |
+| `store.ErrStoreUnavailable` (the store has stopped and must be closed and opened again), `lpg.ErrClosed` (the host closed the store under the server) | `Neo.TransientError.General.DatabaseUnavailable` |
 | `store.ErrCorruption`, `store.ErrIOFailure` | `Neo.DatabaseError.General.UnknownError` |
 | `store.ErrCacheExhausted`, `store.ErrDiskFull`, `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream` (a resource of the store is used up) | `Neo.TransientError.Request.ResourceExhaustion` |
 | `store.ErrNoWriteSlot` (every write slot of the store is held by a transaction that stays open) | `Neo.TransientError.Transaction.MaximumTransactionLimitReached` |

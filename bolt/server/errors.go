@@ -104,7 +104,10 @@ func FailureCode(err error) string {
 	// client: none is a client fault, so [Session.sanitiseErr] replaces it with
 	// the generic text and the cause, which can name a file or a page, stays in
 	// the server log.
-	if errors.Is(err, store.ErrStoreUnavailable) {
+	//
+	// A store that the host closed under the server is as unavailable as a stopped one
+	// ([lpg.ErrClosed], rmp #4097).
+	if errors.Is(err, store.ErrStoreUnavailable) || errors.Is(err, lpg.ErrClosed) {
 		return "Neo.TransientError.General.DatabaseUnavailable"
 	}
 	if errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrIOFailure) {

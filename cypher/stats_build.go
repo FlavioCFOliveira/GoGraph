@@ -28,6 +28,9 @@ import (
 // the store at one pinned snapshot through [Engine.refreshPagedStatistics]. It also
 // publishes the result and resets the misestimate set, as RefreshStatistics does.
 func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
+	if err := e.refuseClosed(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -55,8 +58,12 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 // planner decision still ignores them, and the EXPLAIN / PROFILE renderers read
 // them for display only. A refresh can therefore change the drive order of a
 // disjoint join, never a result. It honours context cancellation, returning
-// ctx.Err() without publishing a partial snapshot.
+// ctx.Err() without publishing a partial snapshot. Once the store began to close
+// it is refused with an error matching [lpg.ErrClosed].
 func (e *Engine) RefreshStatistics(ctx context.Context) error {
+	if err := e.refuseClosed(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

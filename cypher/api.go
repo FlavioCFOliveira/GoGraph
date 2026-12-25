@@ -856,7 +856,9 @@ func rollUpItemsFromBopts(bopts *buildOpts) int {
 // by the engine).
 type EngineOptions struct {
 	// Registry, when non-nil, overrides the default built-in function
-	// registry used to resolve scalar function calls.
+	// registry used to resolve scalar function calls. A function of it must not
+	// write through this engine: called by a writing statement while a schema
+	// change waits, it deadlocks with it until a context ends.
 	Registry expr.FunctionRegistry
 
 	// Store is ignored: the paged graph is its own durable store (see

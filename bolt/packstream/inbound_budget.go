@@ -89,10 +89,24 @@ func (b *InboundBudget) tryReserve(n int64) bool {
 			return false
 		}
 		if b.remaining.CompareAndSwap(cur, cur-n) {
-			b.publish(cur - n)
+			b.publishReserved(n, cur-n)
 			return true
 		}
 	}
+}
+
+// publishReserved publishes the level after a reservation of n bytes. When the
+// metrics backend of the host panics, the caller never learns that it holds them,
+// so they are given back.
+func (b *InboundBudget) publishReserved(n, remaining int64) {
+	published := false
+	defer func() {
+		if !published {
+			b.remaining.Add(n)
+		}
+	}()
+	b.publish(remaining)
+	published = true
 }
 
 // release returns n bytes to the pool. A disabled budget is a no-op.
@@ -130,7 +144,7 @@ func (b *InboundBudget) Enabled() bool { return b.enabled() }
 func (b *InboundBudget) TryReserve(n int64) bool { return b.tryReserve(n) }
 
 // Release returns n bytes previously taken with [InboundBudget.TryReserve] to
-// the shared pool. It is the symmetric counterpart of TryReserve: a
+// the shared pool, also when it panics in the metrics backend of the host. It is the symmetric counterpart of TryReserve: a
 // reassembly-buffer charger releases exactly what it reserved once the message
 // is assembled (or its read aborts). A disabled budget is a no-op.
 //

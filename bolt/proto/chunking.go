@@ -272,8 +272,9 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 				// the rest takes: give it back first.
 				recycleSegments(filled, seg)
 				filled, seg = nil, nil
-				cr.budget.Release(charged)
-				charged = 0
+				held := charged
+				charged = 0 // first: the release can panic, and is not repeated
+				cr.budget.Release(held)
 				if err := cr.skipMessage(chunkLen); err != nil {
 					unfinished = true
 					return nil, fmt.Errorf("%w: discard the rest: %w", refused, err)

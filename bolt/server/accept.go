@@ -51,13 +51,15 @@ func isTemporary(err error) bool {
 // wait it made. It returns early when ctx ends.
 func (s *Server) acceptFailed(ctx context.Context, err error, prev time.Duration) time.Duration {
 	delay := min(max(2*prev, acceptRetryFirst), acceptRetryLimit)
-	incCounter(metricAcceptErrors)
+	s.contain("accept loop", nil, func() { incCounter(metricAcceptErrors) })
 	// Rate-limited for the reason rejectLogLimiter gives.
 	if emit, suppressed := s.acceptLog.allow(time.Now().UnixNano(), rejectLogInterval); emit {
-		s.log.Warn("bolt: accept failed; retrying (log rate-limited)",
-			slog.String("err", err.Error()),
-			slog.Duration("retry_in", delay),
-			slog.Uint64("suppressed_since_last_line", suppressed))
+		s.contain("accept loop", nil, func() {
+			s.log.Warn("bolt: accept failed; retrying (log rate-limited)",
+				slog.String("err", err.Error()),
+				slog.Duration("retry_in", delay),
+				slog.Uint64("suppressed_since_last_line", suppressed))
+		})
 	}
 	select {
 	case <-ctx.Done():

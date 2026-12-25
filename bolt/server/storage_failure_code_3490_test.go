@@ -62,6 +62,7 @@ func TestFailureCode_PagedStorageErrors_3490(t *testing.T) {
 	}{
 		// Fail-stop: tested first (DECISION 4789).
 		{name: "ErrStoreUnavailable", err: store.ErrStoreUnavailable, code: codeDatabaseUnavailable, transient: true},
+		{name: "lpg.ErrClosed", err: lpg.ErrClosed, code: codeDatabaseUnavailable, transient: true},
 		{name: "pager fail-stop over a checksum mismatch", err: fmt.Errorf("%w: %w", pagecache.ErrFailed, corruptPage), code: codeDatabaseUnavailable, transient: true},
 		{name: "undo fail-stop over an I/O failure", err: fmt.Errorf("%w: %w", undo.ErrFailed, store.ErrIOFailure), code: codeDatabaseUnavailable, transient: true},
 		{name: "fail-stop over a WAL durability failure", err: fmt.Errorf("%w: %w", pagecache.ErrFailed, wal.ErrDurabilityFailed), code: codeDatabaseUnavailable, transient: true},
