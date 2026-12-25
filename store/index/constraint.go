@@ -153,6 +153,9 @@ type ConstraintError struct {
 	// Holder is the entity that already holds the value (ReasonDuplicate);
 	// 0 otherwise.
 	Holder uint64
+	// EntityKey and HolderKey are the keys of the nodes EntityID and Holder, quoted, and cut
+	// when they are long; "" when the check did not know them, or for a relationship.
+	EntityKey, HolderKey string
 	// Reason is the rule that was violated.
 	Reason ViolationReason
 }
@@ -162,15 +165,23 @@ func (e *ConstraintError) Error() string {
 	c := e.Constraint
 	switch e.Reason {
 	case ReasonDuplicate:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): entity %d holds the value of entity %d",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID, e.Holder)
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): %s holds the value of %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID), entityName(e.HolderKey, e.Holder))
 	case ReasonType:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): entity %d holds a value of type %s, not %s",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID, proptype.ValueTypeName(e.Value), c.Type.String())
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): %s holds a value of type %s, not %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID), proptype.ValueTypeName(e.Value), c.Type.String())
 	default:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): property is null on entity %d",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID)
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): property is null on %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID))
 	}
+}
+
+// entityName names an entity by its key, or by its id without one.
+func entityName(key string, id uint64) string {
+	if key != "" {
+		return "node " + key
+	}
+	return fmt.Sprintf("entity %d", id)
 }
 
 // Unwrap returns [ErrConstraintViolation].

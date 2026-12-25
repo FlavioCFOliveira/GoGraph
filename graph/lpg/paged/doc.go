@@ -36,10 +36,10 @@
 // their recheck to store/index; counters to graph/index/count; the page cache
 // to store/pagecache; the WAL to store/wal; recovery to store/recovery, which
 // the open path runs between [Assemble] and [Components.Start]. paged does
-// not maintain property indexes (task 3444: the commit fan-out does) and does
-// not enforce constraints (the Cypher write surface, task 3450, and the schema
-// validator hook, task 3435, call [Graph.Constraints]); it maintains the token
-// indexes of labels and relationship types, which every record write implies.
+// not define the rules of property indexes and constraints: every record write
+// maintains the token indexes and the property indexes, with UNIQUE, through
+// store/index (indexmaint.go), and every commit checks NOT NULL and
+// property-type constraints on what the transaction wrote (commitcheck.go).
 // The durable Op-buffering transaction API stays in store/txn (task 3445),
 // which drives a [Tx].
 //

@@ -222,6 +222,9 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if err != nil {
 		return false, err
 	}
+	if e.op != opDelete && e.removeLabel == 0 && e.removeLabels == nil { // those violate nothing
+		t.written.nodes.add(id)
+	}
 	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
 }
 

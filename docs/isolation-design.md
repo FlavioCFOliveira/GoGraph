@@ -456,12 +456,14 @@ the value. The waiter publishes a waits-for edge on its stream
 (`CommitStatus.setWaitsFor`); `CommitStatus.waitCycle` refuses a wait that
 would close a cycle of committing transactions (the last to publish sees the
 cycle). A refused, cyclic or timed-out wait (`DefaultWaitBudget`) dooms the
-inserter with a `*mvcc.Conflict`. Callers mark committing before their
-commit-time checks: `cypher/paged_write.go` `runPagedAttempts` and
-`ExplicitTx.commitPaged`, and `Tx.CommitTS` itself. The commit-time checks
-(`pagedCommitChecks`) insert UNIQUE entries for constraints created after the
-transaction began and run `Constraints.CheckEntity` for the other checked
-kinds.
+inserter with a `*mvcc.Conflict`. `Tx.CommitTS` marks the transaction as
+committing and then checks the constraints (`graph/lpg/paged/commitcheck.go`):
+it inserts UNIQUE entries for constraints created after the transaction began
+and runs `Constraints.CheckEntity` for NOT NULL and property types on every node
+and relationship the transaction wrote. Every write path ends in `Tx.CommitTS`:
+Cypher, `lpg.Graph`, `store/txn`, `paged.Graph` and the importers. A constraint
+that comes into force after the check is not missed: its `CREATE` waits for the
+transaction to end and then checks what is stored.
 
 **Any other blocker.** The inserter is doomed; a bounded writer waits it out
 (§7.5) and re-runs.

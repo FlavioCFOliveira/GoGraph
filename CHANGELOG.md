@@ -119,6 +119,10 @@ no second type on a relationship. Address a relationship by its handle.
 
 **Values, import and the log.**
 
+- Every commit is refused that would leave a violation of a constraint, with an error that wraps
+  `index.ErrConstraintViolation` and names the node, whatever API wrote it. v0.19.0 checked only what Cypher wrote:
+  a transaction of `store/txn` could store a violation of a `NOT NULL`, property-type or `UNIQUE` constraint
+  (rmp #4080).
 - The readers of `graph/io/csv` and `gograph-import` refuse a CSV record of more than 16 MiB, which they
   accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
   `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
@@ -312,7 +316,8 @@ deprecated before.
    the program in [docs/migration-v1.md](docs/migration-v1.md#tails-that-need-the-previous-engine), and repeat step 3.
    When it refuses with `ErrTornTail` or says that a part of the store is missing, see
    [Incomplete stores](docs/migration-v1.md#incomplete-stores). A store with more than 4,080 indexes and UNIQUE
-   constraints is refused too; the [limits](docs/migration-v1.md#limits-of-the-new-store) say what to do.
+   constraints is refused too; the [limits](docs/migration-v1.md#limits-of-the-new-store) say what to do. So is one with
+   [data that violates a constraint](docs/migration-v1.md#data-that-violates-a-constraint).
 5. Change the program: `lpg.New` as above; `cypher.NewEngineWithOpened(opened)` in place of the constructors with
    constraints, schema or recovery; no `store/checkpoint` wiring; `Opened.PagedRecovery` in place of `Opened.Recovery`.
 6. Open the store, and compare the second line of step 3 with the counts of the old store

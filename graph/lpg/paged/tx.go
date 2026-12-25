@@ -120,6 +120,7 @@ type txWork[N comparable, W any] struct {
 	walDeltas  []wal.CountDelta
 	schema     []schemaChange
 	createdIDs []uint64
+	written    writtenSet
 }
 
 // newTxWork returns the working memory of a transaction of g.
@@ -147,6 +148,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
+	t.written.reset(t.g.c.Constraints.Generation())
 }
 
 // StartTS returns the transaction's snapshot timestamp.
@@ -544,7 +546,8 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // releases its snapshot. A store that has fail-stopped refuses the commit
 // with its fail-stop error and rolls the transaction back. A transaction with
 // a write that failed half-way is rolled back and refused with
-// [ErrWriteFailed]. A durability
+// [ErrWriteFailed], and one whose final state violates a schema constraint in
+// force with an *index.ConstraintError. A durability
 // failure fail-stops the store: the commit is neither published nor rolled
 // back, and every later operation is refused with an error wrapping
 // pagefile.ErrStoreUnavailable. The context is not observed once the COMMIT
@@ -559,13 +562,11 @@ func (t *Tx[N, W]) Commit(ctx context.Context) error {
 }
 
 // MarkCommitting records that the caller has decided to commit the
-// transaction (sprint 382 D651): from now on it runs no caller code — only
-// its commit-time constraint checks, then [Tx.Commit] or, when a check
-// refuses it, [Tx.Rollback]. A UNIQUE insert of another transaction that
+// transaction (sprint 382 D651): from now on it runs no caller code, only
+// [Tx.Commit] or [Tx.Rollback]. A UNIQUE insert of another transaction that
 // this one blocks then waits for it to end instead of being refused with a
-// serialization conflict, and reports the violation when it committed. A
-// caller that runs commit-time checks marks the transaction before them;
-// [Tx.CommitTS] marks it in any case. It is idempotent, a no-op for a
+// serialization conflict, and reports the violation when it committed.
+// [Tx.CommitTS] marks it, before it checks the constraints. It is idempotent, a no-op for a
 // transaction that wrote nothing, and returns [ErrTxDone] for one that has ended.
 func (t *Tx[N, W]) MarkCommitting() error {
 	if t.done.Load() {
@@ -634,6 +635,10 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	if err := t.MarkCommitting(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
+	if err := t.checkConstraints(ctx); err != nil {
+		// The check reads the store, so it can also meet a failure that stops it.
+		return 0, t.g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
 	}
 	// The labels and adjacency the count deltas were computed from must
 	// still hold (D593): refused with a serialization conflict otherwise.
@@ -791,7 +796,7 @@ func (t *Tx[N, W]) InsertUnique(ctx context.Context, k *index.Constraint, v valu
 	if err := t.ensureWriter(ctx); err != nil {
 		return err
 	}
-	return t.g.c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id)
+	return t.withKeys(ctx, t.g.c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id))
 }
 
 // Rollback aborts the transaction (format §15.5): its writes are undone by
@@ -891,6 +896,7 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	t.written.release()
 	t.deltas.Reset()
 	if t.deltasLent.Load() {
 		t.deltasLent.Store(false)

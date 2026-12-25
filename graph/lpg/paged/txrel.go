@@ -90,6 +90,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 	if err != nil {
 		return 0, err
 	}
+	t.written.rels.add(id)
 	if err := t.g.c.Indexes.RelTypes().Add(ctx, &t.iw, tok, id); err != nil {
 		return 0, err
 	}
@@ -360,6 +361,7 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v v
 	if err != nil {
 		return false, err
 	}
+	t.written.rels.add(id)
 	if all != nil {
 		return true, t.indexEntity(ctx, index.EntityRel, id, types[:], all.set)
 	}

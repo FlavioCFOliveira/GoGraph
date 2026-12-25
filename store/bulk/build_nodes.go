@@ -334,6 +334,9 @@ type ConstraintViolationError struct {
 	// EntityID is the violating entity; Holder the entity that already holds
 	// the value (ReasonDuplicate), 0 otherwise.
 	EntityID, Holder uint64
+	// Key is the encoded key of the violating node; nil for a relationship, a node
+	// without one, and ReasonDuplicate.
+	Key []byte
 	// Entity is the entity kind.
 	Entity index.Entity
 	// Kind is the constraint kind.
@@ -702,6 +705,10 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 			return err
 		}
 		if err := b.entityIndexes(index.EntityNode, l, id); err != nil {
+			var ce *ConstraintViolationError
+			if errors.As(err, &ce) {
+				ce.Key = bytes.Clone(nd.Key)
+			}
 			return err
 		}
 	}

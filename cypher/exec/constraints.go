@@ -473,8 +473,8 @@ type ConstraintRegistry struct {
 	// it). A constraint can therefore register after one of its writes read zero
 	// here. That write is caught at the transaction's COMMIT instead: the
 	// transaction read the catalogue generation at BeginTx before any gate (rmp
-	// #3127), the registration advances it, and the commit-time checks of the paged
-	// write path (cypher, pagedCommitChecks) then validate the transaction's final
+	// #3127), the registration advances it, and the commit of the store
+	// (paged.Tx.CommitTS) then validates the transaction's final
 	// state against the new constraint (rmp #2936). The counter is atomic because the DDL writing it and the write
 	// reading it are different goroutines.
 	uniqueActive atomic.Int64
@@ -494,9 +494,9 @@ type ConstraintRegistry struct {
 	// or NOT NULL constraint registered, and uniqueSince / notNullSince record the
 	// generation each live constraint was registered at. An explicit transaction
 	// reads gen when it begins and again when it commits; a difference means a
-	// constraint registered while it was open, which the commit-time checks of
-	// the paged write path (cypher, pagedCommitChecks) then enforce over the
-	// transaction's final state (rmp #2936). Both maps are guarded by mu.
+	// constraint registered while it was open, which the commit of the
+	// store (paged.Tx.CommitTS) then enforces over the transaction's
+	// final state (rmp #2936). Both maps are guarded by mu.
 	gen          atomic.Uint64
 	uniqueSince  map[ckey]uint64
 	notNullSince map[ckey]uint64

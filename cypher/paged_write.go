@@ -41,19 +41,13 @@ package cypher
 // (graph/lpg/paged indexmaint.go: index.Constraints.InsertUnique after the
 // record write), whose errors [pagedMutatorAdapter] renders; NOT NULL's null
 // write is refused at the write by the adapter (CheckSet). At
-// commit, every entity the transaction wrote is checked in its final state
-// (CheckEntity: NOT NULL and PROPERTY TYPE — the in-memory engine checks both
-// on the final state at commit too, cypher/constraint_check.go), and a UNIQUE constraint added
-// since the transaction started is applied to the entities it wrote, because
-// the constraint's validation could not see them (the in-memory engine's
-// straddle validation). Violations are rendered by
-// [exec.FromPagedConstraintError].
+// commit, the store checks every entity the transaction wrote in its final state
+// (paged.Tx.CommitTS). Violations are rendered by [exec.FromPagedConstraintError].
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -62,11 +56,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -229,80 +223,17 @@ func pagedCheckTxnOps(st *pagedTxState, maxOps int) error {
 	return nil
 }
 
-// pagedCommitChecks validates the final state of what transaction tx wrote,
-// before it commits: a UNIQUE constraint added since the transaction started
-// is applied to the entities it wrote, then every NOT NULL and PROPERTY TYPE
-// constraint is checked on them ([pagedindex.Constraints.CheckEntity]). It
-// returns the first violation, rendered as the engine's constraint error.
-func pagedCommitChecks(ctx context.Context, pg *paged.Graph[string, float64], tx *paged.Tx[string, float64], st *pagedTxState) error {
-	c := pg.Constraints()
-	if !c.Any() {
-		return nil
+// renderCommitError renders a constraint violation in err, the error of a commit, as the
+// engine's constraint error. When the store stopped as well, that error stays with it.
+func renderCommitError(pg *paged.Graph[string, float64], err error) error {
+	if !errors.Is(err, pagedindex.ErrConstraintViolation) {
+		return err
 	}
-	slices.Sort(st.nodes)
-	st.nodes = slices.Compact(st.nodes)
-	slices.Sort(st.rels)
-	st.rels = slices.Compact(st.rels)
-	names := pagedConstraintNames{ts: pg.Tokens()}
-	s := tx.Snapshot()
-	k := pg.Kernel()
-	if c.Generation() != st.conGen {
-		var lbl []uint32
-		for _, con := range c.Since(st.conGen, nil) {
-			if con.Kind != pagedindex.ConstraintUnique {
-				continue
-			}
-			ids := st.nodes
-			if con.Entity == pagedindex.EntityRel {
-				ids = st.rels
-			}
-			for _, id := range ids {
-				carries, err := pagedCarries(ctx, pg, s, con, id, &lbl)
-				if err != nil {
-					return err
-				}
-				if !carries {
-					continue
-				}
-				v, has, err := pagedEntityProp(ctx, k, s, con.Entity, id, con.PropKey)
-				if err != nil {
-					return err
-				}
-				if !has {
-					continue
-				}
-				if err := pagedInsertUnique(ctx, tx, con, v, id, names); err != nil {
-					return err
-				}
-			}
-		}
+	r := exec.FromPagedConstraintError(err, pagedConstraintNames{ts: pg.Tokens()})
+	if errors.Is(err, pagefile.ErrStoreUnavailable) {
+		return errors.Join(r, err)
 	}
-	if !c.AnyChecked() {
-		return nil
-	}
-	for _, id := range st.nodes {
-		if err := c.CheckEntity(ctx, pagedindex.EntityNode, id, s); err != nil {
-			return exec.FromPagedConstraintError(err, names)
-		}
-	}
-	for _, id := range st.rels {
-		if err := c.CheckEntity(ctx, pagedindex.EntityRel, id, s); err != nil {
-			return exec.FromPagedConstraintError(err, names)
-		}
-	}
-	return nil
-}
-
-// pagedCarries reports whether entity id carries the token of constraint con
-// at s: the label of a node constraint, the type of a relationship one.
-func pagedCarries(ctx context.Context, pg *paged.Graph[string, float64], s mvcc.Snapshot, con *pagedindex.Constraint, id uint64, scratch *[]uint32) (bool, error) {
-	if con.Entity == pagedindex.EntityRel {
-		_, _, t, ok, err := pagedRelInfo(ctx, pg.Kernel(), s, id)
-		return ok && t == con.Token, err
-	}
-	toks, ok, err := pagedNodeLabelTokens(ctx, pg.Kernel(), s, id, (*scratch)[:0])
-	*scratch = toks
-	return ok && slices.Contains(toks, con.Token), err
+	return r
 }
 
 // pagedAttempt is the outcome of the last attempt of an autocommit statement
@@ -396,16 +327,10 @@ func (e *Engine) runPagedAttempts(
 		if cerr := pagedCheckTxnOps(a.st, e.maxTxnOps); cerr != nil {
 			return cerr
 		}
-		// From here the attempt runs no statement code (D651).
-		if cerr := tx.MarkCommitting(); cerr != nil {
-			return cerr
-		}
-		if cerr := pagedCommitChecks(ctx, pg, tx, a.st); cerr != nil {
-			return cerr
-		}
 		at.counters = a.counters
 		return nil
 	})
+	err = renderCommitError(pg, err)
 	if sess != nil {
 		// A published commit is recorded even when an error follows it.
 		sess.Observe(ts)
@@ -515,7 +440,6 @@ func (e *Engine) beginPagedTx(ctx context.Context, pg *paged.Graph[string, float
 	}
 	tx := &ExplicitTx{eng: e, ctx: ctx, sess: sess}
 	tx.paged = &pagedExplicit{pg: pg, tx: ptx}
-	tx.paged.st.reset(pg.Constraints().Generation())
 	cmetrics.IncCounter("cypher.BeginTx.opened", 1)
 	return tx, nil
 }
@@ -563,8 +487,8 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 	return r, nil
 }
 
-// commitPaged is [ExplicitTx.Commit] on the paged engine: the commit-time
-// constraint checks, then the storage commit (format §15.4). A violation rolls
+// commitPaged is [ExplicitTx.Commit] on the paged engine: the storage commit
+// (format §15.4), which checks the constraints. A violation rolls
 // the transaction back and is returned; the handle is finished either way.
 func (tx *ExplicitTx) commitPaged() (err error) {
 	p := tx.paged
@@ -584,16 +508,7 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 			convertQueryPanic(r, &err, "cypher.ExplicitTx.finish", "cypher.ExplicitTx.finish.panics")
 		}
 	}()
-	cerr := pagedCheckTxnOps(&p.st, tx.eng.maxTxnOps)
-	if cerr == nil {
-		// The client asked to commit: no statement runs any more, so a
-		// UNIQUE insert this transaction blocks may wait for it (D651).
-		cerr = p.tx.MarkCommitting()
-	}
-	if cerr == nil {
-		cerr = pagedCommitChecks(ctx, p.pg, p.tx, &p.st)
-	}
-	if cerr != nil {
+	if cerr := pagedCheckTxnOps(&p.st, tx.eng.maxTxnOps); cerr != nil {
 		ended = true
 		if rerr := p.tx.Rollback(ctx); rerr != nil {
 			return errors.Join(cerr, rerr)
@@ -610,7 +525,7 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 		if errors.Is(cerr, ErrSerializationConflict) {
 			cmetrics.IncCounter("cypher.ExplicitTx.serializationConflicts", 1)
 		}
-		return cerr
+		return renderCommitError(p.pg, cerr)
 	}
 	cmetrics.IncCounter("cypher.ExplicitTx.committed", 1)
 	return nil

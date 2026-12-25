@@ -11,7 +11,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
-	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
@@ -52,10 +51,16 @@ var (
 	ErrTailNeedsOldRecovery = errors.New("migrate: the old WAL tail needs the previous engine's recovery")
 	// ErrLogMismatch reports a transaction of the log that cannot be applied to what the
 	// snapshot holds: it deletes a node that still has relationships, writes to an entity
-	// that is not there, or violates a constraint. The previous engine accepted it, so the
+	// that is not there. The previous engine accepted it, so the
 	// snapshot is damaged or belongs to another state of the store. It wraps the store's
 	// error.
 	ErrLogMismatch = errors.New("migrate: the old WAL does not fit the snapshot")
+	// ErrConstraintViolated reports data that violates a constraint of the store. The previous
+	// engine checked constraints only for Cypher statements, so a program that writes with
+	// store/txn could store it. The error names the constraint, and the node where it is
+	// known; it wraps the store's error. The new store keeps every constraint, so the data
+	// must be corrected, or the constraint dropped, with v0.19.0.
+	ErrConstraintViolated = errors.New("migrate: the old store violates a constraint")
 	// ErrTailChanged reports a replay that did not read the tail the gate
 	// scan read (another transaction count or end position): the source
 	// changed between the two passes. The paged store must be discarded.
@@ -230,7 +235,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // An op the paged record model cannot express (a relationship-type change, a
 // metadata-only relationship removal) fails the replay with an error wrapping
 // [txn.ErrNotSupportedByPagedStore]; one that does not fit the graph, with an error wrapping
-// [ErrLogMismatch]. The replay stops at the first error, which
+// [ErrLogMismatch], and one that violates a constraint with [ErrConstraintViolated]. The replay stops at the first error, which
 // it returns with the report so far: transactions before it are committed
 // in g, so a failed migration discards g. ctx is checked before every
 // transaction. Memory: one window of operations (windowBytes and one old transaction). g must have no other writer while the replay runs.
@@ -378,6 +383,8 @@ type replayer[N comparable, W any] struct {
 	localOld []uint64
 	// pairs holds the ends of the relationships of localOld.
 	pairs [][2]N
+	// cons are the constraints of the store.
+	cons []legacylog.ConstraintRecord
 	// ops is the window: the operations of old transactions first to last that are not
 	// committed yet, of about size bytes. sorted is where they are ordered.
 	ops, sorted []txn.Op[N, W]
@@ -396,6 +403,7 @@ func newReplayer[N comparable, W any](b *pagedcommit.Backend[N, W], refs int, se
 		splits:  make(map[uint64][]RelRef),
 		inBatch: make(map[uint64]uint64),
 		order:   newOrderer[N, W](sets...),
+		cons:    slices.Concat(sets...),
 	}
 }
 
@@ -505,7 +513,8 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 	clear(r.sorted)
 	r.ops = r.ops[:0]
 	if err != nil {
-		for _, m := range []error{paged.ErrNodeHasRelationships, paged.ErrNodeNotFound, paged.ErrRelNotFound, index.ErrConstraintViolation} {
+		err = violation[N](r.cons, nil, err)
+		for _, m := range []error{paged.ErrNodeHasRelationships, paged.ErrNodeNotFound, paged.ErrRelNotFound} {
 			if errors.Is(err, m) {
 				err = fmt.Errorf("%w: %w", ErrLogMismatch, err)
 				break

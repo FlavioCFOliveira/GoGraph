@@ -54,7 +54,8 @@ it is. Correct the store with v0.19.0, take a checkpoint, and migrate again.
 | Indexes and UNIQUE constraints together | 4,080 | At the gate, before anything is converted, with `migrate.ErrTooManyIndexes`: the error says how many to drop |
 | Labels of one node | 65,535 | During the build, with `bulk.ErrInvalidInput` |
 | A label, relationship type or property name that is not valid UTF-8, which only the Go API could write | none | During the build, with `bulk.ErrInvalidInput`. Rename it |
-| Two values of one instant with different offsets under a UNIQUE constraint | one of them | During the build, with the values in the error ([`cypher.md`](cypher.md#declared-divergence-datetime-and-time-are-equal-by-instant)) |
+| Data that violates a constraint | none | During the build or the replay of the log, with `migrate.ErrConstraintViolated`. See [Data that violates a constraint](#data-that-violates-a-constraint) |
+| Two values of one instant with different offsets under a UNIQUE constraint | one of them | The same way ([`cypher.md`](cypher.md#declared-divergence-datetime-and-time-are-equal-by-instant)) |
 
 The size of a value is not limited by `-memory-mib`: a value larger than the buffers goes through a file in the scratch
 directory. While it is copied it is in memory, with a few times its size, beside the budget.
@@ -204,6 +205,7 @@ text, and `errors.Is` matches it.
 | `ErrTailNeedsOldRecovery` | See [below](#tails-that-need-the-previous-engine). | Follow that procedure. |
 | `ErrTailChanged` | The replay read a different tail than the gate scan: the source changed during the run. | Ensure nothing writes the store; rerun. |
 | `ErrLogMismatch` | A transaction of the log cannot be applied to what the snapshot holds. The snapshot is damaged or belongs to another state of the store. | Nothing is migrated. Bring back a copy of the store whose snapshot and log belong together. |
+| `ErrConstraintViolated` | The store holds data that one of its constraints forbids. The message names the constraint, and the node where it is known. | See [Data that violates a constraint](#data-that-violates-a-constraint). |
 | `ErrLegacyMirrorConflict` | A legacy undirected edge holds different values in its two directions. | Nothing is migrated; the tool offers no repair. |
 | `ErrTooManyIndexes` | The store has more indexes and UNIQUE constraints than the new one can hold. | See [Limits of the new store](#limits-of-the-new-store). |
 | `ErrBudget` | A sort buffer, or the staged store's page cache, WAL buffer and replay headroom do not fit `-memory-mib`. | Raise `-memory-mib`. |
@@ -211,8 +213,41 @@ text, and `errors.Is` matches it.
 | `ErrScratchCorrupt` | A scratch file did not read back as written. | Check the scratch device; rerun. |
 
 Also returned: `snapshot.ErrCorrupted` (a snapshot component failing its
-checksum), errors of `store/bulk` (for example a constraint the data violates),
+checksum), errors of `store/bulk`,
 errors of the paged store, and context cancellation.
+
+### Data that violates a constraint
+
+v0.19.0 checked constraints only for Cypher statements. A program that wrote with
+`store/txn` could store nodes that violate a `NOT NULL`, property-type or `UNIQUE`
+constraint, and v0.19.0 opens such a store without an error. The new engine checks every
+commit, so the tool refuses with `ErrConstraintViolated`, and the source stays as it is.
+
+1. Find the nodes with v0.19.0, for a constraint on `(:L).p`. The error names one, and there
+   can be more:
+
+   | Constraint | Statement |
+   |---|---|
+   | `NOT NULL` | `MATCH (n:L) WHERE n.p IS NULL RETURN id(n), n` |
+   | `UNIQUE` | `MATCH (n:L) WITH n.p AS v, collect(n) AS ns WHERE v IS NOT NULL AND size(ns) > 1 RETURN v, ns` |
+   | a property type | `MATCH (n:L) WHERE n.p IS NOT NULL RETURN id(n), n.p`, and look at the values: v0.19.0 has no predicate for the type of a value |
+
+2. Correct them with v0.19.0, in one of these ways:
+
+   | To | Statement |
+   |---|---|
+   | give the missing property a value | `MATCH (n:L) WHERE n.p IS NULL SET n.p = 0` |
+   | take the label from the nodes without it | `MATCH (n:L) WHERE n.p IS NULL REMOVE n:L` |
+   | replace a value of the wrong type | `MATCH (n:L) WHERE n.p = 'x' SET n.p = 1` |
+   | keep a value on one node only | `MATCH (n:L) WITH n.p AS v, collect(n) AS ns WHERE v IS NOT NULL AND size(ns) > 1 UNWIND ns[1..] AS n REMOVE n.p` |
+   | give the constraint up | `DROP CONSTRAINT name` |
+
+3. [Take a checkpoint](#tails-that-need-the-previous-engine) with v0.19.0, and migrate again.
+   It is needed after every one of these corrections.
+
+A node that violated a constraint for a time and was corrected by a later write can be
+refused too, when both writes are in the log tail or the violation is in the snapshot. The
+checkpoint alone is then enough: only the last state is left.
 
 ### Incomplete stores
 

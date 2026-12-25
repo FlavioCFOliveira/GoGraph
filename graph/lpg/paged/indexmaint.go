@@ -206,7 +206,7 @@ func (t *Tx[N, W]) insertEntry(ctx context.Context, p *index.PropIndex, v value.
 	}
 	c := t.g.c
 	if k, ok := c.Constraints.UniqueByTree(p.Def().TreeID); ok {
-		return c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id)
+		return t.withKeys(ctx, c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id))
 	}
 	return p.Insert(ctx, &t.iw, v, id)
 }

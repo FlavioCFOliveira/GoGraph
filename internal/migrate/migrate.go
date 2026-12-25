@@ -197,7 +197,7 @@ type Report struct {
 // [ErrBackupExists], [ErrInconsistentLayout], [ErrStoreLocked],
 // [ErrInsufficientSpace], [ErrSourceIncomplete], [ErrTailNotClean], [ErrTornTail],
 // [ErrTailNeedsOldRecovery],
-// [ErrTailChanged], [ErrLogMismatch], [ErrLegacyMirrorConflict], [ErrBudget],
+// [ErrTailChanged], [ErrLogMismatch], [ErrConstraintViolated], [ErrLegacyMirrorConflict], [ErrBudget],
 // [ErrSourceInvalid], [ErrTooManyIndexes], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
 // failing its checksum), the bulk build's errors (a constraint the data
 // violates among them), the paged store's, and ctx's.
@@ -678,7 +678,7 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 		Nodes: p.nodes(ctx), Rels: p.rels(ctx), Indexes: idx, Constraints: cons,
 	}, bulk.BuildOptions{Logger: cfg.Logger, Weight: weight, Codecs: codecNames(cfg), UnnamedCodecs: true, MemoryBytes: cfg.MemoryBytes - share})
 	if err != nil {
-		return fmt.Errorf("migrate: bulk build: %w", err)
+		return fmt.Errorf("migrate: bulk build: %w", violation(g.tail.Constraints, cfg.Codec, err))
 	}
 	if err := checkManifestCounts(g.tcfg.Manifest, p.read, rep.Nodes); err != nil {
 		return err

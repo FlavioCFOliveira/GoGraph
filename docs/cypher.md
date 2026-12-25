@@ -1088,7 +1088,9 @@ CREATE CONSTRAINT person_email_unique
     ON (n:Person) ASSERT n.email IS UNIQUE
 ```
 
-Both types enforce the constraint on every future write. `CREATE CONSTRAINT`
+Both types enforce the constraint on every future write, also on one that does not go
+through Cypher: `lpg.Graph`, `store/txn`, `paged.Graph` and the `ImportStore` functions.
+`NOT NULL` is checked at the commit, on what the transaction leaves. `CREATE CONSTRAINT`
 also validates the **existing** data: it fails (rejecting the constraint, with
 nothing registered) if a `UNIQUE` property already has duplicate values, or if a
 `NOT NULL` property is already absent on some node carrying the label.

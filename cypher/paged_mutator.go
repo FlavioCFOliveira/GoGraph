@@ -274,32 +274,15 @@ func (s *pagedStmtSource) PagedReadFailed(err error) { s.v.PagedReadFailed(err) 
 func (s *pagedStmtSource) Err() error { return s.v.Err() }
 
 // pagedTxState is the part of a paged write transaction's state that spans its
-// statements: what the commit-time constraint checks need, and the effects to
-// publish once it commits.
+// statements.
 //
 // It is owned by the transaction's goroutine and not safe for concurrent use.
 type pagedTxState struct {
-	// conGen is the constraint catalogue generation when the transaction
-	// started; a constraint added later is re-checked against the entities the
-	// transaction wrote ([pagedCommitChecks]).
-	conGen uint64
-	// nodes and rels are the entities the transaction created or whose labels
-	// or properties it wrote, possibly repeated; the commit-time checks sort
-	// and deduplicate them.
-	nodes []uint64
-	rels  []uint64
 	// ops counts the transaction's writes in the granularity of a
 	// store/txn op — a node or relationship created or deleted, and each
 	// label or property written or removed — for the store's per-transaction
 	// op cap ([pagedCheckTxnOps]).
 	ops int
-}
-
-// reset prepares s for a new transaction started at catalogue generation gen.
-func (s *pagedTxState) reset(gen uint64) {
-	s.conGen = gen
-	s.nodes, s.rels = s.nodes[:0], s.rels[:0]
-	s.ops = 0
 }
 
 // pagedConstraintNames resolves the token ids a paged constraint violation
@@ -394,7 +377,6 @@ func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, flo
 	a := &pagedMutatorAdapter{eng: e, pg: pg, tx: tx, ctx: ctx}
 	a.src.init(tx)
 	if st == nil {
-		a.stStore.reset(pg.Constraints().Generation())
 		st = &a.stStore
 	}
 	a.st = st
@@ -467,30 +449,13 @@ func (a *pagedMutatorAdapter) readFail(err error) {
 // value is read again when it is observed (rmp #3222, #3878).
 func (a *pagedMutatorAdapter) changedNode(id uint64) {
 	a.written.addNode(id)
-	a.touchNode(id)
+	a.src.wrote()
 }
 
 // changedRel is changedNode for a relationship.
 func (a *pagedMutatorAdapter) changedRel(id uint64) {
 	a.written.addRel(id)
-	a.touchRel(id)
-}
-
-// touchNode records a write to node id: the statement's next snapshot sees it, and
-// the commit-time checks consider the node.
-func (a *pagedMutatorAdapter) touchNode(id uint64) {
 	a.src.wrote()
-	if n := len(a.st.nodes); n == 0 || a.st.nodes[n-1] != id {
-		a.st.nodes = append(a.st.nodes, id)
-	}
-}
-
-// touchRel records a write to relationship id (see touchNode).
-func (a *pagedMutatorAdapter) touchRel(id uint64) {
-	a.src.wrote()
-	if n := len(a.st.rels); n == 0 || a.st.rels[n-1] != id {
-		a.st.rels = append(a.st.rels, id)
-	}
 }
 
 // Effect counters (#2212): each attempt counts on its own adapter, so an
@@ -800,7 +765,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		a.minted.add(n, id)
 		a.counters.NodesCreated++
 		a.st.ops++
-		a.touchNode(id)
+		a.src.wrote()
 		return graph.NodeID(id), nil
 	}
 	id, created, err := a.tx.MergeNode(a.ctx, n)
@@ -810,7 +775,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	if created {
 		a.counters.NodesCreated++
 		a.st.ops++
-		a.touchNode(id)
+		a.src.wrote()
 	}
 	return graph.NodeID(id), nil
 }
@@ -866,7 +831,7 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	for range props {
 		a.countPropertySet()
 	}
-	a.touchNode(id)
+	a.src.wrote()
 	a.recordStatsCreate(id, props)
 	return graph.NodeID(id), nil
 }
@@ -1213,7 +1178,7 @@ func (a *pagedMutatorAdapter) countEdit(e *exec.PropsEdit, had, removed int) boo
 
 // DelNodeProperty implements [exec.GraphMutator]. A NOT NULL constraint is not
 // checked here: it holds on the transaction's final state, checked at commit
-// ([pagedCommitChecks] over the touched nodes), so a later clause of the same
+// (paged.Tx.CommitTS), so a later clause of the same
 // transaction may still remove the constrained label or set the property again
 // (REMOVE n.email REMOVE n:Acct). During a DELETE's teardown it writes nothing
 // (see RemoveNodeLabel).
@@ -1247,16 +1212,6 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 }
 
 // ─── constraints at the write ───────────────────────────────────────────────
-
-// pagedInsertUnique is the UNIQUE insert of tx ([paged.Tx.InsertUnique]),
-// a violation rendered as the engine's constraint error. A conflict with a
-// transaction still in flight is returned as it is (retriable).
-func pagedInsertUnique(ctx context.Context, tx *paged.Tx[string, float64], k *pagedindex.Constraint, v lpg.PropertyValue, id uint64, names pagedConstraintNames) error {
-	if err := tx.InsertUnique(ctx, k, v, id); err != nil {
-		return exec.FromPagedConstraintError(err, names)
-	}
-	return nil
-}
 
 // ─── relationship reads ─────────────────────────────────────────────────────
 
@@ -1615,7 +1570,7 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	for range props {
 		a.countPropertySet()
 	}
-	a.touchRel(id)
+	a.src.wrote()
 	a.lastRel.id, a.lastRel.typ, a.lastRel.ok = id, relType, true
 	return graph.NodeID(s), graph.NodeID(d), id, nil
 }
