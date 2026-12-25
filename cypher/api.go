@@ -309,6 +309,9 @@ type buildOpts struct {
 	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
 	lazyRoot     *ir.Projection
 	lazyEntities bool
+	// comparesRows is set while the branches of a UNION are built. Its Distinct compares and
+	// keeps their rows, and an entity cell changes with the next row, so they emit none (rmp #4098).
+	comparesRows bool
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -9642,6 +9645,10 @@ func buildPlanEngine(
 		return profileIntermediate(bopts, exec.NewUnionAll(leftOp, rightOp)), leftCols, nil
 	}
 	if u, ok := plan.(*ir.Union); ok {
+		if bopts != nil && !bopts.comparesRows {
+			bopts.comparesRows = true
+			defer func() { bopts.comparesRows = false }()
+		}
 		// Each branch is a scope of its own: the right one must not inherit the
 		// facts of the left one's variables (see rowbind.go).
 		preFacts := bopts.snapshotScopeFacts()
@@ -9680,8 +9687,9 @@ func buildPlanEngine(
 
 	// A streamed read whose result root is its RETURN projection lets that
 	// projection emit lazy entity cells (rmp #1825): nothing between the
-	// projection and the Result can observe them.
-	if bopts != nil && bopts.streamed {
+	// projection and the Result can observe them. A column passthrough and a
+	// UNION ALL hand each row on before they ask for the next.
+	if bopts != nil && bopts.streamed && !bopts.comparesRows {
 		if p, ok := pr.Child.(*ir.Projection); ok {
 			bopts.lazyRoot = p
 		}
@@ -11798,12 +11806,16 @@ func tryBuildParallelScanProject(
 			// Adopting the anchor rather than merely declining keeps the shapes the
 			// parallel scan legitimately wins: when the smallest label is itself above
 			// the threshold this still parallelises, and over FEWER rows than before.
-			// The Selection is retained — unlike the intersection branch above, whose
-			// bitmap subsumes it — because the min-label walker guarantees only the
-			// chosen label and the residual ones must still be re-checked per row.
-			if bopts.minLabelScanEnabled && sel != nil {
-				if _, chosen, _, wouldReanchor := pickMinLabel(sel, labelSrc); wouldReanchor {
+			// The walker then guarantees only the chosen label, so the workers test the
+			// residual ones, the first of the pattern among them: the Selection of the
+			// plan has only the labels after the first, and with it nodes without the
+			// first label came through (rmp #4094). A bare conjunction of labels is no
+			// shape an index answers, so seekPreempts is not concerned by the new one.
+			if bopts.minLabelScanEnabled && sel != nil && !bopts.hints.forbidsIndex(leafVar) {
+				if _, chosen, residual, wouldReanchor := pickMinLabel(sel, labelSrc); wouldReanchor {
 					leafLabel = chosen
+					pred := bopts.minLabelMemo.residual(sel, leafVar, chosen, residual)
+					sel = &ir.Selection{Predicate: pred.String(), PredicateExpr: pred, Child: sel.Child}
 				}
 			}
 			// Screen on the CHEAP count before materialising anything.

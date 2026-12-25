@@ -22,7 +22,7 @@ func run4083(t *testing.T, e *cypher.Engine, q string) (string, error) {
 	defer func() { _ = r.Close() }()
 	var rows []string
 	for r.Next() {
-		rows = append(rows, fmt.Sprint(r.ValueAt(0)))
+		rows = append(rows, r.ValueAt(0).String())
 	}
 	return strings.Join(rows, " "), r.Err()
 }

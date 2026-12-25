@@ -583,6 +583,13 @@ deprecated before.
 
 ### Fixed
 
+- `UNION` removes nodes and relationships that repeat also when the result is streamed. Through `Engine.RunStreamed` and
+  `Session.RunAnyStreamed`, so for every reading statement in autocommit over Bolt, `MATCH (n:A) RETURN n UNION
+  MATCH (n:A) RETURN n` gave each node twice. `Engine.Run` was right. v0.19.0 is affected (rmp #4098).
+- A pattern with several labels, `MATCH (n:U:B)`, no longer returns nodes without its first label. With more than
+  50,000 nodes in the smallest label (`ParallelScanThreshold`), when that is not the first one written, the parallel
+  scan read the smallest label and did not test the first: with more than 8 labels, or with `DisableBitmapIntersection`.
+  v0.19.0 has the fault. A `USING SCAN` hint now fixes the label of this scan too (rmp #4094).
 - Bolt: a client that connected while `Server.Shutdown` waited for the last connections could end the host process with
   "sync: WaitGroup is reused before previous Wait has returned", or was served by a store that was being closed. Such a
   client is now closed unserved. A `Shutdown` before `Serve` had started was forgotten; `Serve` now returns the new

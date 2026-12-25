@@ -15,7 +15,9 @@ package cypher
 //     from the snapshot, then calls [Result.CheckRow] before it uses the row, so
 //     the per-row box and its maps are never built.
 //
-// A cell is valid only until the next Next: the projection rewrites it.
+// A cell is valid only until the next Next: the projection rewrites it. So no operator that
+// compares, hashes or keeps a row may stand between the projection and the Result; the plan
+// builder gives cells only to a projection for which that holds ([buildPlanEngine], rmp #4098).
 
 import (
 	"context"
@@ -111,7 +113,12 @@ func (c *entityCell) Kind() expr.Kind {
 }
 
 // Equal implements expr.Value on entity identity, like the boxed forms.
-func (c *entityCell) Equal(other expr.Value) expr.Value { return c.box().Equal(other) }
+func (c *entityCell) Equal(other expr.Value) expr.Value {
+	if o, ok := other.(*entityCell); ok {
+		other = o.box()
+	}
+	return c.box().Equal(other)
+}
 
 // Hash implements expr.Value, matching the boxed forms.
 func (c *entityCell) Hash() uint64 { return c.id ^ (c.id >> 32) }
