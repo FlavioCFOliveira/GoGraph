@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/maphash"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -66,9 +67,10 @@ func (x *Indexes) LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRL
 
 func (x *Indexes) takeUndone() *undoneLog {
 	if u, ok := x.undone.Get().(*undoneLog); ok {
+		u.p.forgetSeen() // chains may have been freed since
 		return u
 	}
-	return &undoneLog{p: Purger{x: x}}
+	return &undoneLog{p: Purger{x: x, seed: maphash.MakeSeed()}}
 }
 
 func (x *Indexes) putUndone(u *undoneLog) {

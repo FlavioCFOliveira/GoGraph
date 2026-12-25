@@ -156,7 +156,7 @@ When a store reports a `DiscardedTail` and the machine did not lose power or cra
 | `IOMode` (pointer) | `pagefile.DefaultIOMode`: `NoCache` on Darwin, `Buffered` elsewhere | `Buffered`, `NoCache`, `DirectIO` |
 | `PageSize` | 16 384 | only 16 384 |
 | `EvictionReserve`, `WriteBackWorkers`, `PrefetchWorkers`, `PrefetchQueueLen` | page-cache defaults ([`page-cache.md`](page-cache.md)) | page-cache maxima |
-| `UndoSpaceLimit` | 8 GiB (`undo.DefaultUndoSpaceLimit`) | ≥ one page, ≥ `MaxTxUndoBytes` |
+| `UndoSpaceLimit` | 8 GiB (`undo.DefaultUndoSpaceLimit`); from half of it on, new write transactions wait for purge, at most 1 s each, while purge makes room | ≥ one page, ≥ `MaxTxUndoBytes` |
 | `MaxTxUndoBytes` | min(2 GiB, `UndoSpaceLimit`/4) | ≤ `UndoSpaceLimit` |
 | `UndoRetentionBytes` | `UndoSpaceLimit`; negative disables revocation | — |
 | `PurgeMaxTxs` / `PurgeMaxRecords` | 256 / 16 384 per purge pass | not negative |
@@ -491,7 +491,7 @@ func state(opened *store.Opened[string, float64]) string {
 | `Health()` returns | State |
 |---|---|
 | nil | the store and its background services work |
-| an error that wraps `store.ErrDegraded` | the store serves, but purge, the page reclaimer or the last checkpoint failed and is tried again; the error names the service and the cause |
+| an error that wraps `store.ErrDegraded` | the store serves, but purge, the page reclaimer or the last checkpoint failed and is tried again, or purge has been behind for more than a minute with history that no snapshot holds; the error names the service and the cause |
 | an error that wraps `store.ErrWritesRefused` | the store serves reads and refuses new write transactions, because a bound is used up: undo space, the commit-status rings (§5.5) or the slots of the write admission (§5.2). The error names the bound and says for how long the oldest snapshot has held purge back. It ends by itself once the snapshots or transactions that hold the bound end. It can come together with `store.ErrDegraded` |
 | an error that wraps `store.ErrStoreUnavailable` | the store has stopped |
 | an error that wraps `lpg.ErrClosed` | the store was closed; after a stop it wraps both errors, so test this one first |

@@ -10,9 +10,10 @@ import (
 )
 
 // ErrDegraded is wrapped by the error of [Graph.Health] while the store serves reads
-// and writes but a background service keeps failing and repeats its work. If the cause
+// and writes but a background service keeps failing and repeats its work, or purge has been
+// behind for more than a minute with history that no snapshot holds. If the cause
 // lasts, disk space is not given back, and writes fail in the end.
-var ErrDegraded = errors.New("paged: a background service of the store keeps failing")
+var ErrDegraded = errors.New("paged: a background service of the store keeps failing or is behind")
 
 // ErrWritesRefused is wrapped by the error of [Graph.Health] while the store serves
 // reads and refuses new write transactions, because one of its bounds is used up. The
@@ -47,6 +48,7 @@ func (g *Graph[N, W]) Health() error {
 		}
 	}
 	add("purge", c.Purger.Retrying())
+	add("purge", c.Purger.Behind())
 	add("page reclaimer", c.Reclaimer.Err())
 	add("page reclaimer", c.Reclaimer.Retrying())
 	add("checkpoint", c.Checkpoint.Failing())

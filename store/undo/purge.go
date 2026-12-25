@@ -450,12 +450,19 @@ type Purger struct {
 	// error stopped them.
 	reached atomic.Uint64
 	history atomic.Int64
-	lag     atomic.Uint64
+	// oldest is the timestamp of the oldest ended transaction not purged, 0 for none;
+	// passFrom the frontier at the beginning of the pass that is on, 0 for none ([Purger.lagTS]).
+	oldest, passFrom atomic.Uint64
 	// heldTS is the start of the oldest snapshot that keeps purge from history,
 	// heldSince the time in Unix nanoseconds at which a pass first met it; 0 when none
 	// does. Written by the passes only.
 	heldTS    atomic.Uint64
 	heldSince atomic.Int64
+	// aim is the horizon purge is on the way to, aimSince the time in Unix nanoseconds at
+	// which it set out, isBehind whether it has not arrived. Written by the passes only.
+	aim      atomic.Uint64
+	aimSince atomic.Int64
+	isBehind atomic.Bool
 
 	starts, exits, passes, txs, recs, actionsN, ids, advances, pagesFreed, deferred, busy atomic.Uint64
 
@@ -818,10 +825,34 @@ func (p *Purger) Stats() PurgeStats {
 		Busy:          p.busy.Load(),
 		PurgedThrough: p.purgedThrough.Load(),
 		History:       int(p.history.Load()),
-		LagTS:         p.lag.Load(),
+		LagTS:         p.lagTS(),
 		HeldFor:       heldFor,
 		HeldCommits:   heldCommits,
 	}
+}
+
+// noteOldest sets the lag at the beginning of a pass and after each transaction, as a pass can
+// take long (rmp #4064).
+func (p *Purger) noteOldest() {
+	oldest := uint64(0)
+	if len(p.heap) > 0 {
+		oldest = p.streams[p.heap[0]].key
+		p.history.Store(max(p.history.Load(), 1)) // counted at the end of the pass
+	}
+	p.oldest.Store(oldest)
+}
+
+// lagTS is the age of the oldest ended transaction that is not purged, in commit timestamps. What
+// was committed since a pass that is on began, the pass has not seen.
+func (p *Purger) lagTS() uint64 {
+	oldest, frontier := p.oldest.Load(), p.clock.ReadTS()
+	if oldest == 0 {
+		oldest = p.passFrom.Load()
+	}
+	if oldest == 0 {
+		return 0
+	}
+	return max(frontier, oldest) - oldest
 }
 
 // noteHeld records whether a snapshot keeps the pass that computed horizon from
@@ -845,6 +876,31 @@ func (p *Purger) held() (time.Duration, uint64) {
 	}
 	frontier, ts := p.clock.ReadTS(), p.heldTS.Load()
 	return max(time.Since(time.Unix(0, since)), 0), max(frontier, ts) - ts
+}
+
+// behindAfter is the time purge may take to come to a horizon before it counts as behind.
+const behindAfter = time.Minute
+
+// noteBehind follows how long purge takes to come to a horizon. The aim is a horizon; when no
+// transaction committed at or below it is left, the present horizon is the next aim. oldest is the
+// commit timestamp of the oldest transaction left, 0 for none.
+func (p *Purger) noteBehind(horizon, oldest uint64) {
+	if oldest == 0 || oldest > p.aim.Load() {
+		p.aim.Store(horizon)
+		p.aimSince.Store(time.Now().UnixNano())
+	}
+	p.isBehind.Store(oldest != 0 && oldest <= p.aim.Load())
+}
+
+// Behind returns an error when purge has needed more than a minute for the history that no
+// snapshot held back a minute ago: it is slower than the writers, or a transaction is very
+// large. It takes no lock.
+func (p *Purger) Behind() error {
+	d := time.Since(time.Unix(0, p.aimSince.Load()))
+	if !p.isBehind.Load() || d <= behindAfter || !p.running.Load() {
+		return nil
+	}
+	return fmt.Errorf("behind for %v: history that no snapshot holds is not purged yet, the oldest of it %d commits old", d.Round(time.Second), p.lagTS())
 }
 
 // heldText is held for the text of an error, empty when no snapshot holds purge.
@@ -967,6 +1023,8 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	frontier := p.clock.ReadTS()
 	horizon := p.horizon.Oldest(frontier)
 	p.noteHeld(horizon, frontier)
+	p.passFrom.Store(frontier)
+	defer p.passFrom.Store(0)
 	p.hw = max(p.hw, horizon)
 	p.imgPage = 0 // pages may have been freed and reused since the last pass
 
@@ -998,6 +1056,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 			metrics.IncCounter("undo.purge.ids_released", d)
 		}
 	}()
+	p.noteOldest()
 	blocked := false // a head that is due could not be purged yet
 	for txs < p.maxTxs && budget > 0 {
 		if err := ctx.Err(); err != nil {
@@ -1050,6 +1109,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		if err := p.refresh(ctx, i); err != nil {
 			return progress, false, err
 		}
+		p.noteOldest()
 	}
 	if txs >= p.maxTxs {
 		more = true
@@ -1075,7 +1135,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 		}
 	}
 
-	p.publish(ctx, horizon, frontier)
+	p.publish(ctx, horizon)
 	p.reached.Add(1)
 	if p.afterPass != nil {
 		did, err := p.afterPass(ctx)
@@ -1154,7 +1214,7 @@ func (p *Purger) ready(i int) bool {
 // allocated their timestamps after the rollback ended); a head whose
 // successors' bound is unknown — a rolled-back head of a previous incarnation,
 // a purged head whose advance is deferred — holds the value where it is.
-func (p *Purger) publish(ctx context.Context, horizon, frontier uint64) {
+func (p *Purger) publish(ctx context.Context, horizon uint64) {
 	through := horizon
 	oldest := uint64(0)
 	history := 0
@@ -1170,6 +1230,10 @@ func (p *Purger) publish(ctx context.Context, horizon, frontier uint64) {
 			history++
 		}
 		switch {
+		case ps.done && ps.class == classPending:
+			// Its advance waits for the next page of the stream, which this pass has seen
+			// missing after it read the frontier: a transaction that comes after the head
+			// commits above the horizon. If none comes, nothing else may wait for it.
 		case ps.done && ps.state == TxCommitted:
 			through = min(through, ps.commitTS)
 		case ps.done || ps.absent && ps.state == TxRolledBack:
@@ -1189,13 +1253,10 @@ func (p *Purger) publish(ctx context.Context, horizon, frontier uint64) {
 		}
 	}
 	p.history.Store(int64(history))
-	if oldest > 0 && frontier > oldest {
-		p.lag.Store(frontier - oldest)
-	} else {
-		p.lag.Store(0)
-	}
+	p.noteBehind(horizon, oldest)
+	p.oldest.Store(oldest)
 	metrics.SetGaugeContext(ctx, "undo.purge.history", float64(history))
-	metrics.SetGaugeContext(ctx, "undo.purge.lag_ts", float64(p.lag.Load()))
+	metrics.SetGaugeContext(ctx, "undo.purge.lag_ts", float64(p.lagTS()))
 	metrics.SetGaugeContext(ctx, "undo.space.live_bytes", float64(p.s.LiveUndoBytes()))
 	if hold {
 		return
@@ -1873,6 +1934,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 	if r.TxID != tx.TxID {
 		return p.s.fail(corruptPtr(r.Ptr, "undo record owner is not the purged transaction"))
 	}
+	r.PageSeq = p.imgInfo.Seq
 	if tx.State == TxRolledBack && r.Kind == KindUpdate && !rolledBackInsertWork(&r) {
 		return nil
 	}

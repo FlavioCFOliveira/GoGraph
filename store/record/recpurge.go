@@ -320,6 +320,11 @@ func NewSlotPurger(cfg SlotPurgerConfig) (*SlotPurger, error) { //nolint:gocriti
 	}
 	p := &SlotPurger{nodes: cfg.Nodes, chains: cfg.Chains, free: cfg.Free, undo: cfg.Undo, rels: cfg.Rels, next: cfg.Next, status: cfg.Status,
 		reclaim: cfg.Reclaim}
+	var status versionpath.Status
+	if cfg.Status != nil {
+		status = cfg.Status
+	}
+	p.paths = versionpath.New(cfg.Undo, status, func(h [undo.RecordHeaderWords]uint64) bool { return HeaderFromWords(h).Has(FlagInserted) })
 	p.node = nodeTarget{s: cfg.Nodes, cs: cfg.Chains, buf: new(NodeBuffer)}
 	return p, nil
 }
@@ -777,53 +782,16 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	if !p.head.Header.InUse() {
 		return errPurgeSkip
 	}
-	ptr := p.head.Header.UndoPtr
-	want := undo.Expect{Kind: undo.KindUpdate, TargetKind: rec.TargetKind, TargetID: id}
-	var r2 undo.Record
-	found := false
-	if at, by, ok := p.paths.Superseder(rec); ok {
-		kept := want
-		kept.TxID = by
-		p.walked.Add(1)
-		r, err := p.undo.Read(ctx, at, kept, &p.rb)
-		if err != nil {
-			return err
-		}
-		if r.BackLink() == rec.Ptr {
-			r2, found = r, true
-		}
-	}
-	stamp := p.head.Header.Stamp
-	if p.status != nil && p.head.Header.Uncommitted() {
-		// A committed head does not roll back, whatever the form of its stamp: its steps
-		// belong to the path, all of them when one transaction wrote the versions.
-		if st, _ := p.status.Resolve(stamp); st == mvcc.StatusCommitted || st == mvcc.StatusAbsent {
-			stamp = 0
-		}
-	}
-	p.paths.Start(stamp)
-	for n := int64(0); !found; n++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if n > p.undo.RecordBound() {
-			return corrupt("version chain longer than the undo history: a cycle")
-		}
-		if ptr == 0 {
-			return errPurgeSkip
-		}
-		r, err := p.undo.Read(ctx, ptr, want, &p.rb)
-		if err != nil {
-			return err
-		}
-		p.walked.Add(1)
-		p.paths.Visit(&r)
-		if r.BackLink() == rec.Ptr {
-			r2 = r
-			p.paths.Reached(rec)
-			break
-		}
-		ptr = r.BackLink()
+	reads := p.paths.Reads
+	r2, found, err := p.paths.Find(ctx, tx, rec, p.head.Header.UndoPtr, p.head.Header.Stamp, 0, &p.rb)
+	p.walked.Add(p.paths.Reads - reads)
+	switch {
+	case errors.Is(err, versionpath.ErrCycle):
+		return corrupt(err.Error())
+	case err != nil:
+		return err
+	case !found:
+		return errPurgeSkip
 	}
 	// V1: the version r2 replaced (its prevHeader and before-image, which
 	// alias p.rb); then V0, rec's before-image (purge's own buffer).

@@ -220,7 +220,7 @@ deadline, at a quiet moment.
 | It returns | Do |
 |---|---|
 | nil | nothing |
-| `store.ErrDegraded` | read the cause in the error; a background service fails and is tried again |
+| `store.ErrDegraded` | read the cause in the error; a background service fails and is tried again, or purge is slower than the writers for more than a minute |
 | `store.ErrWritesRefused` | end the oldest transaction (`Server.Transactions`, `Server.TerminateTransaction`); reads still work |
 | `store.ErrStoreUnavailable` | remove the cause it names, then restart the process. The next open recovers every acknowledged commit |
 | `lpg.ErrClosed` | the store was closed |

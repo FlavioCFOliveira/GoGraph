@@ -43,7 +43,8 @@ import (
 //  2. the oldest revocable reader is revoked ([Retention], run by purge after
 //     every pass), so the history it alone held becomes purgeable;
 //  3. a new first write ([Store.Begin]) waits a bounded time — the backoff of
-//     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs — and
+//     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs, or a
+//     second while purge makes room — and
 //     then fails with [ErrUndoSpace]; an in-flight writer that needs a new
 //     undo page fails with ErrUndoSpace at once and rolls back, which no
 //     undo limit stops ([RollbackPool]).
@@ -61,6 +62,11 @@ import (
 // faster than purge, whose passes end at each page latch the writer holds: the rings
 // then filled although no reader was open, and the writer was refused (rmp #3959).
 //
+// While half of the undo space is used, or all of it, and purge works on history that no reader
+// needs, the wait lasts until purge has made room, for at most a second: a transaction that begins
+// just below the limit is refused in the middle, so writers that are faster than purge are slowed
+// down to its pace and not refused (rmp #4064).
+//
 // A transaction that takes back what a failed one left ([Store.BeginPastLimit]) is not
 // refused, as a rollback is not: refused, it would leave the definition of a failed
 // CREATE in force (rmp #4038).
@@ -76,6 +82,8 @@ const (
 	admitYields = 256
 	admitSleeps = 64
 	admitSleep  = 100 * time.Microsecond
+	// roomSleeps is the number of sleeps while the space runs out and purge makes room.
+	roomSleeps = int(time.Second / admitSleep)
 )
 
 // LiveUndoBytes returns the live undo space, the space admission and the
@@ -99,6 +107,13 @@ func (s *Store) UndoSpaceLimit() int64 { return s.spaceLimit }
 
 // overSpace reports whether live undo space has reached the limit.
 func (s *Store) overSpace() bool { return s.LiveUndoBytes() >= s.spaceLimit }
+
+// halfFull reports whether half of the undo space is in use.
+func (s *Store) halfFull() bool { return s.LiveUndoBytes() >= s.spaceLimit/2 }
+
+// makesRoom reports whether it is worth waiting for purge: it is behind its horizon and does not
+// fail.
+func (p *Purger) makesRoom() bool { return p.behind() && p.Retrying() == nil && p.Err() == nil }
 
 // addLivePages adjusts the held page count by n (negative when purge frees).
 func (s *Store) addLivePages(n int64) { s.livePages.Add(n) }
@@ -130,8 +145,12 @@ func (s *Store) admit(ctx context.Context) error {
 	}
 	timer := time.NewTimer(admitSleep)
 	defer timer.Stop()
-	for i := range admitSleeps {
+	p := s.purger.Load()
+	for i := range roomSleeps {
 		if i > 0 {
+			if i >= admitSleeps && (p == nil || !p.makesRoom()) {
+				break
+			}
 			timer.Reset(admitSleep)
 		}
 		select {
@@ -142,6 +161,7 @@ func (s *Store) admit(ctx context.Context) error {
 		if !s.overSpace() {
 			return nil
 		}
+		s.wakePurge()
 	}
 	s.admitFail.Add(1)
 	return s.spaceErr()
@@ -169,7 +189,8 @@ func (s *Store) spaceErr() error {
 // it is, which purge can reach.
 func (s *Store) pace(ctx context.Context) error {
 	p := s.purger.Load()
-	if p == nil || !p.overPace() || !p.behind() {
+	over := func() bool { return p.overPace() || s.halfFull() }
+	if p == nil || !over() || !p.behind() {
 		return nil
 	}
 	s.paceWait.Add(1)
@@ -177,19 +198,22 @@ func (s *Store) pace(ctx context.Context) error {
 	passes, txs := p.reached.Load(), p.txs.Load()
 	// Two passes that ran to their end since the wait began and purged nothing:
 	// what is left waits for something else, such as the next page of a stream.
-	over := func() bool {
-		return !p.overPace() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
+	done := func() bool {
+		return !over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
 	}
 	p.Notify()
 	for range admitYields {
 		runtime.Gosched()
-		if over() {
+		if done() {
 			return nil
 		}
 	}
 	timer := time.NewTimer(admitSleep)
 	defer timer.Stop()
-	for i := range admitSleeps {
+	for i := range roomSleeps {
+		if i >= admitSleeps && (!s.halfFull() || !p.makesRoom()) {
+			break
+		}
 		// Every time: with the writers waiting no commit wakes purge, which backs
 		// off after a busy latch.
 		p.Notify()
@@ -201,7 +225,7 @@ func (s *Store) pace(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if over() {
+		if done() {
 			return nil
 		}
 	}

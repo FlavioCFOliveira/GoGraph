@@ -164,10 +164,16 @@ type Config struct {
 // recheckSeam is the test seam of [Purger]'s re-check of no-flip records:
 // hook, when set, runs on the purge goroutine as a re-check starts and
 // returns a function run as it ends; rechecks counts the re-checks that
-// walked an entity and reads the undo records their walks read.
+// walked an entity and reads the undo records their walks read. head, when
+// set, runs on the purge goroutine when a walk has read the newest version of
+// entity id, under its stripe. ahead, when
+// set, stands for maxAhead (ahead.go).
 type recheckSeam struct {
 	hook            atomic.Pointer[func() func()]
+	head            atomic.Pointer[func(id uint64)]
 	rechecks, reads atomic.Uint64
+	looked          atomic.Uint64 // versions read by [Purger.lookOver] and [Purger.known]
+	ahead           atomic.Int64
 }
 
 // stripe is one entity-range mutex, padded to a cache line.
@@ -212,7 +218,8 @@ type Indexes struct {
 	cat   atomic.Pointer[catalog]
 
 	// seam observes and steers purge's re-check of no-flip records in tests
-	// (export_test.go); in production only its two counters move.
+	// (export_test.go), and the bound of what it keeps; in production only its
+	// counters move.
 	seam recheckSeam
 
 	tokCursors  sync.Pool // *TokenCursor

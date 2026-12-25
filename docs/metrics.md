@@ -425,12 +425,12 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | `undo.purge.failing` | gauge | 1 while purge has stopped or repeats a pass that fails, else 0. Set each time the metrics publisher runs. |
 | `undo.purge.retries` | counter | Purge passes that ended in a transient error (a failed page read, a full disk, no free page frame or memory) and are repeated, 10 ms to 1 s later. |
 | `store.record.reclaim.retries` / `.failures` | counter | Passes of the page reclaimer (`store/record/reclaim.go`) that ended in a transient error and are repeated / errors that stopped it. |
-| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget, or half of the commit-status entries were in use, and purge was behind its horizon. |
+| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget or half of `UndoSpaceLimit`, or half of the commit-status entries were in use, and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
 | `undo.purge.failures` | counter | Errors that stopped purge, and with it the store. |
 | `undo.purge.history` | gauge | Streams whose head transaction has ended and is not yet purged, once per pass. |
-| `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. |
+| `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. `PurgeStats.LagTS` is right at any time, also during a long pass. |
 | `undo.purge.held_seconds` | gauge | For how long the oldest snapshot has kept purge from history it would free, 0 when none does. Counted from the purge pass that first met it. Set each time the metrics publisher runs. |
 | `undo.purge.held_commits` | gauge | Commits after that snapshot. |
 | `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |

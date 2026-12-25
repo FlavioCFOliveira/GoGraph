@@ -52,3 +52,20 @@ func SetRecheckHookForTest(x *Indexes, f func() func()) {
 func RecheckStatsForTest(x *Indexes) (rechecks, reads uint64) {
 	return x.seam.rechecks.Load(), x.seam.reads.Load()
 }
+
+// SetPurgeMemoryForTest bounds the entries purge of x keeps over all entities to n; 0 restores
+// the bound.
+func SetPurgeMemoryForTest(x *Indexes, n int) { x.seam.ahead.Store(int64(n)) }
+
+// LookedOverForTest returns the number of versions purge of x has read to note them.
+func LookedOverForTest(x *Indexes) uint64 { return x.seam.looked.Load() }
+
+// SetHeadHookForTest installs f as the hook of the walks of purge on x (nil removes it): f runs
+// on the purge goroutine, under the stripe of entity id, when a walk has read its newest version.
+func SetHeadHookForTest(x *Indexes, f func(id uint64)) {
+	if f == nil {
+		x.seam.head.Store(nil)
+		return
+	}
+	x.seam.head.Store(&f)
+}
