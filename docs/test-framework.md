@@ -343,6 +343,13 @@ permitted, not as a failure**: GoGraph guarantees snapshot isolation, under whic
 read what the other writes and both commit when they write different items. UNIQUE values are the exception.
 [isolation-design.md](isolation-design.md) states the contract.
 
+`TestEnginesHistory` in the same package records histories through Cypher: explicit, managed and autocommit
+transactions of two engines and of Bolt sessions over one store. Cypher shows no commit instants, so the
+order of the versions comes from the content: every write appends a value of its own to a list. The test
+requires that nothing is lost, applied twice or read in part, that a session sees its own commits, and that no
+cycle exists that snapshot isolation forbids. `TestEnginesHistoryDetector` lets reads go around the snapshot of
+their transaction and requires a report.
+
 ## 12. Cypher and Bolt batteries
 
 | Battery | Checks |
@@ -366,6 +373,30 @@ The other batteries cover storage and the graph surfaces: `internal/testfw/batte
 `internal/testfw/battery/index`, `internal/testfw/battery/records`, `internal/testfw/battery/pagerecord`,
 `internal/testfw/battery/projection`, `internal/testfw/battery/memory`, `internal/testfw/battery/metrics`,
 `internal/testfw/battery/concurrency`, `internal/testfw/battery/lpg` and `internal/testfw/battery/io`.
+
+### Content under faults
+
+`internal/testfw/battery/content` compares the whole content of a store, written through Cypher by concurrent
+writers beside schema changes, with an exact model. Every check also reads by an index and by a scan, the
+relationships from both ends, and counts by counters and by rows; a closed store must pass `storecheck` at
+level 3.
+
+| Test | What happens to the store |
+|---|---|
+| `TestPowerLoss` | kills, power failures, torn sectors and failed fsyncs on the simulated disk, some of them inside the recovery; backups made during the load are opened and compared |
+| `TestNoRoom` | the data files have no room for a time while the log has; transactions larger than the page cache, and deadlines. The store must not stop, and must commit again by itself |
+| `TestLargerThanCache` | a store many times larger than its page cache, long readers, a small undo space, reopens |
+| `TestContentDetectors` | an fsync of the log that lies, a refused page write that reports success and a dropped page write must each be reported |
+
+The short layer takes about 10 seconds. The soak layer takes about 25 minutes, with outages of up to three
+minutes: pass `-timeout`. Its files need up to 400 MB in `TMPDIR`; the simulated disk is in memory.
+
+```bash
+go test -tags=soak -count=1 -timeout=90m -v ./internal/testfw/battery/content
+```
+
+A seed fixes what the writers draw and which fault strikes, not the order in which goroutines meet: repeat a
+failure with `make testfw-beast` and `GOGRAPH_TEST_SEED`.
 
 ### Endurance
 

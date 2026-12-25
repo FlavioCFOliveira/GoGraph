@@ -25,6 +25,13 @@
 //     is classified. A failing round dumps its history under testfw.Env.TempDir.
 //     The detector row shows the checker reporting a reader that reads the
 //     newest committed value instead of its snapshot's.
+//   - Histories through Cypher (TestEnginesHistory): explicit, managed and autocommit
+//     transactions of two engines and of Bolt sessions over one store, beside index changes.
+//     Cypher shows no instants, so the order of the versions comes from the content: lists
+//     that every write appends to, in nodes and in relationships, and sets of relationships.
+//     A judge of its own in engines_test.go finds lost and repeated writes, dirty, partial and
+//     unrepeatable reads, and the cycles snapshot isolation forbids; its detector row lets
+//     reads go around the snapshot.
 //   - Hubs (TestHubReads, rmp #4033): overlapping transactions add and delete the
 //     relationships of a few nodes around the number at which they leave the record of the
 //     node; every read inside a transaction equals a model of its snapshot and its writes.
@@ -56,7 +63,8 @@
 //
 // # Concurrency contract
 //
-// Tests are not parallel, except the catalogue's scenario subtests, which run
+// TestEnginesHistory starts nine sessions, a server and one goroutine for the indexes, and
+// ends them before it judges. Tests are not parallel, except the catalogue's scenario subtests, which run
 // in parallel, at most 8 at a time, each on its own graphs. Each test owns the
 // goroutines stress.Run starts for it; the levels are those of stress.Levels
 // ({1, 8} in the short layer, 64 in soak, 256 and 1024 in nightly). The

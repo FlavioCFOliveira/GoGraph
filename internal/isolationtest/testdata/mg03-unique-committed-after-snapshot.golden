@@ -12,7 +12,7 @@ v
 "s1"
 (1 row)
 step s2m: MERGE (p:K {k:'u'}) ON CREATE SET p.v = 's2' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
+ERROR: exec: Merge: ON CREATE: exec: constraint violation: UNIQUE constraint on (K).k: value "u" already exists
 step s2c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
