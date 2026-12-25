@@ -593,15 +593,13 @@ func findPlanNode(root ir.LogicalPlan, match func(ir.LogicalPlan) bool) ir.Logic
 	return nil
 }
 
-// exprVars returns the variable names e reads.
-func exprVars(e ast.Expression) map[string]struct{} {
-	out := map[string]struct{}{}
-	for n := range ast.Walk(e) {
-		if v, ok := n.(*ast.Variable); ok {
-			out[v.Name] = struct{}{}
-		}
-	}
-	return out
+// exprVars returns the variable names e reads. ok is false when e names variables in a
+// pattern or a subquery, so that names does not have them all ([exprVarRefs]): e then stays
+// where all of them are bound (rmp #4118).
+func exprVars(e ast.Expression) (names map[string]struct{}, ok bool) {
+	names = map[string]struct{}{}
+	ok = exprVarRefs(e, names)
+	return names, ok
 }
 
 // conjoin returns the AND of es (es non-empty).
@@ -639,8 +637,8 @@ func pushDownTo(root, target ir.LogicalPlan, only map[string]struct{}, prefer fu
 			}
 			var keep []ast.Expression
 			for _, c := range splitConjuncts(pp.PredicateExpr) {
-				vars := exprVars(c)
-				ok := len(vars) > 0 && ir.ExprIsDeterministic(c)
+				vars, ok := exprVars(c)
+				ok = ok && len(vars) > 0 && ir.ExprIsDeterministic(c)
 				for v := range vars {
 					if _, in := only[v]; !in {
 						ok = false
@@ -977,8 +975,8 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 					continue
 				}
 			}
-			vars := exprVars(c)
-			right := len(vars) > 0
+			vars, ok := exprVars(c)
+			right := ok && len(vars) > 0
 			for n := range vars {
 				if _, in := rightVars[n]; !in {
 					right = false

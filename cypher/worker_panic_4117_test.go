@@ -57,9 +57,9 @@ func TestWorkerPanicEndsTheStatement_4117(t *testing.T) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	const nodes = 5000
+	const nodes = 2500 // 3 morsels
 	g := lpgtest.StringFloat64(t)
-	if err := drainAll(NewEngine(g).RunInTx(t.Context(), "UNWIND range(1, 5000) AS i CREATE (:A {v: i})", nil)); err != nil {
+	if err := drainAll(NewEngine(g).RunInTx(t.Context(), "UNWIND range(1, 2500) AS i CREATE (:A {v: i})", nil)); err != nil {
 		t.Fatal(err)
 	}
 	horizon := pagedGraphOf(g).Components().Horizon

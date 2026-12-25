@@ -9078,60 +9078,14 @@ func writeEvalRowSchema(schema map[string]int, exprs ...ast.Expression) map[stri
 // locally by a comprehension or reduce may be added as well; an extra name only
 // keeps a column that would otherwise have been pruned.
 func exprVarRefs(e ast.Expression, refs map[string]struct{}) bool {
-	switch n := e.(type) {
-	case nil:
-		return true
-	case *ast.Variable:
-		refs[n.Name] = struct{}{}
-		return true
-	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral,
-		*ast.OverflowIntLit, *ast.NullLiteral, *ast.StarLiteral, *ast.Parameter:
-		return true
-	case *ast.Property:
-		return exprVarRefs(n.Receiver, refs)
-	case *ast.LabelPredicate:
-		return exprVarRefs(n.Receiver, refs)
-	case *ast.UnaryOp:
-		return exprVarRefs(n.Operand, refs)
-	case *ast.BinaryOp:
-		return exprVarRefs(n.Left, refs) && exprVarRefs(n.Right, refs)
-	case *ast.FunctionInvocation:
-		return exprVarRefsAll(n.Args, refs)
-	case *ast.ListLiteral:
-		return exprVarRefsAll(n.Elements, refs)
-	case *ast.MapLiteral:
-		return exprVarRefsAll(n.Values, refs)
-	case *ast.SubscriptExpr:
-		return exprVarRefs(n.Expr, refs) && exprVarRefs(n.Index, refs)
-	case *ast.SliceExpr:
-		return exprVarRefs(n.Expr, refs) && exprVarRefs(n.From, refs) && exprVarRefs(n.To, refs)
-	case *ast.CaseExpression:
-		if !exprVarRefs(n.Subject, refs) || !exprVarRefs(n.ElseExpr, refs) {
+	for n := range ast.Walk(e) {
+		if v, ok := n.(*ast.Variable); ok {
+			refs[v.Name] = struct{}{}
+		} else if !ast.ReadsPartsOnly(n) {
 			return false
 		}
-		for _, alt := range n.Alternatives {
-			if alt != nil && (!exprVarRefs(alt.Condition, refs) || !exprVarRefs(alt.Consequent, refs)) {
-				return false
-			}
-		}
-		return true
-	case *ast.ListComprehension:
-		return exprVarRefs(n.Source, refs) && exprVarRefs(n.Predicate, refs) && exprVarRefs(n.Projection, refs)
-	case *ast.ReduceExpr:
-		return exprVarRefs(n.Init, refs) && exprVarRefs(n.Source, refs) && exprVarRefs(n.Projection, refs)
-	case *ast.MapProjection:
-		if !exprVarRefs(n.Subject, refs) {
-			return false
-		}
-		for _, it := range n.Items {
-			if it != nil && !exprVarRefs(it.Value, refs) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
 	}
+	return true
 }
 
 // exprVarRefsAll is [exprVarRefs] over a list of expressions.
@@ -13026,7 +12980,7 @@ func buildEagerAggregation(
 		var secondArg = expr.Null
 		var secondArgIsRowDependent bool
 		if aggExpr.SecondArgExpr != nil {
-			if exprContainsRowDependency(aggExpr.SecondArgExpr) {
+			if ir.ReadsRow(aggExpr.SecondArgExpr) {
 				secondArgIsRowDependent = true
 			} else {
 				v, evErr := expr.EvalWith(bopts.context(), aggExpr.SecondArgExpr, expr.RowContext{}, params, reg, nil, nil)
@@ -13774,47 +13728,6 @@ func aggregateFactory(fn, argument string, secondArg expr.Value, maxItems int) (
 	default:
 		return nil, fmt.Errorf("unknown aggregate function %q", fn)
 	}
-}
-
-// exprContainsRowDependency reports whether e references at least one
-// row-dependent value — any *ast.Variable (which only binds at row
-// time) or any non-parameter expression that walks down to one.
-// Parameters and literals are NOT row-dependent. Used by the
-// percentile-aggregate builder to reject row-varying percentile
-// arguments at plan-build time (Aggregation6 [5]).
-func exprContainsRowDependency(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.Variable:
-		return true
-	case *ast.Property:
-		return exprContainsRowDependency(n.Receiver)
-	case *ast.BinaryOp:
-		return exprContainsRowDependency(n.Left) || exprContainsRowDependency(n.Right)
-	case *ast.UnaryOp:
-		return exprContainsRowDependency(n.Operand)
-	case *ast.FunctionInvocation:
-		for _, arg := range n.Args {
-			if exprContainsRowDependency(arg) {
-				return true
-			}
-		}
-		return false
-	case *ast.SubscriptExpr:
-		return exprContainsRowDependency(n.Expr) || exprContainsRowDependency(n.Index)
-	case *ast.SliceExpr:
-		return exprContainsRowDependency(n.Expr) || exprContainsRowDependency(n.From) || exprContainsRowDependency(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if exprContainsRowDependency(el) {
-				return true
-			}
-		}
-		return false
-	}
-	return false
 }
 
 // validPercentileParam coerces and validates the second argument of a

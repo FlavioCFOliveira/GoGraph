@@ -153,6 +153,14 @@ no second type on a relationship. Address a relationship by its handle.
   was compared by its offset everywhere. Neo4j compares both by offset; `docs/cypher.md` states the difference and
   what happens to data that hold such pairs. `lpg.CompareTemporal` returns 0 for them. Earlier versions are
   affected.
+- These statements are refused at compile time, or before the first row, wherever in an expression the cause stands.
+  v0.19.0 found it only at the top and in some forms, and gave a wrong value without an error (rmp #4118):
+  - A variable of the row in `SKIP` or `LIMIT`, or in the percentile of `percentileCont()` and `percentileDisc()`. In
+    `LIMIT CASE WHEN n.v IS NOT NULL THEN 1 ELSE 3 END` it counted as null. A name that the expression binds itself is
+    no such variable, so `LIMIT {a: 2}.a`, which was refused, is accepted. A percentile that holds a pattern or a
+    subquery is refused too.
+  - An aggregate inside the argument of another one: `[x IN collect(count(n)) | x]` gave a list of ones.
+  - `rand()` and `randomUUID()` inside the argument of an aggregate, as in `count([x IN [1] | rand()])`.
 - `IS NULL`, `IS NOT NULL` and `=~` bind looser than the arithmetic and the unary minus, and these three, `IN`,
   `STARTS WITH`, `ENDS WITH` and `CONTAINS` chain from left to right and bind tighter than the comparisons, as in
   openCypher 9 (rmp #4100). v0.19.0 read `a + b IS NULL` as `a + (b IS NULL)`, so that
@@ -771,6 +779,15 @@ deprecated before.
   panic while a streamed `Result` that nobody closed was released. New counters: `cypher.parallel.worker.panics` and
   `cypher.result.leaked.panics`. A program that drives the operators of `cypher/exec` itself receives the panic as an
   `*exec.WorkerPanic` from `Next`. v0.19.0 is affected (rmp #4117).
+- An equality between two `MATCH` patterns, of which one side reads variables of both, keeps the right rows. With 64
+  nodes or more on one side the equality became the key of a hash join, and a variable in a list, a map, a pattern or a
+  subquery was not seen, so it was null there: `MATCH (a:A), (b:B) WHERE a.v + [b.v][0] = b.v * 2` lost every row, and
+  `WHERE (a.v > 0 AND (a)-->(b)) = (b.v > 0)` kept every pair. The same in a statement that then writes or deletes. With
+  `USING JOIN ON`, a filter that names a variable of the other side only in a pattern, as in
+  `c.v = COUNT { (a)-->() }`, lost rows. v0.19.0 is affected (rmp #4118).
+- An aggregate below a label test is evaluated over its group. `RETURN a, [a, a, a, null][count(m) - 1]:A` gave a row for
+  each `m`, with a wrong value, and `RETURN head(collect(n)):A` failed with an unknown function `collect`. v0.19.0 is
+  affected (rmp #4118).
 - A variable that is not defined, an unknown function, an aggregate or a missing parameter in the `WHERE` of
   `COUNT { (n)-->(m) WHERE … }` is refused. The name counted as null and the count was 0, without an error, so
   `MATCH (n) WHERE COUNT { (n)-->(m) WHERE typo.v = 2 } = 0 DETACH DELETE n` deleted every node. So did a missing

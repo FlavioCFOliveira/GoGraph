@@ -1910,7 +1910,7 @@ func (a *analyser) checkProjectionSkipLimit(clause string, e ast.Expression) {
 	}
 	errsBefore := len(a.errs)
 	a.checkExpr(e)
-	if len(a.errs) == errsBefore && hasVariableReference(e) {
+	if len(a.errs) == errsBefore && a.readsVariable(e) {
 		a.error(invalidBooleanOperandError(clause, "non-constant", positionOf(e)))
 	}
 	switch v := e.(type) {
@@ -1923,45 +1923,15 @@ func (a *analyser) checkProjectionSkipLimit(clause string, e ast.Expression) {
 	}
 }
 
-// hasVariableReference reports whether e (or any sub-expression) refers
-// to a variable. Used to detect non-constant SKIP / LIMIT expressions
-// per openCypher: both clauses must be constant at compile time.
-// Parameters ($x) are NOT considered variable references — they bind at
-// query-parameter time, before execution, and openCypher classifies
-// them as constants for SKIP/LIMIT purposes.
-func hasVariableReference(e ast.Expression) bool {
-	if e == nil {
-		return false
+// readsVariable reports whether e, which the analysis accepted, reads a variable of the
+// scope. SKIP and LIMIT are evaluated once, not for a row, where a variable has no value. A
+// name that e binds itself, in a comprehension or a subquery, is no such variable.
+func (a *analyser) readsVariable(e ast.Expression) bool {
+	switch e.(type) {
+	case *ast.IntLiteral, *ast.Parameter:
+		return false // almost every SKIP and LIMIT
 	}
-	switch v := e.(type) {
-	case *ast.Variable:
-		return true
-	case *ast.Property:
-		return true
-	case *ast.BinaryOp:
-		return hasVariableReference(v.Left) || hasVariableReference(v.Right)
-	case *ast.UnaryOp:
-		return hasVariableReference(v.Operand)
-	case *ast.FunctionInvocation:
-		for _, a := range v.Args {
-			if hasVariableReference(a) {
-				return true
-			}
-		}
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if hasVariableReference(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if hasVariableReference(val) {
-				return true
-			}
-		}
-	}
-	return false
+	return groupingKeys{props: map[string]struct{}{}}.readsUngrouped(a, e) != ""
 }
 
 // checkProjected analyses e, an item or a sort key of a RETURN or WITH: the only places
@@ -2445,73 +2415,12 @@ func isAggregateFuncName(name string) bool {
 // nestedAggPos returns the position of an aggregate function call that has an
 // aggregate inside one of its arguments (e.g. count(count(*))), if any.
 func nestedAggPos(e ast.Expression) (ast.Position, bool) {
-	var found bool
-	var pos ast.Position
-	var walk func(ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || found {
-			return
-		}
-		if fn, ok := x.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) {
-			for _, arg := range fn.Args {
-				if containsAggregation(arg) {
-					found = true
-					pos = positionOf(fn)
-					return
-				}
-			}
-		}
-		switch v := x.(type) {
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.MapProjection:
-			walk(v.Subject)
-			for _, it := range v.Items {
-				if it != nil {
-					walk(it.Value)
-				}
-			}
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) && slices.ContainsFunc(fn.Args, containsAggregation) {
+			return fn.Pos, true
 		}
 	}
-	walk(e)
-	return pos, found
+	return ast.Position{}, false
 }
 
 // checkNestedAggregation enforces openCypher's prohibition on an aggregate
@@ -2874,73 +2783,10 @@ func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection, cols []return
 // insensitive name match against a small canonical set; user-defined
 // aggregations are out of scope for this static check.
 func containsAggregation(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggregation(v); ok {
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) {
 			return true
 		}
-		for _, arg := range v.Args {
-			if containsAggregation(arg) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return containsAggregation(v.Left) || containsAggregation(v.Right)
-	case *ast.UnaryOp:
-		return containsAggregation(v.Operand)
-	case *ast.Property:
-		return containsAggregation(v.Receiver)
-	case *ast.LabelPredicate:
-		return containsAggregation(v.Receiver)
-	case *ast.SubscriptExpr:
-		return containsAggregation(v.Expr) || containsAggregation(v.Index)
-	case *ast.SliceExpr:
-		return containsAggregation(v.Expr) || containsAggregation(v.From) || containsAggregation(v.To)
-	case *ast.CaseExpression:
-		if containsAggregation(v.Subject) {
-			return true
-		}
-		for _, alt := range v.Alternatives {
-			if containsAggregation(alt.Condition) || containsAggregation(alt.Consequent) {
-				return true
-			}
-		}
-		return containsAggregation(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if containsAggregation(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if containsAggregation(val) {
-				return true
-			}
-		}
-	case *ast.MapProjection:
-		if containsAggregation(v.Subject) {
-			return true
-		}
-		for _, it := range v.Items {
-			if it != nil && containsAggregation(it.Value) {
-				return true
-			}
-		}
-	case *ast.ReduceExpr:
-		return containsAggregation(v.Init) ||
-			containsAggregation(v.Source) ||
-			containsAggregation(v.Projection)
-	case *ast.ListComprehension:
-		return containsAggregation(v.Source) ||
-			containsAggregation(v.Predicate) ||
-			containsAggregation(v.Projection)
-	case *ast.PatternComprehension:
-		return containsAggregation(v.Predicate) ||
-			containsAggregation(v.Projection)
 	}
 	return false
 }
@@ -2951,141 +2797,27 @@ func containsAggregation(e ast.Expression) bool {
 // because their value varies per call, leaving aggregation results undefined.
 // Returns the position of the offending non-deterministic call when found.
 func nondetInsideAggArg(e ast.Expression) (ast.Position, bool) {
-	if e == nil {
-		return ast.Position{}, false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggregation(v); ok {
-			for _, arg := range v.Args {
+	for n := range ast.WalkRow(e) {
+		if agg, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(agg.Builtin()) {
+			for _, arg := range agg.Args {
 				if pos, ok := containsNonDetCall(arg); ok {
 					return pos, true
 				}
-			}
-		}
-		for _, arg := range v.Args {
-			if pos, ok := nondetInsideAggArg(arg); ok {
-				return pos, true
-			}
-		}
-	case *ast.BinaryOp:
-		if pos, ok := nondetInsideAggArg(v.Left); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.Right)
-	case *ast.UnaryOp:
-		return nondetInsideAggArg(v.Operand)
-	case *ast.Property:
-		return nondetInsideAggArg(v.Receiver)
-	case *ast.LabelPredicate:
-		return nondetInsideAggArg(v.Receiver)
-	case *ast.SubscriptExpr:
-		if pos, ok := nondetInsideAggArg(v.Expr); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.Index)
-	case *ast.SliceExpr:
-		if pos, ok := nondetInsideAggArg(v.Expr); ok {
-			return pos, true
-		}
-		if pos, ok := nondetInsideAggArg(v.From); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.To)
-	case *ast.CaseExpression:
-		if pos, ok := nondetInsideAggArg(v.Subject); ok {
-			return pos, true
-		}
-		for _, alt := range v.Alternatives {
-			if pos, ok := nondetInsideAggArg(alt.Condition); ok {
-				return pos, true
-			}
-			if pos, ok := nondetInsideAggArg(alt.Consequent); ok {
-				return pos, true
-			}
-		}
-		return nondetInsideAggArg(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if pos, ok := nondetInsideAggArg(el); ok {
-				return pos, true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if pos, ok := nondetInsideAggArg(val); ok {
-				return pos, true
 			}
 		}
 	}
 	return ast.Position{}, false
 }
 
-// containsNonDetCall reports whether e contains a call to one of the
-// non-deterministic openCypher functions (rand, randomUUID). The classifier
-// is case-insensitive and unqualified-only.
+// containsNonDetCall reports whether e, the body of a subquery in it included, contains a
+// call to one of the non-deterministic openCypher functions (rand, randomUUID). The
+// classifier is case-insensitive and unqualified-only.
 func containsNonDetCall(e ast.Expression) (ast.Position, bool) {
-	if e == nil {
-		return ast.Position{}, false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		switch v.Builtin() {
-		case "rand", "randomuuid":
-			return v.Pos, true
-		}
-		for _, arg := range v.Args {
-			if pos, ok := containsNonDetCall(arg); ok {
-				return pos, true
-			}
-		}
-	case *ast.BinaryOp:
-		if pos, ok := containsNonDetCall(v.Left); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.Right)
-	case *ast.UnaryOp:
-		return containsNonDetCall(v.Operand)
-	case *ast.Property:
-		return containsNonDetCall(v.Receiver)
-	case *ast.LabelPredicate:
-		return containsNonDetCall(v.Receiver)
-	case *ast.SubscriptExpr:
-		if pos, ok := containsNonDetCall(v.Expr); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.Index)
-	case *ast.SliceExpr:
-		if pos, ok := containsNonDetCall(v.Expr); ok {
-			return pos, true
-		}
-		if pos, ok := containsNonDetCall(v.From); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.To)
-	case *ast.CaseExpression:
-		if pos, ok := containsNonDetCall(v.Subject); ok {
-			return pos, true
-		}
-		for _, alt := range v.Alternatives {
-			if pos, ok := containsNonDetCall(alt.Condition); ok {
-				return pos, true
-			}
-			if pos, ok := containsNonDetCall(alt.Consequent); ok {
-				return pos, true
-			}
-		}
-		return containsNonDetCall(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if pos, ok := containsNonDetCall(el); ok {
-				return pos, true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if pos, ok := containsNonDetCall(val); ok {
-				return pos, true
+	for n := range ast.Walk(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok {
+			switch fn.Builtin() {
+			case "rand", "randomuuid":
+				return fn.Pos, true
 			}
 		}
 	}

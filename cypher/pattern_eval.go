@@ -1102,65 +1102,8 @@ func computeSameHopRefs(pp *ast.PathPattern) *sameHopRefs {
 // costs a per-candidate evaluation but never a wrong answer. A name shadowed by
 // a comprehension or reduce variable also counts, for the same reason.
 func exprMayRead(e ast.Expression, a, b string) bool {
-	switch n := e.(type) {
-	case nil:
-		return false
-	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral,
-		*ast.OverflowIntLit, *ast.NullLiteral, *ast.StarLiteral, *ast.Parameter:
-		return false
-	case *ast.Variable:
-		return n != nil && n.Name != "" && (n.Name == a || n.Name == b)
-	case *ast.Property:
-		return exprMayRead(n.Receiver, a, b)
-	case *ast.LabelPredicate:
-		return exprMayRead(n.Receiver, a, b)
-	case *ast.UnaryOp:
-		return exprMayRead(n.Operand, a, b)
-	case *ast.BinaryOp:
-		return exprMayRead(n.Left, a, b) || exprMayRead(n.Right, a, b)
-	case *ast.FunctionInvocation:
-		return anyMayRead(n.Args, a, b)
-	case *ast.ListLiteral:
-		return anyMayRead(n.Elements, a, b)
-	case *ast.MapLiteral:
-		return anyMayRead(n.Values, a, b)
-	case *ast.SubscriptExpr:
-		return exprMayRead(n.Expr, a, b) || exprMayRead(n.Index, a, b)
-	case *ast.SliceExpr:
-		return exprMayRead(n.Expr, a, b) || exprMayRead(n.From, a, b) || exprMayRead(n.To, a, b)
-	case *ast.CaseExpression:
-		if exprMayRead(n.Subject, a, b) || exprMayRead(n.ElseExpr, a, b) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprMayRead(alt.Condition, a, b) || exprMayRead(alt.Consequent, a, b) {
-				return true
-			}
-		}
-		return false
-	case *ast.ListComprehension:
-		return exprMayRead(n.Source, a, b) || exprMayRead(n.Predicate, a, b) || exprMayRead(n.Projection, a, b)
-	case *ast.ReduceExpr:
-		return exprMayRead(n.Init, a, b) || exprMayRead(n.Source, a, b) || exprMayRead(n.Projection, a, b)
-	case *ast.MapProjection:
-		if exprMayRead(n.Subject, a, b) {
-			return true
-		}
-		for _, it := range n.Items {
-			if exprMayRead(it.Value, a, b) {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-// anyMayRead is [exprMayRead] over a list of expressions.
-func anyMayRead(es []ast.Expression, a, b string) bool {
-	for _, e := range es {
-		if exprMayRead(e, a, b) {
+	for n := range ast.Walk(e) {
+		if v, ok := n.(*ast.Variable); ok && v.Name != "" && (v.Name == a || v.Name == b) || !ast.ReadsPartsOnly(n) {
 			return true
 		}
 	}

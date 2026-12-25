@@ -128,11 +128,26 @@ func readsFree(e ast.Expression, name string) bool {
 	if name == "" {
 		return false
 	}
-	hidden := map[ast.Node]bool{} // the parts of e in which name is bound anew
-	depth, found := 0, false
+	return walkFree(e, func(_ ast.Node, read string) bool { return read == name })
+}
+
+// ReadsRow reports whether the value of e may depend on the row it is evaluated over: e reads
+// a variable that no comprehension or reduce of e binds, or it holds a pattern, a subquery or a
+// node of a kind that [ast.ReadsPartsOnly] does not know.
+func ReadsRow(e ast.Expression) bool {
+	return walkFree(e, func(n ast.Node, read string) bool { return read != "" || !ast.ReadsPartsOnly(n) })
+}
+
+// walkFree reports whether found accepts a node of e. read is the variable that the node reads
+// or names in a pattern, and empty when it names none or one that a list comprehension, a
+// quantifier or a reduce of e binds there.
+func walkFree(e ast.Expression, found func(n ast.Node, read string) bool) bool {
+	binds := map[ast.Node][]string{} // the parts of e in which names are bound anew
+	bound := map[string]int{}        // how many of them are open, for each name
+	ok := false
 	ast.WalkScopes(e, func(n ast.Node) bool {
-		if hidden[n] {
-			depth++
+		for _, name := range binds[n] {
+			bound[name]++
 		}
 		var read *string
 		switch x := n.(type) {
@@ -143,20 +158,21 @@ func readsFree(e ast.Expression, name string) bool {
 		case *ast.RelationshipPattern:
 			read = x.Variable
 		case *ast.ListComprehension:
-			if x.Variable == name {
-				hidden[x.Predicate], hidden[x.Projection] = true, true
-			}
+			names := []string{x.Variable}
+			binds[x.Predicate], binds[x.Projection] = names, names
 		case *ast.ReduceExpr:
-			if x.AccVar == name || x.ElemVar == name {
-				hidden[x.Projection] = true
-			}
+			binds[x.Projection] = []string{x.AccVar, x.ElemVar}
 		}
-		found = found || depth == 0 && read != nil && *read == name
-		return !found
+		if read != nil && bound[*read] == 0 {
+			ok = found(n, *read)
+		} else {
+			ok = found(n, "")
+		}
+		return !ok
 	}, func(n ast.Node) {
-		if hidden[n] {
-			depth--
+		for _, name := range binds[n] {
+			bound[name]--
 		}
 	})
-	return found
+	return ok
 }

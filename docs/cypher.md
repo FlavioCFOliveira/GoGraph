@@ -400,6 +400,10 @@ when both appear on the same projection, which avoids materialising all M rows.
 
 `SKIP` discards the first N rows from the child operator's output.
 
+`SKIP` and `LIMIT` are evaluated once, so their expression reads no variable of the row, wherever it stands: `LIMIT n.v`
+and `LIMIT CASE WHEN n.v IS NULL THEN 1 ELSE 2 END` are refused with `SyntaxError.InvalidArgumentType`. The same holds
+for the percentile of `percentileCont()` and `percentileDisc()`, which is refused with `ArgumentError.NumberOutOfRange`.
+
 ### DISTINCT
 
 Eliminates duplicate rows from the result.

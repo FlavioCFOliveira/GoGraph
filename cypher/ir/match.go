@@ -539,67 +539,12 @@ func selectionReadsOuterVar(sel *Selection, outerVars nameView) bool {
 // — answers "yes", and a variable a comprehension or reduce binds locally is not
 // told apart from an outer variable of the same name.
 func referencesOuterVar(e ast.Expression, isOuter func(name string) bool) bool {
-	anyRefs := func(es ...ast.Expression) bool {
-		for _, x := range es {
-			if referencesOuterVar(x, isOuter) {
-				return true
-			}
-		}
-		return false
-	}
-	switch n := e.(type) {
-	case nil:
-		return false
-	case *ast.Variable:
-		return isOuter(n.Name)
-	case *ast.Parameter, *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral,
-		*ast.BoolLiteral, *ast.OverflowIntLit, *ast.NullLiteral, *ast.StarLiteral:
-		return false
-	case *ast.Property:
-		return anyRefs(n.Receiver)
-	case *ast.LabelPredicate:
-		return anyRefs(n.Receiver)
-	case *ast.SubscriptExpr:
-		return anyRefs(n.Expr, n.Index)
-	case *ast.SliceExpr:
-		return anyRefs(n.Expr, n.From, n.To)
-	case *ast.BinaryOp:
-		return anyRefs(n.Left, n.Right)
-	case *ast.UnaryOp:
-		return anyRefs(n.Operand)
-	case *ast.FunctionInvocation:
-		return anyRefs(n.Args...)
-	case *ast.ListLiteral:
-		return anyRefs(n.Elements...)
-	case *ast.MapLiteral:
-		return anyRefs(n.Values...)
-	case *ast.ListComprehension:
-		return anyRefs(n.Source, n.Predicate, n.Projection)
-	case *ast.ReduceExpr:
-		return anyRefs(n.Init, n.Source, n.Projection)
-	case *ast.CaseExpression:
-		if anyRefs(n.Subject, n.ElseExpr) {
+	for n := range ast.Walk(e) {
+		if v, ok := n.(*ast.Variable); ok && isOuter(v.Name) || !ast.ReadsPartsOnly(n) {
 			return true
 		}
-		for _, alt := range n.Alternatives {
-			if alt != nil && anyRefs(alt.Condition, alt.Consequent) {
-				return true
-			}
-		}
-		return false
-	case *ast.MapProjection:
-		if anyRefs(n.Subject) {
-			return true
-		}
-		for _, it := range n.Items {
-			if it != nil && anyRefs(it.Value) {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
 	}
+	return false
 }
 
 // subsequentOptionalPath handles the n-th (n>0) path of the OPTIONAL

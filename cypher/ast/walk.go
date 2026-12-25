@@ -19,6 +19,133 @@ func Walk(root Node) iter.Seq[Node] {
 	}
 }
 
+// WalkRow is [Walk] without the bodies of the EXISTS, COUNT and COLLECT subqueries: it yields
+// such a subquery and nothing inside it. The clauses of a body have rows and groups of their
+// own, so an aggregate in one, for example, is no aggregate of the expression root. A search
+// that stops at a scope uses WalkRow, so that this is the only place that says where; one that
+// asks about the bodies too uses Walk.
+func WalkRow(root Node) iter.Seq[Node] {
+	return func(yield func(Node) bool) {
+		w := walker{yield: yield, row: true}
+		w.node(root)
+	}
+}
+
+// ReadsPartsOnly reports whether the value of a node of the kind of n depends on nothing but
+// the values of its parts, if it is no variable, parameter or call itself. It is false for a
+// pattern and a subquery, which read the graph and name variables without a [Variable], and for
+// a kind it does not know. So a search that decides on a plan, and takes the safe answer where
+// ReadsPartsOnly is false, is right for a kind of node added later.
+func ReadsPartsOnly(n Node) bool {
+	switch n.(type) {
+	case *Variable, *Parameter, *FunctionInvocation,
+		*Property, *LabelPredicate, *BinaryOp, *UnaryOp, *CaseExpression, *SubscriptExpr, *SliceExpr,
+		*ListLiteral, *MapLiteral, *MapProjection, *ListComprehension, *ReduceExpr,
+		*IntLiteral, *OverflowIntLit, *FloatLiteral, *StringLiteral, *BoolLiteral, *NullLiteral, *StarLiteral:
+		return true
+	}
+	return false
+}
+
+// MapParts returns e with f(part) in place of each expression that is a direct part of it, in
+// the order of [Walk]. e is not changed: the result is a copy, or e itself when f returned every
+// part as it was. The parts of a pattern, a pattern comprehension and a subquery are not
+// visited, because an expression cannot stand for the elements of a pattern.
+func MapParts(e Expression, f func(Expression) Expression) Expression {
+	changed := false
+	part := func(p Expression) Expression {
+		if p == nil {
+			return nil
+		}
+		q := f(p)
+		changed = changed || q != p
+		return q
+	}
+	list := func(ps []Expression) []Expression {
+		out := make([]Expression, len(ps))
+		for i, p := range ps {
+			out[i] = part(p)
+		}
+		return out
+	}
+	var out Expression
+	switch n := e.(type) {
+	case *Property:
+		cp := *n
+		cp.Receiver = part(n.Receiver)
+		out = &cp
+	case *LabelPredicate:
+		cp := *n
+		cp.Receiver = part(n.Receiver)
+		out = &cp
+	case *FunctionInvocation:
+		cp := *n
+		cp.Args = list(n.Args)
+		out = &cp
+	case *BinaryOp:
+		cp := *n
+		cp.Left, cp.Right = part(n.Left), part(n.Right)
+		out = &cp
+	case *UnaryOp:
+		cp := *n
+		cp.Operand = part(n.Operand)
+		out = &cp
+	case *CaseExpression:
+		cp := *n
+		cp.Subject = part(n.Subject)
+		cp.Alternatives = make([]*CaseAlternative, len(n.Alternatives))
+		for i, alt := range n.Alternatives {
+			if alt != nil {
+				a := *alt
+				a.Condition, a.Consequent = part(alt.Condition), part(alt.Consequent)
+				cp.Alternatives[i] = &a
+			}
+		}
+		cp.ElseExpr = part(n.ElseExpr)
+		out = &cp
+	case *ListLiteral:
+		cp := *n
+		cp.Elements = list(n.Elements)
+		out = &cp
+	case *MapLiteral:
+		cp := *n
+		cp.Values = list(n.Values)
+		out = &cp
+	case *MapProjection:
+		cp := *n
+		cp.Subject = part(n.Subject)
+		cp.Items = make([]*MapProjectionItem, len(n.Items))
+		for i, item := range n.Items {
+			if item != nil {
+				it := *item
+				it.Value = part(item.Value)
+				cp.Items[i] = &it
+			}
+		}
+		out = &cp
+	case *SubscriptExpr:
+		cp := *n
+		cp.Expr, cp.Index = part(n.Expr), part(n.Index)
+		out = &cp
+	case *SliceExpr:
+		cp := *n
+		cp.Expr, cp.From, cp.To = part(n.Expr), part(n.From), part(n.To)
+		out = &cp
+	case *ListComprehension:
+		cp := *n
+		cp.Source, cp.Predicate, cp.Projection = part(n.Source), part(n.Predicate), part(n.Projection)
+		out = &cp
+	case *ReduceExpr:
+		cp := *n
+		cp.Init, cp.Source, cp.Projection = part(n.Init), part(n.Source), part(n.Projection)
+		out = &cp
+	}
+	if !changed {
+		return e
+	}
+	return out
+}
+
 // WalkScopes calls enter for the nodes [Walk] yields, in its order, and leave for each of
 // them after its descendants. A false from enter stops the traversal; leave is then not
 // called for the nodes still open.
@@ -33,6 +160,7 @@ type walker struct {
 	yield    func(Node) bool
 	leave    func(Node) // or nil
 	depth    int        // the levels above the node visited
+	row      bool       // do not enter subqueries ([WalkRow])
 	maxDepth int
 	tooDeep  bool // the walk ended at maxDepth
 }
@@ -191,11 +319,11 @@ func (w *walker) expression(expr Expression) bool {
 			}
 		}
 	case *ExistsSubquery:
-		return w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
+		return w.row || w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
 	case *CountSubquery:
-		return w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
+		return w.row || w.node(n.Pattern) && w.node(n.Where) && w.node(n.Query)
 	case *CollectSubquery:
-		return w.node(n.Query)
+		return w.row || w.node(n.Query)
 	case *SubscriptExpr:
 		return w.node(n.Expr) && w.node(n.Index)
 	case *SliceExpr:

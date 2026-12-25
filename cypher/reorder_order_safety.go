@@ -274,78 +274,24 @@ func projectionSuppressesReorder(proj *ir.Projection) bool {
 
 // exprHasOrderSensitiveConstruct reports whether an expression tree contains a
 // construct whose value depends on the arrival order of the rows feeding it: a
-// collect() call, a reduce() fold, or a pattern comprehension. It walks all
-// order-relevant sub-expression positions; nodes that cannot host such a
-// construct (variables, parameters, literals) contribute nothing.
+// collect() call, a reduce() fold, a pattern comprehension, or a node of a kind it
+// does not know. The rows of a subquery are its own.
 func exprHasOrderSensitiveConstruct(root ast.Expression) bool {
-	found := false
-	var walk func(ast.Expression)
-	walk = func(e ast.Expression) {
-		if found || e == nil {
-			return
-		}
-		switch n := e.(type) {
+	for n := range ast.WalkRow(root) {
+		switch x := n.(type) {
 		case *ast.FunctionInvocation:
-			if n.Builtin() == "collect" {
-				found = true
-				return
+			if x.Builtin() == "collect" {
+				return true
 			}
-			for _, a := range n.Args {
-				walk(a)
-			}
-		case *ast.ReduceExpr:
-			found = true
-		case *ast.PatternComprehension:
-			found = true
-		case *ast.Property:
-			walk(n.Receiver)
-		case *ast.BinaryOp:
-			walk(n.Left)
-			walk(n.Right)
-		case *ast.UnaryOp:
-			walk(n.Operand)
-		case *ast.LabelPredicate:
-			walk(n.Receiver)
-		case *ast.CaseExpression:
-			walk(n.Subject)
-			for _, alt := range n.Alternatives {
-				if alt != nil {
-					walk(alt.Condition)
-					walk(alt.Consequent)
-				}
-			}
-			walk(n.ElseExpr)
-		case *ast.ListComprehension:
-			walk(n.Source)
-			walk(n.Predicate)
-			walk(n.Projection)
-		case *ast.MapProjection:
-			walk(n.Subject)
-			for _, it := range n.Items {
-				if it != nil {
-					walk(it.Value)
-				}
-			}
-		case *ast.ListLiteral:
-			for _, el := range n.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, v := range n.Values {
-				walk(v)
-			}
-		case *ast.SubscriptExpr:
-			walk(n.Expr)
-			walk(n.Index)
-		case *ast.SliceExpr:
-			walk(n.Expr)
-			walk(n.From)
-			walk(n.To)
+		case *ast.ReduceExpr, *ast.PatternComprehension:
+			return true
+		case *ast.PathPattern, *ast.NodePattern, *ast.RelationshipPattern,
+			*ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
 		default:
-			// Variable, Parameter, literals, EXISTS/COUNT subqueries: no embedded
-			// order-sensitive construct reachable here.
+			if !ast.ReadsPartsOnly(n) {
+				return true
+			}
 		}
 	}
-	walk(root)
-	return found
+	return false
 }

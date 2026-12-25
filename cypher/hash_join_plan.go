@@ -373,20 +373,13 @@ func splitConjuncts(e ast.Expression) []ast.Expression {
 // (outerKey evaluated on the outer arm, innerKey on the inner arm), or
 // (-1, equiJoinKey{}) when no such conjunct exists.
 func findEquiJoinKey(conjuncts []ast.Expression, outerVars, innerVars map[string]struct{}) (int, equiJoinKey) {
-	allVars := make(map[string]struct{}, len(outerVars)+len(innerVars))
-	for v := range outerVars {
-		allVars[v] = struct{}{}
-	}
-	for v := range innerVars {
-		allVars[v] = struct{}{}
-	}
 	for i, c := range conjuncts {
 		bin, ok := c.(*ast.BinaryOp)
 		if !ok || bin.Operator != "=" {
 			continue
 		}
-		lOuter, lInner := classifySide(bin.Left, outerVars, innerVars, allVars)
-		rOuter, rInner := classifySide(bin.Right, outerVars, innerVars, allVars)
+		lOuter, lInner := classifySide(bin.Left, outerVars, innerVars)
+		rOuter, rInner := classifySide(bin.Right, outerVars, innerVars)
 		// Require each operand to reference exactly one arm, and the two
 		// operands to reference different arms. An operand that references both
 		// arms (or neither, or an unknown variable) disqualifies this conjunct.
@@ -400,15 +393,18 @@ func findEquiJoinKey(conjuncts []ast.Expression, outerVars, innerVars map[string
 	return -1, equiJoinKey{}
 }
 
-// classifySide reports whether expression e references any outer variable and
-// whether it references any inner variable. An expression that touches a
-// variable in neither set (e.g. a literal, a parameter, or an unknown name)
-// reports (false, false). It reuses [referencedVars] (the shared AST walker
-// already used for the Cartesian-product connectedness check), passing the
-// union of both arms' variables as the known set so the walk covers property
-// access, function calls, arithmetic, CASE, comprehensions and subscripts.
-func classifySide(e ast.Expression, outerVars, innerVars, allVars map[string]struct{}) (touchesOuter, touchesInner bool) {
-	for _, v := range referencedVars(e, allVars) {
+// classifySide reports whether expression e may read an outer variable and whether
+// it may read an inner variable. An expression that names neither (e.g. a literal
+// or a parameter) reports (false, false). One that holds a pattern or a subquery,
+// or a node the walk does not know, reports (true, true): it names variables that
+// [exprVarRefs] does not see, and a key is evaluated where only the variables of
+// its own arm have a value (rmp #4118).
+func classifySide(e ast.Expression, outerVars, innerVars map[string]struct{}) (touchesOuter, touchesInner bool) {
+	refs := make(map[string]struct{}, 2)
+	if !exprVarRefs(e, refs) {
+		return true, true
+	}
+	for v := range refs {
 		if _, ok := outerVars[v]; ok {
 			touchesOuter = true
 		}

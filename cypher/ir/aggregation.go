@@ -291,72 +291,9 @@ func extractAggFunc(expr ast.Expression) (*ast.FunctionInvocation, bool) {
 // stdev/stdevp/percentileCont/percentileDisc). Used to decide whether a
 // projection item that is not itself a bare aggregate call should still
 // trigger EagerAggregation insertion.
-func containsAggregate(e ast.Expression) bool { // per-AST-node dispatch
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggFunc(n); ok {
-			return true
-		}
-		for _, a := range n.Args {
-			if containsAggregate(a) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return containsAggregate(n.Left) || containsAggregate(n.Right)
-	case *ast.UnaryOp:
-		return containsAggregate(n.Operand)
-	case *ast.Property:
-		return containsAggregate(n.Receiver)
-	case *ast.SubscriptExpr:
-		return containsAggregate(n.Expr) || containsAggregate(n.Index)
-	case *ast.SliceExpr:
-		return containsAggregate(n.Expr) || containsAggregate(n.From) || containsAggregate(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if containsAggregate(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, v := range n.Values {
-			if containsAggregate(v) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if containsAggregate(n.Subject) || containsAggregate(n.ElseExpr) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if containsAggregate(alt.Condition) || containsAggregate(alt.Consequent) {
-				return true
-			}
-		}
-	case *ast.MapProjection:
-		if containsAggregate(n.Subject) {
-			return true
-		}
-		for _, it := range n.Items {
-			if it != nil && containsAggregate(it.Value) {
-				return true
-			}
-		}
-	case *ast.ReduceExpr:
-		if containsAggregate(n.Init) || containsAggregate(n.Source) || containsAggregate(n.Projection) {
-			return true
-		}
-	case *ast.ListComprehension:
-		// The Source expression sits in the outer scope — its
-		// aggregates DO count toward the surrounding projection. The
-		// Predicate/Projection run per element with v.Variable in
-		// scope and are not eligible to introduce outer aggregates,
-		// but a stray aggregate inside still surfaces the same
-		// outer-scope rules; descend conservatively.
-		if containsAggregate(n.Source) || containsAggregate(n.Predicate) || containsAggregate(n.Projection) {
+func containsAggregate(e ast.Expression) bool {
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFunc(fn.Builtin()) {
 			return true
 		}
 	}
@@ -368,8 +305,9 @@ func containsAggregate(e ast.Expression) bool { // per-AST-node dispatch
 // rewritten expression evaluates against the EagerAggregation output row
 // (which carries one column per registered aggregate at a synthetic
 // name). Each extracted aggregate is appended to *aggs as an
-// AggregateExpr whose OutputName is the synthetic Variable name.
-func extractAggregatesFromExpr(e ast.Expression, aggs *[]AggregateExpr) ast.Expression { // per-AST-node dispatch
+// AggregateExpr whose OutputName is the synthetic Variable name. The
+// analysis refuses an aggregate in the parts [ast.MapParts] leaves out.
+func extractAggregatesFromExpr(e ast.Expression, aggs *[]AggregateExpr) ast.Expression {
 	if e == nil {
 		return nil
 	}
@@ -378,92 +316,5 @@ func extractAggregatesFromExpr(e ast.Expression, aggs *[]AggregateExpr) ast.Expr
 		*aggs = append(*aggs, newAggregateExpr(fn, name))
 		return &ast.Variable{Name: name}
 	}
-	switch n := e.(type) {
-	case *ast.BinaryOp:
-		cp := *n
-		cp.Left = extractAggregatesFromExpr(n.Left, aggs)
-		cp.Right = extractAggregatesFromExpr(n.Right, aggs)
-		return &cp
-	case *ast.UnaryOp:
-		cp := *n
-		cp.Operand = extractAggregatesFromExpr(n.Operand, aggs)
-		return &cp
-	case *ast.Property:
-		cp := *n
-		cp.Receiver = extractAggregatesFromExpr(n.Receiver, aggs)
-		return &cp
-	case *ast.SubscriptExpr:
-		cp := *n
-		cp.Expr = extractAggregatesFromExpr(n.Expr, aggs)
-		cp.Index = extractAggregatesFromExpr(n.Index, aggs)
-		return &cp
-	case *ast.FunctionInvocation:
-		cp := *n
-		cp.Args = make([]ast.Expression, len(n.Args))
-		for i, a := range n.Args {
-			cp.Args[i] = extractAggregatesFromExpr(a, aggs)
-		}
-		return &cp
-	case *ast.ReduceExpr:
-		cp := *n
-		cp.Init = extractAggregatesFromExpr(n.Init, aggs)
-		cp.Source = extractAggregatesFromExpr(n.Source, aggs)
-		cp.Projection = extractAggregatesFromExpr(n.Projection, aggs)
-		return &cp
-	case *ast.ListComprehension:
-		cp := *n
-		cp.Source = extractAggregatesFromExpr(n.Source, aggs)
-		// Predicate/Projection run per-element after the Source has
-		// been collected; we still pass through the walker so any
-		// (uncommon) aggregate is registered. The same conservative
-		// stance as containsAggregate.
-		cp.Predicate = extractAggregatesFromExpr(n.Predicate, aggs)
-		cp.Projection = extractAggregatesFromExpr(n.Projection, aggs)
-		return &cp
-	case *ast.MapLiteral:
-		cp := *n
-		cp.Values = make([]ast.Expression, len(n.Values))
-		for i, v := range n.Values {
-			cp.Values[i] = extractAggregatesFromExpr(v, aggs)
-		}
-		return &cp
-	case *ast.MapProjection:
-		cp := *n
-		cp.Subject = extractAggregatesFromExpr(n.Subject, aggs)
-		cp.Items = make([]*ast.MapProjectionItem, len(n.Items))
-		for i, it := range n.Items {
-			if cp.Items[i] = it; it != nil && containsAggregate(it.Value) {
-				itCp := *it
-				itCp.Value = extractAggregatesFromExpr(it.Value, aggs)
-				cp.Items[i] = &itCp
-			}
-		}
-		return &cp
-	case *ast.ListLiteral:
-		cp := *n
-		cp.Elements = make([]ast.Expression, len(n.Elements))
-		for i, el := range n.Elements {
-			cp.Elements[i] = extractAggregatesFromExpr(el, aggs)
-		}
-		return &cp
-	case *ast.SliceExpr:
-		cp := *n
-		cp.Expr = extractAggregatesFromExpr(n.Expr, aggs)
-		cp.From = extractAggregatesFromExpr(n.From, aggs)
-		cp.To = extractAggregatesFromExpr(n.To, aggs)
-		return &cp
-	case *ast.CaseExpression:
-		cp := *n
-		cp.Subject = extractAggregatesFromExpr(n.Subject, aggs)
-		cp.ElseExpr = extractAggregatesFromExpr(n.ElseExpr, aggs)
-		cp.Alternatives = make([]*ast.CaseAlternative, len(n.Alternatives))
-		for i, alt := range n.Alternatives {
-			altCp := *alt
-			altCp.Condition = extractAggregatesFromExpr(alt.Condition, aggs)
-			altCp.Consequent = extractAggregatesFromExpr(alt.Consequent, aggs)
-			cp.Alternatives[i] = &altCp
-		}
-		return &cp
-	}
-	return e
+	return ast.MapParts(e, func(part ast.Expression) ast.Expression { return extractAggregatesFromExpr(part, aggs) })
 }
