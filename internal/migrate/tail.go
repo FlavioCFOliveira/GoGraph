@@ -317,7 +317,7 @@ func (cfg *TailConfig[N, W]) check() error {
 // scan runs one [legacylog.ScanTail] over cfg's tail, calling fn per committed
 // transaction after the old-semantics check, and classifies the outcome.
 func scan[N comparable, W any](ctx context.Context, cfg *TailConfig[N, W], fn func(context.Context, *legacylog.TailTxn[N, W]) error) (TailReport, error) {
-	src, err := legacylog.OpenTail(cfg.WALPath, cfg.SnapshotDir, cfg.Manifest)
+	src, err := legacylog.OpenTail(ctx, cfg.WALPath, cfg.SnapshotDir, cfg.Manifest)
 	if err != nil {
 		if errors.Is(err, legacylog.ErrForeignSnapshot) || errors.Is(err, legacylog.ErrSnapshotTooOld) ||
 			errors.Is(err, legacylog.ErrMissingSnapshot) {

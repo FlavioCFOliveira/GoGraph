@@ -44,6 +44,8 @@
 package snapstream
 
 import (
+	"context"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snaprestore"
 )
@@ -98,11 +100,12 @@ type Source interface {
 }
 
 // OpenFunc opens the snapshot rooted at dir, read through fsys (nil: the OS
-// backend; otherwise a value implementing store/snapshot's filesystem seam).
+// backend; otherwise a value implementing store/snapshot's filesystem seam). Every
+// read, also a later one of the [Source], ends with ctx.
 //
 // The registered function is safe for concurrent use on any directories; it
 // mutates no shared state.
-type OpenFunc func(fsys any, dir string) (Source, error)
+type OpenFunc func(ctx context.Context, fsys any, dir string) (Source, error)
 
 // open is the registered opener. Written once by [Register] during package
 // initialisation; read-only afterwards.
@@ -131,16 +134,21 @@ func mustRegistered() {
 // must stay unchanged until every reader of the returned [Source] has been
 // closed. The caller must link store/snapshot (importing it registers the
 // opener).
-func Open(dir string) (Source, error) {
+func Open(dir string) (Source, error) { return OpenCtx(context.Background(), dir) }
+
+// OpenCtx is [Open] with a context for everything that is read, now and by the
+// readers of the [Source]. A read that ctx has cut can be reported as damage of
+// the component: a caller that gets an error looks at ctx first.
+func OpenCtx(ctx context.Context, dir string) (Source, error) {
 	mustRegistered()
-	return open(nil, dir)
+	return open(ctx, nil, dir)
 }
 
 // OpenFS is [Open] reading through fsys, which must implement store/snapshot's
 // filesystem seam; a test may pass an in-memory disk adapter.
 func OpenFS(fsys any, dir string) (Source, error) {
 	mustRegistered()
-	return open(fsys, dir)
+	return open(context.Background(), fsys, dir)
 }
 
 // WeightLayout is how csr.bin stores edge weights.

@@ -1,10 +1,10 @@
 package pagefile
 
 import (
-	"io/fs"
 	"os"
 	"slices"
-	"syscall"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // DirFS is the optional directory surface of an [FS]: listing a directory and
@@ -31,26 +31,11 @@ type DirFS interface {
 
 var _ DirFS = (*OSFS)(nil)
 
-// ReadDir lists the entry names of dir in ascending order. The directory is
-// opened with O_NOFOLLOW where the platform has it, so a symlinked final
-// component fails (ELOOP) instead of listing the link's target, as
-// [OSFS.OpenFile] refuses one; a file fails with syscall.ENOTDIR.
+// ReadDir lists the entry names of dir in ascending order. It fails for a symbolic link
+// (syscall.ELOOP) instead of listing its target, as [OSFS.OpenFile] refuses one, and for a file
+// (syscall.ENOTDIR).
 func (o *OSFS) ReadDir(dir string) ([]string, error) {
-	f, err := os.OpenFile(dir, os.O_RDONLY|noFollow, 0) //nolint:gosec // G304: the directory is chosen by the store, by design
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.Stat()
-	if err == nil && !fi.IsDir() {
-		err = &fs.PathError{Op: "readdir", Path: dir, Err: syscall.ENOTDIR}
-	}
-	var names []string
-	if err == nil {
-		names, err = f.Readdirnames(-1)
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	names, err := storefile.ReadDirNames(dir)
 	if err != nil {
 		return nil, err
 	}

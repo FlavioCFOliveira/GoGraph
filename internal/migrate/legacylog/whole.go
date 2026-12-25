@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -36,7 +37,7 @@ type segment struct {
 // listSegments returns the segment files of the log at walPath in the order of their
 // numbers, and whether the segment directory exists.
 func listSegments(walPath string) (segs []segment, dir bool, err error) {
-	ents, err := os.ReadDir(wal.SegmentDir(walPath))
+	ents, err := readDir(wal.SegmentDir(walPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -65,6 +66,16 @@ func listSegments(walPath string) (segs []segment, dir bool, err error) {
 		return 1
 	})
 	return segs, true, nil
+}
+
+// readDir lists dir, which may not be a symbolic link.
+func readDir(dir string) ([]os.DirEntry, error) {
+	f, err := storefile.OpenDir(dir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }() // read only
+	return f.ReadDir(-1)
 }
 
 // checkWhole refuses a log of which a part is certainly missing, and records in s what the

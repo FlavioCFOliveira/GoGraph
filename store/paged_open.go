@@ -339,7 +339,8 @@ func errFormat(dir string, f dirFormat, version uint16, p formatProbe) error {
 // CheckFormat runs the format gate of [OpenPagedCtx] on dir and writes nothing. It returns nil
 // when dir holds a store of this format, an error that satisfies errors.Is(err, fs.ErrNotExist)
 // when it holds none and an open would create one, and otherwise the error with which an open
-// refuses it. A nil error says nothing about the content of the store.
+// refuses it. A nil error says nothing about the content of the store, nor about what stands in
+// pages/ and wal.d/.
 //
 // A program that must not create a store calls it before the open: a wrong path, or a disk that
 // is not mounted, is then an error and not an empty store.
@@ -419,6 +420,9 @@ func OpenPaged[N comparable, W any](dir string, opts Options[N, W], popts *paged
 //     refused as corruption ([ErrCorruption]);
 //   - the mark of a migration that has not reported success: refused with
 //     [ErrMigrationUnfinished];
+//   - a name of the store that stands for a symbolic link, a named pipe or
+//     anything else that the store does not put there: refused with an
+//     [*UnsafeFileError]; only dir itself may be a symbolic link;
 //   - nothing, while DIR.migrating, DIR.v2-backup or DIR.restoring stands
 //     beside the directory: refused with a [*DataBesideError];
 //   - nothing: a new, empty store is created by the bulk builder

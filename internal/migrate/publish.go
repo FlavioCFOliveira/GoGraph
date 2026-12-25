@@ -95,9 +95,10 @@ func newPublisher() *publisher {
 	return &publisher{fsys: osfs, dirs: osfs, print: printOf}
 }
 
-// printOf hashes the name, the size and the modification time of every file in dir, also behind
-// symbolic links. A program that writes to an old store changes it; a rename, or a copy that keeps
-// the times, does not.
+// printOf hashes the name, the size and the modification time of every file in dir. A program that
+// writes to an old store changes it; a rename, or a copy that keeps the times, does not. Of a
+// symbolic link it takes the target and does not go there: it could lead anywhere, and nothing of
+// the store lies behind one (claimdir.CheckKinds).
 func printOf(dir string) (string, error) {
 	h := fnv.New64a()
 	if err := printDir(h, dir, "", 0); err != nil {
@@ -106,7 +107,7 @@ func printOf(dir string) (string, error) {
 	return fmt.Sprintf("%016x", h.Sum64()), nil
 }
 
-// maxPrintDepth is far more than an old store has. Links that lead in a circle go beyond it.
+// maxPrintDepth is far more than an old store has.
 const maxPrintDepth = 16
 
 func printDir(h io.Writer, dir, rel string, depth int) error {
@@ -122,9 +123,19 @@ func printDir(h io.Writer, dir, rel string, depth int) error {
 		if name == filepath.Base(wal.LockPath("wal")) {
 			continue
 		}
-		fi, err := os.Stat(filepath.Join(dir, name)) // it follows links
+		fi, err := e.Info() // of a link, not of what it leads to
 		if err != nil {
 			return err
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			to, err := os.Readlink(filepath.Join(dir, name))
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(h, "%q -> %q\n", name, to); err != nil {
+				return err
+			}
+			continue
 		}
 		if fi.IsDir() {
 			if _, err := fmt.Fprintf(h, "%q/\n", name); err != nil {

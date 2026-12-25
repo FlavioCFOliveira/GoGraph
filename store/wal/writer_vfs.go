@@ -1,10 +1,13 @@
 package wal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // WALFile is the minimal open-handle interface that [Writer] requires of its
@@ -97,9 +100,11 @@ var _ walFS = osWALFS{}
 // OpenFile opens path with the os flags the caller passes, at mode 0o600, so a
 // WAL file is never world-readable.
 func (osWALFS) OpenFile(path string, flag int) (WALFile, error) {
-	// walNoFollow refuses a symlinked final component (ELOOP) instead of
-	// truncating or overwriting an arbitrary process-writable file (CWE-59).
-	return os.OpenFile(path, flag|walNoFollow, 0o600) //nolint:gosec // caller-supplied WAL path is by-design
+	f, err := storefile.OpenFile(path, flag)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is no nil WALFile
+	}
+	return f, nil
 }
 
 func (osWALFS) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
@@ -131,6 +136,11 @@ func OpenFS(fsys walFS, walPath string) (*Writer, error) {
 // of operations. Directory fsyncs go through fsys.ParentDirSync, delayed by
 // opts.SyncLatency when set.
 func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: published signature, once per open
+	return OpenFSCtx(context.Background(), fsys, walPath, opts)
+}
+
+// OpenFSCtx is [OpenFSWithOptions] with a context for the scan of the log, as [OpenCtx].
+func OpenFSCtx(ctx context.Context, fsys walFS, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: as [OpenFSWithOptions]
 	if fsys == nil {
 		return nil, fmt.Errorf("wal: OpenFS: nil filesystem")
 	}
@@ -160,7 +170,7 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 	if err != nil {
 		return nil, err
 	}
-	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, &opts)
+	w, err := openSegmented(ctx, walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, &opts)
 	if err != nil {
 		return nil, fmt.Errorf("wal: OpenFS %q: %w", walPath, err)
 	}

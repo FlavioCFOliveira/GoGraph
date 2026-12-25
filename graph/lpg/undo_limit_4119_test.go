@@ -1,7 +1,7 @@
 package lpg_test
 
 // Regression test of rmp #4119: what the commit does after a write that
-// undo.ErrTxUndoLimit refused.
+// undo.ErrTxUndoLimit or undo.ErrUndoSpace refused.
 //
 // Layer: short.
 
@@ -22,20 +22,36 @@ import (
 // half-way makes the commit fail and store nothing.
 func TestCommitAfterTheUndoLimit_4119(t *testing.T) {
 	testfw.Begin(t)
-	const maxTxUndo = 256 << 10
+	const bound = 256 << 10
+	for _, lc := range []struct {
+		name  string
+		space int64 // the bound on the live undo space; 0 keeps the default
+		want  error
+	}{
+		{"transaction limit", 0, undo.ErrTxUndoLimit},
+		{"store space", bound, undo.ErrUndoSpace},
+	} {
+		t.Run(lc.name, func(t *testing.T) {
+			testfw.Begin(t)
+			commitAfterRefusal4119(t, bound, lc.space, lc.want)
+		})
+	}
+}
+
+func commitAfterRefusal4119(t *testing.T, maxTxUndo, space int64, want error) {
 	value := func(c string) lpg.PropertyValue { return lpg.StringValue(c + strings.Repeat("-", 900)) }
 
 	t.Run("refused whole", func(t *testing.T) {
 		testfw.Begin(t)
 		const nodes = 600 // their old values are more than maxTxUndo
-		open := func(limit int64) *store4102 {
-			s := openStore4102(t, limit)
+		open := func(limit, space int64) *store4102 {
+			s := openStore4102Space(t, limit, space)
 			for i := range nodes {
 				s.must(s.g.SetNodeProperty(fmt.Sprint("n", i), "v", value("old")))
 			}
 			return s
 		}
-		s := open(maxTxUndo)
+		s := open(maxTxUndo, space)
 		var werr error
 		writes := 0
 		cerr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
@@ -52,19 +68,19 @@ func TestCommitAfterTheUndoLimit_4119(t *testing.T) {
 			}
 			return nil
 		})
-		if !errors.Is(werr, undo.ErrTxUndoLimit) || writes == 0 {
-			t.Fatalf("after %d writes: %v, want some writes and then undo.ErrTxUndoLimit", writes, werr)
+		if !errors.Is(werr, want) || writes == 0 {
+			t.Fatalf("after %d writes: %v, want some writes and then %v", writes, werr, want)
 		}
 		if cerr != nil {
 			t.Fatalf("commit: %v", cerr)
 		}
 		// The writes before the refusal, made without the limit, give the expected state.
-		want := open(0)
-		want.must(want.g.AddNode("earlier"))
+		full := open(0, 0)
+		full.must(full.g.AddNode("earlier"))
 		for i := range writes {
-			want.must(want.g.SetNodeProperty(fmt.Sprint("n", i), "v", value("new")))
+			full.must(full.g.SetNodeProperty(fmt.Sprint("n", i), "v", value("new")))
 		}
-		if got, expected := s.state(), want.state(); got != expected {
+		if got, expected := s.state(), full.state(); got != expected {
 			t.Errorf("the store has\n%s\nwant\n%s", got, expected)
 		}
 	})
@@ -72,25 +88,51 @@ func TestCommitAfterTheUndoLimit_4119(t *testing.T) {
 	t.Run("stopped half-way", func(t *testing.T) {
 		testfw.Begin(t)
 		const rels, maxWrites = 100, 40
-		s := openStore4102(t, maxTxUndo)
+		s := openStore4102Space(t, maxTxUndo, space)
 		for range rels {
 			s.must(s.g.AddEdgeLabeledWithProperty("a", "d", 1, "T", "p", value("old")))
 		}
+		for i := range rels {
+			s.must(s.g.SetNodeProperty(fmt.Sprint("h", i), "v", value("old")))
+		}
 		before := s.state()
 		var werr error
-		cerr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
-			w := s.g.Writer(tx)
-			if err := w.AddNode("earlier"); err != nil {
-				return err
+		fill := func() error {
+			return s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
+				w := s.g.Writer(tx)
+				if err := w.AddNode("earlier"); err != nil {
+					return err
+				}
+				// Each call writes every one of the rels relationships.
+				for k := 0; k < maxWrites && werr == nil; k++ {
+					werr = w.SetEdgeProperty("a", "d", "p", value(fmt.Sprint("new", k)))
+				}
+				return nil
+			})
+		}
+		var cerr error
+		if space == 0 {
+			cerr = fill()
+		} else {
+			// One transaction alone meets its own limit before the space of the store. A
+			// second one, open meanwhile and rolled back after, holds part of the space.
+			release := errors.New("release")
+			herr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
+				w := s.g.Writer(tx)
+				for i := range rels {
+					if err := w.SetNodeProperty(fmt.Sprint("h", i), "v", value("held")); err != nil {
+						return err
+					}
+				}
+				cerr = fill()
+				return release
+			})
+			if !errors.Is(herr, release) {
+				t.Fatalf("the holding transaction: %v", herr)
 			}
-			// Each call writes every one of the rels relationships.
-			for k := 0; k < maxWrites && werr == nil; k++ {
-				werr = w.SetEdgeProperty("a", "d", "p", value(fmt.Sprint("new", k)))
-			}
-			return nil
-		})
-		if !errors.Is(werr, undo.ErrTxUndoLimit) {
-			t.Fatalf("the write gives %v, want undo.ErrTxUndoLimit", werr)
+		}
+		if !errors.Is(werr, want) {
+			t.Fatalf("the write gives %v, want %v", werr, want)
 		}
 		if !errors.Is(cerr, paged.ErrWriteFailed) || !errors.Is(cerr, werr) {
 			t.Errorf("commit: %v, want paged.ErrWriteFailed wrapping %v", cerr, werr)

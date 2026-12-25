@@ -504,11 +504,11 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	}
 	switch {
 	case o.WALFS != nil:
-		c.WAL, err = wal.OpenFSWithOptions(o.WALFS, c.WALPath, walOpts)
+		c.WAL, err = wal.OpenFSCtx(ctx, o.WALFS, c.WALPath, walOpts)
 	case o.NoSync:
-		c.WAL, err = wal.OpenFSWithOptions(noSyncWALFS{}, c.WALPath, walOpts)
+		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{}, c.WALPath, walOpts)
 	default:
-		c.WAL, err = wal.OpenWithOptions(c.WALPath, walOpts)
+		c.WAL, err = wal.OpenCtx(ctx, c.WALPath, walOpts)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("paged: open WAL: %w", err)

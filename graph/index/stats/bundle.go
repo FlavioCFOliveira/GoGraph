@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -37,7 +38,8 @@ import (
 //	            singleton u8, VE1 upper)
 //
 // Integers are little-endian (§1.1); VE1 values carry their kind byte and are
-// always inline (§10.4, kind | 0x80 refused).
+// always inline (§10.4, kind | 0x80 refused). A bundle has one encoding: varints
+// are minimal and values are as record.AppendValue writes them.
 
 // BundleVersion is the bundleVersion of the statistics bundle this package
 // writes and reads (§12.8).
@@ -242,7 +244,8 @@ func appendBundleValue[T any](dst []byte, v T, conv ValueConverter[T]) ([]byte, 
 // Every field is checked before use (§1.4): no count read from src sizes an
 // allocation beyond what the remaining bytes can hold, register ranks and
 // indexes are range-checked, MCV order and histogram cumulative counts are
-// verified, and the bundle must be consumed exactly. A failed check returns an
+// verified, and the bundle must be consumed exactly. A varint or a value in a
+// form [AppendBundle] does not write is refused. A failed check returns an
 // error wrapping [ErrBundleCorrupt].
 //
 // DecodeBundle does not retain src; it is safe for concurrent use with a
@@ -366,17 +369,17 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 			return nil, bundleCorrupt("domains not ascending")
 		}
 		prevDom = dom
-		total, n := binary.Varint(src[off:])
+		total, n := bundleVarint(src[off:])
 		if n <= 0 || total < 0 {
 			return nil, bundleCorrupt("malformed histogram total")
 		}
 		off += n
-		hb, n := binary.Uvarint(src[off:])
+		hb, n := bundleUvarint(src[off:])
 		if n <= 0 || hb < 1 || hb > math.MaxInt32 {
 			return nil, bundleCorrupt("malformed histogram bucket target")
 		}
 		off += n
-		bn, n := binary.Uvarint(src[off:])
+		bn, n := bundleUvarint(src[off:])
 		if n <= 0 {
 			return nil, bundleCorrupt("malformed bucket count")
 		}
@@ -387,12 +390,12 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 		hg := &Histogram[T]{total: total, b: int(hb), buckets: make([]bucket[T], 0, bn)}
 		var cum int64
 		for range bn {
-			count, n := binary.Varint(src[off:])
+			count, n := bundleVarint(src[off:])
 			if n <= 0 || count < 0 {
 				return nil, bundleCorrupt("malformed bucket count")
 			}
 			off += n
-			c, n := binary.Varint(src[off:])
+			c, n := bundleVarint(src[off:])
 			if n <= 0 || count > math.MaxInt64-cum || c != cum+count {
 				return nil, bundleCorrupt("bucket cumulative count inconsistent")
 			}
@@ -433,12 +436,35 @@ func DecodeBundle[T any](src []byte, conv ValueConverter[T]) (*Stats[T], error) 
 	return s, nil
 }
 
+// bundleUvarint is binary.Uvarint that also gives n <= 0 for an encoding longer
+// than the one binary.AppendUvarint writes, which ends in a zero byte.
+func bundleUvarint(b []byte) (uint64, int) {
+	v, n := binary.Uvarint(b)
+	if n > 1 && b[n-1] == 0 {
+		return 0, 0
+	}
+	return v, n
+}
+
+// bundleVarint is binary.Varint under the rule of bundleUvarint.
+func bundleVarint(b []byte) (int64, int) {
+	v, n := binary.Varint(b)
+	if n > 1 && b[n-1] == 0 {
+		return 0, 0
+	}
+	return v, n
+}
+
 // decodeBundleValue decodes the VE1 value at the head of src.
 func decodeBundleValue[T any](src []byte, conv ValueConverter[T]) (T, int, error) {
 	var zero T
 	pv, n, err := record.DecodeValuePrefix(src)
 	if err != nil {
 		return zero, 0, fmt.Errorf("%w: %w", ErrBundleCorrupt, err)
+	}
+	var buf [64]byte // holds a short value without an allocation
+	if again, err := record.AppendValue(buf[:0], pv); err != nil || !bytes.Equal(again, src[:n]) {
+		return zero, 0, bundleCorrupt("value not in the encoding the writer uses")
 	}
 	return conv.FromProperty(pv), n, nil
 }

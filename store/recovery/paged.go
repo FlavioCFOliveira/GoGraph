@@ -301,9 +301,9 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
 	openLog := func() (*wal.Log, error) {
 		if cfg.LogFS != nil {
-			return wal.OpenLogFSWithOptions(cfg.LogFS, cfg.WALPath, opts)
+			return wal.OpenLogFSCtx(ctx, cfg.LogFS, cfg.WALPath, opts)
 		}
-		return wal.OpenLogWithOptions(cfg.WALPath, opts)
+		return wal.OpenLogCtx(ctx, cfg.WALPath, opts)
 	}
 	if log, err = openLog(); err != nil {
 		if isContainerCorruption(err) {
@@ -475,6 +475,7 @@ func isContainerCorruption(err error) bool {
 		errors.Is(err, wal.ErrTornSegment) ||
 		errors.Is(err, wal.ErrSegmentGap) ||
 		errors.Is(err, wal.ErrSegmentHeader) ||
+		errors.Is(err, wal.ErrSegmentLength) ||
 		errors.Is(err, wal.ErrFramePosition) ||
 		errors.Is(err, wal.ErrPrevLink) ||
 		errors.Is(err, wal.ErrForeignStore) ||

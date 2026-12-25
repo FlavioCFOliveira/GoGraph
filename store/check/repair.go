@@ -12,6 +12,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -151,7 +152,7 @@ func cuttable(ctx context.Context, dir string) (*wal.Damage, error) {
 		return fmt.Errorf("%w by cutting the log: %w; restore a backup", ErrNotRepairable, fmt.Errorf(format, args...))
 	}
 	walPath := filepath.Join(dir, paged.WALFileName)
-	lg, err := wal.OpenLogWithOptions(walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	lg, err := wal.OpenLogCtx(ctx, walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
 	if err != nil {
 		return nil, refuse("%w", err)
 	}
@@ -160,6 +161,9 @@ func cuttable(ctx context.Context, dir string) (*wal.Damage, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // the end of the log is not known
 	}
 	d, err := lg.Damage()
 	switch {
@@ -212,20 +216,20 @@ func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) error {
 		}
 	}
 	from, to := filepath.Join(src, paged.WALFileName), filepath.Join(dst, paged.WALFileName)
-	segs, err := os.ReadDir(wal.SegmentDir(from))
+	segs, err := pagefile.NewOSFS(nil).ReadDir(wal.SegmentDir(from))
 	if err != nil {
 		return err
 	}
 	last := filepath.Base(wal.SegmentPath(from, d.Segment))
 	for _, s := range segs { // sorted, and the names sort as the numbers do
-		if s.Name() > last {
+		if s > last {
 			break
 		}
 		n := int64(-1)
-		if s.Name() == last {
+		if s == last {
 			n = d.Offset
 		}
-		if err := copyFile(ctx, filepath.Join(wal.SegmentDir(from), s.Name()), filepath.Join(wal.SegmentDir(to), s.Name()), n); err != nil {
+		if err := copyFile(ctx, filepath.Join(wal.SegmentDir(from), s), filepath.Join(wal.SegmentDir(to), s), n); err != nil {
 			return err
 		}
 	}
@@ -247,7 +251,7 @@ func cutCopy(ctx context.Context, src, dst string, d *wal.Damage) error {
 // copyFile copies the first n bytes of src, or all of it when n is negative, into the new
 // file dst, durably. It leaves out blocks of zeros, which then read as zeros.
 func copyFile(ctx context.Context, src, dst string, n int64) (err error) {
-	in, err := os.Open(src) //nolint:gosec // G304: a file of the store that the caller names
+	in, err := storefile.OpenFile(src, os.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -259,7 +263,7 @@ func copyFile(ctx context.Context, src, dst string, n int64) (err error) {
 	if n < 0 {
 		n = fi.Size()
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: inside the directory that the caller names
+	out, err := storefile.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
 	}

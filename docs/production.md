@@ -264,6 +264,11 @@ thresholds are proposals to start with; adjust them to your load. [metrics.md](m
 Watch the free space of the disk too. **When the disk of the data files is full**, writes fail with `store.ErrDiskFull`
 and go on by themselves once there is space; a read can fail with it too, when its page is not in the page cache. When the log cannot grow, the store stops: free space, then restart.
 
+**The log of the Bolt server holds data.** It logs a failed statement at ERROR with the text of its error. That text can
+carry values of parameters and literals: the value of a UNIQUE violation, the text given to `date()`, `duration()` or
+`datetime()`, the pattern of `=~`. It can also quote parts of the statement, literals included. Protect the log as you
+protect the data: the same access and the same retention, also in every system it is sent to.
+
 ## 6. Backup, check and restore
 
 **Back up** while the server runs, on a schedule:

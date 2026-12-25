@@ -8,6 +8,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // Statistics bundle v1 (task 3502, proving task 3443; docs/storage-format-v1.md
@@ -153,4 +154,45 @@ func FuzzDecodeBundle(f *testing.F) {
 			t.Fatalf("accepted bundle is not canonical:\n in  %x\n out %x", b, again)
 		}
 	})
+}
+
+// TestBundleRejectsOtherEncodings: a varint or a value in a longer form than
+// AppendBundle writes is corruption, so a bundle has one encoding (rmp #4132).
+func TestBundleRejectsOtherEncodings(t *testing.T) {
+	// One domain of one bucket, of one row with the integer 1.
+	fields := [][]byte{{2}, {1}, {1}, {2}, {2}, {0}, {byte(record.KindInt64), 2}}
+	bundle := func(i int, field []byte) []byte {
+		b := make([]byte, 48, 64)
+		b[0], b[2] = stats.BundleVersion, 1 // version; one domain
+		b = append(b, 0)                    // domain 0
+		for j, f := range fields {
+			if j == i {
+				f = field
+			}
+			b = append(b, f...)
+		}
+		return b
+	}
+	if _, err := stats.DecodeBundle(bundle(-1, nil), pvConv{}); err != nil {
+		t.Fatalf("the bundle in the writer's form: %v", err)
+	}
+	tests := []struct {
+		name  string
+		field int
+		long  []byte
+	}{
+		{"histogram total", 0, []byte{0x82, 0}},
+		{"bucket target", 1, []byte{0x81, 0}},
+		{"bucket number", 2, []byte{0x81, 0}},
+		{"bucket count", 3, []byte{0x82, 0}},
+		{"cumulative count", 4, []byte{0x82, 0}},
+		{"integer value", 6, []byte{byte(record.KindInt64), 0x82, 0}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := stats.DecodeBundle(bundle(tc.field, tc.long), pvConv{}); !errors.Is(err, stats.ErrBundleCorrupt) {
+				t.Fatalf("err = %v, want ErrBundleCorrupt", err)
+			}
+		})
+	}
 }

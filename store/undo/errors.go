@@ -87,9 +87,11 @@ var (
 	// ErrUndoSpace reports that live undo space reached
 	// [Config.UndoSpaceLimit] (undo design §7, step 3 of the ladder): a new
 	// writer waited a bounded time for purge and revocation to free space,
-	// or an in-flight writer needed a new undo page. The transaction must
-	// roll back, which no undo limit stops; a retry may succeed once purge
-	// catches up.
+	// or an in-flight writer needed a new undo page. In a write of
+	// lpg.WriteView, a refusal before any change leaves the transaction able
+	// to commit. A write that stopped half-way dooms it: the commit fails with
+	// paged.ErrWriteFailed and stores nothing. No undo limit stops a
+	// rollback. A retry may succeed once purge catches up.
 	ErrUndoSpace = errors.New("undo: undo space limit reached")
 	// ErrFailed is the fail-stop state of the store: an undo page change was
 	// applied in memory but its WAL record could not be appended, or undo

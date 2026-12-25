@@ -66,6 +66,8 @@ const (
 	DefaultSegmentSize int64 = 16 << 20
 	// MinSegmentSize is the smallest segment size target [Options] accepts.
 	MinSegmentSize int64 = 1 << 20
+	// MaxSegmentSize is the largest segment size target that a [PagedVersion] writer accepts.
+	MaxSegmentSize int64 = 1 << 30
 )
 
 // Options configures [OpenWithOptions] and [OpenFSWithOptions]. It is a plain
@@ -75,7 +77,8 @@ type Options struct {
 	// SegmentSize is the target size of a segment in bytes: a segment at or
 	// above it is rolled over at the next run boundary, so one run larger
 	// than the target still lands in one segment. 0 selects
-	// [DefaultSegmentSize]; a value below [MinSegmentSize] is refused.
+	// [DefaultSegmentSize]; a value below [MinSegmentSize] is refused, and by a
+	// [PagedVersion] writer one above [MaxSegmentSize].
 	SegmentSize int64
 	// SyncLatency, when non-nil, delays every data fsync and directory fsync
 	// of the writer; a testing instrument, see [SyncLatency].
@@ -488,6 +491,13 @@ func Open(walPath string) (*Writer, error) {
 // Every created file has mode 0o600. [Open] is OpenWithOptions with zero
 // Options.
 func OpenWithOptions(walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: published signature, once per open
+	return OpenCtx(context.Background(), walPath, opts)
+}
+
+// OpenCtx is [OpenWithOptions] with a context for the scan of the log. When ctx ends during the
+// scan, the open fails with its error and has changed nothing. What follows the scan does not
+// look at ctx.
+func OpenCtx(ctx context.Context, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: as [OpenWithOptions]
 	defer metrics.Time("store.wal.Open").Stop()
 	segSize, err := opts.segmentSize()
 	if err != nil {
@@ -525,7 +535,7 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) { //nolint:g
 		metrics.IncCounter("store.wal.Open.errors", 1)
 		return nil, err
 	}
-	w, err := openSegmented(walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true, version, bufBytes, storeID, &opts)
+	w, err := openSegmented(ctx, walPath, osWALFS{}, dirFsync, opts.SyncLatency, segSize, true, version, bufBytes, storeID, &opts)
 	if err != nil {
 		releaseLock(lockFile)
 		metrics.IncCounter("store.wal.Open.errors", 1)
@@ -540,8 +550,11 @@ func OpenWithOptions(walPath string, opts Options) (*Writer, error) { //nolint:g
 // bufBytes is the WAL buffer of a [PagedVersion] writer, 0 for any other.
 //
 // storeID is [Options.StoreID] (paged writers only); of opts it reads only the fields
-// that concern the scan of the log.
-func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool, version uint16, bufBytes int64, storeID uint64, opts *Options) (*Writer, error) {
+// that concern the scan of the log, which ends when ctx does.
+func openSegmented(ctx context.Context, walPath string, fsys walFS, dirFsync func(string) error, lat *SyncLatency, segSize int64, asyncPrepare bool, version uint16, bufBytes int64, storeID uint64, opts *Options) (*Writer, error) {
+	if version == PagedVersion && segSize > MaxSegmentSize {
+		return nil, fmt.Errorf("wal: segment size %d is above the maximum %d", segSize, MaxSegmentSize)
+	}
 	w := &Writer{
 		wantStoreID:         storeID,
 		refuseUnclean:       opts.RefuseUncleanTail,
@@ -576,7 +589,7 @@ func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat 
 		}
 	}
 	w.ctl, w.storeID = c, c.StoreID
-	if err := w.attachSegments(lfs, opts); err != nil {
+	if err := w.attachSegments(withContext(ctx, lfs), opts); err != nil {
 		w.closeFiles()
 		return nil, err
 	}
@@ -713,6 +726,9 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 	}
 	log.hint, log.hintBy = opts.DurableHint, opts.DurableHintBy
 	for range log.Frames() {
+	}
+	if err := contextErr(lfs); err != nil {
+		return err
 	}
 	tailErr := log.TailError()
 	if w.refuseUnclean && tailErr != nil && !errors.Is(tailErr, ErrTornFrame) {

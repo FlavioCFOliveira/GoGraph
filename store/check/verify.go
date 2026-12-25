@@ -14,6 +14,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -122,7 +123,8 @@ func (r *VerifyReport) OK() bool {
 //
 // The error reports that the check could not run: dir holds no store, or one that a build
 // with another format wrote (store.ErrFormat), its creation never committed
-// (store.ErrUncommittedStore), a file cannot be read, the memory does not
+// (store.ErrUncommittedStore), a name of the store stands for a link, a named pipe or another
+// special file (store.ErrUnsafeFile), a file cannot be read, the memory does not
 // suffice (ErrMemory), or ctx ended. A damaged store gives a report and no error.
 //
 // The recovery in memory leaves the counters store.recovery.* and the gauges of the process
@@ -168,7 +170,11 @@ func verify(ctx context.Context, dir string, o VerifyOptions) (*VerifyReport, er
 type readOnlyWALFS struct{}
 
 func (readOnlyWALFS) OpenFile(path string, _ int) (wal.WALFile, error) {
-	return os.Open(path) //nolint:gosec // G304: a file of the store that the caller names
+	f, err := storefile.OpenFile(path, os.O_RDONLY)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is no nil WALFile
+	}
+	return f, nil
 }
 
 func (readOnlyWALFS) ReadDir(dir string) ([]string, error) { return pagefile.NewOSFS(nil).ReadDir(dir) }
@@ -195,7 +201,7 @@ func otherFormat(dir string) error {
 
 // firstPage reads page 0 of the data file at path.
 func firstPage(path string) (*[pagefile.PageSize]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // G304: a file of the store that the caller names
+	f, err := storefile.OpenFile(path, os.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}

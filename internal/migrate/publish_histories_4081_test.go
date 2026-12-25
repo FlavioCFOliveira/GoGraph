@@ -286,23 +286,22 @@ func TestPublicationAndAnOperator(t *testing.T) {
 	t.Logf("%d runs done, %d stopped, %d renames of the operator, refusals %v", dones, stops, moved, refusals)
 }
 
-// TestPrintFollowsLinks: a change behind a symbolic link is a change of the old store.
-func TestPrintFollowsLinks(t *testing.T) {
+// TestPrintOfALink: another target of a symbolic link is a change of the old store, and what lies
+// behind the link is not read: links in a circle, and one to a whole disk, end.
+func TestPrintOfALink(t *testing.T) {
 	testfw.Begin(t)
 	dir, other := newOld(t, t.TempDir()), t.TempDir()
-	if err := errors.Join(os.WriteFile(filepath.Join(other, "seg"), []byte("a"), 0o600), os.Symlink(other, filepath.Join(dir, "wal.d"))); err != nil {
+	link := filepath.Join(dir, "notes")
+	if err := errors.Join(os.WriteFile(filepath.Join(other, "seg"), []byte("a"), 0o600), os.Symlink(other, link), os.Symlink(dir, filepath.Join(other, "circle"))); err != nil {
 		t.Fatal(err)
 	}
 	before, err := printOf(dir)
 	appendTo(t, filepath.Join(other, "seg"), "more")
-	after, err2 := printOf(dir)
-	if err := errors.Join(err, err2); err != nil || before == after {
-		t.Errorf("print %s, then %s, %v; want another one after a commit behind a link", before, after, err)
+	same, err2 := printOf(dir)
+	if err := errors.Join(err, err2, os.Remove(link), os.Symlink(dir, link)); err != nil || before != same {
+		t.Errorf("print %s, then %s, %v; want the same after a change behind a link", before, same, err)
 	}
-	if err := os.Symlink(dir, filepath.Join(other, "circle")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := printOf(dir); err == nil {
-		t.Error("links in a circle: no error")
+	if after, err := printOf(dir); err != nil || after == before {
+		t.Errorf("print %s, then %s, %v; want another one for another target", before, after, err)
 	}
 }

@@ -76,7 +76,7 @@ Split the work: delete relationships before their nodes, and in parts. Detail:
 | Undo bytes of one transaction | `MaxTxUndoBytes` | 2 GiB (`undo.DefaultMaxTxUndoBytes`), or a quarter of a smaller `UndoSpaceLimit` | `undo.ErrTxUndoLimit`; see below |
 | Ops of one `txn.Store` transaction | `store.Options.MaxTxnOps` | 16 000 000 (`txn.DefaultMaxTxnOps`); `txn.MaxTxnOpsUnlimited` (−1) disables | `txn.ErrTransactionTooLarge` |
 
-After `undo.ErrTxUndoLimit` from a write of `lpg.WriteView`:
+After `undo.ErrTxUndoLimit`, or `undo.ErrUndoSpace` (below), from a write of `lpg.WriteView`:
 
 * if the write was refused before any change, the transaction can still commit, and the
   commit stores the earlier writes;
@@ -95,7 +95,7 @@ and are freed by purge once no reader needs them.
 
 | Option | Default | Effect |
 |---|---|---|
-| `UndoSpaceLimit` | 8 GiB (`undo.DefaultUndoSpaceLimit`) | Bound on live undo bytes; ≥ one page and ≥ `MaxTxUndoBytes`. At the limit a writer gets `undo.ErrUndoSpace` after a bounded wait for purge and revocation; it must roll back; a retry may succeed. |
+| `UndoSpaceLimit` | 8 GiB (`undo.DefaultUndoSpaceLimit`) | Bound on live undo bytes; ≥ one page and ≥ `MaxTxUndoBytes`. At the limit a writer gets `undo.ErrUndoSpace` after a bounded wait for purge and revocation; whether its transaction can still commit is stated above; a retry may succeed. |
 | `UndoRetentionBytes` | 0 = `UndoSpaceLimit` | Above it, the oldest revocable reader is revoked and gets `mvcc.ErrSnapshotTooOld`. Negative disables revocation. |
 | `PurgeMaxTxs` | 256 (`undo.DefaultPurgeMaxTxs`) | Transactions purged per pass. |
 | `PurgeMaxRecords` | 16 384 (`undo.DefaultPurgeMaxRecords`) | Undo records visited per pass. |

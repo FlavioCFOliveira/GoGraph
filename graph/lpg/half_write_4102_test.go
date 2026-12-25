@@ -183,10 +183,17 @@ type store4102 struct {
 
 func openStore4102(t *testing.T, maxTxUndo int64) *store4102 {
 	t.Helper()
+	return openStore4102Space(t, maxTxUndo, 0)
+}
+
+// openStore4102Space is openStore4102 with a bound on the live undo space of the store.
+func openStore4102Space(t *testing.T, maxTxUndo, space int64) *store4102 {
+	t.Helper()
 	pg, err := paged.OpenInMemory[string, int64](t.Context(), paged.Config[string, int64]{
 		Codec: codec.String(), WeightCodec: codec.Int64Weight(),
 	}, &paged.Options{
 		PageCacheBytes: 4 << 20, Streams: 4, CheckpointInterval: time.Hour, CheckpointWALBytes: 1 << 40, MaxTxUndoBytes: maxTxUndo,
+		UndoSpaceLimit: space,
 	})
 	if err != nil {
 		t.Fatal(err)

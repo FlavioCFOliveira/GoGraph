@@ -17,6 +17,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/snapstream"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/internal/temporalbound"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -218,6 +219,12 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	// input (rmp #3767), was durable before and stays readable.
 	ctx = temporalbound.KeepStored(ctx)
 	start := time.Now()
+	defer func() {
+		// A read that the context cut can look like damage of the source.
+		if cerr := ctx.Err(); err != nil && cerr != nil && !errors.Is(err, cerr) {
+			err = fmt.Errorf("migrate: %w: %w", cerr, err)
+		}
+	}()
 	if cfg.Codec == nil || cfg.Dir == "" {
 		return nil, fmt.Errorf("%w: a store directory and a node codec are required", ErrInvalidConfig)
 	}
@@ -261,6 +268,10 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 		return nil, err
 	} else if act != actStart {
 		return nil, ErrStoreLocked
+	}
+	// Before anything is written, and before anything but the lock file is opened.
+	if _, err := claimdir.CheckKinds(dir); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
 	}
 	scratch := cfg.ScratchDir
 	if scratch == "" {
@@ -391,7 +402,7 @@ type gate[N comparable, W any] struct {
 // openGate runs step 1.
 func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, work string) (*gate[N, W], error) {
 	snapDir := filepath.Join(dir, "snapshot")
-	src, m, err := openSnapshot(snapDir)
+	src, m, err := openSnapshot(ctx, snapDir)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +487,7 @@ func checkRemainder(dir string) error {
 			return err // nil when there is one: ScanTail judges the log
 		}
 	}
-	f, err := os.Open(filepath.Join(dir, "wal")) //nolint:gosec // G304: the source the operator named
+	f, err := storefile.OpenFile(filepath.Join(dir, "wal"), os.O_RDONLY)
 	if err != nil {
 		return fmt.Errorf("migrate: open the log: %w", err)
 	}
@@ -490,7 +501,7 @@ func checkRemainder(dir string) error {
 // openSnapshot opens the snapshot in snapDir; nil without error when the
 // store has none. It fails with [ErrSourceIncomplete] for a snapshot without its manifest or
 // one of its components.
-func openSnapshot(snapDir string) (snapstream.Source, *snapshot.Manifest, error) {
+func openSnapshot(ctx context.Context, snapDir string) (snapstream.Source, *snapshot.Manifest, error) {
 	if _, err := os.Lstat(filepath.Join(snapDir, "manifest.json")); errors.Is(err, fs.ErrNotExist) {
 		if _, err := os.Lstat(snapDir + ".bak"); !errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, fmt.Errorf("%w: a crash interrupted the publication of a snapshot, and %s.bak holds the last one; open and close the store with GoGraph v0.19.0, which puts it back, then migrate",
@@ -501,7 +512,7 @@ func openSnapshot(snapDir string) (snapstream.Source, *snapshot.Manifest, error)
 		}
 		return nil, nil, nil
 	}
-	src, err := snapstream.Open(snapDir)
+	src, err := snapstream.OpenCtx(ctx, snapDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("migrate: open snapshot: %w", err)
 	}

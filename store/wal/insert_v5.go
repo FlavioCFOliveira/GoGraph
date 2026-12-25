@@ -619,7 +619,13 @@ func (p *pagedLog) lockSegment() error {
 // writeMu and resMu, the latter from [pagedLog.lockSegment]: the file and the number of
 // bytes are then exact, so no space stays allocated beyond the frame. It is the one
 // system call under resMu, for a frame whose write takes far longer.
+//
+// It fails with ErrNoRoom, too, when the frame would make the active segment longer than a reader
+// accepts ([checkSegmentLength]): that happens only while no next segment can be created.
 func (p *pagedLog) makeRoom(n int64) error {
+	if p.planSegBytes+n > maxDirectSegment {
+		return fmt.Errorf("%w (%d bytes): the segment holds %d bytes, and the next one cannot be created", ErrNoRoom, n, p.planSegBytes)
+	}
 	err := preallocate(p.w.f, p.w.activeOffset(p.written), p.resPos-p.written+n)
 	if errors.Is(err, syscall.ENOSPC) {
 		return fmt.Errorf("%w (%d bytes): %w", ErrNoRoom, n, err)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // acquireLock creates (or opens) a LOCK file at path and acquires an
@@ -29,8 +31,7 @@ func acquireLock(path string) (*os.File, error) { return lockFile(path, os.O_CRE
 // lockFile is acquireLock on the file at path opened with flag: flock(2) needs no permission
 // to write.
 func lockFile(path string, flag int) (*os.File, error) {
-	//nolint:gosec // caller-supplied WAL directory path; walNoFollow rejects a symlinked LOCK component (CWE-59)
-	f, err := os.OpenFile(path, flag|walNoFollow, 0o600)
+	f, err := storefile.OpenFile(path, flag)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open lock file %q: %w", path, err)
 	}

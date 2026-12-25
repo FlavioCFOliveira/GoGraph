@@ -46,8 +46,8 @@ import (
 //     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs, or a
 //     second while purge makes room — and
 //     then fails with [ErrUndoSpace]; an in-flight writer that needs a new
-//     undo page fails with ErrUndoSpace at once and rolls back, which no
-//     undo limit stops ([RollbackPool]).
+//     undo page fails with ErrUndoSpace at once. No undo limit stops a
+//     rollback ([RollbackPool]).
 //
 // # Below the limit: writers wait for purge above the retention budget
 //

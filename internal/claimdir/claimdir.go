@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -49,6 +50,17 @@ func RealDir(dir string) string {
 		return filepath.Join(parent, filepath.Base(abs))
 	}
 	return filepath.Clean(dir)
+}
+
+// CheckParent fails when the directory that is to hold the name dir does not exist, or cannot be
+// read. It may be a symbolic link: what lies above a store is not part of it.
+func CheckParent(dirs pagefile.DirFS, dir string) error {
+	parent := filepath.Dir(filepath.Clean(dir))
+	_, err := dirs.ReadDir(parent)
+	if errors.Is(err, syscall.ELOOP) {
+		_, err = dirs.ReadDir(RealDir(parent))
+	}
+	return err
 }
 
 // Renew makes the name of dir anew, by renaming it away and back, and durable. A process that
@@ -152,8 +164,7 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 	names, err := dirs.ReadDir(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		parent := filepath.Dir(filepath.Clean(dir))
-		if _, err := dirs.ReadDir(parent); err != nil {
+		if err := CheckParent(dirs, dir); err != nil {
 			return nil, fmt.Errorf("parent of the target directory: %w", err)
 		}
 		if err := fsys.MkdirAll(dir); err != nil {

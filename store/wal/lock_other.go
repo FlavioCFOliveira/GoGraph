@@ -5,6 +5,8 @@ package wal
 import (
 	"fmt"
 	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // acquireLock creates a LOCK file at path using O_CREATE|O_EXCL as a
@@ -22,8 +24,7 @@ import (
 //
 // A future version may upgrade to LockFileEx on Windows.
 func acquireLock(path string) (*os.File, error) {
-	//nolint:gosec // caller-supplied WAL directory path
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := storefile.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		if os.IsExist(err) {
 			return nil, ErrWALLocked

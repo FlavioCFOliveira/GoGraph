@@ -250,7 +250,7 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 		return nil, nil
 	}
 	walPath := filepath.Join(c.in.Dir, walBaseName)
-	lg, err := wal.OpenLogFSWithOptions(logFS{c.in.WALFS}, walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
+	lg, err := wal.OpenLogFSCtx(c.ctx, logFS{c.in.WALFS}, walPath, wal.LogOptions{FrameVersion: wal.PagedVersion})
 	if err != nil && !IsDamage(err) {
 		return nil, fmt.Errorf("storecheck: open the log: %w", err)
 	}

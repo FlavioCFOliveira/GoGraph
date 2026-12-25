@@ -13,6 +13,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -44,7 +45,9 @@ func probeOf(po *paged.Options) formatProbe {
 		return p
 	}
 	if d, ok := po.FS.(pagefile.DirFS); ok {
-		p.data = d
+		if _, osfs := po.FS.(*pagefile.OSFS); !osfs { // that one is the operating system
+			p.data = d
+		}
 	}
 	p.wal = po.WALFS
 	return p
@@ -74,17 +77,18 @@ func (p formatProbe) walExists(path string) (bool, error) {
 	return listed(p.wal.ReadDir, path)
 }
 
-// migrating reports whether dir holds the mark of a migration (pagefile.MigrationMark).
+// migrating reports whether dir holds the mark of a migration (pagefile.MigrationMark). On the
+// operating system it also refuses, with an [*UnsafeFileError], a directory in which a name of the
+// store stands for something of another kind: nothing has been opened there yet.
 func (p formatProbe) migrating(dir string) (bool, error) {
 	var names []string
 	var err error
 	if p.data != nil {
 		names, err = p.data.ReadDir(dir)
 	} else {
-		var f *os.File
-		if f, err = os.Open(dir); err == nil { //nolint:gosec // G304: the store directory the caller chose
-			names, err = f.Readdirnames(-1)
-			_ = f.Close() // read only
+		names, err = claimdir.CheckKinds(dir)
+		if errors.Is(err, ErrUnsafeFile) {
+			return false, fmt.Errorf("store: open %q: %w", dir, err)
 		}
 	}
 	if err != nil { // no directory, or one that the probes of the gate judge
@@ -100,7 +104,7 @@ func (p formatProbe) logWithoutRecords(walPath string) (bool, error) {
 	if p.wal != nil {
 		r, err = walLogView{fsys: p.wal}.Open(walPath)
 	} else {
-		r, err = os.Open(walPath) //nolint:gosec // G304: a file of the store directory the caller chose
+		r, err = storefile.OpenFile(walPath, os.O_RDONLY)
 	}
 	if err != nil {
 		return false, fmt.Errorf("store: probe %q: %w", walPath, err)

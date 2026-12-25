@@ -351,7 +351,7 @@ func (c *Constraints) Add(ctx context.Context, def record.SchemaDef) (*Constrain
 		}
 		return cur, nil
 	}
-	k.gen = c.gen.Add(1)
+	k.gen = c.gen.Load() + 1 // raised below; regMu keeps every other change out
 	next := old.clone()
 	next.byID[k.SchemaID] = k
 	m := next.byToken[e-1]
@@ -365,7 +365,12 @@ func (c *Constraints) Add(ctx context.Context, def record.SchemaDef) (*Constrain
 		next.checked++
 		next.indexCheckTokens(e)
 	}
+	// The catalogue first, then the generation: whoever sees the generation finds the constraint
+	// in [Constraints.Since]. The other way round, a commit in between missed it. A transaction
+	// that starts in between records the older generation, and its commit checks once more than it
+	// must (rmp #4080).
 	c.cat.Store(next)
+	c.gen.Store(k.gen)
 	return k, nil
 }
 

@@ -5,6 +5,6 @@ package wal
 // run from the external test package. Test-only; no production API.
 func OSWALFSForTest() osWALFS { return osWALFS{} }
 
-// NoFollowForTest reports whether the backend's OpenFile refuses a symlinked
-// final path component on this platform (walNoFollow is O_NOFOLLOW).
-const NoFollowForTest = walNoFollow != 0
+// NoFollowForTest reports that the backend's OpenFile refuses a symlinked
+// final path component, which it does on every platform (internal/storefile).
+const NoFollowForTest = true

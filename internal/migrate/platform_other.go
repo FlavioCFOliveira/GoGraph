@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // holdLockAcrossRename reports whether the source lock may stay held while
@@ -17,7 +19,7 @@ const holdLockAcrossRename = false
 // acquireLock creates the previous engine's WAL lock file with O_EXCL, the
 // best-effort exclusion store/wal uses where flock(2) is unavailable.
 func acquireLock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := storefile.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, ErrStoreLocked

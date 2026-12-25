@@ -208,6 +208,7 @@ text, and `errors.Is` matches it.
 | Error | Cause | Action |
 |---|---|---|
 | `ErrInvalidConfig` | `<store>` is not a directory. (A missing `-store` or an out-of-range `-memory-mib` is refused by the command before `migrate.Migrate` runs, with a plain message.) | Correct the command line. |
+| `store.ErrUnsafeFile` | A name of the store, in `<store>` or in `snapshot/`, is a symbolic link, a named pipe or another special file; the message names it. v0.19.0 followed a link in the place of `wal.d/` or `snapshot/`. | Put the directory or the file itself in the place of the link, or mount it there; rerun. |
 | `ErrNotFound` | `<store>` does not exist, or holds neither a snapshot nor a WAL. | Check the path. |
 | `ErrAlreadyMigrated` | `<store>` already holds a paged store, and no migration of it is unfinished. | None; open it with `store.OpenCtx`. |
 | `ErrStoreInTheWay` | A store in `<store>` or in `<store>.migrating` keeps the run from going on: two different stores, an old store that has changed since, or one that no migration is building. | Follow the message: it says which directory to move away. Keep it until you have compared it with the migrated store. |

@@ -2,6 +2,7 @@ package store
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -88,6 +89,14 @@ type LogDamageError = wal.LogDamageError
 // MixedFilesError reports files of a store that do not belong together, as after a copy of
 // an open store or a restore of single files. It is [pagefile.MixedFilesError].
 type MixedFilesError = pagefile.MixedFilesError
+
+// ErrUnsafeFile is wrapped by [*UnsafeFileError]. Test for it with errors.Is.
+var ErrUnsafeFile = storefile.ErrUnsafe
+
+// UnsafeFileError reports a path of a store that holds something else than the store keeps there:
+// a symbolic link, a named pipe, a device, a directory in the place of a file. Only the store
+// directory itself may be a symbolic link. Nothing was written, and nothing waited for.
+type UnsafeFileError = storefile.Error
 
 // SharedFilesError reports a file of a store with a second hard link. It is
 // [pagefile.SharedFilesError].

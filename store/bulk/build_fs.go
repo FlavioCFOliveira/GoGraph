@@ -130,8 +130,7 @@ func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		parent := filepath.Dir(filepath.Clean(dir))
-		if _, err := f.dirs.ReadDir(parent); err != nil {
+		if err := claimdir.CheckParent(f.dirs, dir); err != nil {
 			return t, fmt.Errorf("bulk: create build target: parent: %w", err)
 		}
 		// The mark of the creation goes into it before its name is made durable (builder.open).

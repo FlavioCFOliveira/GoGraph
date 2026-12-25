@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // File is an open data file as the paged engine uses it: positional page
@@ -112,8 +114,10 @@ func (m IOMode) String() string {
 	return "IOMode(" + strconv.Itoa(int(m)) + ")"
 }
 
-// OSFS is the production [FS] over the os package. Files are opened with
-// O_NOFOLLOW where the platform has it and created with mode 0600;
+// OSFS is the production [FS] over the os package. An open never waits and
+// refuses whatever is not a regular file, a symbolic link and a named pipe
+// included, and a data file whose directory pages/ is a symbolic link
+// (internal/storefile). Files are created with mode 0600;
 // directories are created with mode 0700 (docs/storage-format-v1.md §3.1).
 // The [IOMode] is applied at open by per-platform code.
 //
@@ -134,7 +138,7 @@ func NewOSFS(logger *slog.Logger) *OSFS {
 	return &OSFS{logger: logger}
 }
 
-// OpenFile opens path with flag at mode 0600 and applies mode. When mode
+// OpenFile opens the regular file path with flag at mode 0600 and applies mode. When mode
 // cannot be applied as a hard requirement (Darwin F_NOCACHE), the file is
 // closed and the error returned; a Linux DirectIO request the file system
 // cannot honour falls back to buffered I/O with a logged warning.
@@ -142,9 +146,7 @@ func (o *OSFS) OpenFile(path string, flag int, mode IOMode) (File, error) {
 	if !mode.Valid() {
 		return nil, fmt.Errorf("pagefile: open %q: invalid I/O mode %d", path, uint8(mode))
 	}
-	// noFollow refuses a symlinked final component (ELOOP) instead of writing
-	// through it into an arbitrary process-writable file (CWE-59).
-	f, err := os.OpenFile(path, flag|noFollow, 0o600) //nolint:gosec // G304: data-file path is chosen by the store, by design
+	f, err := storefile.OpenFile(path, flag)
 	if err != nil {
 		return nil, err
 	}

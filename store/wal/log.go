@@ -2,6 +2,7 @@ package wal
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -31,20 +33,22 @@ type LogFS interface {
 type osLogFS struct{ OSIdentity }
 
 func (osLogFS) Open(path string) (io.ReadCloser, error) {
-	return os.OpenFile(path, os.O_RDONLY|walNoFollow, 0) //nolint:gosec // caller-supplied WAL path is by-design; walNoFollow rejects a symlinked final component (CWE-59)
+	f, err := storefile.OpenFile(path, os.O_RDONLY)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is no nil io.ReadCloser
+	}
+	return f, nil
 }
 
 func (osLogFS) ReadDir(dir string) ([]string, error) { return readDirNames(dir) }
 
+// readDirNames lists the segment directory dir, which may not be a symbolic link.
 func readDirNames(dir string) ([]string, error) {
-	ents, err := os.ReadDir(dir)
+	names, err := storefile.ReadDirNames(dir)
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(ents))
-	for _, e := range ents {
-		names = append(names, e.Name())
-	}
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -226,6 +230,9 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 		return e, false, fmt.Errorf("wal: open segment %q: %w", path, err)
 	}
 	defer func() { _ = rc.Close() }()
+	if err := checkSegmentLength(rc, path, fam); err != nil {
+		return e, false, err
+	}
 	br := bufio.NewReaderSize(rc, 4096)
 	var hdr [segHeaderSize]byte
 	n, rerr := io.ReadFull(br, hdr[:])
@@ -356,17 +363,28 @@ func frameVersionFamily(v uint16) (frameFamily, error) {
 // OpenLogWithOptions is [OpenLogFSWithOptions] on the operating-system
 // filesystem.
 func OpenLogWithOptions(walPath string, opts LogOptions) (*Log, error) {
-	return OpenLogFSWithOptions(osLogFS{}, walPath, opts)
+	return OpenLogCtx(context.Background(), walPath, opts)
+}
+
+// OpenLogCtx is [OpenLogWithOptions] with a context; see [OpenLogFSCtx].
+func OpenLogCtx(ctx context.Context, walPath string, opts LogOptions) (*Log, error) {
+	return OpenLogFSCtx(ctx, osLogFS{}, walPath, opts)
 }
 
 // OpenLogFSWithOptions is [OpenLogFS] with the frame version selected by opts:
 // the paged engine opens its log with [PagedVersion].
 func OpenLogFSWithOptions(fsys LogFS, walPath string, opts LogOptions) (*Log, error) {
+	return OpenLogFSCtx(context.Background(), fsys, walPath, opts)
+}
+
+// OpenLogFSCtx is [OpenLogFSWithOptions] with a context for everything that the Log reads, now and
+// later: every read ends once ctx has ended, and [Log.TailError] then wraps the error of ctx.
+func OpenLogFSCtx(ctx context.Context, fsys LogFS, walPath string, opts LogOptions) (*Log, error) {
 	fam, err := frameVersionFamily(opts.FrameVersion)
 	if err != nil {
 		return nil, err
 	}
-	return openLogFS(fsys, walPath, fam)
+	return openLogFS(withContext(ctx, fsys), walPath, fam)
 }
 
 // openLogFS is the body of [OpenLogFS] and [OpenLogFSWithOptions].
@@ -436,6 +454,9 @@ func (l *Log) Frames() iter.Seq[Frame] {
 		l.iterated = true
 		if l.streamSegments(yield) {
 			l.checkFloor()
+		}
+		if err := contextErr(l.fsys); err != nil {
+			l.tailErr = err // whatever a read that was cut looked like
 		}
 		// With no frame read — none retained, or the stream stopped at its first
 		// frame (a torn first frame of an empty active segment) — the frame

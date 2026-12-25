@@ -62,14 +62,15 @@ type TailSource struct {
 // [ErrSnapshotTooOld], [ErrMissingSnapshot]), a damaged segment set, and a log of which a
 // part is certainly missing (whole.go: [wal.ErrSegmentGap], [wal.ErrMissingControl],
 // [wal.ErrLegacyNotSealed]). The
-// source is never written: no prefix marker or control file is created.
-func OpenTail(walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error) {
+// source is never written: no prefix marker or control file is created. Every read of the log, also
+// a later one, ends with ctx.
+func OpenTail(ctx context.Context, walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error) {
 	defer metrics.Time("store.recovery.OpenTail").Stop()
 	haveManifest := m != nil
 	if m == nil {
 		m = &snapshot.Manifest{}
 	}
-	log, _, err := openWALChecked(osBackend{}, walPath, snapDir, haveManifest, m)
+	log, _, err := openWALChecked(osBackend{ctx: ctx}, walPath, snapDir, haveManifest, m)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +83,7 @@ func OpenTail(walPath, snapDir string, m *snapshot.Manifest) (*TailSource, error
 	s := &TailSource{
 		log:    log,
 		plan:   plan,
-		compat: isPreAStore(osBackend{}, walPath, haveManifest, m.Version, ctl, segmented) || needsFormatFinish(haveManifest, m.Version, ctl, segmented),
+		compat: isPreAStore(osBackend{ctx: ctx}, walPath, haveManifest, m.Version, ctl, segmented) || needsFormatFinish(haveManifest, m.Version, ctl, segmented),
 	}
 	if err := s.checkWhole(walPath, m); err != nil {
 		_ = s.Close() // read-only; the refusal is the one reported
