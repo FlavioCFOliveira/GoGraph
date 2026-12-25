@@ -65,6 +65,7 @@ func drainTx(t *testing.T, eng *cypher.Engine, query string) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBindParams_NumericTypes(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		value any
@@ -99,6 +100,7 @@ func TestBindParams_NumericTypes(t *testing.T) {
 }
 
 func TestBindParams_ListAndMap(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{
 		"list": []any{int64(1), "two", true},
 		"m":    map[string]any{"k": "v", "n": int64(99)},
@@ -116,6 +118,7 @@ func TestBindParams_ListAndMap(t *testing.T) {
 }
 
 func TestBindParams_UnsupportedType(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": complex(1.0, 2.0)}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -129,6 +132,7 @@ func TestBindParams_UnsupportedType(t *testing.T) {
 }
 
 func TestBindParams_NestedListError(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": []any{complex(1.0, 2.0)}}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -137,6 +141,7 @@ func TestBindParams_NestedListError(t *testing.T) {
 }
 
 func TestBindParams_NestedMapError(t *testing.T) {
+	t.Parallel()
 	params := map[string]any{"x": map[string]any{"k": complex(1.0, 2.0)}}
 	_, err := cypher.BindParams(params)
 	if err == nil {
@@ -149,6 +154,7 @@ func TestBindParams_NestedMapError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunAny_WithParams(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"A", "B", "C"} {
 		if err := g.AddNode(n); err != nil {
@@ -160,6 +166,7 @@ func TestRunAny_WithParams(t *testing.T) {
 }
 
 func TestRunInTxAny_WithParams(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	res, err := eng.RunInTxAny(context.Background(), "MATCH (n) RETURN n", map[string]any{"x": int32(1)})
@@ -172,6 +179,7 @@ func TestRunInTxAny_WithParams(t *testing.T) {
 }
 
 func TestRunAny_BindParamsError(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	// Passing an unsupported type should surface as an error.
@@ -182,6 +190,7 @@ func TestRunAny_BindParamsError(t *testing.T) {
 }
 
 func TestRunInTxAny_BindParamsError(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	_, err := eng.RunInTxAny(context.Background(), "MATCH (n) RETURN n", map[string]any{"x": complex(1.0, 2.0)})
@@ -195,6 +204,7 @@ func TestRunInTxAny_BindParamsError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_EdgeWithProperties(t *testing.T) {
+	t.Parallel()
 	g := newDirGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -214,6 +224,7 @@ func TestRunInTx_EdgeWithProperties(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_DetachDeleteWithEdges(t *testing.T) {
+	t.Parallel()
 	g := newDirGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -231,6 +242,7 @@ func TestRunInTx_DetachDeleteWithEdges(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_IndexSeekParameterized(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -263,6 +275,7 @@ func TestRunInTx_IndexSeekParameterized(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestRunInTx_IndexSeekLiteralString(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -285,6 +298,7 @@ func TestRunInTx_IndexSeekLiteralString(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestExplain_ParseError(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -295,6 +309,7 @@ func TestExplain_ParseError(t *testing.T) {
 }
 
 func TestExplain_DDL(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -313,6 +328,7 @@ func TestExplain_DDL(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestAggregation_Sum(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"a", "b", "c"} {
 		if err := g.AddNode(name); err != nil {
@@ -337,6 +353,7 @@ func TestAggregation_Sum(t *testing.T) {
 }
 
 func TestAggregation_Avg(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"x", "y"} {
 		if err := g.AddNode(name); err != nil {
@@ -361,6 +378,7 @@ func TestAggregation_Avg(t *testing.T) {
 }
 
 func TestAggregation_Min(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"p", "q", "r"} {
 		if err := g.AddNode(name); err != nil {
@@ -385,6 +403,7 @@ func TestAggregation_Min(t *testing.T) {
 }
 
 func TestAggregation_Max(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"u", "v", "w"} {
 		if err := g.AddNode(name); err != nil {
@@ -409,6 +428,7 @@ func TestAggregation_Max(t *testing.T) {
 }
 
 func TestAggregation_Collect(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, name := range []string{"aa", "bb"} {
 		if err := g.AddNode(name); err != nil {
@@ -438,6 +458,7 @@ func TestAggregation_Collect(t *testing.T) {
 // in internal_coverage_test.go because the IR aggregation detector does not yet
 // include them in aggFunctions).
 func TestAggregation_SumCount(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for i, name := range []string{"n1", "n2", "n3"} {
 		if err := g.AddNode(name); err != nil {
@@ -466,6 +487,7 @@ func TestAggregation_SumCount(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBuildIRProjection_PropertyAccess(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)

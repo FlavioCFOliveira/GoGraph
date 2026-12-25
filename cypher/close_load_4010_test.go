@@ -21,6 +21,7 @@ import (
 // unmapped page killed the process.
 func TestStatementsWhileStoreCloses_4010(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	for range testfw.AtLeast(env.Rand(), 5) {
 		eng := closedEngine3999(t)
 		ctx := context.Background()

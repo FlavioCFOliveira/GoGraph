@@ -69,6 +69,7 @@ func leafID(i int) string {
 // scale via the public knob. Pre-fix the evaluator built the full list and
 // Result.Err() was nil; post-fix it carries the typed cap error.
 func TestEngine_PatternCompBudget_TripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		degree = 64
 		budget = 8
@@ -95,6 +96,7 @@ func TestEngine_PatternCompBudget_TripsBoundedError(t *testing.T) {
 // examples. The centre node yields a `degree`-element list; every leaf yields an
 // empty list (no outgoing edges).
 func TestEngine_PatternCompBudget_DefaultAllowsSmall(t *testing.T) {
+	t.Parallel()
 	const degree = 6
 	g := newStar(t, degree)
 	eng := cypher.NewEngine(g) // default budget
@@ -141,6 +143,7 @@ func TestEngine_PatternCompBudget_DefaultAllowsSmall(t *testing.T) {
 // MaxCollectItemsUnlimited disables the budget, so a comprehension over an anchor
 // whose degree exceeds a small budget returns the full list with no error.
 func TestEngine_PatternCompBudget_UnlimitedOptOut(t *testing.T) {
+	t.Parallel()
 	const degree = 64
 	g := newStar(t, degree)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{

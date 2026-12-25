@@ -23,8 +23,9 @@ import (
 )
 
 // prefixSeekPop is above rangeSeekMinLabelPopulation so the gate's population
-// floor is not what declines a case under test.
-const prefixSeekPop = 2000
+// floor is not what declines a case under test, and large enough for the hundred names
+// of "name00" to stay under the share of the label a range seek may read.
+const prefixSeekPop = 1200
 
 // buildPrefixSeekEngine seeds :PfxPerson nodes with a sortable "name" and an
 // unindexed "note" carrying the same value, then creates the bound string btree

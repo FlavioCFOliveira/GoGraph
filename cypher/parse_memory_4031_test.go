@@ -54,12 +54,13 @@ func liveHeapDuring(run func()) int64 {
 	go func() {
 		most := int64(0)
 		for {
+			start := time.Now()
 			most = max(most, live())
 			select {
 			case <-done:
 				highest <- most
 				return
-			case <-time.After(5 * time.Millisecond):
+			case <-time.After(max(5*time.Millisecond, 2*time.Since(start))): // leave most of the time to run
 			}
 		}
 	}()
@@ -72,10 +73,13 @@ func liveHeapDuring(run func()) int64 {
 // more than the budget. One of these texts holds some 210 MiB while it is parsed, so two
 // never fit, and every statement still ends with its result.
 func TestParseMemoryOfClients(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !InOwnProcess(t, ExactLiveHeap) {
+		return
+	}
 	const budget = 256 << 20
 	const items = 88_000
-	eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: time.Minute})
+	eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: time.Hour})
 	texts := []string{longList(items), longList(items - 1), longList(items - 2), longList(items - 3)}
 	errs := make([]error, len(texts))
 	live := liveHeapDuring(func() {
@@ -171,11 +175,11 @@ var parseEntries = []struct {
 // pool is full: the parse is refused, or waits until its context ends, and it runs once
 // there is room.
 func TestParseMemoryIsReserved(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const budget = 64 << 20
 	for _, entry := range parseEntries {
 		t.Run(entry.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: -1})
 			_, hold, err := eng.memPool.Begin(t.Context(), budget, 0, 0)
 			if err != nil {
@@ -208,7 +212,7 @@ func TestParseMemoryIsReserved(t *testing.T) {
 // TestParseMemoryWithResultOpen pins that a parse that needs the memory of a result its
 // own goroutine keeps open ends with the typed error, and runs once the result is closed.
 func TestParseMemoryWithResultOpen(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const budget = 24 << 20
 	eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: 50 * time.Millisecond}, mem3378SortSetup...)
 	open, err := eng.RunStreamed(t.Context(), mem3378Sort, nil)
@@ -239,7 +243,10 @@ func TestParseMemoryWithResultOpen(t *testing.T) {
 // statement, or over the whole pool, is refused before the parse takes the memory, and
 // that a chain that is too deep keeps its own error.
 func TestParseMemoryThatCannotFit(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !InOwnProcess(t, ExactLiveHeap) {
+		return
+	}
 	for name, opts := range map[string]EngineOptions{
 		"statement limit": {MaxStatementMemory: 64 << 20},
 		"pool":            {MemoryBudget: 64 << 20, MemoryAdmissionWait: time.Hour},
@@ -271,7 +278,7 @@ func TestParseMemoryThatCannotFit(t *testing.T) {
 // TestParseMemoryIsReleased pins that a parse gives back what it reserved whatever it
 // ends with, and that an engine without a budget refuses none.
 func TestParseMemoryIsReleased(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := mem3378Engine(t, &EngineOptions{})
 	for name, q := range map[string]string{
 		"result":         longList(20_000),
@@ -293,7 +300,7 @@ func TestParseMemoryIsReleased(t *testing.T) {
 // of the same text by another caller, which may be waiting for memory, ends with its own
 // context.
 func TestPlanBuildWaiterStopsWithItsContext(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := newPlanBuildGroup()
 	started, finish, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
@@ -322,6 +329,7 @@ func TestPlanBuildWaiterStopsWithItsContext(t *testing.T) {
 // and only an entry over the part of a whole shard is not kept.
 func TestPlanCacheBoundsItsBytes(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	const capacity = 40
 	c := newPlanCacheWithShards(capacity, 4)
@@ -370,6 +378,9 @@ func TestPlanCacheBoundsItsBytes(t *testing.T) {
 // what is held, and not the garbage made beside it.
 func TestLiveHeapDuringSeesWhatIsHeld(t *testing.T) {
 	testfw.Begin(t)
+	if !InOwnProcess(t, ExactLiveHeap) {
+		return
+	}
 	const held, garbage = 64 << 20, 400 << 20
 	got := liveHeapDuring(func() {
 		kept := make([][]byte, 0, held>>20)

@@ -26,7 +26,7 @@ func (r panickingRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 // the engine recovers, leaves nothing reserved: neither by an evaluation with an account
 // of its own, nor by the account of a statement, nor by the charge of a long plan.
 func TestPanicReturnsTheMemoryOfTheStatement(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const big = "reduce(s = 'a', i IN range(1, 20) | s + s)"
 	// Long enough to be charged, and no longer: a panic leaves the operators to a
 	// finalizer, and the leak check cannot read a stack of more than 100 frames.
@@ -64,7 +64,7 @@ func TestPanicReturnsTheMemoryOfTheStatement(t *testing.T) {
 			"PROFILE": func(e *Engine) error { return drain(e.Run(ctx, "PROFILE "+q, nil)) },
 		} {
 			t.Run(name+"/"+way, func(t *testing.T) {
-				testfw.Begin(t)
+				t.Parallel()
 				e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{
 					Registry: panickingRegistry{funcs.DefaultRegistry}, MemoryBudget: 256 << 20, MemoryAdmissionWait: -1,
 				})

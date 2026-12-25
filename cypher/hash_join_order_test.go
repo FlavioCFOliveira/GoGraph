@@ -114,6 +114,10 @@ func hashJoinOrderRun(t *testing.T, eng *Engine, q string, params map[string]any
 // TestHashJoinOrder_SequenceMatchesNestedLoop is the order-preservation gate. Any
 // change that lets the operator pick its build side by cardinality fails here.
 func TestHashJoinOrder_SequenceMatchesNestedLoop(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	unwindRows := make([]any, 0, 40)
 	for i := 0; i < 40; i++ {
 		unwindRows = append(unwindRows, map[string]any{"a": int64(i % 13)})
@@ -218,11 +222,11 @@ func TestHashJoinOrder_SequenceMatchesNestedLoop(t *testing.T) {
 		},
 	}
 
+	// Both arms of every case read ONE graph: twin paged stores assign node ids in no
+	// fixed order, so a twin's scan order is not the other's.
+	g := hashJoinOrderFixture(t, 150)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Both arms read ONE graph: twin paged stores assign node ids in no
-			// fixed order, so a twin's scan order is not the other's.
-			g := hashJoinOrderFixture(t, 150)
 			on := NewEngine(g)
 			off := NewEngineWithOptions(g, EngineOptions{DisableHashJoin: true})
 

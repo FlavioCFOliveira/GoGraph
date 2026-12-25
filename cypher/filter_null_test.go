@@ -70,6 +70,7 @@ func singleName(t *testing.T, res *cypher.Result, col string) string {
 // TestFilterNull_IsNull verifies that IS NULL matches only the node whose age
 // property is absent ("bob").
 func TestFilterNull_IsNull(t *testing.T) {
+	t.Parallel()
 	g := newNullTestGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -92,6 +93,7 @@ func TestFilterNull_IsNull(t *testing.T) {
 // TestFilterNull_IsNotNull verifies that IS NOT NULL matches only the node
 // that has an age value ("alice").
 func TestFilterNull_IsNotNull(t *testing.T) {
+	t.Parallel()
 	g := newNullTestGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -115,6 +117,7 @@ func TestFilterNull_IsNotNull(t *testing.T) {
 // Per Cypher three-valued logic, NULL = NULL evaluates to NULL (not TRUE), so
 // no row passes the filter.
 func TestFilterNull_EqualNull(t *testing.T) {
+	t.Parallel()
 	g := newNullTestGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -138,6 +141,7 @@ func TestFilterNull_EqualNull(t *testing.T) {
 // only "alice". "bob" has no age; NULL > 25 evaluates to NULL which is not
 // truthy, so that row is excluded.
 func TestFilterNull_CompareWithMissing(t *testing.T) {
+	t.Parallel()
 	g := newNullTestGraph(t)
 	eng := cypher.NewEngine(g)
 

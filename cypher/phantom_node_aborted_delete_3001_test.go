@@ -18,6 +18,7 @@ import (
 )
 
 func TestReadTx_RolledBackDeleteOfYoungNodeStaysInvisible_3001(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name  string

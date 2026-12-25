@@ -117,7 +117,7 @@ func (c *looksContext) Err() error {
 // a long statement: it stops there, with the error of the context, and looks often enough
 // that no stage goes on for long.
 func TestCompilationEndsWithItsContext(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 	q := "WITH [1] AS a RETURN size([0" + strings.Repeat(",1", 20_000) + "]) AS x, " +
 		strings.Repeat("EXISTS{WITH ", 20) + "a" + strings.Repeat(" AS a RETURN a}", 20) + " AS y"

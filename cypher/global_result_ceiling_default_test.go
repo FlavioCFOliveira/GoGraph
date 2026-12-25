@@ -56,6 +56,7 @@ func TestResolveGlobalMaxResultBytes_NoMemoryLimit(t *testing.T) {
 // pinning them stops a future tuning pass from setting the aggregate below the
 // per-query cap, which would make every maximal single query fail.
 func TestGlobalResultCeiling_AggregateExceedsPerQueryBound(t *testing.T) {
+	t.Parallel()
 	if DefaultGlobalMaxResultBytes <= DefaultMaxResultBytes {
 		t.Errorf("DefaultGlobalMaxResultBytes (%d) must exceed DefaultMaxResultBytes (%d): "+
 			"an aggregate ceiling at or below the per-query budget would reject a single "+

@@ -140,10 +140,8 @@ func TestConcurrent_ParallelBackfill_NoStarvation(t *testing.T) {
 	// Seed > backfillParallelMinNodes (8192) labelled+named nodes so CREATE INDEX
 	// engages the parallel backfill phase.
 	const n = 12_000
-	for i := 0; i < n; i++ {
-		if _, err := eng.RunInTxAny(ctx, fmt.Sprintf("CREATE (:P {name:'p%d'})", i), nil); err != nil {
-			t.Fatalf("seed %d: %v", i, err)
-		}
+	if _, err := eng.RunInTxAny(ctx, fmt.Sprintf("UNWIND range(1, %d) AS i CREATE (:P {name: 'p' + toString(i)})", n), nil); err != nil {
+		t.Fatalf("seed: %v", err)
 	}
 
 	var readsDuringBuild int64

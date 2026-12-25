@@ -20,7 +20,7 @@ import (
 )
 
 func TestClauseIsolation_3732(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	cases := []struct {
 		name   string
 		setup  []string
@@ -145,7 +145,7 @@ var eagerLine = regexp.MustCompile(`(?m)\bEager$`)
 // common bulk-write shapes stream as before; an Eager there would materialise
 // every row and could hit the Eager row cap.
 func TestClauseIsolationPlacement_3732(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	cases := []struct {
 		stmt  string
 		eager bool

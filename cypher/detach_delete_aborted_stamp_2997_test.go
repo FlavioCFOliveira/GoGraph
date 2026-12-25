@@ -30,6 +30,7 @@ import (
 )
 
 func TestDetachDelete_RefusedOverArcCommittedAfterSnapshot(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		// abortedAppend runs an append onto the hub between the peer's commit and

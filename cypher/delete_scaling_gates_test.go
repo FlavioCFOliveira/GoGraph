@@ -4,7 +4,7 @@ package cypher_test
 
 // delete_scaling_gates_test.go — the rmp #2400 / #2418 cycle gates and their
 // power control. What they guard, why the gated statistic is the allocation
-// ratio and why they must not run in parallel is in delete_scaling_test.go.
+// ratio and why each runs in a process of its own is in delete_scaling_test.go.
 //
 // Layer: short, uninstrumented build only (`//go:build !race`). The gated
 // statistic is allocation volume, which the race detector changes (it disables
@@ -15,8 +15,11 @@ package cypher_test
 // power control still gate every push, together.
 
 import (
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
 
 func cpuOf(s []cycleSample) []time.Duration {
@@ -44,26 +47,31 @@ func processOf(s []cycleSample) []uint64 {
 }
 
 // allocRatio is THE gated statistic (rmp #2589): the bytes the last wipe
-// allocated over the bytes the first did, each counted by [wipeAlloc], so that
-// the engine's background goroutines do not move it (rmp #3829).
+// allocated over the most any wipe of the first half did, each counted by
+// [wipeAlloc], so that the engine's background goroutines do not move it (rmp #3829).
+// Not over the first wipe alone: the first ones may allocate up to a quarter less than
+// those that follow, which are equal (rmp #3623). A cost that
+// grows with every cycle doubles from the third to the sixth.
 func allocRatio(v []uint64) float64 {
-	return float64(v[len(v)-1]) / float64(v[0])
+	return float64(v[len(v)-1]) / float64(slices.Max(v[:len(v)/2]))
 }
 
 // TestDeleteDoesNotDegradeAcrossCycles is the rmp #2400 gate: wiping a fixed
 // number of nodes must cost the same however many nodes were deleted before it.
-//
-// Deliberately NOT parallel — see the file header.
 func TestDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
-	got := deleteCycles(t, 20_000, 5_000, 6, false, false, true)
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
+	got := deleteCycles(t, 5_000, 1_250, 6, false, false, true)
 	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
 	r := allocRatio(alloc)
 	if r > maxAllocRatio {
-		t.Fatalf("DELETE wipe ALLOCATION grew %.2fx from the first cycle to the last (limit %.1fx); "+
+		t.Fatalf("DELETE wipe ALLOCATION grew %.2fx from the first cycles to the last (limit %.1fx); "+
 			"per-cycle bytes %v. The bytes the wipe itself allocates cannot be moved by machine load, so this is the "+
 			"engine (rmp #2589). Diagnostics: process bytes %v, CPU %v, wall %v", r, maxAllocRatio, alloc, processOf(got), cpu, wall)
 	}
-	t.Logf("DELETE per-cycle alloc %v (last/first %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
+	t.Logf("DELETE per-cycle alloc %v (last/first half %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
 		alloc, r, cpu, ratio(cpu), wall, ratio(wall))
 }
 
@@ -71,18 +79,20 @@ func TestDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
 // carry relationships — the question section 8 of the assessment left open
 // (rmp #2418). It degraded identically before the fix: 107 ms rising to 503 ms
 // across five cycles.
-//
-// Deliberately NOT parallel — see the file header.
 func TestDetachDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	got := deleteCycles(t, 5_000, 1_000, 6, true, false, true)
 	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
 	r := allocRatio(alloc)
 	if r > maxAllocRatio {
-		t.Fatalf("DETACH DELETE wipe ALLOCATION grew %.2fx from the first cycle to the last "+
+		t.Fatalf("DETACH DELETE wipe ALLOCATION grew %.2fx from the first cycles to the last "+
 			"(limit %.1fx); per-cycle bytes %v. Diagnostics: process bytes %v, CPU %v, wall %v",
 			r, maxAllocRatio, alloc, processOf(got), cpu, wall)
 	}
-	t.Logf("DETACH DELETE per-cycle alloc %v (last/first %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
+	t.Logf("DETACH DELETE per-cycle alloc %v (last/first half %.2fx); CPU %v (%.2fx); wall %v (%.2fx)",
 		alloc, r, cpu, ratio(cpu), wall, ratio(wall))
 }
 
@@ -92,19 +102,21 @@ func TestDetachDeleteDoesNotDegradeAcrossCycles(t *testing.T) {
 //
 // Without it the two gates are unfalsifiable in a green tree — the engine is
 // flat, the pre-fix build cannot be rebuilt, and a gate that has quietly lost
-// its power reads exactly like a gate that is passing. Cycle i wipes i×2 000
+// its power reads exactly like a gate that is passing. Cycle i wipes i×4 000
 // nodes, so the last cycle does 6x the first cycle's work. The bytes the wipe
 // allocates grow less than that, because each cycle also has a fixed cost: the
-// ratio was 3.6 to 6.4 over 50 runs on a saturated host, against 0.99 to 1.21 for
+// ratio was 1.73 to 2.08 over 20 runs on a loaded host, against 0.98 to 1.21 for
 // the healthy gates.
 //
 // A failure here means the short-layer gates can no longer see a
 // pre-fix-shaped regression, which is worse than a flaky gate: FIX THE GATE,
 // do not delete this test.
-//
-// Deliberately NOT parallel — see the file header.
 func TestDeleteCycleGateDetectsDegradation(t *testing.T) {
-	got := deleteCycles(t, 2_000, 1_000, 6, true, true, true)
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
+	got := deleteCycles(t, 4_000, 2_000, 6, true, true, true)
 	alloc, cpu, wall := allocOf(got), cpuOf(got), wallOf(got)
 	r := allocRatio(alloc)
 	if r <= maxAllocRatio {
@@ -113,6 +125,6 @@ func TestDeleteCycleGateDetectsDegradation(t *testing.T) {
 			"power; per-cycle bytes %v. Diagnostics: process bytes %v, CPU %v, wall %v",
 			r, maxAllocRatio, alloc, processOf(got), cpu, wall)
 	}
-	t.Logf("degrading control: per-cycle alloc %v (last/first %.2fx, gate %.1fx); CPU %v (%.2fx); wall %v",
+	t.Logf("degrading control: per-cycle alloc %v (last/first half %.2fx, gate %.1fx); CPU %v (%.2fx); wall %v",
 		alloc, r, maxAllocRatio, cpu, ratio(cpu), wall)
 }

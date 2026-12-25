@@ -69,6 +69,7 @@ func totalTop() *ir.Top {
 }
 
 func TestSuppressReorder_OperatorClasses(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		spine []ir.LogicalPlan
@@ -152,6 +153,7 @@ func TestSuppressReorder_OperatorClasses(t *testing.T) {
 // cover and id/elementId pinning prove totality; a partial cover, a property
 // key, or an empty key list do not.
 func TestIsTotalOrderSort_Provable(t *testing.T) {
+	t.Parallel()
 	elementIDCall := func(v string) ast.Expression {
 		return &ast.FunctionInvocation{Name: "elementId", Args: []ast.Expression{varExpr(v)}}
 	}

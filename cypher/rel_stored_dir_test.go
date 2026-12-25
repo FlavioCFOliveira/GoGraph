@@ -382,8 +382,12 @@ func relDirRunRows(t *testing.T, eng *Engine, q string) []string {
 // fixture and every query, the plan-resolved orientation must produce exactly
 // the rows the per-row ladder produces.
 //
-// Not parallel: it flips a process-wide plan-build switch.
+// It flips a process-wide plan-build switch, in a process of its own.
 func TestRelStoredDir_DifferentialAgainstLadder(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	for _, fx := range relDirFixtures {
 		for _, tc := range relDirQueries {
 			t.Run(fx.name+"/"+tc.name, func(t *testing.T) {

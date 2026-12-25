@@ -57,6 +57,7 @@ func hopWant(i int) string {
 // and the two-hop shape with relationship bindings, whose bind programs are now
 // reused across executions — and that the reuse happened.
 func TestBuildCost3338_ParamsAcrossExecutions(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	for _, i := range []int{3, 97, 3, 50, 0} {
 		p := map[string]expr.Value{"id": expr.StringValue(fmt.Sprintf("c%d", i))}
@@ -90,6 +91,7 @@ func TestBuildCost3338_ParamsAcrossExecutions(t *testing.T) {
 // reconstructs, and a relationship that did not exist when the program was
 // stored.
 func TestBuildCost3338_SnapshotAfterWrite(t *testing.T) {
+	t.Parallel()
 	h := hopEngine(t)
 	p := map[string]expr.Value{"key": expr.StringValue("k4")}
 	if got := reuseRows(t, h, hopQuery, p); got != hopWant(4) {
@@ -119,6 +121,7 @@ func TestBuildCost3338_SnapshotAfterWrite(t *testing.T) {
 // because the DDL runs on a second engine over the same graph — neither loses
 // nor adds a row.
 func TestBuildCost3338_IndexDDLBetweenExecutions(t *testing.T) {
+	t.Parallel()
 	e, ddl := pointLookupEngine(t)
 	id := map[string]expr.Value{"id": expr.StringValue("c21")}
 	want := `"c21"|"o21"|21|2012|`
@@ -142,6 +145,7 @@ func TestBuildCost3338_IndexDDLBetweenExecutions(t *testing.T) {
 // the statement clock gets a new instant per statement: the clock stays bound
 // per execution.
 func TestBuildCost3338_StatementClockPerExecution(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	const q = `MATCH (c:Contract {contractId: $id}) RETURN c.object AS o, datetime() AS now, datetime() = datetime() AS same`
 	id := map[string]expr.Value{"id": expr.StringValue("c1")}
@@ -166,6 +170,7 @@ func TestBuildCost3338_StatementClockPerExecution(t *testing.T) {
 // over one cached plan of each shape, each with its own parameters, and checks
 // every answer; under -race it also proves the shared artefacts are read-only.
 func TestBuildCost3338_ConcurrentExecutionsOfOneCachedPlan(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	h := hopEngine(t)
 	const workers, rounds = 8, 12

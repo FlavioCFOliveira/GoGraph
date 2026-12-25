@@ -69,6 +69,7 @@ func relabelHot(t *testing.T, e *Engine, keep int) {
 // The `fresh` row is the other direction and is not decoration. A screen that
 // demoted everything would satisfy every other row in this table.
 func TestStatsRelabelFreshness_EveryRouteThatInvalidatesTheMCVDemotes(t *testing.T) {
+	t.Parallel()
 	const (
 		hot  = 1000
 		cold = 400
@@ -150,6 +151,7 @@ func runRelabelRoute(t *testing.T, e *Engine, q string) {
 // surfaces against a demoted verdict. What is new at rmp #2785 is which mutations
 // produce that verdict, not how one is drawn.
 func TestStatsRelabelFreshness_TheRenderedFigureFollowsTheVerdict(t *testing.T) {
+	t.Parallel()
 	t.Run("relabelled", func(t *testing.T) {
 		e := seedMCVEngine(t, 1000, 400)
 		relabelHot(t, e, 10)
@@ -184,6 +186,7 @@ func TestStatsRelabelFreshness_TheRenderedFigureFollowsTheVerdict(t *testing.T) 
 // The premise is asserted rather than assumed, because a fixture that drifted over
 // the threshold would leave this gate passing while testing the opposite claim.
 func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *testing.T) {
+	t.Parallel()
 	const (
 		hot     = 1000
 		cold    = 400
@@ -227,6 +230,7 @@ func TestStatsRelabelFreshness_ARelabelInsideTheFiringRegionIsStillTrusted(t *te
 // threshold. A formulation that took the larger of the two, or that screened them
 // separately, would pass every other row here.
 func TestStatsSnapshotFresh_TheDriftNumeratorArithmetic(t *testing.T) {
+	t.Parallel()
 	// The threshold is 0.09609375 of N, and N is the smaller of n0 and the live
 	// population when the latter is known.
 	for _, tc := range []struct {

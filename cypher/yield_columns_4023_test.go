@@ -77,7 +77,7 @@ func yieldRows(res *cypher.Result, err error) ([]string, error) {
 }
 
 func TestYieldBindsTheYieldedColumns(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const call = "CALL t.three() YIELD "
 	cases := []struct {
 		query  string
@@ -139,7 +139,7 @@ func TestYieldBindsTheYieldedColumns(t *testing.T) {
 	shared := yieldEngine(t) // for the statements that write nothing
 	for _, tc := range cases {
 		t.Run(tc.query, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			engine := func() *cypher.Engine {
 				if tc.writes {
 					return yieldEngine(t)
@@ -178,7 +178,7 @@ func TestYieldBindsTheYieldedColumns(t *testing.T) {
 
 // TestYieldOfABuiltinProcedure is the statement of the report.
 func TestYieldOfABuiltinProcedure(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngine(lpgtest.StringFloat64(t))
 	if err := finishShape(e.RunInTx(t.Context(), "CREATE INDEX ix FOR (n:A) ON (n.k)", nil)); err != nil {
 		t.Fatal(err)

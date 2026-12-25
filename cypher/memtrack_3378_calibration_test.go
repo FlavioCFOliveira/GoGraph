@@ -10,7 +10,8 @@ package cypher
 // heap's object sizes (it disables the tiny allocator); its 100 000-entity
 // setup also took 115 s under -race against 1.9 s without it (rmp #3597). The
 // Makefile's test-uninstrumented phase runs this package without the race
-// detector on every `make ci`. Not parallel: it reads the live heap.
+// detector on every `make ci`. It reads the live heap of a process of
+// its own.
 
 import (
 	"context"
@@ -37,6 +38,10 @@ func liveHeap3378() int64 {
 // name variant, each with a DISTINCT collect of tax numbers (DECISION 3942 S1,
 // target band [0.5, 1.5]).
 func TestMemtrackCalibrationQ073(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const entities = 100_000
 	eng := mem3378Engine(t, &EngineOptions{},
 		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:Entity {nif: 'PT' + toString(500000000 + i),

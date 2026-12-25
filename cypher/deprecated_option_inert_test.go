@@ -72,6 +72,7 @@ func buildInertOptionFixture(t *testing.T) *lpg.Graph[string, float64] {
 // changes nothing: every capacity produces byte-identical results AND a
 // byte-identical plan for every query.
 func TestEdgeTypeFilterCacheCapacityOptionIsInert(t *testing.T) {
+	t.Parallel()
 	// Zero (the "use the default" encoding), negative (the misconfiguration the
 	// retired constructor clamped), one (the capacity that used to force an
 	// eviction on every second type set), the published default, and an absurdly

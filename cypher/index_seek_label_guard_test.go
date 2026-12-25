@@ -34,6 +34,7 @@ import "testing"
 // TestIndexSeek_LabelGuard_CommittedRemovalIsRespected is the reproduction. It fails
 // against the pre-fix build with `count = 1` and a self-contradictory row.
 func TestIndexSeek_LabelGuard_CommittedRemovalIsRespected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -92,6 +93,7 @@ func TestIndexSeek_LabelGuard_CommittedRemovalIsRespected(t *testing.T) {
 //
 // Before the fix this returned one row whose labels(n) was the EMPTY LIST.
 func TestIndexSeek_LabelGuard_RowIsSelfConsistent(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, uniqueSetup...)
 	t1, t2 := beginTwo(t, ctx, eng)
 	if err := execInTx(t1, `MATCH (b:Person {k:'b'}) REMOVE b:Person`); err != nil {
@@ -129,6 +131,7 @@ func TestIndexSeek_LabelGuard_RowIsSelfConsistent(t *testing.T) {
 // Without it, "no wrong answers" would be satisfied by a fix that stopped using the
 // index at all — or worse, by one that dropped correct rows.
 func TestIndexSeek_LabelGuard_StillSeeksWhenSound(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT person_email_uq ON (n:Person) ASSERT n.email IS UNIQUE`,
 		`CREATE (a:Person {k:'a', email:'a@x'})`,

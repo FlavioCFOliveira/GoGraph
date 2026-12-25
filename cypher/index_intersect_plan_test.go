@@ -26,7 +26,9 @@ import (
 // iiPop is the :Doc population — above rangeSeekMinLabelPopulation so the shipped
 // per-conjunct gate can admit, and large enough that a conjunction is far more
 // selective than either conjunct alone.
-const iiPop = 20_000
+// Every node costs several milliseconds under -race, so the tests take a tenth of what
+// the benchmarks measure (iiBenchPop); the shares of the label are the same.
+const iiPop = 2_000
 
 // iiRow mirrors one fixture node, so the oracle is computed from what the test
 // itself wrote rather than from anything the engine reports.
@@ -39,11 +41,11 @@ type iiRow struct {
 // properties and one indexed string property. `a` cycles fast and `b` cycles slow,
 // so `a < 10 AND b < 30` is satisfied by a small intersection while each conjunct
 // alone covers far more of the label.
-func iiFixture(t testing.TB) (*lpg.Graph[string, float64], []iiRow) {
+func iiFixture(t testing.TB, pop int) (*lpg.Graph[string, float64], []iiRow) {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	rows := make([]iiRow, 0, iiPop)
-	for i := 0; i < iiPop; i++ {
+	rows := make([]iiRow, 0, pop)
+	for i := 0; i < pop; i++ {
 		key := fmt.Sprintf("d%06d", i)
 		if err := g.AddNode(key); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -51,7 +53,7 @@ func iiFixture(t testing.TB) (*lpg.Graph[string, float64], []iiRow) {
 		if err := g.SetNodeLabel(key, "Doc"); err != nil {
 			t.Fatalf("SetNodeLabel: %v", err)
 		}
-		r := iiRow{a: int64(i % 1000), b: int64(i / 20), s: fmt.Sprintf("s%06d", i)}
+		r := iiRow{a: int64(i % 1000), b: int64(i * 1000 / pop), s: fmt.Sprintf("s%06d", i)}
 		if err := g.SetNodeProperty(key, "a", lpg.Int64Value(r.a)); err != nil {
 			t.Fatalf("SetNodeProperty a: %v", err)
 		}
@@ -121,7 +123,7 @@ const composedMarker = "∩ range="
 // TestIndexIntersect_ComposesTwoIndexes is the core gate for #2134.
 func TestIndexIntersect_ComposesTwoIndexes(t *testing.T) {
 	t.Parallel()
-	g, rows := iiFixture(t)
+	g, rows := iiFixture(t, iiPop)
 	on := iiEngine(t, g, false)
 	off := iiEngine(t, g, true)
 
@@ -141,18 +143,18 @@ func TestIndexIntersect_ComposesTwoIndexes(t *testing.T) {
 		// ACROSS index types: the numeric companion ANDed with a string btree. This
 		// is the composite-index equivalent achieved with no composite index type.
 		name:        "numeric_and_string",
-		query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000300" RETURN n.s AS s`,
+		query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000030" RETURN n.s AS s`,
 		wantCompose: true,
-		keep:        func(r iiRow) bool { return r.a < 10 && r.s < "s000300" },
+		keep:        func(r iiRow) bool { return r.a < 10 && r.s < "s000030" },
 	}, {
 		// A third conjunct whose own range covers most of the label fails the shipped
 		// per-conjunct gate, so it is left to the residual Filter while the other two
 		// still compose. Composing selectively is the point: a broad conjunct would
 		// cost more to probe and AND than the rows it removes.
 		name:        "third_conjunct_too_broad_is_left_to_the_filter",
-		query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s019000" RETURN n.s AS s`,
+		query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s001900" RETURN n.s AS s`,
 		wantCompose: true,
-		keep:        func(r iiRow) bool { return r.a < 10 && r.b < 30 && r.s < "s019000" },
+		keep:        func(r iiRow) bool { return r.a < 10 && r.b < 30 && r.s < "s001900" },
 	}, {
 		// A two-sided range on ONE property is not a composition: it is the shipped
 		// single-property range seek, and it must stay that way (no regression).

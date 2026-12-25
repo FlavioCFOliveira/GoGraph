@@ -25,6 +25,7 @@ import (
 // over random multigraphs with loops, parallel relationships and unmatched rows.
 func TestReversedNamedPath_ListsTheWrittenOrder(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rnd := env.Rand()
 	const (
 		forth = `[n IN nodes(p) | n.i] AS n, [r IN relationships(p) | r.i] AS r, length(p) AS l`

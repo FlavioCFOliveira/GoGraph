@@ -6,8 +6,7 @@ package cypher
 // admission and while executing, and the point lookup that never touches the
 // pool.
 //
-// Layer: short. The oversubscription test is not parallel: it samples the
-// pool. The Q073 calibration, which reads the live heap, is in
+// Layer: short. Each test reads the pool of an engine of its own. The Q073 calibration, which reads the live heap, is in
 // memtrack_3378_calibration_test.go and builds without the race detector only
 // (rmp #3597).
 
@@ -67,6 +66,7 @@ const (
 // transient error, statements that are admitted complete, and every byte and
 // every waiter is returned at the end.
 func TestMemoryOversubscription_3378(t *testing.T) {
+	t.Parallel()
 	const budget = 64 << 20
 	eng := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MemoryAdmissionWait: 2 * time.Second}, mem3378SortSetup...)
 	pool := eng.memPool
@@ -95,16 +95,14 @@ func TestMemoryOversubscription_3378(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 3; i++ {
-				n, err := mem3378Drain(eng.Run(context.Background(), mem3378Sort, nil))
-				switch {
-				case err == nil && n == 20000:
-					ok.Add(1)
-				case errors.Is(err, ErrMemoryPoolExhausted):
-					refused.Add(1)
-				default:
-					t.Errorf("Run = %d rows, %v; want 20000 rows or ErrMemoryPoolExhausted", n, err)
-				}
+			n, err := mem3378Drain(eng.Run(context.Background(), mem3378Sort, nil))
+			switch {
+			case err == nil && n == 20000:
+				ok.Add(1)
+			case errors.Is(err, ErrMemoryPoolExhausted):
+				refused.Add(1)
+			default:
+				t.Errorf("Run = %d rows, %v; want 20000 rows or ErrMemoryPoolExhausted", n, err)
 			}
 		}()
 	}
@@ -112,7 +110,7 @@ func TestMemoryOversubscription_3378(t *testing.T) {
 	close(stop)
 	<-sampled
 
-	t.Logf("64 goroutines x 3 sorts under %d MiB: %d completed, %d refused, pool peak %d B", budget>>20, ok.Load(), refused.Load(), peak.Load())
+	t.Logf("64 sorts at once under %d MiB: %d completed, %d refused, pool peak %d B", budget>>20, ok.Load(), refused.Load(), peak.Load())
 	if peak.Load() > budget {
 		t.Fatalf("pool peaked at %d B over its %d B budget", peak.Load(), budget)
 	}

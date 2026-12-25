@@ -41,6 +41,7 @@ func noopFrameRun(t *testing.T, eng *cypher.Engine, q string) *cypher.Result {
 // needs. DETACH DELETE of a hub holding eight INBOUND relationships removes
 // them all, and recovery must reconstruct an edgeless graph.
 func TestDetachDeleteInboundHub_RecoversEdgeless(t *testing.T) {
+	t.Parallel()
 	st := portINewStore(t, store.Options[string, float64]{})
 	eng := st.eng
 

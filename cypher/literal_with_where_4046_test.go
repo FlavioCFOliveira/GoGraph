@@ -49,6 +49,7 @@ var withWhereTemplates = []string{
 // once; the refusal before came from its second visit.
 func TestLiteralsOfWithWhereChangeNoResult(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	on, off := diffEngine(t, true), diffEngine(t, false)
 	compare := []string{"=", "<>", "<", "<=", ">", ">=", "CONTAINS", "STARTS WITH", "ENDS WITH"}

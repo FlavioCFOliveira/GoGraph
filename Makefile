@@ -188,6 +188,8 @@ HARD_BUDGET ?= 240
 # standalone run of 2026-12-17 at e4535f09; a second run of the same commit,
 # 1531.4 s, recorded no load average and is cited only. A standalone figure is a
 # lower bound on the in-suite one, so the first in-suite measurement replaces it.
+# rmp #3623 halved the CPU time of the package on 2026-12-25; no run since has had
+# every processor of the reference host, so the entry waits for the next `make ci`.
 # docs/test-layers.md carries the measurements.
 #
 # Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was

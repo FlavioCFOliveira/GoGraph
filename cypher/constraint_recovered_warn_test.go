@@ -15,6 +15,7 @@ import (
 )
 
 func TestNewEngineWithStore_AutoEnforcesRecoveredConstraints(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "store")
 
 	// Cycle 1: declare a UNIQUE constraint so it is durable.

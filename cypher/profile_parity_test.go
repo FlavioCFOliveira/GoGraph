@@ -81,7 +81,7 @@ import (
 // profileCorpusNodes is above the hash join's size floor, so the disconnected
 // equi-join shapes really do plan as joins rather than as products — a corpus that
 // silently fell back would cover fewer operators while still passing.
-const profileCorpusNodes = 420
+const profileCorpusNodes = 210
 
 // profileCorpusGraph builds the corpus fixture: labelled nodes carrying one
 // property of each kind the access paths discriminate on, and a :K adjacency
@@ -382,6 +382,7 @@ func TestProfile_DerivedCorpusShapeCardinalityAndCompleteness(t *testing.T) {
 	g := profileCorpusGraph(t)
 	for _, arm := range profileCorpusArms(t, g) {
 		t.Run(arm.name, func(t *testing.T) {
+			t.Parallel()
 			for _, q := range profileCorpus {
 				t.Run(q, func(t *testing.T) {
 					explained := stripAnnotations(explainOK(t, arm.eng, q))

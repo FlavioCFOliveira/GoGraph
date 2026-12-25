@@ -11,7 +11,7 @@ import (
 
 // TestKnownWidth checks when a remembered width is trusted.
 func TestKnownWidth(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	leaf, parent := ir.NewAllNodesScan("n"), ir.NewAllNodesScan("m")
 	schema := map[string]int{"n": 4, "expression key": 4}
 	b := &buildOpts{}
@@ -52,7 +52,7 @@ func TestKnownWidth(t *testing.T) {
 // TestPlanNames checks what planNames lists of a body, and that it refuses what it
 // cannot list.
 func TestPlanNames(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	scan := ir.NewNodeByLabelScan("s", "N")
 	expression := func(text string) ast.Expression {
 		t.Helper()
@@ -98,7 +98,7 @@ func TestPlanNames(t *testing.T) {
 // the one found from every variable of both arms, and the write test with
 // [ir.ContainsWrite], at every Apply of the plans.
 func TestJoinKey_AgreesWithWholeArms(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	keys := 0
 	for _, q := range []string{

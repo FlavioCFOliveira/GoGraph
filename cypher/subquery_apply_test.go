@@ -96,6 +96,10 @@ func randomSubqueryGraph(t *testing.T, seed uint64) *Engine {
 // EAGER spellings return the same row multiset, and that the lift fired for the
 // LIFTED spelling only (or for none, when the case is adjacency-answerable).
 func TestSubqueryApply_DifferentialAgainstTheEvaluator(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	type outerShape struct {
 		name, match, keys string
 		bodies            []string
@@ -232,6 +236,7 @@ func returnItemExpr(t *testing.T, src string) ast.Expression {
 
 // TestScalarUse_SubqueryBodyClassification pins the #3198 analysis per body shape.
 func TestScalarUse_SubqueryBodyClassification(t *testing.T) {
+	t.Parallel()
 	type want struct {
 		bail                        bool
 		wholeNode, nodeRef, hasKeys bool
@@ -278,6 +283,7 @@ func TestScalarUse_SubqueryBodyClassification(t *testing.T) {
 // it reads only for identity is bound as its raw id. Both run through the real
 // binding path, [populateRowCtx], under the analysis' own uses.
 func TestScalarUse_SubqueryEntityReadIsFullyLoaded(t *testing.T) {
+	t.Parallel()
 	g := buildAnchorGraph(t, "CREATE (:A {id: 1, v: 7})")
 	ids := subqueryApplyRows(t, NewEngine(g), "MATCH (n:A) RETURN id(n)")
 	if len(ids) != 1 {
@@ -317,6 +323,7 @@ func TestScalarUse_SubqueryEntityReadIsFullyLoaded(t *testing.T) {
 // TestProjectionFusion_NodeRefOnlyIsConjunctive pins that a fused projection
 // context binds a raw id only when every item reads the variable as a reference.
 func TestProjectionFusion_NodeRefOnlyIsConjunctive(t *testing.T) {
+	t.Parallel()
 	ref := map[string]*nodeScalarUse{"n": {needsWholeNode: true, nodeRefOnly: true}}
 	whole := map[string]*nodeScalarUse{"n": {needsWholeNode: true}}
 	for _, tc := range []struct {

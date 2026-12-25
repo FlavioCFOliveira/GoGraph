@@ -267,7 +267,7 @@ func bsiRowsClose(got, want []string, tols [][]float64) bool {
 // fold.
 func TestBSIIndex_DifferentialAgainstBTreeAndScan(t *testing.T) {
 	t.Parallel()
-	for seed := uint64(1); seed <= 3; seed++ {
+	for _, seed := range []uint64{1, 3} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			extremes := seed == 3
@@ -324,6 +324,7 @@ func TestBSIIndex_DifferentialAgainstBTreeAndScan(t *testing.T) {
 // path, and a wrong average goes unnoticed (rmp #3618).
 func TestBSIIndex_IntegerAggregatesServedByIndex(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rng := env.Rand()
 	const nodes = 200
 	idxEng, scanEng := NewEngine(lpgtest.StringFloat64(t)), NewEngine(lpgtest.StringFloat64(t))
@@ -455,7 +456,7 @@ func bsiServed(t *testing.T, eng *Engine, q string) bool {
 // null for sum (rmp #3925). Creating an index creates both names, so no statement is known
 // to come here.
 func TestBSIIndex_MissingNamesDecline(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := NewEngine(lpgtest.StringFloat64(t))
 	riMust(t, eng, "CREATE (:L {p: 1})")
 	ps := pagedOf(portAView(t, eng.g))

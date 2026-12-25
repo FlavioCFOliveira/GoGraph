@@ -26,7 +26,10 @@ func allocatedBy(run func()) uint64 {
 // over 1 GiB when there is none. On an empty graph of one node, 8,000 clauses took
 // 2 to 3 GiB.
 func TestPlanMemoryIsBounded(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	const mib = 1 << 20
 	limits := map[string]struct {
 		opts cypher.EngineOptions
@@ -79,7 +82,7 @@ func TestPlanMemoryIsBounded(t *testing.T) {
 // TestPlanMemoryOfOrdinaryStatements pins that plans of hundreds of clauses need no
 // setting, also under a small statement limit.
 func TestPlanMemoryOfOrdinaryStatements(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), cypher.EngineOptions{MaxStatementMemory: 256 << 20})
 	if err := finishShape(e.RunInTx(t.Context(), "CREATE (a:A {b: 1})", nil)); err != nil {
 		t.Fatal(err)

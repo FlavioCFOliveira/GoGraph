@@ -15,7 +15,7 @@ import (
 )
 
 func TestClauseAfterALeadingCallInTransactions(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const call = "CALL { CREATE (:X {i: 4}) } IN TRANSACTIONS "
 	for _, tc := range []struct{ query, want string }{
 		{call + "UNWIND [7, 8] AS x RETURN x", "7, 8"},
@@ -35,7 +35,7 @@ func TestClauseAfterALeadingCallInTransactions(t *testing.T) {
 		{"MATCH () CALL { CREATE (:X {i: 4}) } IN TRANSACTIONS UNWIND [7] AS x RETURN x", "7"},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			e := cypher.NewEngine(lpgtest.StringFloat64(t))
 			if strings.HasPrefix(tc.query, "MATCH ()") {
 				if err := finishShape(e.RunInTx(t.Context(), "CREATE ()", nil)); err != nil {

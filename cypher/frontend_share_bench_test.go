@@ -102,12 +102,12 @@ const (
 // example 22_cypher uses.
 func shareUserID(i int) string { return fmt.Sprintf("%024x", i) }
 
-// newShareRig builds the USER/KNOWS population and the USER(id) index.
-func newShareRig(tb testing.TB) *Engine {
+// newShareRig builds the USER/KNOWS population of the given size and the USER(id) index.
+func newShareRig(tb testing.TB, users int) *Engine {
 	tb.Helper()
 	g := lpgtest.StringFloat64(tb)
 	eng := NewEngine(g)
-	for i := 0; i < shareUsers; i++ {
+	for i := 0; i < users; i++ {
 		key := fmt.Sprintf("u%d", i)
 		if err := g.AddNode(key); err != nil {
 			tb.Fatalf("AddNode %s: %v", key, err)
@@ -128,9 +128,9 @@ func newShareRig(tb testing.TB) *Engine {
 			tb.Fatalf("SetNodeProperty city %s: %v", key, err)
 		}
 	}
-	for i := 0; i < shareUsers; i++ {
+	for i := 0; i < users; i++ {
 		for d := 1; d <= shareDegree; d++ {
-			src, dst := fmt.Sprintf("u%d", i), fmt.Sprintf("u%d", (i+d)%shareUsers)
+			src, dst := fmt.Sprintf("u%d", i), fmt.Sprintf("u%d", (i+d)%users)
 			if err := g.AddEdgeLabeledWithProperty(src, dst, 1, "KNOWS",
 				"since", lpg.StringValue("2020-01-01")); err != nil {
 				tb.Fatalf("AddEdge %s->%s: %v", src, dst, err)
@@ -171,7 +171,7 @@ var shareQueries = []shareQuery{
 		name:     "q06_indexed_point_lookup",
 		corpus:   "22_cypher/06",
 		text:     "MATCH (u:USER {id:$id}) RETURN u.age AS c",
-		params:   map[string]expr.Value{"id": expr.StringValue(shareUserID(4242))},
+		params:   map[string]expr.Value{"id": expr.StringValue(shareUserID(42))},
 		wantRows: 1,
 	},
 	{
@@ -230,7 +230,7 @@ func BenchmarkFrontEndShare(b *testing.B) {
 			for _, cache := range []string{"hit", "miss"} {
 				b.Run(cache, func(b *testing.B) {
 					b.Run("1parse", func(b *testing.B) {
-						eng := newShareRig(b)
+						eng := newShareRig(b, shareUsers)
 						if rows, err := runShareQuery(ctx, eng, q); err != nil || rows != q.wantRows {
 							b.Fatalf("warm %s: rows=%d err=%v", q.name, rows, err)
 						}
@@ -252,7 +252,7 @@ func BenchmarkFrontEndShare(b *testing.B) {
 						}
 					})
 					b.Run("2full", func(b *testing.B) {
-						eng := newShareRig(b)
+						eng := newShareRig(b, shareUsers)
 						if rows, err := runShareQuery(ctx, eng, q); err != nil || rows != q.wantRows {
 							b.Fatalf("warm %s: rows=%d err=%v", q.name, rows, err)
 						}
@@ -278,7 +278,7 @@ func BenchmarkFrontEndShare(b *testing.B) {
 	// The control. Whatever this costs is charged to BOTH miss arms and to
 	// neither hit arm, so the corrected miss share subtracts it from each.
 	b.Run("control/cacheclear", func(b *testing.B) {
-		eng := newShareRig(b)
+		eng := newShareRig(b, shareUsers)
 		q := shareQueries[0]
 		if rows, err := runShareQuery(ctx, eng, q); err != nil || rows != q.wantRows {
 			b.Fatalf("warm: rows=%d err=%v", rows, err)
@@ -295,7 +295,8 @@ func BenchmarkFrontEndShare(b *testing.B) {
 // Without it the benchmark would still produce plausible ratios while measuring
 // a query that matches nothing, or a "miss" arm that quietly hits.
 func TestFrontEndShareRigValid(t *testing.T) {
-	eng := newShareRig(t)
+	t.Parallel()
+	eng := newShareRig(t, 200)
 	ctx := context.Background()
 
 	for _, q := range shareQueries {

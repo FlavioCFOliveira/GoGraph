@@ -16,6 +16,7 @@ import (
 // changing the candidates that hop still has to try.
 func TestPatternHopBuffer_NestedHops(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rng := env.Rand()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	const nodes = 12

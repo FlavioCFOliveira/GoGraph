@@ -22,6 +22,7 @@ import (
 )
 
 func TestShortestPathAnchor_Differential(t *testing.T) {
+	t.Parallel()
 	preds := []string{
 		``,
 		`none(n IN nodes(p) WHERE n.key = 'unidentified')`, // row-invariant: shared tree

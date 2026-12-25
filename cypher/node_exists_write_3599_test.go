@@ -50,6 +50,7 @@ func bigProps3599() []paged.Property {
 // writes, in any order, and sees nothing of another transaction (rmp #3599).
 func TestMutatorNodeExists_FollowsOwnWrites_3599(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	eng := newEngine3599(t)
 
@@ -125,7 +126,7 @@ func TestMutatorNodeExists_FollowsOwnWrites_3599(t *testing.T) {
 // The check reads the node's slot and not its body: one page access, where the
 // full read of a node with an out-of-line body makes more (rmp #3599).
 func TestMutatorNodeExists_ReadsNoBody_3599(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3599(t)
 	a, tx := openMutator3599(t, eng)
 	id, err := tx.CreateNode(t.Context(), nil, bigProps3599())

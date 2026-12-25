@@ -94,6 +94,7 @@ func assertTableRectangular(t *testing.T, what, out string) {
 // TestExplainTable_RendersThroughTheEngine is the wiring test: a Cypher query in,
 // a columnar table out, produced by cypher/explain's formatter.
 func TestExplainTable_RendersThroughTheEngine(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 
 	out, err := eng.ExplainTable("MATCH (n:Person) WHERE n.age > 30 RETURN n", nil)
@@ -127,6 +128,7 @@ func TestExplainTable_RendersThroughTheEngine(t *testing.T) {
 // rendered from the untouched logical plan would keep showing the scan and the
 // filter, telling a reader the query scans 20 nodes when it seeks one.
 func TestExplainTable_SharesTheWalkWithExplainLogical(t *testing.T) {
+	t.Parallel()
 	const query = "MATCH (n:Person) WHERE n.name = 'p3' RETURN n"
 
 	eng := cypher.NewEngine(tableGraph(t))
@@ -201,6 +203,7 @@ func operatorLines(out string) string {
 // asserts, for every one, that the table's operator sequence is the tree's. It
 // is the breadth behind the single deep case above.
 func TestExplainTable_MatchesTheTreeAcrossPlanShapes(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 	queries := []string{
 		"MATCH (n) RETURN n",
@@ -236,6 +239,7 @@ func TestExplainTable_MatchesTheTreeAcrossPlanShapes(t *testing.T) {
 
 // TestExplainTable_DDLAndErrors covers the two non-plan outcomes.
 func TestExplainTable_DDLAndErrors(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 
 	out, err := eng.ExplainTable("CREATE INDEX FOR (n:Person) ON (n.name)", nil)
@@ -255,6 +259,7 @@ func TestExplainTable_DDLAndErrors(t *testing.T) {
 // the PROFILE table: it drives cypher/explain's FormatReport with the
 // measurements exec.Profiler collected during a real execution.
 func TestProfileTable_RendersMeasurementsThroughTheEngine(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 
 	out, err := eng.ProfileTable(t.Context(), "MATCH (n:Person) WHERE n.age > 30 RETURN n", nil)
@@ -287,6 +292,7 @@ func TestProfileTable_RendersMeasurementsThroughTheEngine(t *testing.T) {
 // of one plan: the same operators in the same order, and the same measured row
 // counts. Times differ between runs and are deliberately not compared.
 func TestProfileTable_AgreesWithProfile(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 	const query = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a, b"
 
@@ -313,6 +319,7 @@ func TestProfileTable_AgreesWithProfile(t *testing.T) {
 // contract for one: the statement executes on the transactional write path, its
 // writes applied exactly once, and the table measures its write operator.
 func TestProfileTable_RefusesAWritingStatement(t *testing.T) {
+	t.Parallel()
 	g := tableGraph(t)
 	eng := cypher.NewEngine(g)
 	before := lpgtest.Order(t, g)
@@ -334,6 +341,7 @@ func TestProfileTable_RefusesAWritingStatement(t *testing.T) {
 // means, because two of its three cells are easy to misread and the doc commits
 // to a specific reading.
 func TestProfileTable_TotalsAreTheDocumentedArithmetic(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 	out, err := eng.ProfileTable(t.Context(), "MATCH (n:Person) RETURN n", nil)
 	if err != nil {
@@ -445,6 +453,7 @@ func tableColumnIndex(out, header string) (int, bool) {
 // TestExplainTable_DoesNotExecute holds the EXPLAIN contract for the new entry
 // point: a plan is rendered and nothing runs.
 func TestExplainTable_DoesNotExecute(t *testing.T) {
+	t.Parallel()
 	g := tableGraph(t)
 	eng := cypher.NewEngine(g)
 	before := lpgtest.Order(t, g)
@@ -460,6 +469,7 @@ func TestExplainTable_DoesNotExecute(t *testing.T) {
 // TestExplainTable_Deterministic holds the stability the two tree renderers also
 // hold: the same query against an unchanged graph renders identically.
 func TestExplainTable_Deterministic(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 	const query = "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a, b"
 	first, err := eng.ExplainTable(query, nil)
@@ -482,6 +492,7 @@ func TestExplainTable_Deterministic(t *testing.T) {
 // engine, which is a concurrency contract, and this is the exercise behind it
 // (run under -race it is also the data-race gate).
 func TestExplainTable_ConcurrentReadersAgree(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(tableGraph(t))
 	const query = "MATCH (n:Person) WHERE n.age > 30 RETURN n"
 	want, err := eng.ExplainTable(query, nil)

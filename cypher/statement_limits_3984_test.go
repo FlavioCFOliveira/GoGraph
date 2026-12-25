@@ -25,6 +25,7 @@ import (
 // recursion that follows a statement without a bound ends the child process.
 func TestStatementShapesKeepTheirStack(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	scale, stack, first, every := 32, 512<<20/32/2, 0, 1
 	if raceOn {
 		// The detector makes frames larger, and the test many times slower: no margin,
@@ -80,10 +81,10 @@ func init() {
 // TestTooLongStatementIsRefused gives an engine with default options the statements of
 // the report, in a child process each, because they ended it.
 func TestTooLongStatementIsRefused(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for i, s := range tooLongStatements {
 		t.Run(s.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			out, stderr, err := subproc.RunWithTimeout(t, 3*time.Minute, "cypher-statement-too-long", strconv.Itoa(i))
 			if err != nil {
 				t.Fatalf("%v: %s\n%.1000s", err, out, stderr)
@@ -95,7 +96,7 @@ func TestTooLongStatementIsRefused(t *testing.T) {
 // TestLongStatementsRun pins that statements of thousands of parts, which a program
 // writes, are within the default limits and return what the same data in short ones does.
 func TestLongStatementsRun(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const n = 2000
 	rows := func(t *testing.T, e *cypher.Engine, q string) (first any, count int) {
 		t.Helper()
@@ -134,7 +135,7 @@ func TestLongStatementsRun(t *testing.T) {
 			"MATCH (p:P) RETURN count(p) AS x", 20_001},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			e := cypher.NewEngine(lpgtest.StringFloat64(t))
 			_, count := rows(t, e, tc.text)
 			if tc.name == "UNION" && count != n+1 {
@@ -150,7 +151,7 @@ func TestLongStatementsRun(t *testing.T) {
 // TestStatementLimitOptions pins the values of the two options, the type of the error on
 // every way in, and that a refused statement does nothing to the transaction it is in.
 func TestStatementLimitOptions(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ctx := t.Context()
 	steps := func(n int) string { return "UNWIND [1] AS a " + strings.Repeat("WITH a ", (n-4)/2) + "RETURN a" } // + query, UNWIND, list, RETURN
 	depth := func(n int) string { return "WITH null AS a RETURN a" + strings.Repeat(".b", n) + " AS x" }
@@ -168,7 +169,7 @@ func TestStatementLimitOptions(t *testing.T) {
 		{"above the ceiling", cypher.EngineOptions{MaxExpressionDepth: 1 << 30}, depth(9900), depth(10_000)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			e := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), tc.opts)
 			if err := finishShape(e.Run(ctx, tc.accepted, nil)); err != nil {
 				t.Errorf("accepted statement: %v", err)
@@ -220,7 +221,7 @@ func TestStatementLimitOptions(t *testing.T) {
 // TestDeepParameterIsRefused pins that a list or map the host nests deeper than a value
 // of the engine is refused before a function recurses over it.
 func TestDeepParameterIsRefused(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngine(lpgtest.StringFloat64(t))
 	nested := func(levels int) expr.Value {
 		var v expr.Value = expr.IntegerValue(1)

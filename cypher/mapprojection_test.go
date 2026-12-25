@@ -55,6 +55,7 @@ func newMapProjPersonEngine(t *testing.T) *cypher.Engine {
 }
 
 func TestMapProjection_PropertySelectors(t *testing.T) {
+	t.Parallel()
 	eng := newMapProjPersonEngine(t)
 	m := runOneMap(t, eng, "MATCH (n:Person) RETURN n{.name, .age} AS m", "m")
 
@@ -70,6 +71,7 @@ func TestMapProjection_PropertySelectors(t *testing.T) {
 }
 
 func TestMapProjection_AllProperties(t *testing.T) {
+	t.Parallel()
 	eng := newMapProjPersonEngine(t)
 	m := runOneMap(t, eng, "MATCH (n:Person) RETURN n{.*} AS m", "m")
 
@@ -86,6 +88,7 @@ func TestMapProjection_AllProperties(t *testing.T) {
 }
 
 func TestMapProjection_LiteralEntry(t *testing.T) {
+	t.Parallel()
 	eng := newMapProjPersonEngine(t)
 	m := runOneMap(t, eng, "MATCH (n:Person) RETURN n{.name, extra: 1} AS m", "m")
 
@@ -101,6 +104,7 @@ func TestMapProjection_LiteralEntry(t *testing.T) {
 }
 
 func TestMapProjection_VariableSelector(t *testing.T) {
+	t.Parallel()
 	eng := newMapProjPersonEngine(t)
 	// A variable selector `n.age` is bound first via WITH so that `age` is a
 	// plain variable in scope; the selector projects it under its own name.
@@ -116,6 +120,7 @@ func TestMapProjection_VariableSelector(t *testing.T) {
 }
 
 func TestMapProjection_MapVariableSubject(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	m := runOneMap(t, eng,
@@ -137,6 +142,7 @@ func TestMapProjection_MapVariableSubject(t *testing.T) {
 }
 
 func TestMapProjection_MissingPropertyYieldsNull(t *testing.T) {
+	t.Parallel()
 	eng := newMapProjPersonEngine(t)
 	// `missing` is not a stored property; openCypher map projection yields null
 	// for an absent property selector.

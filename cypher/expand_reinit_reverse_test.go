@@ -39,6 +39,7 @@ import (
 
 // TestExpandReInit_ExistsReverseDoesNotLeakPriorSource is the regression gate.
 func TestExpandReInit_ExistsReverseDoesNotLeakPriorSource(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b", "c", "d"} {

@@ -171,6 +171,7 @@ func TestEqualityLookupWorkIsIndependentOfLabelPopulation(t *testing.T) {
 // the fixture that exposed it, so a future rise past 256 cannot silently
 // reintroduce the cliff while the test above still passes on a bigger fixture.
 func TestRangeSeekFloorIsBelowTheReproductionPopulation(t *testing.T) {
+	t.Parallel()
 	if rangeSeekMinLabelPopulation > rsfSmall {
 		t.Fatalf("rangeSeekMinLabelPopulation is %d, above the %d-node fixture this defect was "+
 			"reproduced on; the gate above would then pass by scanning both arms",
@@ -185,6 +186,7 @@ func TestRangeSeekFloorIsBelowTheReproductionPopulation(t *testing.T) {
 // imposed on the parallel-scan gate. A build that deleted the floor would pass
 // every assertion above and lose that property silently.
 func TestRangeSeekFloorStillExists(t *testing.T) {
+	t.Parallel()
 	if rangeSeekMinLabelPopulation <= 1 {
 		t.Errorf("rangeSeekMinLabelPopulation is %d, i.e. no floor at all. Below the floor no "+
 			"count can change the verdict, which is why rangeSeekBudget refuses to take one; "+

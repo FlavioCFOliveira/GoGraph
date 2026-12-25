@@ -85,15 +85,14 @@ package cypher_test
 // The wall-clock ratio is preserved verbatim in delete_scaling_soak_test.go,
 // where the soak layer's quiet machine is the precondition it needs.
 //
-// # These tests must not call t.Parallel()
+// # Each gate runs in a process of its own
 //
-// getrusage(RUSAGE_SELF) is PROCESS-scoped: it counts every goroutine in the
-// test binary, so a sibling test running concurrently is charged to our cycle.
-// Go runs non-parallel top-level tests to completion before resuming any test
-// that called t.Parallel(), so dropping t.Parallel() is what makes the
-// instrument attributable. Adding it back silently converts these gates into
-// noise detectors. Load from OTHER packages' test binaries is irrelevant —
-// it is a different process, and that is the whole point of measuring here.
+// getrusage(RUSAGE_SELF) is PROCESS-scoped: it counts every goroutine in the test
+// binary, and the allocation profile keeps a record for every stack that ever
+// allocated. [cypher.InOwnProcess] gives each gate a child process that runs nothing
+// else, so the instrument is attributable while other tests run in parallel, and reading
+// the profile costs milliseconds instead of more than a second (rmp #3623). A test that
+// calls deleteCycles in the shared process must not call t.Parallel().
 //
 // syscall.Getrusage is unix-only; the module carries no Windows provision
 // (no build-tagged windows file anywhere in the tree) and is gated locally on
@@ -109,6 +108,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"strings"
 	"syscall"
@@ -283,10 +283,13 @@ func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade, pr
 		var memBefore, memAfter runtime.MemStats
 		runtime.GC()
 		var allocBefore, alloc uint64
-		rate := runtime.MemProfileRate
+		rate, percent := runtime.MemProfileRate, 0
 		if profile {
 			allocBefore = wipeAlloc(t)
 			runtime.MemProfileRate = 1 // record every allocation
+			// A collection empties the pools, and what fills them again is counted for
+			// the wipe: how many run in it depends on the load of the host.
+			percent = debug.SetGCPercent(-1)
 		}
 		runtime.ReadMemStats(&memBefore)
 		cpu0 := processCPU(t)
@@ -295,6 +298,7 @@ func deleteCycles(t *testing.T, perCycle, batch, cycles int, detach, degrade, pr
 		runtime.ReadMemStats(&memAfter)
 		if profile {
 			runtime.MemProfileRate = rate
+			debug.SetGCPercent(percent)
 			runtime.GC() // publishes the allocations made before it
 			alloc = wipeAlloc(t) - allocBefore
 			if alloc == 0 {

@@ -66,6 +66,7 @@ func extractStringCol(tb testing.TB, rows []map[string]interface{}, col string) 
 }
 
 func TestExpandK4_FromA(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 
@@ -90,6 +91,7 @@ func TestExpandK4_FromA(t *testing.T) {
 }
 
 func TestExpandK4_FromB(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 
@@ -114,6 +116,7 @@ func TestExpandK4_FromB(t *testing.T) {
 }
 
 func TestExpandK4_AllEdges(t *testing.T) {
+	t.Parallel()
 	_, eng := buildK4(t)
 	ctx := context.Background()
 

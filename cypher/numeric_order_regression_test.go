@@ -34,6 +34,7 @@ func runRowsCol(t *testing.T, q, col string) []string {
 }
 
 func TestMixedNumericOrderBy_1789(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  []string
@@ -55,6 +56,7 @@ func TestMixedNumericOrderBy_1789(t *testing.T) {
 }
 
 func TestMixedNumericMinMax_1789(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  string

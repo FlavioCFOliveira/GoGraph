@@ -89,6 +89,7 @@ func runBoundExprRows(t *testing.T, plan *rowBindPlan, e ast.Expression, rows in
 }
 
 func TestBoundExpr_NoNameLookupPerRow(t *testing.T) {
+	t.Parallel()
 	const rows = 200
 	e := boundExprParse(t, boundExprFilter)
 	for _, gated := range []bool{true, false} {
@@ -119,6 +120,7 @@ func TestBoundExpr_NoNameLookupPerRow(t *testing.T) {
 // lookup: a statement with a fresh-entity reader, and an expression arriving
 // after a program's bound entries are all taken.
 func TestBoundExpr_FallbackWhenNotBindable(t *testing.T) {
+	t.Parallel()
 	const rows = 40
 	e := boundExprParse(t, boundExprFilter)
 	want, _ := runBoundExprRows(t, boundExprPlan(true, &buildOpts{boundExprDisabled: true}), e, rows)
@@ -169,6 +171,7 @@ func TestBoundExpr_FallbackWhenNotBindable(t *testing.T) {
 // from several goroutines at once: every caller gets the one stored form.
 // Meaningful under -race.
 func TestBoundExpr_ConcurrentBindingStoresOne(t *testing.T) {
+	t.Parallel()
 	plan := boundExprPlan(true, &buildOpts{})
 	e := boundExprParse(t, boundExprFilter)
 	const workers = 8
@@ -214,6 +217,7 @@ RETURN b.key, c1.price, c2.price`},
 }
 
 func TestBoundExpr_EngineEquivalence(t *testing.T) {
+	t.Parallel()
 	g := wideBagGraph(t, 6, 8, 2)
 	bound, byName := NewEngine(g), NewEngine(g)
 	byName.disableBoundExprForTest = true
@@ -236,6 +240,7 @@ func TestBoundExpr_EngineEquivalence(t *testing.T) {
 // graphs, bound and by name: the fresh-entity route is taken, and the rows
 // agree.
 func TestBoundExpr_WriteEquivalence(t *testing.T) {
+	t.Parallel()
 	const q = `MATCH (c:Contract) WHERE c.price > 6 OR c.f00 = 102 SET c.flag = c.price + 1 RETURN c.price, c.flag`
 	bound, byName := NewEngine(wideBagGraph(t, 3, 8, 2)), NewEngine(wideBagGraph(t, 3, 8, 2))
 	byName.disableBoundExprForTest = true

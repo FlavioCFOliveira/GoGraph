@@ -171,6 +171,7 @@ func TestByHandle_RollbackRevertsByHandle(t *testing.T) {
 // statement that already removed a by-handle property on an earlier instance
 // must restore it.
 func TestByHandle_RollbackRevertsByHandle_Remove(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	mustRunWrite(t, eng, `CREATE (a:N {key:'x'})`)

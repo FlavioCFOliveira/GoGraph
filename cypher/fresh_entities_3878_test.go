@@ -198,7 +198,7 @@ func carriedStatement(c carrier, write, observe string) string {
 
 // TestCarriedEntity_Observations is the table for nodes and relationships.
 func TestCarriedEntity_Observations(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	type observation struct{ name, text, want string }
 	run := func(t *testing.T, carriers []carrier, changes []change, observations func(ch *change) []observation) {
 		t.Helper()
@@ -295,7 +295,7 @@ func (r showingRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 // functions of the host: one of a new name, one in a namespace, and two that replace a
 // built-in, which reads nothing of its argument (size) or does (labels).
 func TestCarriedEntity_HostFunctions(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
 	runWrite(t, NewEngine(g), `CREATE (:A {k: 1, u: 5})-[:T {w: 1, u: 5}]->(:B {k: 2})`)
 	names := []string{"show", "host.show", "size", "labels"}
@@ -333,7 +333,7 @@ func TestCarriedEntity_HostFunctions(t *testing.T) {
 // TestCarriedEntity_Deleted deletes the entity a value holds: the value holds a deleted
 // entity, which can be returned and compared, and whose content is an error.
 func TestCarriedEntity_Deleted(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const denied = "DeletedEntityAccess"
 	e := carrierEngine(t)
 	check := func(c carrier, write, observe, want string) {
@@ -374,7 +374,7 @@ func TestCarriedEntity_Deleted(t *testing.T) {
 // TestCarriedEntity_Rows changes an entity that several rows hold, and one after the
 // value was read: a value that is not an entity keeps what was read.
 func TestCarriedEntity_Rows(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct{ name, query, want string }{
 		{"a scalar keeps its value", `MATCH (a:A) WITH a, a.k AS o, [a.k] AS s, [a] AS l SET a.k = 9 RETURN o, s, l[0].k AS n`, `1 | [1] | 9`},
 		{"rows held back", `MATCH (a:A) UNWIND [1, 2] AS i WITH a, i, [a] AS l, head([a]) AS z SET a.k = i WITH l, z, i ORDER BY i RETURN i, l, z, z.k AS k`,
@@ -399,7 +399,7 @@ func TestCarriedEntity_Rows(t *testing.T) {
 // TestCarriedEntity_InTransactions holds an entity across the transactions of one
 // statement.
 func TestCarriedEntity_InTransactions(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct{ query, want string }{
 		{`MATCH (a:A) WITH a, [a] AS l CALL { WITH a SET a.k = 9 } IN TRANSACTIONS RETURN l, l[0].k AS k`, `[(:A {k: 9, u: 5})] | 9`},
 		{`MATCH (a:A) UNWIND [1, 2] AS i WITH a, i, [a] AS l CALL { WITH a, l, i WITH a, i, l[0].k AS s SET a.k = i + 1 RETURN s } IN TRANSACTIONS OF 1 ROW RETURN i, s, l[0].k AS k`,
@@ -414,7 +414,7 @@ func TestCarriedEntity_InTransactions(t *testing.T) {
 // TestCarriedEntity_ExplicitTransaction holds an entity in the second statement of an
 // explicit transaction, after the first one changed it.
 func TestCarriedEntity_ExplicitTransaction(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := carrierEngine(t)
 	tx, err := e.BeginTx(t.Context())
 	if err != nil {

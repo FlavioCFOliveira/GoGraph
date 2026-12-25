@@ -51,6 +51,7 @@ func recIsNull(v interface{}) bool {
 // TestShortestPath_BasicChain checks a single shortest path over a simple
 // directed chain a→b→c→d.
 func TestShortestPath_BasicChain(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -81,6 +82,7 @@ func TestShortestPath_BasicChain(t *testing.T) {
 // TestShortestPath_NoPath_Match verifies that an unreachable pair under MATCH
 // eliminates the row.
 func TestShortestPath_NoPath_Match(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -98,6 +100,7 @@ func TestShortestPath_NoPath_Match(t *testing.T) {
 // TestShortestPath_NoPath_OptionalMatch verifies that an unreachable pair under
 // OPTIONAL MATCH keeps the row with p = null.
 func TestShortestPath_NoPath_OptionalMatch(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -117,6 +120,7 @@ func TestShortestPath_NoPath_OptionalMatch(t *testing.T) {
 // TestAllShortestPaths_Ties checks that allShortestPaths returns every
 // minimum-length path over a diamond a→b→d, a→c→d.
 func TestAllShortestPaths_Ties(t *testing.T) {
+	t.Parallel()
 	// Diamond a→b→d, a→c→d (no direct a→d edge): two length-2 shortest paths.
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
@@ -146,6 +150,7 @@ func TestAllShortestPaths_Ties(t *testing.T) {
 // TestShortestPath_Undirected checks an undirected shortestPath traverses
 // against storage direction.
 func TestShortestPath_Undirected(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -174,6 +179,7 @@ func TestShortestPath_Undirected(t *testing.T) {
 
 // TestShortestPath_TypeFilter checks the relationship-type disjunction filter.
 func TestShortestPath_TypeFilter(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -211,6 +217,7 @@ func TestShortestPath_TypeFilter(t *testing.T) {
 // reported type must be one of the real types (T1 or T2), and the property read
 // must track it.
 func TestShortestPath_ParallelEdgesPerInstanceType(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -259,6 +266,7 @@ func TestShortestPath_ParallelEdgesPerInstanceType(t *testing.T) {
 // TestShortestPath_ZeroLength checks src == dst with a 0 lower bound yields a
 // zero-length path.
 func TestShortestPath_ZeroLength(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng, `CREATE (a:N {k:0})`)

@@ -35,7 +35,7 @@ import (
 // pfxDiffPop is the number of ordinary "name%04d" nodes. Comfortably above
 // rangeSeekMinLabelPopulation so the population floor never explains a
 // declined case, and small enough to keep the suite inside the short layer.
-const pfxDiffPop = 2000
+const pfxDiffPop = 1200
 
 // pfxDiffLabel is the label under test; pfxDiffOther is a decoy label carrying
 // the same property so a label-crossing bug is visible.
@@ -604,9 +604,10 @@ const pfxRapidAlphabet = "abc"
 // prefix, the rewritten plan returns exactly the values satisfying
 // strings.HasPrefix — the same absolute oracle, over inputs nobody chose.
 //
-// Not parallel: it keeps a counter across rapid iterations to prove the property
-// was not vacuous (that the seek did fire for some inputs).
+// It keeps a counter across rapid iterations to prove the property was not vacuous
+// (that the seek did fire for some inputs).
 func TestPrefixSeekRapid(t *testing.T) {
+	t.Parallel()
 	// The population must clear rangeSeekMinLabelPopulation (64) for the seek to
 	// be reachable at all, so each iteration seeds this many nodes. 200 clears it
 	// threefold; it was 1 100 until rmp #3597 cut it, because each node costs about
@@ -623,7 +624,9 @@ func TestPrefixSeekRapid(t *testing.T) {
 		).Draw(rt, "values")
 		prefix := rapid.StringOfN(rapid.SampledFrom([]rune(pfxRapidAlphabet)), 0, 4, -1).Draw(rt, "prefix")
 
-		g := lpgtest.StringFloat64(t)
+		part := NewScope(t)
+		defer part.End()
+		g := lpgtest.StringFloat64(part)
 		truth := make(map[string]string, pop)
 		for i, v := range vals {
 			key := fmt.Sprintf("r%05d", i)

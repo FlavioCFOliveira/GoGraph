@@ -202,7 +202,10 @@ func starStatements(n int) map[string]string {
 // TestStarsAreCharged runs long statements of `*` with and without a budget: each ends
 // with its row or the typed error, within its memory.
 func TestStarsAreCharged(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !InOwnProcess(t, ExactLiveHeap) {
+		return
+	}
 	const budget, statement = 512 << 20, 96 << 20
 	free := mem3378Engine(t, &EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 	bound := mem3378Engine(t, &EngineOptions{MemoryBudget: budget, MaxStatementMemory: statement, PlanCacheCapacity: 1})
@@ -283,7 +286,7 @@ func TestPlanCacheCountsWideShortTexts(t *testing.T) {
 // TestScopeEndReadsNamesOnce ends a scope of many facts at a projection of many names: a
 // scan of the names for each fact took 30 s for a RETURN of 300,000 items.
 func TestScopeEndReadsNamesOnce(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, n := range []int{0, 1, nameTestScan, nameTestScan + 1, 5000} {
 		reads := 0
 		has := nameTest(n, func(i int) string { reads++; return strconv.Itoa(i) })
@@ -302,7 +305,7 @@ func TestScopeEndReadsNamesOnce(t *testing.T) {
 // left out of the plan, and with several subquery items, which share one row, with the
 // rows they have by the specification.
 func TestStarOverProjection(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := mem3378Engine(t, &EngineOptions{}, "CREATE (:P {k:1})-[:R]->(:P {k:2})-[:R]->(:P {k:3}), (:P {k:4})")
 	for _, c := range []struct{ q, want string }{
 		{"WITH 2 AS b, 1 AS a WITH * WITH * RETURN *", "[[1 2]]"},

@@ -219,6 +219,7 @@ func lostRmRun(t *testing.T, eng *cypher.Engine, s *lostRmShape, commitT bool) (
 // TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite pins rmp #2943 with T
 // rolling back: P either was refused retryably or its write is the final state.
 func TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, s := range lostRmShapes() {
 			t.Run(fmt.Sprintf("wal=%v/%s", walBacked, s.name), func(t *testing.T) {
@@ -246,6 +247,7 @@ func TestPropRemove_PeerRollbackDoesNotLoseACommittedWrite(t *testing.T) {
 // with T committing: two transactions that wrote the same object concurrently
 // may not both commit (first-updater-wins).
 func TestPropRemove_ConcurrentWritersOfOneObjectDoNotBothCommit(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		for _, s := range lostRmShapes() {
 			if !s.pWrites {
@@ -271,6 +273,7 @@ func TestPropRemove_ConcurrentWritersOfOneObjectDoNotBothCommit(t *testing.T) {
 // TestPropRemove_DisjointAndSelfWritesAreAccepted is the positive control: the
 // fix must not refuse writes snapshot isolation allows.
 func TestPropRemove_DisjointAndSelfWritesAreAccepted(t *testing.T) {
+	t.Parallel()
 	for _, walBacked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("wal=%v/different-nodes", walBacked), func(t *testing.T) {
 			eng := lostRmEngine(t, walBacked, `CREATE (:L {id: 1, s: 'a'}), (:L {id: 2, s: 'a'})`)

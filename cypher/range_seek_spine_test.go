@@ -90,6 +90,7 @@ func spineOracle(keep func(i int, name string) bool) []string {
 }
 
 func TestRangeSeekSpine(t *testing.T) {
+	t.Parallel()
 	on, off := spineEngine(t, false), spineEngine(t, true)
 	const pre = `MATCH (p:R) WHERE `
 	const post = ` RETURN p.name AS nm`

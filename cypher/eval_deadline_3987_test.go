@@ -51,6 +51,7 @@ var longEvaluations = map[string]string{
 // a`, is refused instead when it is too large for any function to read.
 func TestLongEvaluationsEndAtTheDeadline(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	const deadline = 300 * time.Millisecond
 	// The limit is far above the deadline, because the machine may be busy, and far
 	// below the time without a deadline.
@@ -69,7 +70,12 @@ func TestLongEvaluationsEndAtTheDeadline(t *testing.T) {
 	}
 	for name, q := range longEvaluations {
 		t.Run(name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
+			ends := strings.HasSuffix(name, "of nested") // these end by themselves
+			deadline := deadline
+			if ends {
+				deadline = limit
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), deadline)
 			defer cancel()
 			done := make(chan error, 1)
@@ -80,7 +86,7 @@ func TestLongEvaluationsEndAtTheDeadline(t *testing.T) {
 				env.Logf("%s: %v: %.80v", name, time.Since(start).Round(time.Millisecond), err)
 				tooLarge := err != nil && (strings.Contains(err.Error(), "nested deeper") || strings.Contains(err.Error(), "budget exceeded") ||
 					errors.Is(err, exec.ErrSortMemoryExceeded)) // a fast host fills the memory of the sort first
-				if strings.HasSuffix(name, "of nested") {
+				if ends {
 					if err != nil {
 						t.Error(err)
 					}
@@ -97,7 +103,7 @@ func TestLongEvaluationsEndAtTheDeadline(t *testing.T) {
 // TestAliasedValuesKeepTheirMeaning pins that the bound on the size of a value leaves
 // ordinary shared values alone.
 func TestAliasedValuesKeepTheirMeaning(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngine(lpgtest.StringFloat64(t))
 	for q, want := range map[string]string{
 		"WITH [0] AS a " + strings.Repeat("WITH [a, a] AS a ", 10) + "RETURN toString(a = a) AS x":                                            "true",

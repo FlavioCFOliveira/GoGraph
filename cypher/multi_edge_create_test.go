@@ -21,6 +21,7 @@ import (
 )
 
 func TestRunInTx_MultiEdgeSingleCreate(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -43,6 +44,7 @@ func TestRunInTx_MultiEdgeSingleCreate(t *testing.T) {
 }
 
 func TestRunInTx_MultiEdgeBidirectional(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -58,6 +60,7 @@ func TestRunInTx_MultiEdgeBidirectional(t *testing.T) {
 }
 
 func TestRunInTx_MatchPlusCreateRelationship(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -82,6 +85,7 @@ func TestRunInTx_MatchPlusCreateRelationship(t *testing.T) {
 }
 
 func TestRunInTx_AnonymousEndpoint(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

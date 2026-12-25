@@ -253,8 +253,8 @@ func TestIndexSnapshotRead_ProofHoldsServesTheIndex(t *testing.T) {
 const snapStressKeys = 8
 
 // snapStressMinCompared is the number of seek-versus-scan comparisons each
-// stress run makes before it stops: two reader passes of the 12 comparisons a
-// pass makes. A count, not a window, so a loaded host slows the run instead of
+// stress run makes before it stops: as many as two reader passes, of 12
+// comparisons each, make. A count, not a window, so a loaded host slows the run instead of
 // leaving it with no comparison (rmp #3598). With the seek made to read the
 // newest state instead of the snapshot, 68 % or more of the comparisons
 // mismatched in every run measured under -race (90 to 125 of 120 to 144), so
@@ -328,10 +328,14 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, minCompared int64
 					return
 				}
 				commits.Add(1)
+				// On one processor a reader that lost it waits for a turn behind all the
+				// writers, and the versions it must read past grow meanwhile, until its
+				// snapshot is refused: 24 comparisons took up to 50,000 commits.
+				runtime.Gosched()
 			}
 		}(w)
 	}
-	var cmp, mis atomic.Int64
+	var cmp, mis, revoked atomic.Int64
 	for rd := 0; rd < 4; rd++ {
 		wg.Add(1)
 		go func() {
@@ -358,41 +362,53 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, minCompared int64
 						runtime.Gosched()
 					}
 				}
-				count := func(q string, params map[string]any) int64 {
+				count := func(q string, params map[string]any) (int64, error) {
 					res, err := tx.ExecAny(q, params)
 					if err != nil {
-						fail(err)
-						return -1
+						return 0, err
 					}
 					defer func() { _ = res.Close() }()
-					n := snapReadCountOf(res)
-					if err := res.Err(); err != nil {
+					return snapReadCountOf(res), res.Err()
+				}
+				// compare counts the rows of a seek and of the scan it replaces, and
+				// reports whether the snapshot can be read on. One that has kept too many
+				// versions from the purge is refused: that comparison does not count, and
+				// the reader begins again at a new snapshot.
+				compare := func(seek, scan string, params map[string]any) bool {
+					n, err := count(seek, params)
+					var want int64
+					if err == nil {
+						want, err = count(scan, params)
+					}
+					if errors.Is(err, mvcc.ErrSnapshotTooOld) {
+						revoked.Add(1)
+						return false
+					}
+					if err != nil {
 						fail(err)
+						return false
 					}
-					return n
-				}
-				for k := 0; k < snapStressKeys; k++ {
-					key := map[string]any{"k": fmt.Sprintf("k%d", k)}
-					seek := count(`MATCH (n:L {s: $k}) RETURN count(n) AS c`, key)
-					scan := count(`MATCH (n:L) WHERE n.s + '' = $k RETURN count(n) AS c`, key)
-					cmp.Add(1)
-					if seek != scan {
+					if n != want {
 						mismatch(&mis)
 					}
-				}
-				for lo := int64(0); lo < 64; lo += 16 {
-					rng := map[string]any{"lo": lo, "hi": lo + 8}
-					seek := count(`MATCH (n:L) WHERE n.p >= $lo AND n.p < $hi RETURN count(n) AS c`, rng)
-					scan := count(`MATCH (n:L) WHERE n.p + 0 >= $lo AND n.p + 0 < $hi RETURN count(n) AS c`, rng)
-					cmp.Add(1)
-					if seek != scan {
-						mismatch(&mis)
+					if cmp.Add(1) >= minCompared {
+						enoughOnce.Do(func() { close(enough) })
+						return false
 					}
+					return true
+				}
+				readable := true
+				for k := 0; k < snapStressKeys && readable; k++ {
+					readable = compare(`MATCH (n:L {s: $k}) RETURN count(n) AS c`,
+						`MATCH (n:L) WHERE n.s + '' = $k RETURN count(n) AS c`,
+						map[string]any{"k": fmt.Sprintf("k%d", k)})
+				}
+				for lo := int64(0); lo < 64 && readable; lo += 16 {
+					readable = compare(`MATCH (n:L) WHERE n.p >= $lo AND n.p < $hi RETURN count(n) AS c`,
+						`MATCH (n:L) WHERE n.p + 0 >= $lo AND n.p + 0 < $hi RETURN count(n) AS c`,
+						map[string]any{"lo": lo, "hi": lo + 8})
 				}
 				_ = tx.Rollback()
-				if cmp.Load() >= minCompared {
-					enoughOnce.Do(func() { close(enough) })
-				}
 			}
 		}()
 	}
@@ -409,8 +425,9 @@ func runSnapReadStress(t *testing.T, eng *Engine, writers int, minCompared int64
 	if p := firstErr.Load(); p != nil {
 		t.Fatalf("stress: %v", *p)
 	}
+	t.Logf("%d commits, %d snapshots too old", commits.Load(), revoked.Load())
 	if timedOut {
-		t.Fatalf("stress: %d of %d comparisons in %v", cmp.Load(), minCompared, snapStressDeadline)
+		t.Fatalf("stress: %d of %d comparisons in %v, %d snapshots too old", cmp.Load(), minCompared, snapStressDeadline, revoked.Load())
 	}
 	return cmp.Load(), mis.Load()
 }
@@ -439,6 +456,7 @@ var snapStressDDL = []string{
 // every seek must equal the label scan in the same snapshot, at 8 and at 64
 // writers, on both wirings.
 func TestIndexSnapshotRead_SeekVsScanStress(t *testing.T) {
+	t.Parallel() // it compares rows, not the build counters
 	for _, w := range snapReadWirings {
 		for _, writers := range []int{8, 64} {
 			t.Run(fmt.Sprintf("%s/writers=%d", w.name, writers), func(t *testing.T) {

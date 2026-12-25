@@ -70,7 +70,7 @@ func checkShapes(t *testing.T, eng *cypher.Engine, stmt, want string) {
 }
 
 func TestProjectionNames_3868(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	// Every source gives one row with the variables a, b, r, n and p.
 	const source = "MATCH p = (a:A)-[r:R]->(b:B) WITH a, b, r, p, 2 AS n "
@@ -121,7 +121,7 @@ func TestProjectionNames_3868(t *testing.T) {
 	}
 	for _, c := range clauses {
 		t.Run(c.stmt, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, f := range forms {
 				for _, alias := range []string{"a", "b", "r", "n", "p", "m", "x"} {
 					stmt := source + strings.NewReplacer("#E", f.expr, "#X", alias).Replace(c.stmt)
@@ -135,7 +135,7 @@ func TestProjectionNames_3868(t *testing.T) {
 // TestAggregateBesideKeys_3871 covers the items that hold an aggregate and something
 // else: what is beside the aggregate is a projected key, a pattern or a subquery.
 func TestAggregateBesideKeys_3871(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, c := range [][2]string{
 		{"UNWIND [1] AS a RETURN a AS y, [2] AS a, count(*) AS k", "Integer 1|list Integer 2|Integer 1"},
@@ -161,7 +161,7 @@ func TestAggregateBesideKeys_3871(t *testing.T) {
 		{"WITH 1 AS `n.k`, {k: 2} AS n RETURN `n.k` AS a, n.k AS b, count(*) AS c ORDER BY n.k", "Integer 1|Integer 2|Integer 1"},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkShapes(t, eng, c[0], c[1])
 		})
 	}
@@ -171,7 +171,7 @@ func TestAggregateBesideKeys_3871(t *testing.T) {
 // of the key, the clause and the tail. A name in a key is an alias first, and the
 // variable below the projection when no alias has it.
 func TestSortKeyNames_3868(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "CREATE ({v: 3}), ({v: 1}), ({v: 2})")
 	sources := []struct{ clause, variable string }{
 		{"UNWIND [3, 1, 2] AS a", "a"},
@@ -210,7 +210,7 @@ func TestSortKeyNames_3868(t *testing.T) {
 			"WITH ITEMS, count(*) AS c ORDER BY KEY TAIL RETURN k",
 		} {
 			t.Run(src.clause+" "+clause, func(t *testing.T) {
-				testfw.Begin(t)
+				t.Parallel()
 				for _, it := range items {
 					for _, key := range keys {
 						for _, tail := range []string{"", "DESC", "SKIP 1", "LIMIT 2", "SKIP 1 LIMIT 1"} {
@@ -264,7 +264,7 @@ func checkColumn(t *testing.T, eng *cypher.Engine, stmt, col string, want []int)
 // TestSortKeyForms_3868 covers the keys that read an entity, a projected expression whose
 // text or name appears elsewhere, and a subquery.
 func TestSortKeyForms_3868(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "CREATE (a:N {k: 1, j: 3})-[:R]->(b:N {k: 2, j: 1}), (c:N {k: 3, j: 2})-[:R]->(a), (c)-[:R]->(b)")
 	for _, c := range []struct {
 		stmt string
@@ -290,7 +290,7 @@ func TestSortKeyForms_3868(t *testing.T) {
 		{"MATCH (n:N) CALL { WITH n RETURN n.k AS q ORDER BY n.k + 1 } RETURN q AS x ORDER BY q * -1", []int{3, 2, 1}},
 	} {
 		t.Run(c.stmt, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkColumn(t, eng, c.stmt, "x", c.want)
 		})
 	}
@@ -299,7 +299,7 @@ func TestSortKeyForms_3868(t *testing.T) {
 // TestForeachNames_3876 covers a FOREACH whose loop variable has the name of a variable
 // its list reads.
 func TestForeachNames_3876(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const read = "MATCH (n) WITH n ORDER BY n.k WITH collect(n.x) AS nodes MATCH ()-[r]->() WITH nodes, r ORDER BY r.w RETURN nodes, collect(r.x) AS rels"
 	rows := func(nodes, rels string) string { return fmt.Sprintf("list %s|list %s", nodes, rels) }
 	const both = "Integer 5,Integer 5"
@@ -321,7 +321,7 @@ func TestForeachNames_3876(t *testing.T) {
 		{"MATCH (b) FOREACH (b IN [b] | FOREACH (b IN [b.k] | CREATE (:N {k: 10 + b, x: b})) SET b.x = 5)", rows("Integer 5,Integer 5,Integer 1,Integer 2", "")},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := deletedRelEngine(t, namesSetup)
 			if _, err := namedRows(eng, c[0], true); err != nil {
 				t.Fatal(err)

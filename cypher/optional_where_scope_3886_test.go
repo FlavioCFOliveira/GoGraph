@@ -13,7 +13,7 @@ import (
 // EXISTS states must keep the rows the same predicate keeps as a COUNT, which is
 // evaluated on the whole row.
 func TestOptionalWhereSeesOuterScope_3886(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, droppedGraph)
 	outers := []struct{ clauses, value string }{ // value is an expression over the outer variable
@@ -71,6 +71,7 @@ func TestOptionalWhereSeesOuterScope_3886(t *testing.T) {
 }
 
 func TestOptionalWhereOuterVariable_3886(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (v) MATCH (t) OPTIONAL MATCH (t), () WHERE EXISTS { MATCH ({k: v.k}) } RETURN count(*)", want: "8"},
 		{query: "MATCH (v) MATCH (t) OPTIONAL MATCH (t), (u) WHERE EXISTS { (v:A)-->() } RETURN count(u)", want: "4"},

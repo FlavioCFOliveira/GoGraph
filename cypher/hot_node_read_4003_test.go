@@ -18,6 +18,7 @@ import (
 // product, and the answer is the snapshot's.
 func TestHotNodeProperty_ReadCostFromOldSnapshot(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
 	o, err := store.OpenPagedCtx(ctx, filepath.Join(env.TempDir(), "db"),
 		store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()},

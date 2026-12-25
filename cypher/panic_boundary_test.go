@@ -205,6 +205,7 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 // converts an operator panic itself — to an error wrapping ErrInternalPanic that
 // ends the iteration — and releases the stream (rmp #3224 step 3).
 func TestRunStreamed_RecoversIterationPanic(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	r, err := eng.RunStreamed(context.Background(), "UNWIND [1, 2] AS x RETURN boom() AS b", nil)

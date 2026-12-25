@@ -24,6 +24,7 @@ import (
 )
 
 func TestReadPhasePrefixMatchesRunRead(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	ctx := context.Background()

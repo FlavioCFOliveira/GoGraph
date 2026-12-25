@@ -29,7 +29,7 @@ func acid3378Open(t *testing.T, dir string) (*cypher.Engine, func()) {
 	}
 	eng := cypher.NewEngineWithOptions(o.Store().Graph(), cypher.EngineOptions{
 		Store:              o.Store(),
-		MaxStatementMemory: 1 << 20,
+		MaxStatementMemory: 256 << 10,
 	})
 	return eng, func() {
 		if err := o.Close(); err != nil && !errors.Is(err, wal.ErrWriterClosed) {
@@ -68,10 +68,10 @@ func acid3378Exec(eng *cypher.Engine, q string) error {
 	return res.Err()
 }
 
-// acid3378Overflow creates 20 000 indexed, uniquely keyed nodes and then sorts
-// them: the sort buffers about 4 MB, past the 1 MiB statement limit, AFTER every
+// acid3378Overflow creates 5 000 indexed, uniquely keyed nodes and then sorts
+// them: the sort buffers about 1 MB, past the 256 KiB statement limit, AFTER every
 // node, index entry and UNIQUE value has been written.
-const acid3378Overflow = `UNWIND range(1, 20000) AS i
+const acid3378Overflow = `UNWIND range(1, 5000) AS i
 CREATE (n:P {k: i, u: 'u' + toString(i)})
 WITH n ORDER BY n.u DESC
 RETURN n.k AS k`

@@ -167,7 +167,7 @@ func TestPlanCache_ConcurrentLoadOrStore(t *testing.T) {
 // TestEngineOptions_PlanCacheCapacity_Applied builds an Engine with each value of
 // the option and reads the capacity from the engine's own cache.
 func TestEngineOptions_PlanCacheCapacity_Applied(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, tc := range []struct {
 		name    string

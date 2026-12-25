@@ -33,6 +33,9 @@ import (
 )
 
 // iiBenchFixture is one prepared graph plus the engine that indexes it.
+// iiBenchPop is the :Doc population of the benchmarks.
+const iiBenchPop = 20_000
+
 type iiBenchFixture struct {
 	eng *Engine
 	g   *lpg.Graph[string, float64]
@@ -50,7 +53,7 @@ var (
 func iiBenchBig(b *testing.B) iiBenchFixture {
 	b.Helper()
 	iiBigOnce.Do(func() {
-		g, _ := iiFixture(b)
+		g, _ := iiFixture(b, iiBenchPop)
 		iiBigFix = iiBenchFixture{g: g, eng: iiEngine(b, g, false)}
 	})
 	return iiBigFix

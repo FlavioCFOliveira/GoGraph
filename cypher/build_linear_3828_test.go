@@ -81,7 +81,10 @@ type nullMutator struct{ exec.GraphMutator }
 // 2n clauses. A linear build doubles them; the build that copied the column map per
 // clause multiplied them by nearly four.
 func TestBuildLinear_AllocatedBytes(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	for _, c := range []struct {
 		name, tail string
 		clause     func(i int) string
@@ -263,7 +266,7 @@ const wide = `UNWIND [0] AS x0 UNWIND [x0 + 1] AS x1 UNWIND [x1 + 1] AS x2 UNWIN
 // width from build_columns.go. An expression whose reads the build cannot list — a
 // subquery, a pattern — must still see the whole row.
 func TestBuildLinear_WideRows(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, c := range []struct{ name, query, want string }{
 		{"chain", wide + `RETURN x0, x5, x11`, `0|5|11|`},
@@ -297,7 +300,7 @@ func TestBuildLinear_WideRows(t *testing.T) {
 
 // TestBuildLinear_WideWrites is TestBuildLinear_WideRows for the write operators.
 func TestBuildLinear_WideWrites(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct{ name, write, read, want string }{
 		{"create a node", wide + `CREATE (:C {v: x3 + x11, w: x0})`, `MATCH (c:C) RETURN c.v, c.w`, `14|0|`},
 		{"create a path", wide + `MATCH (n:N {k: x2}) CREATE (n)-[:C {v: x7}]->(c:C {v: n.k + x9}) CREATE (c)-[:C {v: c.v}]->(n)`,
@@ -321,7 +324,7 @@ func TestBuildLinear_WideWrites(t *testing.T) {
 // goroutines, each with a parameter of its own: each execution builds its own
 // operators and column maps.
 func TestBuildLinear_ConcurrentExecutions(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	const query = wide + `MATCH (n:N)-[r:T]->(m) WHERE n.k = $k AND r.w < x11 MATCH ()-[s:T]->() WHERE s.w = r.w UNWIND [s.w + x10] AS z RETURN n.k, m.k, z`
 	var wg sync.WaitGroup

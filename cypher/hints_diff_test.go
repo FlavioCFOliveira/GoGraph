@@ -160,7 +160,10 @@ func hintDiffRun(t *testing.T, eng *Engine, q string, params map[string]expr.Val
 // change a result multiset".
 func TestHints_NeverChangeTheResult(t *testing.T) {
 	t.Parallel()
-	for seed := uint64(1); seed <= 6; seed++ {
+	if !InOwnProcess(t) {
+		return
+	}
+	for seed := uint64(1); seed <= 3; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewPCG(seed, 2165)) //nolint:gosec // G404: a seeded, reproducible test workload

@@ -12,6 +12,7 @@ import (
 )
 
 func TestEstSource_Trustworthy(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		src  estSource
@@ -33,6 +34,7 @@ func TestEstSource_Trustworthy(t *testing.T) {
 }
 
 func TestEstSource_String(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		src  estSource
 		want string
@@ -56,6 +58,7 @@ func TestEstSource_String(t *testing.T) {
 // explicit source via labelCardinalityEstimate. This test pins that contract so
 // a future reorder of the enum does not silently change the zero-value meaning.
 func TestEstimate_ZeroValueIsExact(t *testing.T) {
+	t.Parallel()
 	var e estimate
 	if e.source != estExact {
 		t.Fatalf("zero estimate.source = %v, want estExact (iota 0)", e.source)
@@ -63,6 +66,7 @@ func TestEstimate_ZeroValueIsExact(t *testing.T) {
 }
 
 func TestPlanStaysDefault_Veto(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		path []estimate
@@ -146,6 +150,7 @@ func (f fakeBitmapOnlyResolver) ResolveLabelBitmap(name string) *roaring64.Bitma
 }
 
 func TestLabelCardinalityEstimate(t *testing.T) {
+	t.Parallel()
 	counter := fakeCounterResolver{counts: map[string]int64{"A": 100, "B": 5, "Empty": 0}}
 	bitmapOnly := fakeBitmapOnlyResolver{counts: map[string]int64{"A": 100, "B": 5}}
 
@@ -182,6 +187,7 @@ func TestLabelCardinalityEstimate(t *testing.T) {
 // clears the trustworthiness veto (every count it produces is estExact), which
 // is what lets the min-label scan deviate from the default plan.
 func TestLabelCardinalityEstimate_VetoInteraction(t *testing.T) {
+	t.Parallel()
 	src := fakeCounterResolver{counts: map[string]int64{"A": 100, "B": 5, "C": 0}}
 	path := make([]estimate, 0, 4)
 	path = append(path,

@@ -16,7 +16,7 @@ import (
 )
 
 func TestStatementMemoryBoundsHeldStrings(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const limit = 4 << 20
 	chunk := strings.Repeat("a", 1<<10)
 	for _, tc := range []struct {
@@ -30,7 +30,7 @@ func TestStatementMemoryBoundsHeldStrings(t *testing.T) {
 		{"strings dropped", "RETURN size([i IN range(1, 5000) WHERE size($chunk + toString(i)) > 0]) AS x", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			params, err := cypher.BindParams(map[string]any{"chunk": chunk})
 			if err != nil {
 				t.Fatal(err)

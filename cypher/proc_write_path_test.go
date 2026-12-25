@@ -138,6 +138,7 @@ func procParityRun(t *testing.T, eng *Engine, q string, inTx bool) (rows []strin
 // `false / "refused: … retry in 30s"`, a difference that says nothing about
 // #2229. Two fixtures make the comparison mean what it claims to mean.
 func TestProcWritePathParity_EveryRegisteredProcedure(t *testing.T) {
+	t.Parallel()
 	sigs := procParityEngine(t).Procs().List()
 	if len(sigs) == 0 {
 		t.Fatal("the registry is empty, so this test would pass vacuously")
@@ -204,6 +205,7 @@ func buildYieldQuery(fqn string, sig *procs.Signature) string {
 // #2229 it could not be planned on any entry point, because a write clause
 // routes it to the write path by construction rather than by misclassification.
 func TestProcWritePath_GenuineWriteMixedWithACall(t *testing.T) {
+	t.Parallel()
 	eng := procParityEngine(t)
 	const stmt = `CALL db.labels() YIELD label CREATE (:Marker {l: label})`
 
@@ -238,6 +240,7 @@ func TestProcWritePath_GenuineWriteMixedWithACall(t *testing.T) {
 // implementation detail; that adding a comment must not change the ANSWER is the
 // property worth pinning, and it is now checked unconditionally.
 func TestProcWritePath_CommentDoesNotBreakACall(t *testing.T) {
+	t.Parallel()
 	eng := procParityEngine(t)
 	const plain = `CALL db.labels() YIELD label RETURN label`
 	const commented = "// CREATE nothing here\n" + plain
@@ -269,6 +272,7 @@ func TestProcWritePath_CommentDoesNotBreakACall(t *testing.T) {
 //
 // Run under -race this fails if that reasoning is wrong.
 func TestProcWritePath_ConcurrentRegistrationAndPlanBuild(t *testing.T) {
+	t.Parallel()
 	eng := procParityEngine(t)
 
 	const (
@@ -333,6 +337,7 @@ func TestProcWritePath_ConcurrentRegistrationAndPlanBuild(t *testing.T) {
 // direction: the fix must not make the write path resolve something the read
 // path rejects, and both must report the same error.
 func TestProcWritePath_UnknownProcedureFailsIdenticallyOnBothPaths(t *testing.T) {
+	t.Parallel()
 	eng := procParityEngine(t)
 	const stmt = `CALL db.nosuchprocedure() YIELD x RETURN x`
 

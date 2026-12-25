@@ -47,6 +47,10 @@ import (
 //
 // The query's answer is asserted too, so the test cannot pass by degrading it.
 func TestAggregationPreProjection_DoesNotMaterialiseAnUnnamedRelationship(t *testing.T) {
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	const nodes = 2000
 	const outDegree = 4
 

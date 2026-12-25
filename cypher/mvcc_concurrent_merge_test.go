@@ -184,6 +184,7 @@ func TestConcurrentMerge_AUniqueConstraintCollapsesTheDuplicates(t *testing.T) {
 // total polluted by its peers — which is what a shared counter would break, and
 // which `-race` would also catch.
 func TestConcurrentCreate_PerStatementCountersAreNotShared(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 

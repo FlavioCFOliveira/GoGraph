@@ -16,7 +16,7 @@ import (
 // are, whatever the plan (rmp #4020). The integer was rounded to a float first, so above
 // 2^53 a filter kept or dropped the wrong rows, and a range index gave others.
 func TestIntegerFloatOrderIsExact_4020(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ints := []int64{
 		0, 1, -1, 1 << 53, 1<<53 + 1, 1<<53 - 1, -(1 << 53), -(1 << 53) - 1, 1<<62 + 1,
 		math.MaxInt64, math.MaxInt64 - 1, math.MinInt64, math.MinInt64 + 1,

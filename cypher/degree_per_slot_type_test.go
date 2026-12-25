@@ -231,6 +231,7 @@ func addEdges(t *testing.T, g *lpg.Graph[string, float64], src, dst string, n in
 // the pattern comprehension, the bare MATCH, and EXISTS — returns the
 // hand-computed absolute number.
 func TestPerSlotRelType_EngineSpellingsAgreeWithAbsoluteOracle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range perSlotCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			g, eng := perSlotFixture(t)
@@ -309,6 +310,7 @@ func TestPerSlotRelType_EngineSpellingsAgreeWithAbsoluteOracle(t *testing.T) {
 // OutDegree/OutDegreeByType(Bounded) walkers this test also covered were
 // deleted with that engine (D645).
 func TestPerSlotRelType_PairLabelUnionAgrees(t *testing.T) {
+	t.Parallel()
 	for _, tc := range perSlotCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			g, eng := perSlotFixture(t)

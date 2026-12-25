@@ -52,6 +52,7 @@ func writeScalar(t *testing.T, eng *cypher.Engine, q string) int64 {
 // within-a-statement half. Each case is a shape whose correct answer depends on
 // a later row seeing what an earlier row of the SAME statement did.
 func TestWriteRows_LaterRowsObserveEarlierRows(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup []string
@@ -244,6 +245,7 @@ func TestWriteRows_LaterStatementsObserveEarlierStatements(t *testing.T) {
 // scenarios composing an updating clause with a later reading clause and neither
 // covers relationships, so the relationship half is gated here.
 func TestWriteRows_LaterClauseObservesEarlierStructuralChanges(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		setup  string

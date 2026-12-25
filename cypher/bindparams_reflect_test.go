@@ -60,6 +60,7 @@ func bindRunScalar(t *testing.T, eng *cypher.Engine, q string, params map[string
 // TestBindParams_TypedContainersBindToTheRightValues is the gate: each shape
 // must bind AND evaluate to what the caller meant.
 func TestBindParams_TypedContainersBindToTheRightValues(t *testing.T) {
+	t.Parallel()
 	eng := bindEngine(t)
 	cases := []struct {
 		name  string
@@ -94,6 +95,7 @@ func TestBindParams_TypedContainersBindToTheRightValues(t *testing.T) {
 // TestBindParams_PreservesExactIntFloat guards the CIP2016-06-14 int/float
 // distinction: a typed slice must not silently widen its integers to floats.
 func TestBindParams_PreservesExactIntFloat(t *testing.T) {
+	t.Parallel()
 	eng := bindEngine(t)
 	if got := bindRunScalar(t, eng, `RETURN $p[0] AS v`, map[string]any{"p": []int64{3}}); got != `3` {
 		t.Errorf("int64 element rendered as %s, want 3 (not 3.0)", got)
@@ -118,6 +120,7 @@ func TestBindParams_PreservesExactIntFloat(t *testing.T) {
 // TestBindParams_BoundedNesting proves hostile input is refused with a typed
 // error rather than growing the stack until the runtime kills the process.
 func TestBindParams_BoundedNesting(t *testing.T) {
+	t.Parallel()
 	var deep any = 1
 	for i := 0; i < 200; i++ {
 		deep = []any{deep}
@@ -152,6 +155,7 @@ func TestBindParams_BoundedNesting(t *testing.T) {
 // as a list of integers would move the failure from a clear error at bind time
 // to a silent type change at the far end.
 func TestBindParams_BytesStillRejected(t *testing.T) {
+	t.Parallel()
 	_, err := cypher.BindParams(map[string]any{"p": []byte{1, 2}})
 	if err == nil {
 		t.Fatal("[]byte bound; it must be refused until expr has a bytes value kind")
@@ -167,6 +171,7 @@ func TestBindParams_BytesStillRejected(t *testing.T) {
 // TestBindParams_NonStringMapKeyRejected keeps the Cypher map contract: a map
 // literal has string keys, so a map[int]string is not a Cypher map.
 func TestBindParams_NonStringMapKeyRejected(t *testing.T) {
+	t.Parallel()
 	_, err := cypher.BindParams(map[string]any{"p": map[int]string{1: "a"}})
 	if err == nil {
 		t.Fatal("a non-string-keyed map bound; a Cypher map needs string keys")

@@ -70,6 +70,7 @@ func newRelTypeColumnEngine(t *testing.T) (*lpg.Graph[string, float64], *cypher.
 // silently missing (a false negative). Both failure modes are asserted
 // against directly below.
 func TestRelTypeColumn_InvalidatesOnPositionShift(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, eng := newRelTypeColumnEngine(t)
 
@@ -102,6 +103,7 @@ func TestRelTypeColumn_InvalidatesOnPositionShift(t *testing.T) {
 // shift test above for a removal: deleting an earlier edge also shifts
 // every later edge's CSR position, and must equally invalidate the cache.
 func TestRelTypeColumn_InvalidatesOnRemoval(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	_, eng := newRelTypeColumnEngine(t)
 
@@ -138,6 +140,7 @@ func TestRelTypeColumn_InvalidatesOnRemoval(t *testing.T) {
 // sequence between two otherwise-identical Cypher queries must not leave the
 // second query serving a stale, now-mismatched position mapping.
 func TestRelTypeColumn_InvalidatesOnDirectStoreWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	o, eng := portIOpenTemp(t, nil)
 	store := o.Store()

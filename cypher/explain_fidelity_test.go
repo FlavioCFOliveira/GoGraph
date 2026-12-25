@@ -121,15 +121,15 @@ func seedFidelityGraph(t *testing.T) *cypher.Engine {
 
 // statsReorderQuery is a disjoint two-component MATCH whose drive order the
 // planner decides from a PROPERTY STATISTIC: the :A arm is filtered by a range
-// predicate the equi-depth histogram estimates at ~98 of 5 000 rows, the :B arm is
-// an MCV-exact single row, and promoting :B pays the 5 000-row scan once instead
-// of 98 times. It is the shape rmp #2766 added and rmp #2771 had to make
+// predicate the equi-depth histogram estimates at 19 of 1 000 rows, the :B arm is
+// an MCV-exact single row, and promoting :B pays the 1 000-row scan once instead
+// of 19 times. It is the shape rmp #2766 added and rmp #2771 had to make
 // deterministic.
-const statsReorderQuery = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) " +
+const statsReorderQuery = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) " +
 	"RETURN a.x AS ax, b.y AS bv"
 
-// seedStatsReorderEngine builds the graph statsReorderQuery plans over: 5 000 :A
-// nodes carrying a uniform integer the histogram summarises well, and 2 000 :B
+// seedStatsReorderEngine builds the graph statsReorderQuery plans over: 1 000 :A
+// nodes carrying a uniform integer the histogram summarises well, and 400 :B
 // nodes with a distinct y so `b.y = 7` is an MCV-exact single row. Statistics are
 // refreshed, because the reorder consults them and an engine that never refreshed
 // has no collector at all.
@@ -165,8 +165,8 @@ func seedStatsReorderEngine(t *testing.T, withLiveHistory bool) *cypher.Engine {
 			}
 		}
 	}
-	seedLabelled("a", "A", "x", 5000)
-	seedLabelled("b", "B", "y", 2000)
+	seedLabelled("a", "A", "x", 1000)
+	seedLabelled("b", "B", "y", 400)
 
 	eng := cypher.NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })

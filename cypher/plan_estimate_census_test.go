@@ -183,6 +183,7 @@ func censusRun(t *testing.T, e *Engine, q string, tally *censusTally) {
 
 // TestPlanEstimateCensus replays the audit's census and gates the columnar mapping.
 func TestPlanEstimateCensus(t *testing.T) {
+	t.Parallel()
 	tally := censusTally{unmappedBy: map[string]int{}}
 	for _, fx := range []struct {
 		build  func(*testing.T) *Engine

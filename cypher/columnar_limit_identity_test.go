@@ -35,10 +35,10 @@ const limitFixtureRows = 8200
 
 // seedLimitGraph builds limitFixtureRows nodes labelled L, each with an int64 `v`
 // equal to its index, so a result's ORDER-free prefix is still checkable by value set.
-func seedLimitGraph(t *testing.T) *lpg.Graph[string, float64] {
+func seedLimitGraph(t *testing.T, rows int) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	for i := 0; i < limitFixtureRows; i++ {
+	for i := 0; i < rows; i++ {
 		k := "L" + strconv.Itoa(i)
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode: %v", err)
@@ -76,7 +76,8 @@ func limitRowValues(t *testing.T, g *lpg.Graph[string, float64], query string) [
 // the row-mode arm. The row-mode arm wraps the projection in coalesce(), which the
 // columnar projection declines, so it executes fully boxed.
 func TestColumnarLimit_ExactCountAndPrefix(t *testing.T) {
-	g := seedLimitGraph(t)
+	t.Parallel()
+	g := seedLimitGraph(t, limitFixtureRows)
 
 	// Total surviving rows for the predicate below, so the >result and =result cases
 	// are exact rather than assumed.
@@ -123,7 +124,7 @@ func TestColumnarLimit_EngagesAndStaysIdentical(t *testing.T) {
 	be := &countingBackend{}
 	metrics.SetBackend(be)
 	defer metrics.SetBackend(nil)
-	g := seedLimitGraph(t)
+	g := seedLimitGraph(t, 5100)
 
 	be.filterBatches.Store(0)
 	col := limitRowValues(t, g, "MATCH (n:L) WHERE n.v > 10 RETURN n.v AS v LIMIT 5000")
@@ -150,7 +151,8 @@ func TestColumnarLimit_EngagesAndStaysIdentical(t *testing.T) {
 // chunk-transparent, so a SKIP below the LIMIT must break the chain and the whole
 // query must fall back — still returning the correct window.
 func TestColumnarLimit_WithSkip(t *testing.T) {
-	g := seedLimitGraph(t)
+	t.Parallel()
+	g := seedLimitGraph(t, 200)
 	col := limitRowValues(t, g, "MATCH (n:L) WHERE n.v > 10 RETURN n.v AS v SKIP 100 LIMIT 50")
 	row := limitRowValues(t, g, "MATCH (n:L) WHERE coalesce(n.v) > 10 RETURN coalesce(n.v) AS v SKIP 100 LIMIT 50")
 	if len(col) != 50 || len(row) != 50 {
@@ -168,7 +170,8 @@ func TestColumnarLimit_WithSkip(t *testing.T) {
 // n rows, because Next and FillChunk increment the SAME counter. An ORDER BY above the
 // LIMIT forces the row path (Sort pulls via Next), so this is that case.
 func TestColumnarLimit_RowAndColumnarShareTheCounter(t *testing.T) {
-	g := seedLimitGraph(t)
+	t.Parallel()
+	g := seedLimitGraph(t, 5100)
 	for _, lim := range []int{1, 4096, 5000} {
 		t.Run(strconv.Itoa(lim), func(t *testing.T) {
 			q := fmt.Sprintf("MATCH (n:L) WHERE n.v > 10 RETURN n.v AS v LIMIT %d", lim)

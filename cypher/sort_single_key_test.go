@@ -116,6 +116,7 @@ func collectIntCol(t *testing.T, res *cypher.Result, col string) []int64 {
 // TestSortSingleKey_StringASC verifies that ORDER BY n.name ASC produces
 // alphabetical order.
 func TestSortSingleKey_StringASC(t *testing.T) {
+	t.Parallel()
 	g := newNamedNodeGraph(t, []string{"Charlie", "Alice", "Eve", "Bob", "Diana"})
 	eng := cypher.NewEngine(g)
 
@@ -144,6 +145,7 @@ func TestSortSingleKey_StringASC(t *testing.T) {
 // TestSortSingleKey_StringDESC verifies that ORDER BY n.name DESC produces
 // reverse alphabetical order.
 func TestSortSingleKey_StringDESC(t *testing.T) {
+	t.Parallel()
 	g := newNamedNodeGraph(t, []string{"Charlie", "Alice", "Eve", "Bob", "Diana"})
 	eng := cypher.NewEngine(g)
 
@@ -172,6 +174,7 @@ func TestSortSingleKey_StringDESC(t *testing.T) {
 // TestSortSingleKey_IntASC verifies that ORDER BY n.age ASC produces numeric
 // ascending order.
 func TestSortSingleKey_IntASC(t *testing.T) {
+	t.Parallel()
 	g := newAgedNodeGraph(t, []int{30, 10, 50, 20, 40})
 	eng := cypher.NewEngine(g)
 
@@ -200,6 +203,7 @@ func TestSortSingleKey_IntASC(t *testing.T) {
 // TestSortSingleKey_IntDESC verifies that ORDER BY n.age DESC produces numeric
 // descending order.
 func TestSortSingleKey_IntDESC(t *testing.T) {
+	t.Parallel()
 	g := newAgedNodeGraph(t, []int{30, 10, 50, 20, 40})
 	eng := cypher.NewEngine(g)
 

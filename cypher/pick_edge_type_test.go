@@ -73,6 +73,7 @@ func TestPickEdgeTypeMatchesTheSetRule(t *testing.T) {
 // Before #3356 both surfaced the pair-union pick, one type for two
 // relationships.
 func TestMultiTypePairTypeIsUnchanged(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"h", "t"} {
 		if err := g.AddNode(k); err != nil {

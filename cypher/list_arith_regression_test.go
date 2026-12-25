@@ -40,6 +40,7 @@ func runScalarCol(t *testing.T, q, col string) string {
 }
 
 func TestListLiteralMultiplication_1788(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		query string
 		want  string
@@ -67,6 +68,7 @@ func TestListLiteralMultiplication_1788(t *testing.T) {
 // TestVarlenBoundsStillWork_1788 guards that the relationship-range path the
 // normalizer was built to serve still parses and bound-checks after the fix.
 func TestVarlenBoundsStillWork_1788(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

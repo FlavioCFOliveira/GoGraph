@@ -187,6 +187,7 @@ const reciprocalProjection = `RETURN a.name AS an, b.name AS bn, id(r) AS rid, r
 // TestReciprocalRelBinding_Forward is the CONTROL: the forward pattern was
 // already correct at HEAD and must stay byte-identical after the fix.
 func TestReciprocalRelBinding_Forward(t *testing.T) {
+	t.Parallel()
 	eng := newReciprocalEngine(t)
 	got := collectRowStrings(t, eng,
 		`MATCH (a:Person)-[r:KNOWS]->(b:Person) `+reciprocalProjection,
@@ -201,6 +202,7 @@ func TestReciprocalRelBinding_Forward(t *testing.T) {
 // TestReciprocalRelBinding_Reverse is the RED case. The binding a=A,b=B selects
 // edge A->B (tag AB); before the fix every attribute read reported B->A's data (tag BA, startNode B, endNode A) while id(r) stayed correct.
 func TestReciprocalRelBinding_Reverse(t *testing.T) {
+	t.Parallel()
 	eng := newReciprocalEngine(t)
 	got := collectRowStrings(t, eng,
 		`MATCH (b:Person)<-[r:KNOWS]-(a:Person) `+reciprocalProjection,
@@ -216,6 +218,7 @@ func TestReciprocalRelBinding_Reverse(t *testing.T) {
 // DISTINCT ids reported the SAME properties, so edge B->A (tag BA) came back
 // tagged AB.
 func TestReciprocalRelBinding_Undirected(t *testing.T) {
+	t.Parallel()
 	eng := newReciprocalEngine(t)
 	got := collectRowStrings(t, eng,
 		`MATCH (a:Person {name:'A'})-[r:KNOWS]-(b:Person) `+reciprocalProjection,
@@ -231,6 +234,7 @@ func TestReciprocalRelBinding_Undirected(t *testing.T) {
 // the in-memory one on exactly this class of by-handle routing, so the durable
 // write path is pinned separately rather than assumed equivalent.
 func TestReciprocalRelBinding_DurableStore(t *testing.T) {
+	t.Parallel()
 	_, eng := portIOpenTemp(t, nil)
 	for _, q := range reciprocalSeed {
 		res, rerr := eng.RunInTx(context.Background(), q, nil)
@@ -273,6 +277,7 @@ const relProjection = `RETURN id(r) AS rid, r.tag AS tag, startNode(r).name AS s
 // through the hydrator this fix corrected, so each is pinned rather than
 // assumed to follow.
 func TestReciprocalRelBinding_RelatedPaths(t *testing.T) {
+	t.Parallel()
 	eng := newReciprocalEngine(t)
 	ids := reciprocalRelIDs(t, eng)
 	const ab, ba, bc = "{AB} AB A B", "{BA} BA B A", "{BC} BC B C"
@@ -332,6 +337,7 @@ func TestReciprocalRelBinding_RelatedPaths(t *testing.T) {
 // handle column is then the only thing that can tell the two edges of a
 // reciprocal pair apart, and it does.
 func TestReciprocalRelBinding_GoAPIEdges(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"A", "B"} {
 		if err := g.AddNode(k); err != nil {
@@ -379,6 +385,7 @@ func TestReciprocalRelBinding_GoAPIEdges(t *testing.T) {
 // from the RELATIONSHIP and an implementation that echoed the pattern's own
 // variables could not satisfy them.
 func TestReciprocalRelBinding_WithBarrier(t *testing.T) {
+	t.Parallel()
 	eng := newReciprocalEngine(t)
 	ids := reciprocalRelIDs(t, eng)
 	const barrier = ` WITH a.name AS an, b.name AS bn, r AS r ` +

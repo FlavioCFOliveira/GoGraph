@@ -50,6 +50,7 @@ func runQueryCount(t *testing.T, g *lpg.Graph[string, float64], query string) in
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestLimit_Basic(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 5)
 
 	got := runQueryCount(t, g, "MATCH (n) RETURN n LIMIT 2")
@@ -59,6 +60,7 @@ func TestLimit_Basic(t *testing.T) {
 }
 
 func TestLimit_Zero(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -74,6 +76,7 @@ func TestLimit_Zero(t *testing.T) {
 }
 
 func TestLimit_LargerThanResult(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -93,6 +96,7 @@ func TestLimit_LargerThanResult(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestSkip_Basic(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 5)
 
 	got := runQueryCount(t, g, "MATCH (n) RETURN n SKIP 3")
@@ -102,6 +106,7 @@ func TestSkip_Basic(t *testing.T) {
 }
 
 func TestSkip_AllRows(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -121,6 +126,7 @@ func TestSkip_AllRows(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestSkipLimit_Combined(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 10)
 
 	got := runQueryCount(t, g, "MATCH (n) RETURN n SKIP 3 LIMIT 4")
@@ -134,6 +140,7 @@ func TestSkipLimit_Combined(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestDistinct_Basic(t *testing.T) {
+	t.Parallel()
 	// Build a graph whose node IDs are distinct (DISTINCT on node values should
 	// preserve all rows, since node IDs are unique per-graph).
 	g := lpgtest.StringFloat64(t)
@@ -159,6 +166,7 @@ func TestDistinct_Basic(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestSort_OrderBy(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -177,6 +185,7 @@ func TestSort_OrderBy(t *testing.T) {
 }
 
 func TestSort_OrderByDesc(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 4)
 
 	got := runQueryCount(t, g, "MATCH (n) RETURN n ORDER BY n DESC")
@@ -190,6 +199,7 @@ func TestSort_OrderByDesc(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestTop_OrderByLimit(t *testing.T) {
+	t.Parallel()
 	g := newNNodeGraph(t, 10)
 
 	got := runQueryCount(t, g, "MATCH (n) RETURN n ORDER BY n LIMIT 3")

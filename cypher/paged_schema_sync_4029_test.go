@@ -96,6 +96,7 @@ var shapes4029 = []struct {
 // TestSchemaStatementOnOldCatalogue_4029: a schema statement decides from the schema of the
 // store, not from the catalogue its engine had before another engine changed it.
 func TestSchemaStatementOnOldCatalogue_4029(t *testing.T) {
+	t.Parallel()
 	const (
 		none = iota // the store has no definition c
 		first
@@ -174,6 +175,7 @@ func TestSchemaStatementOnOldCatalogue_4029(t *testing.T) {
 // TestSchemaStatementCannotCatchUp_4029: a CREATE that cannot read the changes of the other
 // engine fails and creates nothing.
 func TestSchemaStatementCannotCatchUp_4029(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	a, b := NewEngine(g), NewEngine(g)
 	const create = "CREATE CONSTRAINT c IF NOT EXISTS FOR (n:D) REQUIRE n.k IS UNIQUE"
@@ -196,6 +198,7 @@ func TestSchemaStatementCannotCatchUp_4029(t *testing.T) {
 // TestDropOfADefinitionWithoutCatalogueEntry_4029: DROP removes a definition that no engine
 // can catalogue; until then a CREATE reports it instead of deciding without it.
 func TestDropOfADefinitionWithoutCatalogueEntry_4029(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	pg := pagedGraphOf(g)
@@ -249,6 +252,7 @@ func catalogue4029(e *Engine) string {
 // TestReadsAfterOtherShape_4029: after another engine dropped a definition and created
 // another one under its name, the plans and the answers are those of an engine that is new.
 func TestReadsAfterOtherShape_4029(t *testing.T) {
+	t.Parallel()
 	queries := []struct {
 		text  string
 		param expr.Value
@@ -306,6 +310,7 @@ func TestReadsAfterOtherShape_4029(t *testing.T) {
 // in turn while four write through them. No statement is refused for a definition that
 // is not there, or that is.
 func TestSchemaStatementsUnderLoad_4029(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	engines := []*Engine{NewEngine(g), NewEngine(g), NewEngine(g)}
 	const rounds = 12

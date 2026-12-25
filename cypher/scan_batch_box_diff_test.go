@@ -19,6 +19,7 @@ import (
 )
 
 func TestScanBatchBoxing_Differential(t *testing.T) {
+	t.Parallel()
 	const pad, n = 300, 600 // pad pushes every :P id past the 0..255 static range
 	g := lpgtest.StringFloat64(t)
 	for i := range pad {

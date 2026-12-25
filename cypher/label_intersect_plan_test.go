@@ -143,6 +143,9 @@ func TestLabelIntersect_SingleLabelSeekUnaffected(t *testing.T) {
 // optimised path.
 func TestLabelIntersect_DisabledFallsThroughToMinLabel(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	g := liGraph(t, 5000)
 	const q = `MATCH (n:Big:Small) RETURN n.sid AS s`
 

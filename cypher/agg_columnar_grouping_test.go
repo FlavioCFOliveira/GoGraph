@@ -89,6 +89,7 @@ func gInt(t *testing.T, vals ...int64) *lpg.Graph[string, float64] {
 }
 
 func TestColumnarAggGrouping_HazardCases(t *testing.T) {
+	t.Parallel()
 	big := int64(1) << 53 // two-to-the-53rd, i.e. 9007199254740992
 
 	t.Run("distinct big ints sharing a float64 bit-pattern are separate groups", func(t *testing.T) {
@@ -220,6 +221,7 @@ func TestColumnarAggGrouping_HazardCases(t *testing.T) {
 }
 
 func TestColumnarAggGrouping_AggregateSemantics(t *testing.T) {
+	t.Parallel()
 	// Nodes: g in {0,1,2}, value v = i, so per group we can check every aggregate.
 	g := lpgtest.StringFloat64(t)
 	for i := 0; i < 30; i++ {
@@ -261,6 +263,7 @@ func TestColumnarAggGrouping_AggregateSemantics(t *testing.T) {
 }
 
 func TestColumnarAggGrouping_CrossBatchTypeChange(t *testing.T) {
+	t.Parallel()
 	// Force the dynamic grouping-key column to commit int64 in the first FillChunk
 	// batch and float64 in a later one: create > DefaultChunkCapacity (4096) integer
 	// nodes, then the same numeric values as floats. int k must group with float k

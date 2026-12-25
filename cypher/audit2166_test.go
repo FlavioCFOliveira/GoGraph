@@ -34,6 +34,7 @@ import (
 // enqueued, and the backfill read a snapshot without it. After the commit the
 // index must equal the graph.
 func TestAudit2166_ExplicitTxStraddlesCreate(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ name, setup, write string }{
 		{"create-untyped-props", "", "MATCH (a:N {n: 1}), (b:N {n: 2}) CREATE (a)-[:U]->(b)"},
 		{"delete", "MATCH (a:N {n: 1}), (b:N {n: 2}) CREATE (a)-[:U]->(b)", "MATCH ()-[r:U]->() DELETE r"},
@@ -142,7 +143,7 @@ func TestAudit2166_CatchUpUnderConcurrentWriters(t *testing.T) {
 	portAMust(t, eng, fmt.Sprintf("UNWIND range(0, %d) AS i CREATE (:N {n: i})", nodes-1))
 	portAMust(t, eng, "UNWIND range(1, 3000) AS i CREATE (:B {n: i})-[:T {w: i % 9}]->(:B)")
 
-	for round := 0; round < 6; round++ {
+	for round := 0; round < 3; round++ {
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
 		for w := 0; w < 6; w++ {

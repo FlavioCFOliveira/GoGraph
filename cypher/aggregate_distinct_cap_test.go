@@ -48,6 +48,7 @@ func newDistinctBlobGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, floa
 // DefaultMaxAggregateDistinctValues count cap could ever fire — isolating
 // the byte dimension.
 func TestEngine_AggregateDistinctByteBudget_TripsBeforeUnbounded(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096
@@ -74,6 +75,7 @@ func TestEngine_AggregateDistinctByteBudget_TripsBeforeUnbounded(t *testing.T) {
 // distinct count with no error, proving the trip above is attributable to
 // the budget, not some unrelated failure.
 func TestEngine_AggregateDistinctByteBudget_UnlimitedCompletes(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096

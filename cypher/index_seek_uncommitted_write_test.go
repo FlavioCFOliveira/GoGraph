@@ -183,6 +183,7 @@ func idxUncommittedAutocommit(t *testing.T, eng *Engine, q string) int64 {
 // defect would have shown 0 on both sides, and the fix for that would be a
 // different fix.
 func TestIndexSeekUncommittedWrite_LostRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, _ := idxUncommittedEngine(t)
 
@@ -233,6 +234,7 @@ func TestIndexSeekUncommittedWrite_LostRow(t *testing.T) {
 // The write is located through a SCAN (`m.s + ” = 'v7'`), so the seek under test
 // cannot be blamed for the write not happening.
 func TestIndexSeekUncommittedWrite_FabricatedRow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, _ := idxUncommittedEngine(t)
 
@@ -272,6 +274,7 @@ func TestIndexSeekUncommittedWrite_FabricatedRow(t *testing.T) {
 // after materialize). The WITH is a pipeline breaker, so the CREATE has fully
 // drained by the time the MATCH's access path is exercised.
 func TestIndexSeekUncommittedWrite_SingleAutocommitStatement(t *testing.T) {
+	t.Parallel()
 	eng, _ := idxUncommittedEngine(t)
 
 	const seekQ = `CREATE (:L {s: 'qqq'}) WITH count(*) AS n MATCH (m:L {s: 'qqq'}) RETURN count(m) AS c`
@@ -322,6 +325,7 @@ func TestIndexSeekUncommittedWrite_SingleAutocommitStatement(t *testing.T) {
 // re-checked at run time, so an arm that stops reaching its path fails instead of
 // going quietly green.
 func TestIndexSeekUncommittedWrite_OtherAccessPaths(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	arms := []struct {
 		name string
@@ -441,6 +445,7 @@ func TestIndexSeekUncommittedWrite_OtherAccessPaths(t *testing.T) {
 // rewrite shipped without. Both arms must return the SAME rows: the option
 // changes the access path, never the answer.
 func TestPendingIndexDelta_DisableIndexSeekOption(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	run := func(disable bool) int64 {
 		t.Helper()

@@ -19,9 +19,11 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
@@ -132,6 +134,7 @@ func TestParallelScanProject_SortAbove(t *testing.T) {
 // LIMIT is non-deterministic, so the test asserts cardinality and membership —
 // NEVER row identity.
 func TestParallelScanProject_LimitAbove(t *testing.T) {
+	t.Parallel()
 	g := buildPSTestGraph(t, 200)
 	on, off := engines(g)
 
@@ -250,6 +253,7 @@ func TestParallelScanProject_SmallGraphStaysSerial(t *testing.T) {
 // yields zero rows on both paths (the fused path declines: live count 0 is not >
 // threshold).
 func TestParallelScanProject_EmptyGraph(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 0})
 	got := drainSortedPS(t, on, `MATCH (n) RETURN n.v AS v`)
@@ -261,6 +265,7 @@ func TestParallelScanProject_EmptyGraph(t *testing.T) {
 // TestParallelScanProject_DeterministicResult runs the fused path many times and
 // asserts the result multiset never varies despite worker interleaving.
 func TestParallelScanProject_DeterministicResult(t *testing.T) {
+	t.Parallel()
 	g := buildPSTestGraph(t, 300)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})
@@ -281,13 +286,17 @@ func TestParallelScanProject_DeterministicResult(t *testing.T) {
 // nodeResolver, two workers writing bopts.nodeResolver concurrently would trip
 // the detector. The result is validated against the serial path.
 //
-// n is 16 morsels of exec.DefaultMorselSize, so the morsels outnumber the workers
-// on a 10-core host and every worker builds its own subtree. It was 60 000 until
+// n is 4 morsels of exec.DefaultMorselSize more than there are workers, so that every
+// worker builds its own subtree. It was 60 000 until
 // rmp #3597: each fixture node costs about 1.2 ms to write under -race, and with
 // the per-worker copy replaced by one shared copy (an -overlay mutation of
 // api.go) the detector still reported the race at this size.
 func TestParallelScanProject_RaceLazyPredicate(t *testing.T) {
-	const n = 16 * 1024
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
+	n := (runtime.GOMAXPROCS(0) + 4) * exec.DefaultMorselSize
 	g := buildPSTestGraph(t, n)
 	on := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: psTestThreshold})
 	off := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true})

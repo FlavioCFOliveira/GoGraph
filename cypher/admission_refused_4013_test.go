@@ -16,7 +16,7 @@ import (
 )
 
 func TestIdleWritersRefuseOthersWithATypedError(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const streams = 2
 	e, o := lockOrderStore(t, streams)
 	// Reached only when nothing refuses the writers.

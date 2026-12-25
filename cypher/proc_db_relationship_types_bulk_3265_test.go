@@ -90,7 +90,7 @@ func TestProcDbRelationshipTypes_CypherCreated_3265(t *testing.T) {
 // TestSchemaVisualization_BulkImportedStore: db.schema.visualization() lists the types of
 // a bulk-built store between the labels they join (rmp #3271).
 func TestSchemaVisualization_BulkImportedStore(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	res, err := bulkEngine3265(t).Run(t.Context(), `CALL db.schema.visualization() YIELD nodes, relationships
 		UNWIND relationships AS r RETURN [n IN nodes WHERE id(n) = id(startNode(r)) | n.name][0] + '-' + type(r) + '-' +
 			[n IN nodes WHERE id(n) = id(endNode(r)) | n.name][0] AS s`, nil)

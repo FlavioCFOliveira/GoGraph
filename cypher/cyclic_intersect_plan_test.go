@@ -236,6 +236,7 @@ func TestCyclicIntersect_DeclinedShapesStayIdentical(t *testing.T) {
 // TestCyclicIntersect_ExplainShowsTheOperator proves the plan shape changed, which
 // is the plan-time half of the white-box evidence.
 func TestCyclicIntersect_ExplainShowsTheOperator(t *testing.T) {
+	t.Parallel()
 	g := cyclicGraph(t, 4, [][2]int{{0, 1}, {1, 2}, {2, 0}})
 	const q = `MATCH (a)-[:K]->(b)-[:K]->(c)-[:K]->(a) RETURN count(*) AS n`
 
@@ -265,6 +266,7 @@ func TestCyclicIntersect_ExplainShowsTheOperator(t *testing.T) {
 // through the whole engine, against a hand-computed oracle rather than only against
 // the flag-off arm.
 func TestCyclicIntersect_ParallelEdgeMultiplicityEndToEnd(t *testing.T) {
+	t.Parallel()
 	// One triangle with 3 parallel edges on 1→2 and 2 on 2→0: each of the three
 	// rotations is enumerated once per (edge choice) combination, so count(*) is
 	// 3 rotations × 3 × 2 × 1 = 18.

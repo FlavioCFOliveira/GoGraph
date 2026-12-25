@@ -160,13 +160,13 @@ var hostCases = []hostCase{
 }
 
 func TestHostValues_3857(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (a:A {k: 1, s: 'x'})-[:R {w: 1, z: 2}]->(b:B:C {k: 2}), (b)-[:S]->(a)"
 	ctx := context.Background()
 	params := map[string]expr.Value{"x": expr.IntegerValue(7)}
 	for _, c := range hostCases {
 		t.Run(c.match+" "+c.value, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := hostEngine(t, setup)
 			check := func(how, got string, err error) {
 				t.Helper()
@@ -203,7 +203,7 @@ func TestHostValues_3857(t *testing.T) {
 // TestHostCalls_3857 covers where a CALL stands, what a write left in an argument, and
 // the kinds a signature declares. An empty want means the error InvalidArgumentType.
 func TestHostCalls_3857(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ctx := context.Background()
 	const setup = "CREATE (:A {k: 1})-[:R {w: 1}]->(:B {k: 2})"
 	params := map[string]expr.Value{"x": expr.IntegerValue(7), "value": expr.IntegerValue(7)}
@@ -236,7 +236,7 @@ func TestHostCalls_3857(t *testing.T) {
 		{"CALL host.node", ""},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			check := func(how, got string, err error) {
 				t.Helper()
 				if c[1] == "" {

@@ -238,6 +238,7 @@ func TestParallelLabelAggregate_LabelCountStillO1(t *testing.T) {
 // correct-count-but-wrong-rows partitioning bug cannot hide behind an equal-length
 // comparison.
 func TestParallelLabelScan_ExactValueSet(t *testing.T) {
+	t.Parallel()
 	const n = 600
 	g := buildSubsetLabelGraph(t, n)
 	on, _ := engines(g)

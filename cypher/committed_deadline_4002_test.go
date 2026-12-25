@@ -14,7 +14,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // TestCommittedStatementReportsNoError ends the context of an autocommit statement
@@ -22,6 +21,7 @@ import (
 // statement must report success: a caller that saw an error would run it again
 // (rmp #4002). A commit timestamp taken from the clock stands for the earlier commit.
 func TestCommittedStatementReportsNoError(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, stmt, check, want string }{
 		{"write", `MATCH (c:C) SET c.n = c.n + 1`, `MATCH (c:C) RETURN c.n AS v`, "2"},
 		{"write with rows", `MATCH (c:C) SET c.n = c.n + 1 RETURN c.n AS v`, `MATCH (c:C) RETURN c.n AS v`, "2"},
@@ -29,7 +29,7 @@ func TestCommittedStatementReportsNoError(t *testing.T) {
 		{"drop constraint", `DROP CONSTRAINT k`, `SHOW CONSTRAINTS YIELD name AS v`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			g := lpgtest.New[string, float64](t, lpg.Config{}, codec.String(), codec.Float64Weight())
 			e := cypher.NewEngine(g)
 			run := func(ctx context.Context, q string) (string, error) {

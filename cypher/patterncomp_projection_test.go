@@ -135,6 +135,7 @@ func pcAllocs(fn func()) uint64 {
 // result — three elements where one is correct — because the hoisted Selection
 // carried no parsed predicate and the executor passed every row through.
 func TestPatternComp_InlineWhere_IsApplied(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(pcHubGraph(t))
 
 	t.Run("label predicate in a list projection", func(t *testing.T) {
@@ -194,6 +195,7 @@ func TestPatternComp_InlineWhere_IsApplied(t *testing.T) {
 // because the danger in making the rewrite reachable is that it claims a shape
 // it cannot answer and returns a plausible wrong number.
 func TestPatternComp_Projection_MatchesSubqueryOracle(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b", "c", "d", "e", "z"} {
 		if err := g.AddNode(n); err != nil {
@@ -251,6 +253,10 @@ func TestPatternComp_Projection_MatchesSubqueryOracle(t *testing.T) {
 // rmp #2268 in bench/cyclicjoin. Before the fix this test measures the
 // list-building path and fails by two orders of magnitude.
 func TestPatternComp_Projection_UsesDegreeRewrite(t *testing.T) {
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	// 20 000 keeps the two paths two orders of magnitude apart (ceiling 200)
 	// and is built in one statement: 200 000 single-write transactions took
 	// over five minutes under -race on the paged engine (rmp #3532).

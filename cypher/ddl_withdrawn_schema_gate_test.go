@@ -52,6 +52,7 @@ var withdrawnGateWriters = []ddlGateEntry{
 }
 
 func TestDDL_WithdrawnSchemaGateRequestAdmitsNewWrites(t *testing.T) {
+	t.Parallel()
 	for _, wiring := range []string{"memory", "wal"} {
 		for _, writer := range withdrawnGateWriters {
 			t.Run(wiring+"/"+writer.name, func(t *testing.T) {

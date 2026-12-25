@@ -80,7 +80,7 @@ var perRowPlaces = []string{
 // An aggregate function is refused at compile time wherever its expression has no group
 // to read, and the refused statement writes nothing (rmp #3889).
 func TestAggregateWithoutGroupRefused_3889(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, droppedGraph)
 	for _, place := range perRowPlaces {
@@ -105,6 +105,7 @@ func TestAggregateWithoutGroupRefused_3889(t *testing.T) {
 
 // The places where an aggregate stands for a group.
 func TestAggregateOverGroupAccepted_3889(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (a) RETURN count(a) AS n ORDER BY 1 + count(a)", want: "2"},
 		{query: "MATCH (a) WITH count(a) AS c ORDER BY count(a) RETURN c", want: "2"},
@@ -127,7 +128,7 @@ func TestAggregateOverGroupAccepted_3889(t *testing.T) {
 
 // A function of the host with the name of an aggregate is an ordinary call (rmp #3883).
 func TestHostFunctionIsNoAggregate_3889(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngineWithRegistry(lpgtest.StringFloat64(t), replacingRegistry{result: func(int64) expr.Value { return expr.IntegerValue(5) }})
 	mustRun3040(t, eng, droppedGraph)
 	if got := singleValue3040(t, eng, "MATCH (a:A) SET a.w = sum(a.k) RETURN a.w AS n", "n"); got.String() != "5" {

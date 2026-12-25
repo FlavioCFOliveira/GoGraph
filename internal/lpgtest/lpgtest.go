@@ -138,7 +138,22 @@ func cleanupDropping[T any](tb testing.TB, v *T, fn func(*T)) {
 		x := *h
 		*h = nil
 		fn(x)
+		ForgetCleanups(tb)
 	})
+}
+
+// ForgetCleanups is the last call of a cleanup that closes a store: it lets go of the
+// store the functions registered with tb.Cleanup hold, this one and up to seven
+// registered after it, which have run before it and commonly hold an engine.
+//
+// The testing package keeps a finished parallel test until its parent ends, for a
+// top-level one until the package ends, and the backing array of its cleanup list with
+// every function it held. Registering functions that do nothing writes over them. Forty
+// closed graphs held 154 MB without it and 2 MB with it (rmp #3623).
+func ForgetCleanups(tb testing.TB) {
+	for range 8 {
+		tb.Cleanup(func() {})
+	}
 }
 
 // Projection is a graph's CSR projection at one snapshot together with the

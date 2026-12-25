@@ -27,6 +27,7 @@ import (
 // (no RETURN clause) whose write-iteration count exceeds MaxResultRows returns
 // ErrResultRowsExceeded and rolls back all mutations atomically.
 func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
+	t.Parallel()
 	const (
 		cap     = 10
 		creates = 50
@@ -54,6 +55,7 @@ func TestWriteOnlyCap_TripsErrResultRowsExceeded(t *testing.T) {
 // write-only query the graph holds ZERO nodes — the partial mutations applied
 // before the cap tripped are fully rolled back inside the visibility barrier.
 func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
+	t.Parallel()
 	const cap = 10
 
 	g := lpgtest.StringFloat64(t)
@@ -78,6 +80,7 @@ func TestWriteOnlyCap_RollsBackAtomically(t *testing.T) {
 // create count is at or below the cap commits normally (the cap does not
 // over-eagerly reject legitimate writes).
 func TestWriteOnlyCap_BelowCapCommits(t *testing.T) {
+	t.Parallel()
 	const cap = 50
 
 	g := lpgtest.StringFloat64(t)

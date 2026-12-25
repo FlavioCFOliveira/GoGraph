@@ -69,6 +69,7 @@ const revToFwdVLEQuery = `MATCH (r:T {code: $code})<-[:PARENT*0..3]-(:T)<-[:CLAS
 // shape: repeated executions of a reverse variable-length search over an
 // unchanged graph answer alike, and a topology write is in the next answer.
 func TestReverseVLE_RepeatedExecutionsAndWrite(t *testing.T) {
+	t.Parallel()
 	e := revToFwdTreeEngine(t)
 	root := map[string]expr.Value{"code": expr.StringValue("root")}
 	wantRoot := keyRows("m0_0", "m0_1", "m0_2", "m1_0", "m1_1", "m1_2", "m2_0", "m2_1", "m2_2")
@@ -91,6 +92,7 @@ func TestReverseVLE_RepeatedExecutionsAndWrite(t *testing.T) {
 // TestReverseShortestPath_RepeatedExecutions pins the answers of repeated
 // reverse shortestPath and allShortestPaths executions (rmp #3328's shape).
 func TestReverseShortestPath_RepeatedExecutions(t *testing.T) {
+	t.Parallel()
 	e := revToFwdTreeEngine(t)
 	const sp = `MATCH (a:C {k: 'm2_1'}), (r:T {code: 'root'}) MATCH p = shortestPath((r)<-[*]-(a)) RETURN length(p) AS n`
 	const allSP = `MATCH (a:C {k: 'm2_1'}), (r:T {code: 'root'}) MATCH p = allShortestPaths((r)<-[*]-(a)) RETURN length(p) AS n`
@@ -107,6 +109,7 @@ func TestReverseShortestPath_RepeatedExecutions(t *testing.T) {
 // TestReverseVLE_ConcurrentFirstUse runs a cold burst of concurrent reverse
 // variable-length searches and checks every answer.
 func TestReverseVLE_ConcurrentFirstUse(t *testing.T) {
+	t.Parallel()
 	e := revToFwdTreeEngine(t)
 	const workers = 8
 	var wg sync.WaitGroup
@@ -170,6 +173,7 @@ RETURN c.contractId AS contract, c.object AS object, c.price AS awarded, c.year 
 // plan still cached — never loses or adds a row, because the catalog epoch
 // re-resolves the list.
 func TestCoveringHashIndexes_ResolvedOncePerCatalogEpoch(t *testing.T) {
+	t.Parallel()
 	e, ddl := pointLookupEngine(t)
 	param := func(i int) map[string]expr.Value {
 		return map[string]expr.Value{"id": expr.StringValue(fmt.Sprintf("c%d", i))}
@@ -266,6 +270,7 @@ func hashSeekList(t *testing.T, memo *accessPathMemo, label, prop string) ([]str
 // two executions of one cached plan — share the fusion union and the fused bind
 // program, rather than resolving a fresh one each time.
 func TestProjRowBinder_ReusesFusedProgramAcrossExecutions(t *testing.T) {
+	t.Parallel()
 	rs := newRowSchema(map[string]int{"r": 0})
 	useA := map[string]*nodeScalarUse{"r": fusionUse([]string{"a"}, nil)}
 	useB := map[string]*nodeScalarUse{"r": fusionUse([]string{"b"}, nil)}
@@ -305,6 +310,7 @@ func TestProjRowBinder_ReusesFusedProgramAcrossExecutions(t *testing.T) {
 // end to end: every execution of the cached plan returns what a fresh engine
 // returns.
 func TestPointLookup_CachedExecutionsMatchFreshEngine(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	for i := 0; i < 5; i++ {
 		p := map[string]expr.Value{"id": expr.StringValue(fmt.Sprintf("c%d", i*11))}

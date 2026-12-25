@@ -16,7 +16,7 @@ import (
 )
 
 func TestTemporalComponents_3931(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	const none, over = "ArgumentError: a ", "ArithmeticOverflow: component "
 	for _, tc := range []struct{ x, want string }{

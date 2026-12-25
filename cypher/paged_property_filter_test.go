@@ -80,6 +80,7 @@ func pagedFilterRows(t *testing.T, eng *cypher.Engine, q string, params map[stri
 }
 
 func TestPagedPropertyFilter_3483(t *testing.T) {
+	t.Parallel()
 	seed := []string{
 		`CREATE (:Own {name: 'x', k: 1}), (:Own {name: 'y', k: 2}), (:Other {name: 'x', k: 1})`,
 		`CREATE (:Own {name: 'z', k: 3})-[:R]->(:Dst {name: 'd', k: 1})`,

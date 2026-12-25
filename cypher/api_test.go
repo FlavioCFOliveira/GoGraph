@@ -37,6 +37,7 @@ func newGraph(tb testing.TB, n int) *lpg.Graph[string, float64] {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_EmptyGraph(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -63,6 +64,7 @@ func TestEngine_EmptyGraph(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_MatchAllNodes(t *testing.T) {
+	t.Parallel()
 	const n = 5
 	g := newGraph(t, n)
 	eng := cypher.NewEngine(g)
@@ -90,6 +92,7 @@ func TestEngine_MatchAllNodes(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_ParseError(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -116,6 +119,7 @@ func TestEngine_ParseError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_PlanCache(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 3)
 	eng := cypher.NewEngine(g)
 
@@ -141,6 +145,7 @@ func TestEngine_PlanCache(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Columns(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 1)
 	eng := cypher.NewEngine(g)
 
@@ -161,6 +166,7 @@ func TestEngine_Columns(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Cancellation(t *testing.T) {
+	t.Parallel()
 	const n = 100
 	g := newGraph(t, n)
 	eng := cypher.NewEngine(g)
@@ -186,6 +192,7 @@ func TestEngine_Cancellation(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_RaceConcurrentRun(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 10)
 	eng := cypher.NewEngine(g)
 
@@ -215,6 +222,7 @@ func TestEngine_RaceConcurrentRun(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_CloseIdempotent(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 1)
 	eng := cypher.NewEngine(g)
 

@@ -44,6 +44,7 @@ var planSurfaces = []struct {
 // statement gives at most some twice the text.
 func TestPlanTextIsLinear(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MemoryBudget: -1})
 	r := env.Rand()
@@ -115,7 +116,7 @@ func TestPlanTextMemory(t *testing.T) {
 // TestPlanTextIsCharged pins that a plan whose text is over the limit of a statement, or
 // does not fit in the pool, is refused in every way that returns a text.
 func TestPlanTextIsCharged(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
 	q := shapeNamed("delete items").text(1000) // below the length whose parse is counted
 	for name, tc := range map[string]struct {

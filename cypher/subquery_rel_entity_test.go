@@ -63,6 +63,7 @@ func relEntityRows(t *testing.T, e *Engine, q string) []string {
 }
 
 func TestSubqueryRelationshipEntity_3202(t *testing.T) {
+	t.Parallel()
 	const outer = "MATCH (n)-[r]->(o) "
 	for seed := range uint64(4) {
 		e := randomSubqueryGraph(t, seed+101)

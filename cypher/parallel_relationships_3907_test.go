@@ -51,7 +51,7 @@ func firstCells(eng *cypher.Engine, stmt string, params map[string]any) (string,
 }
 
 func TestWritesNameOneRelationship_3907(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const (
 		same    = "[0, 1] [1, 2] / [1, 3] [2, 4, 9]"
 		copied  = "[0, 1] [2, 4, 9] / [1, 3] [2, 4, 9]" // b holds the properties of c
@@ -112,7 +112,8 @@ func TestWritesNameOneRelationship_3907(t *testing.T) {
 		{"UNWIND [2] AS n MERGE (m:B {i: 1}) ON CREATE SET n += {k: 100}", same}, // does not run
 		{"WITH collect(b) AS bs UNWIND bs AS n MERGE (m:A) ON MATCH SET n += {q: 1}, m.z = n.k", "[0, 1, 2] [1, 2, 1] / [1, 3] [2, 4, 9]"},
 	} {
-		eng := deletedRelEngine(t, twinRelSetup)
+		part := cypher.NewScope(t)
+		eng := deletedRelEngine(part, twinRelSetup)
 		_, err := firstCells(eng, twinRelMatch+c[0], nil)
 		if (err == nil) != (c[2] == "") || err != nil && !strings.Contains(err.Error(), c[2]) {
 			t.Errorf("%s\n\terror %v, want %q", c[0], err, c[2])
@@ -120,5 +121,6 @@ func TestWritesNameOneRelationship_3907(t *testing.T) {
 		if got := twinRelState(t, eng); got != c[1] {
 			t.Errorf("%s\n\tgot  %s\n\twant %s", c[0], got, c[1])
 		}
+		part.End()
 	}
 }

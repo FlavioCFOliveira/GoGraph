@@ -146,6 +146,7 @@ var observedPlaces = []struct {
 // evaluates one, with its value over the test's own copy of the whole entity.
 func TestPartialEntity_ObservedProperties(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	const n = 12
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() {

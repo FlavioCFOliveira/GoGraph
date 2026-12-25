@@ -23,7 +23,7 @@ import (
 // after a new open, and the space of the values is free (rmp #4057). The soak layer does the
 // same with more than 65,536 values, some 2 GiB of files.
 func TestStatementsOnManyLongValues(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	sizes := []int{4200}
 	if testfw.Layer() >= testfw.Soak {
 		sizes = append(sizes, 70_000)

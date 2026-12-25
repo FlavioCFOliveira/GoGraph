@@ -57,6 +57,7 @@ func streamDrain(r *Result) ([]string, error) {
 }
 
 func TestStreamed_RowsMatchRun(t *testing.T) {
+	t.Parallel()
 	eng, _ := streamGraph(t, 50, &EngineOptions{})
 	ctx := context.Background()
 	for _, q := range []string{
@@ -100,6 +101,7 @@ func TestStreamed_RowsMatchRun(t *testing.T) {
 // mid-stream, a cancelled context and an error each release the snapshot and the
 // quota unit.
 func TestStreamed_ReleasedOnEveryPath(t *testing.T) {
+	t.Parallel()
 	eng, g := streamGraph(t, 20, &EngineOptions{})
 	base := portCActiveReaders(g)
 	check := func(name string) {
@@ -161,6 +163,7 @@ func TestStreamed_ReleasedOnEveryPath(t *testing.T) {
 // TestStreamed_QuotaFallsBackToMaterialise: past MaxDeferredResults a streamed
 // call materialises and still answers; a negative cap never streams.
 func TestStreamed_QuotaFallsBackToMaterialise(t *testing.T) {
+	t.Parallel()
 	eng, g := streamGraph(t, 10, &EngineOptions{MaxDeferredResults: 2})
 	ctx := context.Background()
 	a, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
@@ -199,6 +202,7 @@ func TestStreamed_QuotaFallsBackToMaterialise(t *testing.T) {
 // retention budget revokes stops with ErrSnapshotTooOld, and every row it
 // delivered shows the state at its start, although every node was rewritten.
 func TestStreamed_RevocationEndsTheStreamWithExactRows(t *testing.T) {
+	t.Parallel()
 	eng, g := streamGraph(t, 200, &EngineOptions{})
 	r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.k AS k, n.v AS v", nil)
 	if err != nil {
@@ -237,6 +241,7 @@ func TestStreamed_RevocationEndsTheStreamWithExactRows(t *testing.T) {
 // TestStreamed_IdleStreamDoesNotDefeatRetention: an open, idle stream does not
 // hold versions past the budget — the vacuum revokes it and frees them.
 func TestStreamed_IdleStreamDoesNotDefeatRetention(t *testing.T) {
+	t.Parallel()
 	eng, g := streamGraph(t, 1, &EngineOptions{})
 	r, err := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v", nil)
 	if err != nil {
@@ -279,6 +284,7 @@ func TestStreamed_IdleStreamDoesNotDefeatRetention(t *testing.T) {
 
 // TestStreamed_CapsEndTheStreamAfterTheRowsBelowThem is decision D5.
 func TestStreamed_CapsEndTheStreamAfterTheRowsBelowThem(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, _ := streamGraph(t, 10, &EngineOptions{MaxResultRows: 4})
 	r, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n.v", nil)
@@ -301,6 +307,7 @@ func TestStreamed_CapsEndTheStreamAfterTheRowsBelowThem(t *testing.T) {
 
 // TestStreamed_RowAtServesOnlyTheCurrentRow is decision D2.
 func TestStreamed_RowAtServesOnlyTheCurrentRow(t *testing.T) {
+	t.Parallel()
 	eng, _ := streamGraph(t, 5, &EngineOptions{})
 	r, _ := eng.RunStreamed(context.Background(), "MATCH (n:N) RETURN n.v ORDER BY n.v", nil)
 	defer func() { _ = r.Close() }()
@@ -320,6 +327,7 @@ func TestStreamed_RowAtServesOnlyTheCurrentRow(t *testing.T) {
 // TestStreamed_WritesStayMaterialised: RunAnyStreamed materialises a writing
 // statement (decision D6) and streams a read after the session's own write.
 func TestStreamed_WritesStayMaterialised(t *testing.T) {
+	t.Parallel()
 	eng, _ := streamGraph(t, 3, &EngineOptions{})
 	sess := eng.NewSession()
 	ctx := context.Background()
@@ -367,6 +375,7 @@ func TestStreamed_FinalizerReleasesADroppedStream(t *testing.T) {
 // labels, type and properties are those of the boxed values Run returns
 // (rmp #1825), and still boxes them for ValueAt.
 func TestStreamed_DirectEntities(t *testing.T) {
+	t.Parallel()
 	eng, _ := streamGraph(t, 6, &EngineOptions{})
 	ctx := context.Background()
 	for _, q := range []string{
@@ -438,6 +447,7 @@ func entityAsValue(e Entity) expr.Value {
 // entities were read after a revocation, and the byte cap trips at the row it
 // trips at when the entities are boxed.
 func TestStreamed_DirectEntitiesRevocationAndCap(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, g := streamGraph(t, 50, &EngineOptions{})
 	r, _ := eng.RunStreamed(ctx, "MATCH (n:N) RETURN n", nil)

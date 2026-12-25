@@ -103,6 +103,7 @@ func boundAnchorRow(tb testing.TB, g *lpg.Graph[string, float64], anchorVar stri
 // negative sentinel disables the cap (resolves to 0), and any positive value
 // passes through verbatim.
 func TestResolvePatternCompBudget_Policy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   int
@@ -126,6 +127,7 @@ func TestResolvePatternCompBudget_Policy(t *testing.T) {
 // TestNewPatternEvaluator_BudgetWiring confirms the constructor stores the
 // resolved ceiling for each interpreted band, including the unlimited opt-out.
 func TestNewPatternEvaluator_BudgetWiring(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	cases := []struct {
 		name string
@@ -153,6 +155,7 @@ func TestNewPatternEvaluator_BudgetWiring(t *testing.T) {
 // complete list with a nil error; this assertion failed. Post-fix it returns the
 // typed cap error.
 func TestPatternEvaluator_EvalPatternComp_BudgetTrips(t *testing.T) {
+	t.Parallel()
 	const (
 		degree = 64
 		budget = 8
@@ -175,6 +178,7 @@ func TestPatternEvaluator_EvalPatternComp_BudgetTrips(t *testing.T) {
 // full list is returned with no error. This pins that the default ceiling is high
 // enough for the TCK and the examples.
 func TestPatternEvaluator_EvalPatternComp_DefaultDoesNotTrip(t *testing.T) {
+	t.Parallel()
 	const degree = 6
 	g := starGraph(t, degree)
 	pe := newPatternEvaluator(portBView(t, g), 0) // default budget
@@ -201,6 +205,7 @@ func TestPatternEvaluator_EvalPatternComp_DefaultDoesNotTrip(t *testing.T) {
 // to the context check: were the context check absent, the call would instead run
 // to completion and return the full list with a nil error.
 func TestPatternEvaluator_EvalPatternComp_CancelAborts(t *testing.T) {
+	t.Parallel()
 	const degree = 256
 	g := starGraph(t, degree)
 	pe := newPatternEvaluator(portBView(t, g), MaxCollectItemsUnlimited) // no cap: isolate the ctx abort

@@ -95,6 +95,7 @@ func matchPatternAST(t *testing.T, text string) *ast.Pattern {
 // rewrites, which key by pattern variable names: the anchor must be found bound,
 // and a bound far variable must veto the rewrite, whichever form holds the name.
 func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
+	t.Parallel()
 	g, hub, q1 := overflowFixture(t)
 	view := portCView(t, g)
 	degPat := matchPatternAST(t, "(a)-[:K]->(b)")
@@ -140,6 +141,7 @@ func TestRowCtxOverflow_DegreeAndLabelledHop(t *testing.T) {
 // bound endpoints by name and binds the pattern's own variables on a clone at
 // evaluation time.
 func TestRowCtxOverflow_PatternEvaluator(t *testing.T) {
+	t.Parallel()
 	g, hub, q1 := overflowFixture(t)
 	pe := newPatternEvaluator(portCView(t, g), 0)
 	q := parsePathPattern(t, "(a)-[:K]->(b:Q)")
@@ -173,6 +175,7 @@ func parsePathPattern(t *testing.T, text string) *ast.PathPattern {
 // names that no plan layout holds: the clone must see them, and the source row must
 // not, whether the name is new, held in a slot, or held in the overflow map.
 func TestRowCtxOverflow_CloneRowBindsEvalTimeNames(t *testing.T) {
+	t.Parallel()
 	layout := expr.NewRowLayout([]string{"a", "b"})
 	slots := []expr.Value{expr.IntegerValue(1), expr.IntegerValue(2)}
 	src := expr.NewRowContext(layout, slots)
@@ -214,6 +217,7 @@ func TestRowCtxOverflow_CloneRowBindsEvalTimeNames(t *testing.T) {
 // enumeration of every bound name: each bound name exactly once, sorted, from
 // slots and overflow alike, and no unbound slot.
 func TestRowCtxOverflow_OuterVarsEnumeration(t *testing.T) {
+	t.Parallel()
 	layout := expr.NewRowLayout([]string{"z", "a", "unbound", "m"})
 	row := expr.NewRowContext(layout, []expr.Value{expr.IntegerValue(1), expr.IntegerValue(2), nil, expr.IntegerValue(3)})
 	row.Set("b", expr.IntegerValue(4))             // overflow
@@ -232,6 +236,7 @@ func TestRowCtxOverflow_OuterVarsEnumeration(t *testing.T) {
 // TestRowCtxOverflow_ShowProjectionNames covers SHOW, whose WHERE and RETURN are
 // evaluated over yielded projection-output names held in the overflow map.
 func TestRowCtxOverflow_ShowProjectionNames(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, `CREATE CONSTRAINT uq FOR (n:P) REQUIRE n.k IS UNIQUE`)
@@ -259,6 +264,7 @@ func TestRowCtxOverflow_ShowProjectionNames(t *testing.T) {
 // carries NO overflow map, so evaluating a variable over it performs no map
 // operation. Only an evaluation-time binding creates the map.
 func TestRowCtx_ResolvableShapesCarryNoOverflow(t *testing.T) {
+	t.Parallel()
 	schema := map[string]int{"a": 0, "b": 1, "c": 2}
 	row := exec.Row{expr.IntegerValue(1001), expr.IntegerValue(1002), expr.StringValue("s")}
 	bp := newRowBindPlan(newRowSchema(schema), nil, nil, nil)
@@ -295,6 +301,7 @@ func TestRowCtx_ResolvableShapesCarryNoOverflow(t *testing.T) {
 // kinds that need the engine: EXISTS and COUNT subqueries, a pattern comprehension
 // and a pattern predicate, each also with a variable that shadows a bound one.
 func TestRowContextFallbackKindsEngine(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	mustRun(t, eng, `CREATE (h:H {k: 1})-[:R]->(:T {v: 10}), (h)-[:R]->(:T {v: 20}), (:H {k: 2})`)

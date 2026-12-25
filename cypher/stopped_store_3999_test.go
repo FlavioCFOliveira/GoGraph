@@ -47,7 +47,7 @@ func (f *failingFile3999) WriteAt(p []byte, off int64) (int, error) {
 // commit fails with an error that matches lpg.ErrStoreUnavailable and not lpg.ErrClosed;
 // a read answers or fails so too. Closed afterwards, the store reports both.
 func TestStoppedStore_3999(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ctx := t.Context()
 	fs := &failingFS3999{FS: pagefile.NewOSFS(nil)}
 	o, err := store.OpenPagedCtx(ctx, filepath.Join(t.TempDir(), "db"),

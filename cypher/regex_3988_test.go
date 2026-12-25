@@ -16,7 +16,7 @@ import (
 // TestRegexLimitOption pins the option, its error on a read and a write, and that the
 // compilation counts for the memory of the statement.
 func TestRegexLimitOption(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for name, tc := range map[string]struct {
 		opts  cypher.EngineOptions
 		words int // of five letters, one after the other
@@ -32,7 +32,7 @@ func TestRegexLimitOption(t *testing.T) {
 		"statement memory":  {cypher.EngineOptions{MaxStatementMemory: 4 << 20}, 3001, cypher.ErrStatementMemoryExceeded},
 	} {
 		t.Run(name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			e := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), tc.opts)
 			params := map[string]expr.Value{"p": expr.StringValue("a+|" + strings.Repeat("abcde", tc.words))}
 			for _, q := range []string{

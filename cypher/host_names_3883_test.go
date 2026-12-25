@@ -162,7 +162,7 @@ var hostCallStatements = []string{
 // A registry that replaces a built-in function is honoured wherever the name stands:
 // the call gives what the same function gives under a name no pass knows (rmp #3883).
 func TestHostFunctionWithBuiltinName_3883(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct {
 		name string
 		reg  replacingRegistry
@@ -214,7 +214,7 @@ func TestHostFunctionWithBuiltinName_3883(t *testing.T) {
 
 // The calls the planner writes itself are of the built-in functions.
 func TestInternalCallsIgnoreHostFunctions_3883(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngineWithRegistry(lpgtest.StringFloat64(t), replacingRegistry{result: func(int64) expr.Value { return expr.IntegerValue(5) }})
 	mustRun3040(t, eng, "CREATE (:A {k: 1})-[:R {w: 1}]->(:B {k: 2})-[:R {w: 1}]->(:C {k: 3}), (:B {k: 4})-[:R {w: 1}]->(:C {k: 5})")
 	for _, c := range []struct{ query, want string }{
@@ -229,7 +229,7 @@ func TestInternalCallsIgnoreHostFunctions_3883(t *testing.T) {
 
 // The forms of the language that look like calls keep their meaning.
 func TestFormsAreNotHostFunctions_3883(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngineWithRegistry(lpgtest.StringFloat64(t), replacingRegistry{result: func(int64) expr.Value { return expr.IntegerValue(5) }})
 	mustRun3040(t, eng, droppedGraph)
 	for _, c := range []struct{ query, want string }{

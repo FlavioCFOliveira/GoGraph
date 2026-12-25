@@ -93,7 +93,7 @@ func panicEngine(t *testing.T) *Engine {
 }
 
 func TestPanicClosesTheOperatorsBeforeTheSnapshot(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for name, q := range map[string]string{
 		"projection": "MATCH (n:A) RETURN host.panic(n.v) AS x",
 		"predicate":  "MATCH (n:A) WHERE host.panic(n.v) RETURN n.v AS x",
@@ -114,7 +114,7 @@ func TestPanicClosesTheOperatorsBeforeTheSnapshot(t *testing.T) {
 					continue // the trees of its batches end without a panic
 				}
 				t.Run(fmt.Sprintf("%s/%s/close panics=%t", name, way, closePanics), func(t *testing.T) {
-					testfw.Begin(t)
+					t.Parallel()
 					e := panicEngine(t)
 					horizon := pagedGraphOf(e.g).Components().Horizon
 					trees, closed := 0, 0
@@ -157,7 +157,7 @@ func TestPanicClosesTheOperatorsBeforeTheSnapshot(t *testing.T) {
 // TestPanicsBesideOtherStatements runs statements that panic beside statements that
 // read and write the same nodes: these return what they should, and nothing stays held.
 func TestPanicsBesideOtherStatements(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := panicEngine(t)
 	ctx := context.Background()
 	const rounds = 40

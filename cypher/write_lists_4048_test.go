@@ -95,6 +95,7 @@ func writeItem(r *rand.Rand, name string) string {
 // wrote, by its name, by an alias, and through a container.
 func TestWriteListsEqualTheirItems(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	setup := []string{
 		"CREATE INDEX FOR (n:L1) ON (n.k1)",

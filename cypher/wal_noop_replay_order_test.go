@@ -65,6 +65,7 @@ func noopScalar(t *testing.T, g *lpg.Graph[string, float64], q string) string {
 // replay re-applied it there, where it was no longer a no-op: memory held 0
 // `:L` nodes and recovery 1.
 func TestCypherWAL_NoOpWriteIsNotLoggedSoReplayMatchesMemory(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, seed, noop, conflicting, probe string
 	}{

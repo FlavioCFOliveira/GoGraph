@@ -127,6 +127,7 @@ func assertWholeNode(t *testing.T, v expr.Value) {
 // whether the input rows of a group arrive consecutively (grouped by the
 // expansion source) or interleaved (grouped by the expansion target).
 func TestAggregationNodeKey_ReturnsWholeNodes(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(nodeRefGraph(t))
 	for _, q := range []string{
 		`MATCH (u:P)-[:K]->(:P) WITH u, count(*) AS deg RETURN u, deg`,
@@ -166,6 +167,7 @@ func TestAggregationNodeKey_ReturnsWholeNodes(t *testing.T) {
 // raw-id binding to a PLAIN node: an integer column whose values coincide with
 // real node ids stays an integer, and a relationship is still built whole.
 func TestAggregationNodeRef_NonNodeBindingsUnchanged(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(nodeRefGraph(t))
 
 	rows := nodeRefRows(t, eng, `UNWIND [0, 1, 1, 2, 2, 2] AS x WITH x, count(*) AS c RETURN x, c ORDER BY x`)
@@ -210,6 +212,7 @@ func TestAggregationNodeRef_NonNodeBindingsUnchanged(t *testing.T) {
 // relationships, so the distinct count is the node count, and a grouped form
 // counts each source's distinct targets.
 func TestAggregationCountDistinctNode_Result(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(nodeRefGraph(t))
 	rows := nodeRefRows(t, eng, `MATCH (:P)-[:K]->(b:P) RETURN count(DISTINCT b) AS c, count(b) AS total`)
 	if len(rows) != 1 {

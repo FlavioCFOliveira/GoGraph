@@ -21,6 +21,7 @@ import (
 // With a:A, b:B, c:C and a-->c (no a-->b-->c), the OPTIONAL MATCH fails and
 // the row must survive with b=NULL.
 func TestMatch7_BoundNodesWithoutMatches(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("s"); err != nil {
 		t.Fatalf("AddNode: %v", err)

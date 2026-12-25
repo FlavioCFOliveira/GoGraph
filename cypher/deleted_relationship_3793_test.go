@@ -19,7 +19,7 @@ import (
 )
 
 // deletedRelEngine returns an engine over the graph setup creates.
-func deletedRelEngine(t *testing.T, setup string) *cypher.Engine {
+func deletedRelEngine(t testing.TB, setup string) *cypher.Engine {
 	t.Helper()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() {
@@ -34,7 +34,7 @@ func deletedRelEngine(t *testing.T, setup string) *cypher.Engine {
 }
 
 func TestDeletedRelationshipType_3793(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const one = "CREATE (:A)-[:R {num: 7}]->(:B)"
 	const storedStart = "id(startNode(r)) = id(CASE WHEN a:A THEN a ELSE b END)"
 	for _, c := range []struct {
@@ -65,7 +65,7 @@ func TestDeletedRelationshipType_3793(t *testing.T) {
 			"CREATE (:X)-[:NEW]->(:Y) WITH count(*) AS c MATCH (a:X)-[r]->(b) DETACH DELETE a RETURN type(r)", []string{`"NEW"`}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			got := projectionRows(t, deletedRelEngine(t, c.setup), c.stmt)
 			slices.Sort(got)
 			if !slices.Equal(got, c.want) {
@@ -78,7 +78,7 @@ func TestDeletedRelationshipType_3793(t *testing.T) {
 // TestDeletedRelationshipProperty_3793 checks that a property of a relationship
 // that DETACH DELETE removed is an error, as after DELETE, and not null.
 func TestDeletedRelationshipProperty_3793(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "CREATE (:A)-[:R {num: 7}]->(:B)")
 	const stmt = "MATCH (a:A)-[r]->(b) DETACH DELETE a RETURN r.num"
 	res, err := eng.RunInTx(context.Background(), stmt, nil)
@@ -100,7 +100,7 @@ func TestDeletedRelationshipProperty_3793(t *testing.T) {
 // transaction, a relationship an earlier statement of it created: the starting
 // point is the deleting statement, not the transaction.
 func TestDeletedRelationshipExplicitTx_3793(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	tx, err := eng.BeginTx(context.Background())
 	if err != nil {

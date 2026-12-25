@@ -123,10 +123,8 @@ func renderValue(v expr.Value) string {
 // assertIdentical runs q with the seek enabled and disabled and asserts the
 // result multisets are identical. ordered controls whether order is also
 // compared (for ORDER BY queries).
-func assertIdentical(t *testing.T, n int, q string, ordered bool) {
+func assertIdentical(t *testing.T, engOn, engOff *cypher.Engine, q string, ordered bool) {
 	t.Helper()
-	engOn := newDiffEngine(t, n, false)
-	engOff := newDiffEngine(t, n, true)
 	got := runRows(t, engOn, q)
 	want := runRows(t, engOff, q)
 	if !ordered {
@@ -171,11 +169,12 @@ func TestRangeSeekDifferential(t *testing.T) {
 		// Extra conjunct beyond the range: residual filter must still apply.
 		{"extra_conjunct", `MATCH (p:Person) WHERE p.name >= "name0000" AND p.name < "name0050" AND p.name <> "name0003" RETURN p.name`, false},
 	}
+	engOn, engOff := newDiffEngine(t, n, false), newDiffEngine(t, n, true) // only read
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertIdentical(t, n, tc.query, tc.ordered)
+			assertIdentical(t, engOn, engOff, tc.query, tc.ordered)
 		})
 	}
 }

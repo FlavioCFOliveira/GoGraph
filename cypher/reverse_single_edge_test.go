@@ -84,6 +84,7 @@ func dirName(d ir.Direction) string {
 }
 
 func TestReverseSingleEdge_Structural_IncomingToOutgoing(t *testing.T) {
+	t.Parallel()
 	// `(a:A)<-[r:R]-(b:B)` is a DirIn expand rooted at a. Its mirror must equal the
 	// plan for the equivalent `(b:B)-[r:R]->(a:A)` (a DirOut expand rooted at b).
 	src, ok := firstAnchorSite(t, translateForTest(t, "MATCH (a:A)<-[r:R]-(b:B) RETURN a,b,r"))
@@ -115,6 +116,7 @@ func TestReverseSingleEdge_Structural_IncomingToOutgoing(t *testing.T) {
 }
 
 func TestReverseSingleEdge_Structural_OutgoingToIncoming(t *testing.T) {
+	t.Parallel()
 	// `(a:A)-[r:R]->(b:B)` is a DirOut expand rooted at a. Its mirror must equal the
 	// plan for the equivalent `(b:B)<-[r:R]-(a:A)` (a DirIn expand rooted at b).
 	src, ok := firstAnchorSite(t, translateForTest(t, "MATCH (a:A)-[r:R]->(b:B) RETURN a,b,r"))
@@ -142,6 +144,7 @@ func TestReverseSingleEdge_Structural_OutgoingToIncoming(t *testing.T) {
 }
 
 func TestReverseSingleEdge_Match_DeclinesUnreversibleShapes(t *testing.T) {
+	t.Parallel()
 	// Shapes matchAnchorSite must decline: each lacks the clean
 	// Selection[label] → Expand[single-type] → NodeByLabelScan structure the
 	// reversal relocates, so the peephole never touches them (a missed
@@ -170,6 +173,7 @@ func TestReverseSingleEdge_Match_DeclinesUnreversibleShapes(t *testing.T) {
 }
 
 func TestReverseSingleEdge_Collector_DeclinesNamedPath(t *testing.T) {
+	t.Parallel()
 	// A named path reconstructs its value from THIS pattern's traversal triplet, so
 	// reversing the edge would reverse the path's node order. The inner
 	// Selection[(b:B)] shape still matches at the structural level, but the
@@ -184,6 +188,7 @@ func TestReverseSingleEdge_Collector_DeclinesNamedPath(t *testing.T) {
 }
 
 func TestReverseSingleEdge_Collector_AcceptsEndpointProperty(t *testing.T) {
+	t.Parallel()
 	// A property filter on either endpoint sits as a Selection ABOVE the matched
 	// inner Selection[(b:B)] and references a variable the reversal still binds, so
 	// the swap is result-identical and the collector keeps the site. (A property
@@ -206,6 +211,7 @@ func seedTypedTriples(t *testing.T, n int) *lpg.Graph[string, float64] {
 }
 
 func TestReverseSingleEdge_Differential_EquivalentQueries(t *testing.T) {
+	t.Parallel()
 	// The reversal's semantic contract: a directed pattern and its hand-written
 	// mirror return the identical result set. Proven for both written directions on
 	// the same graph with a plain read engine (no peephole involved), so this

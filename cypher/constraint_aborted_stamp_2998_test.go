@@ -30,6 +30,7 @@ import (
 )
 
 func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		// displace stamps n1 after the label-adder's commit and aborts; nil runs
@@ -112,6 +113,7 @@ func TestConstraint_NotNullSkewRefusedAfterAbortedDisplacer(t *testing.T) {
 // that refuses every later node the value (rmp #1342's failure mode). After the
 // fix T1 is refused and the value stays free.
 func TestConstraint_UniqueSkewRefusedAfterAbortedDisplacer(t *testing.T) {
+	t.Parallel()
 	for _, displaced := range []bool{true, false} {
 		name := "explicit_rollback"
 		if !displaced {

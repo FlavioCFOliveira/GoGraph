@@ -59,6 +59,7 @@ func closeTestCount(ctx context.Context, eng *cypher.Engine, q string) (int64, e
 // both engines still commit a write and read it back.
 func TestEngineCloseKeepsStoreOwnedGraph_3753(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), closeTestTimeout)
 	defer cancel()
 	s := storetest.Open[string, float64](t, env)
@@ -100,7 +101,7 @@ func TestEngineCloseKeepsStoreOwnedGraph_3753(t *testing.T) {
 // a later statement fails with lpg.ErrClosed — and the per-test goroutine
 // check of testfw.Begin finds none of the engine's goroutines left.
 func TestEngineCloseReleasesInMemoryGraph_3753(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), closeTestTimeout)
 	defer cancel()
 	g, err := lpg.New[string, float64](lpg.Config{PageCacheBytes: 4 << 20}, codec.String(), codec.Float64Weight())

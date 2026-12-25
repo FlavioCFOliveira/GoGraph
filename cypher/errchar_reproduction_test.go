@@ -69,6 +69,7 @@ func rowCount(eng *cypher.Engine, query string) (int, error) {
 // TestErrChar_AuditReproductionRejected proves the two queries the audit
 // reproduced are now rejected rather than answered wrongly.
 func TestErrChar_AuditReproductionRejected(t *testing.T) {
+	t.Parallel()
 	eng := newErrCharFixture(t)
 
 	tests := []struct {
@@ -100,6 +101,7 @@ func TestErrChar_AuditReproductionRejected(t *testing.T) {
 // non-conformant spellings: the openCypher forms the rejected queries were
 // meant to express still execute, and still return the right rows.
 func TestErrChar_ConformantEquivalentsUnchanged(t *testing.T) {
+	t.Parallel()
 	eng := newErrCharFixture(t)
 
 	tests := []struct {

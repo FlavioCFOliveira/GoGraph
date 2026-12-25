@@ -13,7 +13,7 @@ import (
 // TestReadFailureIsTheCause_4010: a writing statement whose pipeline failed on what a failed
 // read left behind reports the read, and keeps its own error when it already is that read's.
 func TestReadFailureIsTheCause_4010(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	pg := pagedGraphOf(e.g)
 	read, typeErr := errors.New("read failed"), errors.New("got Integer")

@@ -145,6 +145,7 @@ var expandIntoRowsRe = regexp.MustCompile(`Expand \[ExpandInto seek\] \(rows=(\d
 // expand-into operator emits exactly the rows that survive the pattern, never one
 // row per neighbour of the source.
 func TestExpandIntoBoxedTarget_EmitsOnlyMatches(t *testing.T) {
+	t.Parallel()
 	const n = 6
 	g := seekFixture(t, n, boxedArcs)
 	on, _ := seekEngines(g)

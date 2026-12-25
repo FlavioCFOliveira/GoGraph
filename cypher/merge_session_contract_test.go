@@ -31,6 +31,7 @@ func mergeContractCount(t *testing.T, eng *Engine, v string) int64 {
 }
 
 func TestMergeVisibility_SessionContract(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := buildRaceEngine(t)
 

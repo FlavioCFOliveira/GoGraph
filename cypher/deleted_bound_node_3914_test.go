@@ -10,7 +10,7 @@ import (
 // A node that the statement deletes on an earlier row, or through another variable, stays
 // a node in every form of read, whatever operator bound its variable k (rmp #3910, #3914).
 func TestDeletedNodeStaysNode_3914(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	binders := []string{ // k is the node {i: 11}, on two rows or more
 		"MATCH (z) MATCH (k {i: 11})",
 		"MATCH (z) MATCH (k:B {i: 11})",

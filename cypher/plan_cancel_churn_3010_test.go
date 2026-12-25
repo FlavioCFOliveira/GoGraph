@@ -81,6 +81,10 @@ func churnedEngine(t *testing.T, committed, holders, perHolder int) *cypher.Engi
 // reorder's two plan-choice estimates each ran one; after it they read O(1)
 // counts and the statement allocates only for parsing and planning.
 func TestPlanning_UnderChurn_DoesNoLabelCorrection_3010(t *testing.T) {
+	t.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	const committed, holders, perHolder = 300, 8, 2500
 	e := churnedEngine(t, committed, holders, perHolder)
 	const q = "MATCH (a:P), (b:P) RETURN count(*) AS c"
@@ -123,6 +127,7 @@ func TestPlanning_UnderChurn_DoesNoLabelCorrection_3010(t *testing.T) {
 // per-statement memo (rmp #3011) must not change it, and uncommitted nodes stay
 // invisible to it.
 func TestCartesianOverChurnedLabel_ResultUnchanged_3011(t *testing.T) {
+	t.Parallel()
 	const committed = 200
 	e := churnedEngine(t, committed, 4, 1000)
 	for _, q := range []string{

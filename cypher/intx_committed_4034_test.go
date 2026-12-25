@@ -67,7 +67,7 @@ func stepEngine(t *testing.T, maxMemory int64, at int, act func() (int64, error)
 }
 
 func TestInTransactions_ReportsCommittedBatchesHoweverItEnds(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const work = " size([z IN range(1, a) | toString(z)]) AS s " // needs memory for a large a
 	statements := []struct {
 		name, query string
@@ -98,7 +98,7 @@ func TestInTransactions_ReportsCommittedBatchesHoweverItEnds(t *testing.T) {
 	for _, s := range statements {
 		for _, end := range ends {
 			t.Run(s.name+"/"+end.name, func(t *testing.T) {
-				testfw.Begin(t)
+				t.Parallel()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				e := stepEngine(t, end.memory, s.at, func() (int64, error) { return end.act(cancel) })
@@ -131,7 +131,7 @@ func TestInTransactions_ReportsCommittedBatchesHoweverItEnds(t *testing.T) {
 // TestInTransactions_ResultClosedEarly pins that a result closed without a row read has
 // neither lost a batch nor an error: the statement had ended before it was returned.
 func TestInTransactions_ResultClosedEarly(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	res, err := e.RunInTx(t.Context(), "UNWIND range(1, 5) AS i CALL { WITH i CREATE (:X) } IN TRANSACTIONS OF 2 ROWS RETURN i", nil)
 	if err != nil {
@@ -148,7 +148,7 @@ func TestInTransactions_ResultClosedEarly(t *testing.T) {
 // TestInTransactions_StoreClosed pins the report when the store closes between two
 // batches. After the last one the statement may still end well: Close waits for it.
 func TestInTransactions_StoreClosed(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	closed := make(chan error, 1)
 	e.inTxBatchCommittedHookForTest = func(int64) {

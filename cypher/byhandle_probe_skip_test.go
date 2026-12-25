@@ -96,6 +96,7 @@ func renderExpr(v any) string {
 // false — so the probe is skipped — and all three consumers must still report
 // the per-pair property.
 func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b"} {
 		if err := g.AddNode(n); err != nil {
@@ -147,6 +148,7 @@ func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
 // by-handle properties the probe must still run, and each parallel instance
 // must report its OWN property (rmp #1684) across all three consumers.
 func TestByHandleProbeSkip_ByHandleGraph_PerInstanceStillHolds(t *testing.T) {
+	t.Parallel()
 	eng, g := inMemParallelEdgeEngine(t)
 
 	seed := []string{
@@ -193,6 +195,7 @@ func TestByHandleProbeSkip_ByHandleGraph_PerInstanceStillHolds(t *testing.T) {
 // ladder buildEdgeProps documents — so a latched graph and an unlatched one
 // answer identically for a Go-API-built edge.
 func TestByHandleProbeSkip_LatchedGraphKeepsPerPairEdgesCorrect(t *testing.T) {
+	t.Parallel()
 	eng, g := inMemParallelEdgeEngine(t)
 
 	// A Cypher-created relationship latches the graph.

@@ -183,6 +183,7 @@ var profileWriteCases = []struct {
 // writes exactly once, returns a measured tree, and reports the write counters
 // of the unprefixed statement.
 func TestProfileWrite_PrefixAppliesWritesOnceWithEqualCounters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range profileWriteCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,6 +266,7 @@ func TestProfileWrite_PrefixAppliesWritesOnceWithEqualCounters(t *testing.T) {
 // a surface that never writes — refuses a writing PROFILE with exactly the error
 // it gives the unprefixed statement, and applies nothing.
 func TestProfileWrite_RunRefusesLikeTheUnprefixedStatement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := newProfileWriteEngine(t)
 	before := writeFingerprint(t, eng)
@@ -302,6 +304,7 @@ func TestProfileWrite_RunRefusesLikeTheUnprefixedStatement(t *testing.T) {
 // the transaction it is executed in: rolled back, it leaves nothing; committed,
 // it leaves its writes exactly once.
 func TestProfileWrite_InsideAnExplicitTransaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := newProfileWriteEngine(t)
 	countQ := func() string {
@@ -350,6 +353,7 @@ func pwMustRun(t *testing.T, eng *cypher.Engine, q string) *cypher.Result {
 // exactly once, and a profiled write that fails mid-pipeline — after applying
 // some rows — is rolled back in memory and absent from the log.
 func TestProfileWrite_IsDurableAndAtomicOnTheWAL(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, g, st := walEngineWithGraph(t)
 	profileWriteFixture(t, eng)

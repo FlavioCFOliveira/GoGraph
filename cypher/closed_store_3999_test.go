@@ -65,7 +65,7 @@ var reads3999 = []string{
 // with an error that matches lpg.ErrClosed. A read failed with an error of the page cache
 // or of the token store, and one that touches no page succeeded.
 func TestStatementAfterClose_3999(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := closedEngine3999(t)
 	ctx := context.Background()
 	sess := eng.NewSession()
@@ -99,10 +99,10 @@ func TestStatementAfterClose_3999(t *testing.T) {
 // results and transactions that are still open. What they read next fails with an error
 // that matches lpg.ErrClosed, whichever operator, cursor or value reads it.
 func TestOpenReadsWhenStoreCloses_3999(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for i, q := range reads3999 {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := closedEngine3999(t)
 			ctx := t.Context()
 			streamed, err := eng.RunStreamed(ctx, q, nil)
@@ -165,7 +165,7 @@ func TestOpenReadsWhenStoreCloses_3999(t *testing.T) {
 // TestClosedErrorKeepsItsCause_3999: the error of the layer that refused the read stays in
 // the chain, and an error that has nothing to do with the store is not changed.
 func TestClosedErrorKeepsItsCause_3999(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := closedEngine3999(t)
 	tx, err := eng.BeginReadTx(t.Context())
 	if err != nil {

@@ -35,6 +35,7 @@ func operatorTypes(op exec.Operator) []string {
 }
 
 func TestProfileWrite_WrapperIsAbsentFromAnUnprofiledWriteBuild(t *testing.T) {
+	t.Parallel()
 	if invariantsOn {
 		t.Skip("the invariant build wraps every operator to check the width of its rows")
 	}

@@ -49,6 +49,7 @@ func foldColumn(t *testing.T, eng *cypher.Engine, q string, params map[string]ex
 }
 
 func TestStatementConstantFold_Semantics(t *testing.T) {
+	t.Parallel()
 	eng := foldEngine(t)
 	d := func(y, m, day int) expr.Value { return expr.DateValue{Year: y, Month: m, Day: day} }
 

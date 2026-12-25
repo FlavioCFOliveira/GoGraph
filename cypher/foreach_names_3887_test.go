@@ -10,6 +10,7 @@ import (
 // The names of a FOREACH are checked at compile time, in its list and in every clause of
 // its body (rmp #3887).
 func TestForeachNames_3887(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const undefined, bound, conflict, typ = "UndefinedVariable", "VariableAlreadyBound", "VariableTypeConflict", "InvalidArgumentType"
 	checkScopeCases(t, []scopeCase{
 		// The list.
@@ -72,7 +73,7 @@ func TestForeachNames_3887(t *testing.T) {
 
 // A refused FOREACH writes nothing.
 func TestRefusedForeachWritesNothing_3887(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, droppedGraph)
 	if _, _, err := run3040(t, eng, "MATCH (a) FOREACH (c IN [()-->() | c.k] | SET a.w = 5)"); err == nil || !strings.Contains(err.Error(), "UndefinedVariable") {

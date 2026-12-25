@@ -198,6 +198,7 @@ func scalarInt(t *testing.T, eng *cypher.Engine, q string, k int64) string {
 // degree question must equal the tally the generator recorded, for every live
 // anchor, across several seeds.
 func TestDegree_AllSpellings_MatchAbsoluteOracle(t *testing.T) {
+	t.Parallel()
 	for _, seed := range []int64{1, 7, 42, 1337, 20260731, 99991, 31337, 4242} {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			f := buildDegreeFixture(t, seed, 40, 200)

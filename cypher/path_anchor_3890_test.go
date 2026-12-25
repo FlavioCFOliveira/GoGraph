@@ -22,6 +22,7 @@ import (
 // user would write it from the bound node.
 func TestPathAnchor_RowsOfWrittenOrder(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rnd := env.Rand()
 	const from = `MATCH (b:L) `
 	const row = ` RETURN b.i, x.i, y.i`
@@ -88,7 +89,7 @@ func TestPathAnchor_RowsOfWrittenOrder(t *testing.T) {
 // TestPathAnchor_CostIndependentOfGraph checks the shape of LDBC ic5: the accesses of
 // a pattern that ends at a bound node do not grow with nodes unrelated to it.
 func TestPathAnchor_CostIndependentOfGraph(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	runWrite(t, e, `UNWIND range(1, 4) AS f CREATE (g:Forum {i: f}) WITH g UNWIND range(1, 3) AS p CREATE (g)-[:HOLDS]->(:Post {i: p})-[:BY]->(:Person {i: p})`)
 	hitsRe := regexp.MustCompile(`dbhits=(\d+)`)

@@ -184,12 +184,13 @@ func TestWriteAdmissionPrecedesSchemaGate(t *testing.T) {
 // over the index that was dropped, and the later batches run without the
 // constraint that was dropped.
 func TestSchemaChangeBetweenBatches(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ name, setup, ddl string }{
 		{"DROP INDEX", "", "DROP INDEX ix"},
 		{"DROP CONSTRAINT", "CREATE CONSTRAINT u FOR (c:W) REQUIRE c.k IS UNIQUE", "DROP CONSTRAINT u"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			e := lockOrderEngine(t, 4)
 			if c.setup != "" {
 				lockOrderRun(t, e, c.setup)

@@ -31,6 +31,7 @@ func memoCounterTotals(entry *planCacheEntry) map[string]int64 {
 // write for them. The control arm runs the same executions with the flag set and
 // requires the hit counters to move, so the zero is not vacuous.
 func TestMemoCounters_NotWrittenWithoutTestFlag(t *testing.T) {
+	t.Parallel()
 	const executions = 4
 	run := func(t *testing.T, counting bool) (point, hop map[string]int64) {
 		t.Helper()

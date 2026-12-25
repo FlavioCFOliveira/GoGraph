@@ -43,6 +43,7 @@ func newThreeNodeGraph(t *testing.T) *lpg.Graph[string, float64] {
 // result set against a 3-node graph. Each case verifies both the returned row
 // count and the absence of an error.
 func TestLimitZero_EdgeCases(t *testing.T) {
+	t.Parallel()
 	g := newThreeNodeGraph(t)
 
 	cases := []struct {

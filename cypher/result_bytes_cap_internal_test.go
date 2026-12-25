@@ -22,6 +22,7 @@ import (
 // TestResolveMaxResultBytes_Policy pins the zero/sentinel/positive mapping that
 // resolveMaxResultBytes implements, mirroring resolveMaxResultRows.
 func TestResolveMaxResultBytes_Policy(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		in   int64
@@ -46,6 +47,7 @@ func TestResolveMaxResultBytes_Policy(t *testing.T) {
 // result under the row cap cannot materialise unbounded bytes. Pre-fix the field
 // did not exist / was 0 (unlimited); post-fix it equals DefaultMaxResultBytes.
 func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 
 	eng := NewEngine(g)
@@ -61,6 +63,7 @@ func TestNewEngine_DefaultByteBudgetIsFinite(t *testing.T) {
 // TestNewEngineWithOptions_ByteBudgetWiring covers the public knob's effect on
 // the internal field for each interpreted band, including the unlimited opt-out.
 func TestNewEngineWithOptions_ByteBudgetWiring(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 
 	cases := []struct {
@@ -87,6 +90,7 @@ func TestNewEngineWithOptions_ByteBudgetWiring(t *testing.T) {
 // their elements' sizes. The exact figures are not a contract (the budget is
 // coarse), but the relationships below are: bigger payload ⇒ bigger estimate.
 func TestEstimateValueSize_Coarse(t *testing.T) {
+	t.Parallel()
 	scalar := estimateValueSize(expr.IntegerValue(42))
 	if scalar != perValueOverhead {
 		t.Fatalf("scalar estimate = %d, want perValueOverhead (%d)", scalar, perValueOverhead)
@@ -124,6 +128,7 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 // TestEstimateValueSize_NilAndNull verifies the defensive paths: a nil property
 // map and the NULL singleton both estimate without panicking.
 func TestEstimateValueSize_NilAndNull(t *testing.T) {
+	t.Parallel()
 	if got := estimateValueSize(expr.Null); got != perValueOverhead {
 		t.Fatalf("null estimate = %d, want perValueOverhead (%d)", got, perValueOverhead)
 	}

@@ -57,6 +57,7 @@ func newColorGraph(t *testing.T) *lpg.Graph[string, float64] {
 // with repeated color values produces exactly 3 distinct strings — one per
 // distinct color — regardless of result order.
 func TestDistinct_PropertyDedup(t *testing.T) {
+	t.Parallel()
 	g := newColorGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -94,6 +95,7 @@ func TestDistinct_PropertyDedup(t *testing.T) {
 // TestDistinct_PropertyOrdered verifies that RETURN DISTINCT n.color ORDER BY
 // n.color ASC produces the three distinct colors in alphabetical order.
 func TestDistinct_PropertyOrdered(t *testing.T) {
+	t.Parallel()
 	g := newColorGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -124,6 +126,7 @@ func TestDistinct_PropertyOrdered(t *testing.T) {
 // to 3 output rows — i.e., the result cardinality is strictly less than the
 // input cardinality when duplicates exist.
 func TestDistinct_RowCountReduction(t *testing.T) {
+	t.Parallel()
 	g := newColorGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -157,6 +160,7 @@ func TestDistinct_RowCountReduction(t *testing.T) {
 // TestDistinct_NoEffect verifies that RETURN DISTINCT n.name on a graph where
 // every name is unique returns the same row count as without DISTINCT.
 func TestDistinct_NoEffect(t *testing.T) {
+	t.Parallel()
 	// Use a fresh graph with 4 nodes carrying distinct names.
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)

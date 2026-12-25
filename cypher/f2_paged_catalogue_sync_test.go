@@ -73,6 +73,7 @@ func f2CachedEntry(t *testing.T, e *Engine, q string) *planCacheEntry {
 }
 
 func TestF2RemoteIndexDDLKeepsCachedPlanAndAdvancesMemoEpoch(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ddl := NewEngine(g)

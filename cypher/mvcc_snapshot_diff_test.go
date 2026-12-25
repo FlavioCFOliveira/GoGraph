@@ -123,6 +123,7 @@ func unquote(s string) string {
 }
 
 func TestMVCCSnapshotRead_AbsoluteOracle(t *testing.T) {
+	t.Parallel()
 	oracle := []struct {
 		name, q string
 		want    []string

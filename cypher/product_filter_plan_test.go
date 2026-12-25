@@ -97,6 +97,7 @@ func productPlan(t testing.TB, eng *cypher.Engine, q string) string {
 // pass must not touch keeps its single filter above the Apply.
 func TestProductFilters_Plan(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := productEngine(t, env.Rand(), 12, cypher.EngineOptions{})
 	const above = "Filter[Apply[AllNodesScan AllNodesScan]]"
 	for _, c := range []struct{ where, want string }{
@@ -135,6 +136,7 @@ func TestProductFilters_Plan(t *testing.T) {
 // single-arm conjunct next to it.
 func TestProductFilters_KeepJoins(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := productEngine(t, env.Rand(), 400, cypher.EngineOptions{})
 	got := productPlan(t, eng, "MATCH (a:P), (b:Q) WHERE a.k = b.k AND a.i < 9 RETURN a.i, b.i")
 	if !strings.Contains(got, "HashJoin") {
@@ -147,8 +149,9 @@ func TestProductFilters_KeepJoins(t *testing.T) {
 // product: same rows, same order, with and without indexes.
 func TestProductFilters_SameRowsInOrder(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	// The reorder peephole may drive a labelled product from either arm.
-	eng := productEngine(t, env.Rand(), 30, cypher.EngineOptions{DisableJoinReorder: true})
+	eng := productEngine(t, env.Rand(), 20, cypher.EngineOptions{DisableJoinReorder: true})
 	conjuncts := []string{
 		"id(a) = $x", "id(b) = $y", "$y = id(b)", "id(a) <> id(b)", "id(a) < id(b)", "a.k = 3", "b.k = $k", "a.k >= $k", "b.k < 3",
 		"a.k = b.k", "a.s = 'v1'", "b.s = 1", "a.s IS NULL", "b.s IS NOT NULL", "a.s > 1", "b.missing = 1", "a.k = null",
@@ -172,7 +175,7 @@ func TestProductFilters_SameRowsInOrder(t *testing.T) {
 				for j := 1; j < len(where); j++ {
 					where[j] = conjuncts[r.IntN(len(conjuncts))]
 				}
-				params := map[string]any{"x": int64(r.IntN(30)), "y": int64(r.IntN(30)), "k": int64(r.IntN(7)), "n": nil}
+				params := map[string]any{"x": int64(r.IntN(20)), "y": int64(r.IntN(20)), "k": int64(r.IntN(7)), "n": nil}
 				q := pattern + " WHERE " + strings.Join(where, " AND ")
 				// The guard comes last, so that the first conjuncts still stop it.
 				kept := q + " AND toInteger('1') = 1 RETURN id(a), id(b)"
@@ -201,6 +204,7 @@ func TestProductFilters_SameRowsInOrder(t *testing.T) {
 // evaluation of the whole predicate above the product decides.
 func TestProductFilters_Errors(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := productEngine(t, env.Rand(), 9, cypher.EngineOptions{})
 	for _, c := range []struct {
 		where string
@@ -233,6 +237,7 @@ func TestProductFilters_Errors(t *testing.T) {
 // reads.
 func TestProductFilters_Writes(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := productEngine(t, env.Rand(), 8, cypher.EngineOptions{})
 	productRows(t, eng, "MATCH (a), (b) WHERE a.i = 2 AND b.i = 5 CREATE (a)-[:New]->(b)", nil)
 	if got := productRows(t, eng, "MATCH (a)-[:New]->(b) RETURN a.i, b.i", nil); !slices.Equal(got, []string{"2|5"}) {

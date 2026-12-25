@@ -63,7 +63,7 @@ func writeGateFixture(t *testing.T, n int) *Engine {
 		if err := g.SetNodeLabel(key, "P"); err != nil {
 			t.Fatalf("SetNodeLabel: %v", err)
 		}
-		if i%1000 == 0 {
+		if i%200 == 0 {
 			if err := g.SetNodeLabel(key, "Rare"); err != nil {
 				t.Fatalf("SetNodeLabel(Rare): %v", err)
 			}
@@ -124,7 +124,7 @@ func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 			if err := g.SetNodeLabel(key, "P"); err != nil {
 				t.Fatalf("SetNodeLabel: %v", err)
 			}
-			if i%1000 == 0 {
+			if i%200 == 0 {
 				if err := g.SetNodeLabel(key, "Rare"); err != nil {
 					t.Fatalf("SetNodeLabel(Rare): %v", err)
 				}
@@ -151,7 +151,7 @@ func TestWritePathGates_BitmapIntersectionInsideAWrite(t *testing.T) {
 		{"write REMOVE", `MATCH (a:P:Rare) REMOVE a.sid`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := fixture(t, 5000)
+			eng := fixture(t, 1000)
 			before := labelIntersectBuildCount.Load()
 			drain(t, eng, tc.stmt)
 			if labelIntersectBuildCount.Load() == before {
@@ -177,7 +177,7 @@ func TestWritePathGates_MinLabelReAnchorsInsideAWrite(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := writeGateFixture(t, 5000)
+			eng := writeGateFixture(t, 1000)
 			before := minLabelScanBuildCount.Load()
 			drain(t, eng, tc.stmt)
 			if minLabelScanBuildCount.Load() == before {
@@ -218,8 +218,8 @@ func TestWritePathGates_ResultIdentity(t *testing.T) {
 	// Two identical fixtures, one planned with the re-anchor and one with it
 	// disabled engine-wide (the supported way to get the pre-#2077 plan), so the
 	// comparison isolates the access path and nothing else.
-	on := writeGateFixture(t, 5000)
-	offEng := writeGateFixture(t, 5000)
+	on := writeGateFixture(t, 1000)
+	offEng := writeGateFixture(t, 1000)
 	offEng = NewEngineWithOptions(offEng.g, EngineOptions{
 		DisableMinLabelScan: true, DisableBitmapIntersection: true,
 	})

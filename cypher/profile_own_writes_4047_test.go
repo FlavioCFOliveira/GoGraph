@@ -15,7 +15,7 @@ import (
 // transaction had written. Every statement must give the same rows with and without the
 // prefix, in a transaction that created, changed and deleted, and EXPLAIN none.
 func TestProfileReadsItsTransaction_4047(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ctx := t.Context()
 	reads := []string{
 		"MATCH (n:P {name: 'new'}) RETURN n.name AS a",

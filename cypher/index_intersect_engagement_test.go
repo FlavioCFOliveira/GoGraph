@@ -113,12 +113,12 @@ var iiEngagementCases = []iiEngagementCase{{
 	why:         "two selective conjuncts on different indexed numeric properties",
 }, {
 	name:        "accept_numeric_and_string",
-	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000300" RETURN n.s AS s`,
+	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.s < "s000030" RETURN n.s AS s`,
 	wantCompose: true,
 	why:         "the numeric companion composes with a string btree",
 }, {
 	name:        "accept_two_of_three",
-	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s019000" RETURN n.s AS s`,
+	query:       `MATCH (n:Doc) WHERE n.a < 10 AND n.b < 30 AND n.s < "s001900" RETURN n.s AS s`,
 	wantCompose: true,
 	why:         "two conjuncts compose; the third is too broad and is left to the residual Filter",
 }, {
@@ -153,7 +153,7 @@ var iiEngagementCases = []iiEngagementCase{{
 // leave every result identical and every benchmark faster, so only a white-box
 // verdict can tell a real speed-up from a silent capitulation.
 func TestIndexIntersect_EngagementVerdictsAreStable(t *testing.T) {
-	g, _ := iiFixture(t)
+	g, _ := iiFixture(t, iiPop)
 	eng := iiEngine(t, g, false)
 
 	for _, tc := range iiEngagementCases {

@@ -14,6 +14,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -72,7 +73,10 @@ func portDCloser(tb testing.TB, o *store.Opened[string, float64], eng *cypher.En
 			}
 		})
 	}
-	tb.Cleanup(closeFn)
+	tb.Cleanup(func() {
+		closeFn()
+		lpgtest.ForgetCleanups(tb)
+	})
 	return closeFn
 }
 

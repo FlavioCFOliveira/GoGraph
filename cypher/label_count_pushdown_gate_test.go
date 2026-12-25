@@ -60,10 +60,20 @@ const (
 		"   └─ NodeByLabelScan [Item]"
 )
 
+// lcThreshold is the ParallelScanThreshold of the size-boundary tests. The deleted gate
+// read the option, so the boundary does not need the 50 000 nodes of the default, which
+// take two minutes to write under -race (rmp #3623).
+const lcThreshold = 1000
+
+// lcThresholdEngines is [labelCountEngines] with that threshold.
+func lcThresholdEngines(g *lpg.Graph[string, float64]) (on, off *Engine) {
+	opts := EngineOptions{ParallelScanThreshold: lcThreshold}
+	return NewEngineWithOptions(g, opts), withoutLabelCountPushdown(NewEngineWithOptions(g, opts))
+}
+
 // buildLeanLabelGraph creates total nodes carrying `label`, with no properties
 // and no edges — the shape a bare labelled count actually reads. It is the cheap
-// fixture for the size-boundary tests, which need tens of thousands of nodes and
-// nothing else about them.
+// fixture for the size-boundary tests, which need nothing else about the nodes.
 func buildLeanLabelGraph(t *testing.T, total int, label string) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -83,21 +93,15 @@ func buildLeanLabelGraph(t *testing.T, total int, label string) *lpg.Graph[strin
 // #2654: a bare labelled count engages the pushdown at every size, and returns
 // the value the serial control returns.
 //
-// 50 000 is not an arbitrary third size: DefaultParallelScanThreshold is 50 000
-// and the deleted gate was STRICT (>), so a graph of exactly 50 000 live nodes is
-// the largest graph the old build refused — the boundary case, and the one where
-// the measured cost of refusing was greatest (929x time, 220x bytes, 1 718x
-// allocations).
+// The third size is not arbitrary: the deleted gate was STRICT (>), so a graph of exactly
+// ParallelScanThreshold live nodes is the largest graph the old build refused — the
+// boundary case, and, at the default of 50 000, the one where the measured cost of
+// refusing was greatest (929x time, 220x bytes, 1 718x allocations).
 func TestLabelCount_EngagesBelowAndAtThreshold(t *testing.T) {
-	if DefaultParallelScanThreshold != 50_000 {
-		t.Fatalf("DefaultParallelScanThreshold = %d, want 50000: this test's 50 000-node "+
-			"case is the strict-> boundary of the DELETED gate and stops being the "+
-			"boundary if the constant moves", DefaultParallelScanThreshold)
-	}
-	for _, n := range []int{1_000, 10_000, 50_000} {
+	for _, n := range []int{20, 200, lcThreshold} {
 		t.Run(fmt.Sprintf("n=%d", n), func(t *testing.T) {
 			g := buildLeanLabelGraph(t, n, "Item")
-			on, off := labelCountEngines(g)
+			on, off := lcThresholdEngines(g)
 			want := fmt.Sprintf("c=%d", n)
 
 			for _, q := range []string{
@@ -203,9 +207,10 @@ func TestLabelCount_DisableParallelScanKeepsConstantTimeCount(t *testing.T) {
 // plan LabelCountScan, and the assertion on the ratio keeps the test's purpose
 // legible: it is about which cardinality is read, not merely about two plans.
 func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
+	t.Parallel()
 	// Tiny label inside a large graph: what the old gate ADMITTED.
 	big := lpgtest.StringFloat64(t)
-	const bigOrder, rareN = 60_000, 100
+	const bigOrder, rareN = lcThreshold + lcThreshold/5, 2
 	for i := range bigOrder {
 		k := fmt.Sprintf("b%d", i)
 		if err := big.AddNode(k); err != nil {
@@ -219,12 +224,12 @@ func TestLabelCount_LabelCardinalityNotGraphOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	bigOn := NewEngineWithOptions(big, EngineOptions{})
+	bigOn, _ := lcThresholdEngines(big)
 
 	// Whole graph labelled, exactly at the threshold: what the old gate REFUSED.
-	const denseN = 50_000
+	const denseN = lcThreshold
 	dense := buildLeanLabelGraph(t, denseN, "Item")
-	denseOn, denseOff := labelCountEngines(dense)
+	denseOn, denseOff := lcThresholdEngines(dense)
 
 	rarePlan, err := bigOn.Explain(`MATCH (n:Rare) RETURN count(n) AS c`, nil)
 	if err != nil {

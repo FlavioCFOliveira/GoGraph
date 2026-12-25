@@ -158,6 +158,10 @@ func inljKeyRows(keys []any) []any {
 
 // TestIndexNestedLoopJoin_DifferentialAgainstBothPlans is the correctness gate.
 func TestIndexNestedLoopJoin_DifferentialAgainstBothPlans(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		n   = 400
 		mod = 20
@@ -333,14 +337,14 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 		wantSeek bool
 		wantHash bool
 	}{
-		{"small batch against a large population: seek", 20000, 500, true, false},
+		{"small batch against a large population: seek", 2000, 50, true, false},
 		// MEASURED, not derived: the unit-count model #2228 recorded said the hash
 		// join led here (25 000 units against 71 500), and the A/B in
 		// docs/benchmarks/index-nested-loop-join-2026-07-28.md puts the seek 6.8×
 		// AHEAD. The gate's constant is calibrated from that measurement, so this
 		// cell now takes the seek. If it ever flips back, re-run
 		// TestIndexNestedLoopCrossover before changing the constant.
-		{"large batch against the same population: still the seek", 20000, 5000, true, false},
+		{"large batch against the same population: still the seek", 2000, 500, true, false},
 		{"batch as large as the population: still the seek", 400, 400, true, false},
 		// Below indexNestedLoopMinPopulation neither substitution is offered: the
 		// seek has its own floor and the hash join's (hashJoinSizeFloor) is the same
@@ -351,8 +355,8 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 	const q = `UNWIND $rows AS r MATCH (b:P) WHERE b.age = r.a RETURN count(*) AS n`
 
 	// One indexed graph per population, shared by the cases that use it: the two
-	// 20 000-node cases differ only in B, and each fixture node costs about 1.2 ms
-	// to write under -race (rmp #3597). Each case still gets a FRESH Engine, so no
+	// 2 000-node cases differ only in B, and each fixture node costs a few ms to write
+	// under -race (rmp #3623); TestIndexNestedLoopWins has the measured sizes. Each case still gets a FRESH Engine, so no
 	// plan or statistics cache of an earlier case can decide its plan.
 	graphs := make(map[int]*lpg.Graph[string, float64], len(cases))
 	for _, tc := range cases {
@@ -397,6 +401,7 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 // TestIndexNestedLoopWins pins the gate's arithmetic directly, including the two
 // figures #2228's decision record recorded.
 func TestIndexNestedLoopWins(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		outer, pop int

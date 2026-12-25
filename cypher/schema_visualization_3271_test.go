@@ -17,7 +17,7 @@ import (
 // TestSchemaVisualization pins the answer after each change of a graph, read through the
 // functions a query applies to the virtual entities, which the store does not hold.
 func TestSchemaVisualization(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	const (
 		nodes = `CALL db.schema.visualization() YIELD nodes RETURN [n IN nodes | [labels(n), n.name]] AS l`
@@ -71,6 +71,7 @@ func TestSchemaVisualization(t *testing.T) {
 // over random graphs, at a snapshot older than the last writes.
 func TestSchemaTriples_ScanFindsWhatTheCountersDo(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	g := randomPathGraph(t, env.Rand().IntN)
 	e := NewEngine(g)
 	p := pagedIntrospect{g: g, pg: pagedGraphOf(g)}

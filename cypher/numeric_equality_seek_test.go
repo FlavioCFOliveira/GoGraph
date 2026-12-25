@@ -178,6 +178,7 @@ var numericSeekCases = []struct {
 // TestNumericEqualitySeek_DifferentialAgainstScan is the acceptance test for
 // #2169: identical results from the seek and the scan plan, on identical data.
 func TestNumericEqualitySeek_DifferentialAgainstScan(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 
@@ -202,6 +203,7 @@ func TestNumericEqualitySeek_DifferentialAgainstScan(t *testing.T) {
 // the differential above is not vacuous — the two arms really do plan
 // differently.
 func TestNumericEqualitySeek_PlanUsesIndex(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 
@@ -233,6 +235,7 @@ func TestNumericEqualitySeek_PlanUsesIndex(t *testing.T) {
 // TestNumericEqualitySeek_ParameterisedSeek covers the $param operand form,
 // which is the shape a driver actually sends.
 func TestNumericEqualitySeek_ParameterisedSeek(t *testing.T) {
+	t.Parallel()
 	indexed := seedNumericSeekGraph(t, true)
 	plain := seedNumericSeekGraph(t, false)
 

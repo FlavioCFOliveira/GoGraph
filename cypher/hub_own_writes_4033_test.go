@@ -75,6 +75,7 @@ func (h *hub4033) begin() *cypher.ExplicitTx {
 // moved out of its record writes to the hub. It is refused with a serialization conflict,
 // or it finds its own writes, and what it commits is what its statements say.
 func TestHubThatBecameDense_4033(t *testing.T) {
+	t.Parallel()
 	const (
 		create = "MATCH (h:H), (l:L {i: 0}) CREATE (h)-[:T {own: 1}]->(l)"
 		remove = "MATCH (:L {i: 5})<-[r:T]-() DELETE r"
@@ -150,6 +151,7 @@ func (f otherWriter4033) Resolve(name string) (expr.BuiltinFn, bool) {
 // TestHubThatBecomesDenseUnderAStatement_4033: the same within one autocommit statement, which
 // runs again after the conflict: 300 rows with 30 keys leave 30 relationships.
 func TestHubThatBecomesDenseUnderAStatement_4033(t *testing.T) {
+	t.Parallel()
 	var h *hub4033
 	calls := 0
 	h = newHub4033(t, otherWriter4033(func() {
@@ -170,6 +172,7 @@ func TestHubThatBecomesDenseUnderAStatement_4033(t *testing.T) {
 // TestWritersOfADenseHub_4033: on a hub whose relationships have their own tree already,
 // transactions that overlap add different relationships, and change the hub, without a conflict.
 func TestWritersOfADenseHub_4033(t *testing.T) {
+	t.Parallel()
 	h := newHub4033(t, nil)
 	h.must(move4033)
 	tx := h.begin()
@@ -196,6 +199,7 @@ func TestWritersOfADenseHub_4033(t *testing.T) {
 // TestWritersOfAnInlineHub_4033 states the rule the conflict above follows: any commit to a hub whose
 // relationships are in its record refuses a transaction that began before it.
 func TestWritersOfAnInlineHub_4033(t *testing.T) {
+	t.Parallel()
 	h := newHub4033(t, nil)
 	tx := h.begin()
 	h.must("MATCH (h:H), (l:L {i: 1}) CREATE (h)-[:T]->(l)")

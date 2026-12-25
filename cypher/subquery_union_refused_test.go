@@ -97,6 +97,7 @@ func unionSubqueryRows(t *testing.T, eng *cypher.Engine, q string, params map[st
 // fixture above. Each case names the answer a dropped branch would give, so a
 // regression to first-branch-only reads as exactly that.
 func TestSubqueryUnionIsRefused(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 
 	const anchor = "MATCH (x:N {id:'a'}) RETURN "
@@ -206,6 +207,7 @@ func TestSubqueryUnionIsRefused(t *testing.T) {
 // routed to the expression evaluator rather than a SemiApply (cypher/ir/exists.go),
 // so this is the case that proves that route correlates.
 func TestSubqueryUnion_CorrelatesPerOuterRow(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 
 	const union = "MATCH (x)-[:W]->(m) RETURN m.v AS v UNION MATCH (x)<-[:W]-(m) RETURN m.k AS v"
@@ -253,6 +255,7 @@ func TestSubqueryUnion_CorrelatesPerOuterRow(t *testing.T) {
 // string literal (which the plan cache hoists onto an auto-parameter) written
 // in the SECOND branch must resolve, or the branch silently contributes nothing.
 func TestSubqueryUnion_LiteralsAndParametersInALaterBranch(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 	for _, tc := range []struct {
 		name   string
@@ -297,6 +300,7 @@ func TestSubqueryUnion_LiteralsAndParametersInALaterBranch(t *testing.T) {
 // must raise it too — proving branches are driven in document order and that an
 // empty branch does not end the walk.
 func TestSubqueryUnion_ExistsShortCircuits(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 	const anchor = "MATCH (x:N {id:'a'}) RETURN "
 	const erroring = "MATCH (x)-[:W]->() RETURN 1 / x.k AS v"
@@ -345,6 +349,7 @@ func TestSubqueryUnion_ExistsShortCircuits(t *testing.T) {
 // DifferentColumnsInUnion, and mixing UNION with UNION ALL is
 // InvalidClauseComposition.
 func TestSubqueryUnion_ColumnCompatibilityIsEnforced(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 	const anchor = "MATCH (x:N {id:'a'}) RETURN "
 	for _, tc := range []struct {
@@ -391,6 +396,7 @@ func TestSubqueryUnion_ColumnCompatibilityIsEnforced(t *testing.T) {
 // TestSubqueryWithoutUnionStillWorks is the control: one-branch bodies take the
 // path they always took.
 func TestSubqueryWithoutUnionStillWorks(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 
 	for _, tc := range []struct {
@@ -423,6 +429,7 @@ func TestSubqueryWithoutUnionStillWorks(t *testing.T) {
 // branch that wrote a name into the shared AST is a reported race; without it,
 // the answers below still have to be right.
 func TestSubqueryUnion_ConcurrentFirstExecution(t *testing.T) {
+	t.Parallel()
 	eng := unionSubqueryFixture(t)
 	const q = "MATCH (x:N {id:'a'}) RETURN COUNT { MATCH (x)-[:W]->() RETURN 1 AS v " +
 		"UNION ALL MATCH (x)-[:Y]->(:N)-[]-() RETURN 2 AS v } AS c"

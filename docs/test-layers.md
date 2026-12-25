@@ -169,6 +169,16 @@ package took 5,004 s under `-race` at `632263ff` and 3,201 s after the rmp #3597
 test cuts; the rest of the fall came from engine fixes (the B+tree per-word
 atomic copy loops, the store-close release of rmp #3620).
 
+**Half the CPU time since 2026-12-25 (rmp #3623).** Tests that touch nothing
+process-wide run in parallel, tests that read the heap or a build counter run in a
+child process (`InOwnProcess`), and the fixtures are smaller. On three processors of
+the same host, beside other work, the package took 8,013 s of CPU under `-race`
+before and 4,068 s after, and 4,586 s and 1,900 s of wall time.
+`GOMAXPROCS=3 make test-short PACKAGES=./cypher` reported 2,801.4 s
+at a load average between 14 and 26, with one test failed on a time limit that has
+been raised since. These figures are for three processors and follow the load of the
+host, so they do not replace the row above; see "The override rule".
+
 † `bench/audit352` did not exist on 2026-08-25 and its two figures were measured
 **standalone**, not in-suite, on 2026-08-29 on the rmp #2645 tree (the commit this
 footnote ships in) — same host, load average 1.94 before / 3.29 after (`-race`) and
@@ -519,6 +529,12 @@ of the same commit (1,531.4 s) recorded no load average, so by the paragraph
 above it is cited, not used; it sits 18 % under the ceiling. The first in-suite
 `make ci` measurement replaces this figure under the rule, exactly as the
 `bench/audit352` entry was corrected when its in-suite figures arrived.
+
+The ceiling stays at 1,860 s after rmp #3623 halved the CPU time of the package. The
+rule reads a figure taken with every processor of the reference host, and none has been
+taken since: three processors on a loaded host give up to 2,801.4 s, from which the rule
+would raise the ceiling of a package that became cheaper. The next `make ci` gives the
+figure that lowers it.
 
 Before 2026-12-17 the `cypher` entry was 420 s, from 321.7 s. That figure was
 **re-derived when its second observation arrived**, which is what the

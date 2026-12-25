@@ -65,6 +65,7 @@ var existsPlaces = []string{
 // stands for.
 func TestExistsFunction(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := existsEngine(t, env.Rand(), 16)
 	productRows(t, eng, "CREATE INDEX FOR (n:A) ON (n.p)", nil)
 	const node, rel = "MATCH (v)", "MATCH (a)-[v]->(b)"
@@ -114,6 +115,7 @@ func TestExistsFunction(t *testing.T) {
 // WHERE, and checks a null start and the values openCypher 9 gives.
 func TestExistsFunction_Pattern(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := existsEngine(t, env.Rand(), 16)
 	for _, pattern := range []string{"(v)-[:R]->()", "(v)<--(:A)", "(v)--({p: 1})"} {
 		got := productRows(t, eng, "MATCH (v) WHERE exists("+pattern+") RETURN v.i AS i ORDER BY i", nil)
@@ -136,7 +138,7 @@ func TestExistsFunction_Pattern(t *testing.T) {
 // TestExistsFunction_Refused requires a compile-time error, before any row is
 // read: the graph is empty.
 func TestExistsFunction_Refused(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	for _, call := range []string{
 		"exists()", "exists(n)", "exists((n))", "exists(1)", "exists(null)", "exists($p)", "exists([n.p])",
@@ -161,7 +163,7 @@ func TestExistsFunction_Refused(t *testing.T) {
 // TestExistsFunction_Text checks the default column name and that the printed
 // statement parses to the same text.
 func TestExistsFunction_Text(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "CREATE (:A {p: 1})-[:R]->(:B)")
 	const q = "MATCH (n) RETURN exists(n.p), exists( (n)-[:R]->() )"
 	res, err := eng.RunAny(context.Background(), q, nil)

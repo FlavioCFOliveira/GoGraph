@@ -72,6 +72,7 @@ func runScalar(t *testing.T, eng *cypher.Engine, query string) interface{} {
 // through the public engine and behaves as an anchored full-string match per
 // openCypher, while plain `=` equality is unchanged.
 func TestSec_Cypher_RegexMatchOperator(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 

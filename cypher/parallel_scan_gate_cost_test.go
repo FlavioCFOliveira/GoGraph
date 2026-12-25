@@ -165,6 +165,7 @@ func TestParallelScanGate_StillAdmitsAboveThreshold(t *testing.T) {
 // TestParallelScanGate_ResultsAreIdenticalEitherSide pins the property that makes
 // the screen safe at all: it selects an execution strategy, never a result.
 func TestParallelScanGate_ResultsAreIdenticalEitherSide(t *testing.T) {
+	t.Parallel()
 	g := seedGateGraph(t, gateNodes)
 
 	below := collectV(t,

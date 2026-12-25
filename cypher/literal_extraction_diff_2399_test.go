@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/tck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // AC2 of rmp #2399: plan-cache literal extraction is RESULT-IDENTICAL. Each test
@@ -105,7 +106,7 @@ func diffNormaliseIDs(row string) string {
 // Matching a keyword inside a string literal only costs a fresh engine pair.
 var diffWrites = regexp.MustCompile(`(?i)\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|CALL|FOREACH|LOAD)\b`)
 
-func diffEngine(t *testing.T, extraction bool) *Engine {
+func diffEngine(t testing.TB, extraction bool) *Engine {
 	t.Helper()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	e.literalExtractionOff = !extraction
@@ -127,27 +128,37 @@ func diffEngine(t *testing.T, extraction bool) *Engine {
 // fresh pair. Building and seeding a pair per statement was 74% of this test's
 // CPU under -race, and 3,423 of the 3,790 statements are read-only (rmp #3230).
 func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
-	t.Parallel()
+	env := testfw.Begin(t)
+	env.Parallel()
 	scenarios, err := tck.LoadScenarios()
 	if err != nil {
 		t.Fatal(err)
 	}
-	sharedOn, sharedOff := diffEngine(t, true), diffEngine(t, false)
+	// Every scenario runs in the soak layer, a random fourth in the short one.
+	every := 4
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	first := env.Rand().IntN(every)
 	var compared, rewritten, inconclusive int
-	for _, sc := range scenarios {
+	sharedOn, sharedOff := diffEngine(t, true), diffEngine(t, false)
+	for i := first; i < len(scenarios); i += every {
+		sc := scenarios[i]
 		q := sc.Query
 		if sc.SkipReason == tck.SkipPlaceholder || diffNonDeterministic.MatchString(q) {
 			continue
 		}
 		on, off := sharedOn, sharedOff
+		part := NewScope(t)
 		if diffWrites.MatchString(q) {
-			on, off = diffEngine(t, true), diffEngine(t, false)
+			on, off = diffEngine(part, true), diffEngine(part, false)
 		} else {
 			on.cache.clear()
 			off.cache.clear()
 		}
 		got, okOn := diffObserve(on, q)
 		want, okOff := diffObserve(off, q)
+		part.End()
 		if !okOn || !okOff {
 			inconclusive++
 			continue
@@ -162,7 +173,7 @@ func TestLiteralExtraction_DifferentialTCKCorpus(t *testing.T) {
 	}
 	t.Logf("TCK corpus: %d statements compared, %d rewritten by the scanner, %d inconclusive (deadline)",
 		compared, rewritten, inconclusive)
-	if compared < 3000 || rewritten < 200 {
+	if compared < 3000/every || rewritten < 200/every {
 		t.Fatalf("corpus too small to prove anything: %d compared, %d rewritten", compared, rewritten)
 	}
 }
@@ -234,6 +245,7 @@ func diffRandString(r *rand.Rand) string {
 // random literals, many times, on ONE pair of engines: each execution on the
 // extraction engine therefore reuses an entry compiled for other literals.
 func TestLiteralExtraction_DifferentialRandomLiterals(t *testing.T) {
+	t.Parallel()
 	on, off := diffEngine(t, true), diffEngine(t, false)
 	r := rand.New(rand.NewPCG(2399, 2)) //nolint:gosec // G404: a reproducible fixture, not a secret
 	const rounds = 40

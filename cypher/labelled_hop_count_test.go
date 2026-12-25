@@ -198,6 +198,7 @@ func TestLabelledHopCount_PatternPredicateIdentity(t *testing.T) {
 // snapshot taken when the pattern was recognised — the shape caches resolved
 // label IDS, and an id is stable, but MEMBERSHIP is not.
 func TestLabelledHopCount_LabelAddedBySet(t *testing.T) {
+	t.Parallel()
 
 	g := mutableHopFixture(t)
 	eng := NewEngine(g)
@@ -222,6 +223,7 @@ func TestLabelledHopCount_LabelAddedBySet(t *testing.T) {
 // the one every other degree walker uses — which is why the tombstone gate lives
 // in lpg.Graph.OutDegreeMatchingBoundedByID and not here.
 func TestLabelledHopCount_TombstonedFarNode(t *testing.T) {
+	t.Parallel()
 
 	g := mutableHopFixture(t)
 	eng := NewEngine(g)

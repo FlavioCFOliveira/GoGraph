@@ -67,6 +67,7 @@ import (
 // adjacency, so B changes nothing net whatever it does, and B's commit must be
 // refused rather than reporting a delete it never performed.
 func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, aCommits := range []bool{false, true} {
 		for _, bCommits := range []bool{false, true} {

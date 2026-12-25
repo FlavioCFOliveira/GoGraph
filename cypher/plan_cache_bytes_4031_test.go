@@ -13,6 +13,10 @@ import (
 // statement, run twice, against what it counts for it.
 func TestPlanCacheEntryBytes(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	live := func() int64 {
 		runtime.GC()
 		runtime.GC()

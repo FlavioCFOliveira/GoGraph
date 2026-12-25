@@ -124,6 +124,7 @@ func idHopWant(i int, nodes, rels map[string]int64) string {
 // the batch boxer and the cached
 // plan recorded a bind-plan hint, so later executions carve from a slab.
 func TestBuildCost3345_ExecutionsStayPerExecution(t *testing.T) {
+	t.Parallel()
 	e, ddl := padHopEngine(t)
 	nodes, rels := ringIDs(t, e)
 
@@ -190,6 +191,7 @@ func TestBuildCost3345_ExecutionsStayPerExecution(t *testing.T) {
 // buffer or a boxed-id batch handed to two executions would show here as one
 // execution reading another's values.
 func TestBuildCost3345_InterleavedExecutionsShareNoState(t *testing.T) {
+	t.Parallel()
 	e, _ := padHopEngine(t)
 	nodes, rels := ringIDs(t, e)
 	pl, _ := pointLookupEngine(t)
@@ -247,6 +249,7 @@ func TestBuildCost3345_InterleavedExecutionsShareNoState(t *testing.T) {
 // answer; under -race it also proves the slab, the filler set, the gate and the
 // boxer are never shared between executions.
 func TestBuildCost3345_ConcurrentExecutions(t *testing.T) {
+	t.Parallel()
 	e, _ := padHopEngine(t)
 	nodes, rels := ringIDs(t, e)
 	pl, _ := pointLookupEngine(t)
@@ -356,6 +359,7 @@ func TestBuildCost3345_PointLookupAllocBound(t *testing.T) {
 // zero plan handed out once, plans past the hint are allocated one by one, and a
 // worker copy of the build options never takes a slot of its parent's slab.
 func TestAllocBindPlan_SlabSlotsAreFreshAndDistinct(t *testing.T) {
+	t.Parallel()
 	b := &buildOpts{bindPlanHint: 4}
 	var plans []*rowBindPlan
 	for i := 0; i < 3; i++ {
@@ -418,6 +422,7 @@ func TestAllocBindPlan_SlabSlotsAreFreshAndDistinct(t *testing.T) {
 // write, on both input paths: a resolvable node id, a non-node cell, a NULL and
 // a node id that does not exist all land identically, column by column.
 func TestScalarPropFills_MatchPerItemFillers(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (:Q {s: 'x', i: 7, f: 1.5}), (:Q {s: 'y'})`)

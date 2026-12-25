@@ -656,6 +656,7 @@ func runRelIDCase(t *testing.T, c relIDCase) {
 
 // TestMergeParallelRelationships_BindEachInstance_2939 is the #2939 gate.
 func TestMergeParallelRelationships_BindEachInstance_2939(t *testing.T) {
+	t.Parallel()
 	for _, c := range relIDCases2939 {
 		t.Run(c.name, func(t *testing.T) { runRelIDCase(t, c) })
 	}
@@ -663,6 +664,7 @@ func TestMergeParallelRelationships_BindEachInstance_2939(t *testing.T) {
 
 // TestDeleteBoundRelationship_RemovesThatInstance_2940 is the #2940 gate.
 func TestDeleteBoundRelationship_RemovesThatInstance_2940(t *testing.T) {
+	t.Parallel()
 	for _, c := range relIDCases2940 {
 		t.Run(c.name, func(t *testing.T) { runRelIDCase(t, c) })
 	}
@@ -670,6 +672,7 @@ func TestDeleteBoundRelationship_RemovesThatInstance_2940(t *testing.T) {
 
 // TestDeletePath_RemovesOnlyThePathsRelationships_2950 is the #2950 gate.
 func TestDeletePath_RemovesOnlyThePathsRelationships_2950(t *testing.T) {
+	t.Parallel()
 	for _, c := range relIDCases2950 {
 		t.Run(c.name, func(t *testing.T) { runRelIDCase(t, c) })
 	}
@@ -677,6 +680,7 @@ func TestDeletePath_RemovesOnlyThePathsRelationships_2950(t *testing.T) {
 
 // TestMergeReturnsPostActionRelationship_2951 is the #2951 gate.
 func TestMergeReturnsPostActionRelationship_2951(t *testing.T) {
+	t.Parallel()
 	for _, c := range relIDCases2951 {
 		t.Run(c.name, func(t *testing.T) { runRelIDCase(t, c) })
 	}
@@ -684,6 +688,7 @@ func TestMergeReturnsPostActionRelationship_2951(t *testing.T) {
 
 // TestRelationshipPropertyWrite_MirrorDirection_2945 is the #2945 gate.
 func TestRelationshipPropertyWrite_MirrorDirection_2945(t *testing.T) {
+	t.Parallel()
 	for _, c := range relIDCases2945() {
 		t.Run(c.name, func(t *testing.T) { runRelIDCase(t, c) })
 	}
@@ -801,6 +806,7 @@ var relIDRollbackSeed = withSeed(relIDStep{q: "MATCH (:P {key:'a'})-[r:R]->(:P {
 // against the stored direction and through MERGE — and requires the committed
 // graph to come back exactly, in memory and after a graceful reopen.
 func TestRollback_WriteOnOneParallelInstance_2939_2945(t *testing.T) {
+	t.Parallel()
 	t.Run("memory", func(t *testing.T) {
 		for _, c := range relIDRollbackCases {
 			t.Run(c.stmt, func(t *testing.T) {

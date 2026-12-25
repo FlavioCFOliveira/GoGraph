@@ -25,6 +25,7 @@ import (
 // NodeValue record cell whose ID, Labels and Properties match the node
 // that was matched.
 func TestEngine_ReturnBareNodeVariable_EmitsNodeValue(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -91,6 +92,7 @@ func TestEngine_ReturnBareNodeVariable_EmitsNodeValue(t *testing.T) {
 // that NodeID. The schema-name and string-alias fast paths return the
 // scalar verbatim.
 func TestEngine_ReturnAggregateAlias_NotUpgraded(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, k := range []string{"a", "b", "c", "d", "e", "f", "g"} {
 		if err := g.AddNode(k); err != nil {

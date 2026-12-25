@@ -198,6 +198,9 @@ func cutUntilLarge(t *testing.T) cutRun {
 // TestCutCreateReturnsPromptly_3122 is the latency gate; see the file comment.
 func TestCutCreateReturnsPromptly_3122(t *testing.T) {
 	// Not parallel: the gate measures wall-clock time.
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	r := cutUntilLarge(t)
 	overrun := r.elapsed - r.deadline
 	bound := time.Duration(maxOverrunFactor * float64(r.deadline))
@@ -209,7 +212,10 @@ func TestCutCreateReturnsPromptly_3122(t *testing.T) {
 
 // TestCutCreateRollbackPeakHeap_3123 is the memory gate; see the file comment.
 func TestCutCreateRollbackPeakHeap_3123(t *testing.T) {
-	// Not parallel: the gate reads the process heap.
+	t.Parallel() // the process whose heap the gate reads is its own
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	defer debug.SetGCPercent(debug.SetGCPercent(gcPercent3123))
 	r := cutUntilLarge(t)
 	if !r.sampledCut {

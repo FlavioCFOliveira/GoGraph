@@ -160,6 +160,7 @@ type wpsCase struct {
 // "not supported in this evaluation context" error and no rows at all; the
 // sixteenth is declared a control in its own `why` and passes either way.
 func TestWritePathSubqueryAndPatternPredicate(t *testing.T) {
+	t.Parallel()
 	all := wpsNodes
 	const selfEdges = `MATCH (a:P) CREATE (a)-[:Z]->(a)`
 	// halfEdges gives a :Z self-edge to the FIRST TWO nodes only, so a case
@@ -360,6 +361,7 @@ func TestWritePathSubqueryAndPatternPredicate(t *testing.T) {
 // A fix wired on one and not the other would pass every case in this file
 // except this one.
 func TestWritePathSubquery_ExplicitTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newWPSFixture(t, wpsNodes)
 
@@ -402,6 +404,7 @@ func TestWritePathSubquery_ExplicitTx(t *testing.T) {
 // self-edges make the two views agree once the statement commits — and fail
 // here, because these statements ask about a graph that only exists mid-flight.
 func TestWritePathSubquery_SeesOwnWrites(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		setup string
@@ -466,6 +469,7 @@ func TestWritePathSubquery_SeesOwnWrites(t *testing.T) {
 // closes. Measured: with the rewrites enabled these statements take them 4
 // times each (once per row) and 0 times with them disabled.
 func TestWritePathSubquery_AdjacencyRewriteAgrees(t *testing.T) {
+	t.Parallel()
 	cases := []struct{ name, setup, q string }{
 		{"count_labelled_hop", "", `MATCH (a:P) CREATE (a)-[:Z]->(a) WITH a RETURN a.sid AS sid, COUNT { MATCH (a)-[:Z]->(:P) } AS c`},
 		{"count_typed_degree", "", `MATCH (a:P) CREATE (a)-[:Z]->(a) WITH a RETURN a.sid AS sid, COUNT { MATCH (a)-[:Z]->() } AS c`},

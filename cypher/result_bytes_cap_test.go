@@ -57,6 +57,7 @@ func newWideGraph(tb testing.TB, n, blobLen int) *lpg.Graph[string, float64] {
 // the budget disabled returns every row (TestEngine_ResultByteBudget_RowCapUntouched)
 // is what proves the trip is attributable to MaxResultBytes.
 func TestEngine_ResultByteBudget_TripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096
@@ -91,6 +92,7 @@ func TestEngine_ResultByteBudget_TripsBoundedError(t *testing.T) {
 // that the wide-row trip is attributable to MaxResultBytes, not an incidental
 // row-cap hit.
 func TestEngine_ResultByteBudget_RowCapUntouched(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 20
 		blobLen = 4096
@@ -124,6 +126,7 @@ func TestEngine_ResultByteBudget_RowCapUntouched(t *testing.T) {
 // every row with no error. This is the guard that the default is high enough for
 // the TCK and the examples.
 func TestEngine_ResultByteBudget_DefaultAllowsSmallResult(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 7
 		blobLen = 64
@@ -155,6 +158,7 @@ func TestEngine_ResultByteBudget_DefaultAllowsSmallResult(t *testing.T) {
 // under a low budget errors (TestEngine_ResultByteBudget_TripsBoundedError);
 // here the sentinel removes the budget.
 func TestEngine_ResultByteBudget_UnlimitedOptOut(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes   = 30
 		blobLen = 4096

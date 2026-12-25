@@ -54,6 +54,7 @@ func cancelledContext() context.Context {
 
 // TestLabelEstimates_PlanChoiceIsBoundExactIsCancellable_3010 pins the split.
 func TestLabelEstimates_PlanChoiceIsBoundExactIsCancellable_3010(t *testing.T) {
+	t.Parallel()
 	src := churnedStatsResolver(t)
 
 	// Plan choice: an O(1) estimate the veto accepts, never below the

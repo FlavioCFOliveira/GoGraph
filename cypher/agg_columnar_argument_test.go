@@ -338,7 +338,7 @@ func TestColumnarAggArgument_CrossBatchTypeChange(t *testing.T) {
 			t.Fatalf("SetNodeProperty v: %v", err)
 		}
 	}
-	for i := 0; i < per; i++ {
+	for i := 0; i < 100; i++ { // all of them in the second batch
 		k := fmt.Sprintf("f%05d", i)
 		if err := g.AddNode(k); err != nil {
 			t.Fatalf("AddNode: %v", err)

@@ -155,6 +155,7 @@ func assertLabelStoreConflict(t *testing.T, err error, what string) {
 // rolled back before the counters are read, and exactly one is expected however many
 // writes the doomed transaction attempted.
 func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
+	t.Parallel()
 	g, eng, ctx := newLabelConflictGraph(t, `CREATE (n:Plain {k:'n1'})`)
 	labelIdx := mvcc.ConflictStoreIndex(mvcc.StoreNodeLabels)
 
@@ -231,6 +232,7 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 // property of the raw read, not of the undo layer, and it is the second reason to
 // keep it.
 func TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Acct:Extra {k:'n1'})`)
 	t1, t2 := beginTwo(t, ctx, eng)
 
@@ -270,6 +272,7 @@ func TestLabelStore_DoomedRemoveDoesNotResurrectACommittedRemoval(t *testing.T) 
 // outcome is correct MVCC. What is forbidden is the third one the defect produced
 // — a nil commit whose write is absent from the committed state.
 func TestLabelStore_ConcurrentAddThenPeerRollback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		firstWriter string // which transaction issues its SET first
@@ -319,6 +322,7 @@ func TestLabelStore_ConcurrentAddThenPeerRollback(t *testing.T) {
 // the node's last label, which DELETED the shard's bag entry, so the conflict test
 // was not reached even by the guard that existed.
 func TestLabelStore_ConcurrentRemove(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup string
@@ -387,6 +391,7 @@ func TestLabelStore_ConcurrentRemove(t *testing.T) {
 // VOID primitive, so the conflict is recorded rather than returned and nothing else
 // would report it. A SET would surface at the statement.
 func TestLabelStore_AutocommitRemoveIsRefused(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Acct:Extra {k:'n1'})`)
 
 	t1, err := eng.BeginTx(ctx)
@@ -428,6 +433,7 @@ func TestLabelStore_AutocommitRemoveIsRefused(t *testing.T) {
 // A transaction re-asserting a label over its OWN head must not be refused as its
 // own conflict.
 func TestLabelStore_SelfReassertIsAccepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t, `CREATE (n:Plain {k:'n1'})`)
 
 	// Same label twice in one statement, then again in a second statement of the
@@ -464,6 +470,7 @@ func TestLabelStore_SelfReassertIsAccepted(t *testing.T) {
 // a fix could be wrong: making the conflict test unconditional must not make the
 // label store behave like a global lock.
 func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE (a:Plain {k:'a'})`,
 		`CREATE (b:Plain {k:'b'})`)
@@ -499,6 +506,7 @@ func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
 // matters, which is what this pins: the committed state must never carry the
 // constrained label without the required property.
 func TestLabelStore_PeerUncommittedLabelDoesNotSuppressNotNullCheck(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`,
 		`CREATE (n:Plain {k:'n1'})`) // NO email property

@@ -35,6 +35,7 @@ func churnUntilRevoked(t *testing.T, g *lpg.Graph[string, float64]) {
 }
 
 func TestSnapshotTooOld_ExplicitReadTx(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatal(err)
@@ -71,6 +72,7 @@ func TestSnapshotTooOld_ExplicitReadTx(t *testing.T) {
 // is bounded by the undo space limit instead (rmp #3566). Its later statements
 // therefore still read its own snapshot exactly, and its commit succeeds.
 func TestSnapshotTooOld_ExplicitWriteTx(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"exec", "commit"} {
 		t.Run(step, func(t *testing.T) {
 			eng, g := storelessEngineWithGraph(t)

@@ -46,6 +46,7 @@ func runExpectCompileError(t *testing.T, eng *cypher.Engine, query string) error
 // TestNumericLiteralPropertyAccess_IntegerReceiver verifies that (5).foo raises
 // an InvalidArgumentType error at compile time (#1430).
 func TestNumericLiteralPropertyAccess_IntegerReceiver(t *testing.T) {
+	t.Parallel()
 	eng := newEngineForPropTest(t)
 
 	err := runExpectCompileError(t, eng, "RETURN (5).foo")
@@ -62,6 +63,7 @@ func TestNumericLiteralPropertyAccess_IntegerReceiver(t *testing.T) {
 // by the numeric-receiver guard — the parser already converted it to FloatLiteral
 // before sema, so no *ast.Property node exists in the AST.
 func TestNumericLiteralPropertyAccess_FloatLiteralPreservation(t *testing.T) {
+	t.Parallel()
 	eng := newEngineForPropTest(t)
 
 	res, err := eng.Run(context.Background(), "RETURN 1.5", nil)
@@ -81,6 +83,7 @@ func TestNumericLiteralPropertyAccess_FloatLiteralPreservation(t *testing.T) {
 
 // TestNumericLiteralPropertyAccess_FloatLiteralZero ensures `1.0` is not affected.
 func TestNumericLiteralPropertyAccess_FloatLiteralZero(t *testing.T) {
+	t.Parallel()
 	eng := newEngineForPropTest(t)
 
 	res, err := eng.Run(context.Background(), "RETURN 1.0", nil)

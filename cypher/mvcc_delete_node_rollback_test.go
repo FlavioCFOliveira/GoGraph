@@ -92,6 +92,7 @@ import (
 // must restore X whole, label and property included, or the fix has traded this
 // defect for its mirror (a legitimate inverse skipped).
 func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, aCommits := range []bool{false, true} {
 		for _, bCommits := range []bool{false, true} {

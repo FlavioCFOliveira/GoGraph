@@ -24,7 +24,7 @@ func (r counterRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 // A call of a function that is not built in runs once for each row at the place the
 // statement writes it (rmp #3864).
 func TestHostFunctionRunsOncePerRow_3864(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct {
 		query, want string // the rows, sorted as returned
 		calls       int64

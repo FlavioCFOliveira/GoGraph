@@ -84,6 +84,7 @@ func requireDirectConflict(t *testing.T, err error) {
 }
 
 func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		peer   string
@@ -225,6 +226,7 @@ func TestDirectWrite_RefusesAPendingPeerWrite(t *testing.T) {
 // committed the instant it is made, so it must be visible at once and survive
 // the unrelated transaction's outcome either way.
 func TestDirectWrite_UntouchedObjectIsNotCapturedByAnOpenTransaction(t *testing.T) {
+	t.Parallel()
 	for _, commit := range []bool{true, false} {
 		outcome := "rollback"
 		if commit {
@@ -308,6 +310,7 @@ func edgeState(t *testing.T, g *directGraph) string {
 // transaction's pending write on the same relationship. Each refuses while the peer is in flight, changes nothing,
 // and succeeds once the peer commits or rolls back.
 func TestDirectWrite_EdgeRefusesAPendingPeerWrite(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		peer   string

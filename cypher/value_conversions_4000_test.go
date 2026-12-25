@@ -25,7 +25,9 @@ type (
 // refused with the parameter and the position named, whatever type carries it and
 // wherever it stands. A uint64 above math.MaxInt64 was bound as a negative number.
 func TestBindParamsUnsigned_4000(t *testing.T) {
-	r := testfw.Begin(t).Rand()
+	env := testfw.Begin(t)
+	env.Parallel()
+	r := env.Rand()
 	carriers := []struct {
 		name  string
 		where string // the position a refusal names
@@ -135,7 +137,9 @@ func same4000(a, b expr.Value) bool {
 // TestParamRoundTrip_4000: a Go parameter comes back as the value it is, from RETURN,
 // from a stored property and from a stored list.
 func TestParamRoundTrip_4000(t *testing.T) {
-	r := testfw.Begin(t).Rand()
+	env := testfw.Begin(t)
+	env.Parallel()
+	r := env.Rand()
 	zones := []*time.Location{
 		time.UTC, time.FixedZone("", 3600), time.FixedZone("odd", -(5*3600 + 30*60 + 15)),
 		loadZone4000(t, "Europe/Lisbon"), loadZone4000(t, "CET"), loadZone4000(t, "Japan"),
@@ -182,7 +186,7 @@ func oneRow4000(t *testing.T, res *cypher.Result) map[string]expr.Value {
 // the zone when it is stored; it kept the offset only, so an addition over a clock
 // change gave another instant.
 func TestStoredZoneWithoutSlash_4000(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	at := time.Date(2024, 1, 15, 12, 0, 0, 0, loadZone4000(t, "CET"))
 	res, err := eng.RunInTxAny(t.Context(), "CREATE (n:V {v: $v})", map[string]any{"v": at})
@@ -206,7 +210,7 @@ func TestStoredZoneWithoutSlash_4000(t *testing.T) {
 // local date-time whose clock is not in UTC, are refused by every write; the store kept
 // another date and another time.
 func TestImpossibleTemporalRefused_4000(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 	res, err := eng.RunInTx(ctx, "CREATE (:V)", nil)

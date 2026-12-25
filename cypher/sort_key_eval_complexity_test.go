@@ -123,6 +123,7 @@ func sortKeyEvalsFor(t *testing.T, n int) (evals uint64, rows int) {
 // would leave every assertion below measuring a different program while still
 // passing.
 func TestSortKeyEvalPlanIsSort(t *testing.T) {
+	t.Parallel()
 	g := sortComplexityGraph(t, 64)
 	eng := NewEngine(g)
 	plan, err := eng.Explain(sortComplexityQuery, nil)
@@ -139,6 +140,10 @@ func TestSortKeyEvalPlanIsSort(t *testing.T) {
 
 // TestSortKeyEvalIsLinearInRows is acceptance criterion 1 of #2652.
 func TestSortKeyEvalIsLinearInRows(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000
@@ -202,6 +207,10 @@ const topComplexityQuery = `MATCH (p:Person) RETURN p.firstName ORDER BY coalesc
 // decorated path makes it exactly one evaluation per input row regardless of the
 // limit, which is the stronger statement asserted here.
 func TestTopKeyEvalIsLinearInRows(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000
@@ -398,8 +407,12 @@ func TestOrderByResultsIdenticalAcrossSeam(t *testing.T) {
 // stopped working, this test fails rather than the differential tests quietly
 // becoming vacuous.
 //
-// It is NOT t.Parallel: it flips a process-global control.
+// It flips a process-global control, in a process of its own.
 func TestSortKeyEvalLegacyArmIsSuperLinear(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const (
 		small = 1000
 		large = 4000

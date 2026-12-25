@@ -29,6 +29,7 @@ import (
 )
 
 func TestPagedScalarRead_MatchesBoxedRead_3596(t *testing.T) {
+	t.Parallel()
 	values := []lpg.PropertyValue{
 		lpg.Int64Value(7),
 		lpg.Int64Value(1 << 40),

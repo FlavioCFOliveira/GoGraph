@@ -24,6 +24,7 @@ import (
 // DDL statement is refused with [cypher.ErrWriteInReadOnlyTx] BEFORE any state
 // change, leaving the graph unchanged.
 func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 
 	// Seed one node via an autocommit write so there is a known baseline.
@@ -76,6 +77,7 @@ func TestReadTx_RejectsWriteAndDDL(t *testing.T) {
 // TestReadTx_PermitsReads verifies a MATCH ... RETURN runs and yields the
 // correct result inside a read-only transaction.
 func TestReadTx_PermitsReads(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	seed, err := eng.RunInTx(context.Background(), "CREATE (:N {v:7})", nil)
@@ -129,6 +131,7 @@ func TestReadTx_PermitsReads(t *testing.T) {
 // The companion gate, with the reclamation-horizon and exit-path coverage, is
 // in readtx_snapshot_test.go.
 func TestReadTx_SnapshotIsolatedAcrossStatements(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	tx, err := eng.BeginReadTx(context.Background())
@@ -185,6 +188,7 @@ func readCount(t *testing.T, tx *cypher.ExplicitTx, query string) int64 {
 // transaction are no-ops that never panic, never leak a lock, and that a second
 // finishing call returns ErrTxFinished.
 func TestReadTx_CommitRollbackNoOps(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 
 	// Commit then a second Commit/Rollback are idempotent/rejected.

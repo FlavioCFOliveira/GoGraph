@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -24,10 +26,17 @@ var updates3893 = []string{
 // rmp #3893). So two adjacent ones leave the graph that they leave with a sort of the
 // rows between them.
 func TestAdjacentUpdates_3893(t *testing.T) {
-	testfw.Begin(t)
-	eng := newEngine3040(t)
+	env := testfw.Begin(t)
+	env.Parallel()
+	// Every pair runs in the soak layer. The short one takes a random third, in which
+	// every update still stands first and second after every source.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	// run returns the graph the statement leaves, or "error".
-	run := func(q string) string {
+	run := func(t *testing.T, eng *cypher.Engine, q string) string {
 		t.Helper()
 		mustRun3040(t, eng, "MATCH (n) DETACH DELETE n")
 		mustRun3040(t, eng, "CREATE (a:A {k: 1})-[:R]->(b:B:Z {k: 2, w: 3}), (b)-[:S {w: 4}]->(a), (b)-[:R]->(:B {k: 3})")
@@ -48,36 +57,44 @@ func TestAdjacentUpdates_3893(t *testing.T) {
 	// A sort holds every row before it gives the first; the one of the source gives the
 	// rows of both statements one order, which some clauses depend on.
 	const order, barrier = " WITH v, r, u ORDER BY v.k, u.k, type(r) ", " WITH v, r, u ORDER BY 1 "
-	accepted := 0
-	for _, source := range []string{
+	var accepted atomic.Int64
+	t.Cleanup(func() { // after the parallel subtests
+		if n := accepted.Load(); n < int64(900/every) {
+			t.Errorf("%d statements were accepted", n)
+		}
+	})
+	for k, source := range []string{
 		"MATCH (v)-[r]->(u)", "MATCH (v)-[r]->() MATCH (u)",
 		// Every name held something else before (rmp #3903).
 		"MATCH (r)-[v]->()-->(u), (r)-[u2]->(w) WITH w AS v, v AS r, r AS u",
 	} {
-		for _, first := range updates3893 {
+		for i, first := range updates3893 {
 			t.Run(source+" "+first, func(t *testing.T) {
-				for _, second := range updates3893 {
+				t.Parallel()
+				eng := newEngine3040(t)
+				for j, second := range updates3893 {
+					if (i+j+k+shift)%every != 0 {
+						continue
+					}
 					second = strings.ReplaceAll(second, "(q:", "(p:") // q may be bound
 					if strings.HasPrefix(second, "CALL") {
 						second = "WITH v, r, u " + second // the grammar wants a WITH after a write
 					}
-					want := run(source + order + first + barrier + second)
-					if got := run(source + order + first + " " + second); got != want {
+					want := run(t, eng, source+order+first+barrier+second)
+					if got := run(t, eng, source+order+first+" "+second); got != want {
 						t.Errorf("%s\n%s\n%s\n got %s\nwant %s", source, first, second, strings.ReplaceAll(got, "expr.", ""), strings.ReplaceAll(want, "expr.", ""))
 					}
 					if want != "error" {
-						accepted++
+						accepted.Add(1)
 					}
 				}
 			})
 		}
 	}
-	if accepted < 900 {
-		t.Errorf("%d statements were accepted", accepted)
-	}
 }
 
 func TestLaterUpdateWins_3893(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const read = " WITH count(*) AS o MATCH (n) WITH n ORDER BY n.k RETURN collect(n.w)"
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (v)-->(u) SET v.w = 7 SET u.w = 8" + read, want: "[8, 8]"},
@@ -94,7 +111,7 @@ func TestLaterUpdateWins_3893(t *testing.T) {
 
 // A SET reads what the clause before it wrote on every row, however many there are.
 func TestAdjacentUpdatesManyRows_3893(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (h:H {k: 0}) WITH h UNWIND range(1, 500) AS i CREATE (h)-[:R]->(:P {k: i})")
 	mustRun3040(t, eng, "MATCH (h:H)-->(p) SET h.k = h.k + p.k SET p.total = h.k")

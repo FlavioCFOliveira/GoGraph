@@ -89,6 +89,7 @@ func runWrite(t *testing.T, eng *cypher.Engine, query string) error {
 // nodes must error AND leave x unset on ALL 5 nodes in the live graph,
 // while a reopen of the store (recovery) observes none.
 func TestRunInTx_ErrorRollsBackInMemoryMutations(t *testing.T) {
+	t.Parallel()
 	eng, g, s := walEngineWithGraph(t)
 
 	// Seed five nodes n0..n4 with no x property. Done before the validator is
@@ -203,6 +204,7 @@ func TestRunInTx_PanicRollsBackInMemoryMutationsAndReleasesWriter(t *testing.T) 
 // errors on a later property write must leave the graph completely empty of the
 // partial structure.
 func TestRunInTx_PartialCreateRollsBackNodesEdgesLabelsProps(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	// Reject the write of property key "trip" so a CREATE that builds
@@ -240,6 +242,7 @@ func TestRunInTx_PartialCreateRollsBackNodesEdgesLabelsProps(t *testing.T) {
 // graph and compares the restored edge against the pre-delete snapshot captured
 // against those keys, rather than hard-coding endpoint names or a weight.
 func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed a-[:LINK {w:7}]->b plus a node c to give the failing statement a
@@ -311,6 +314,7 @@ func TestRunInTx_DeleteThenFailRestoresEdge(t *testing.T) {
 // the survivor — an Atomicity gap: the rollback left a state that neither fully
 // contained nor fully excluded the removed instance.
 func TestRunInTx_ParallelEdgeRemovalThenFailRestoresPerHandleMetadata(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed two distinctly-typed parallel edges between the same ordered pair,
@@ -470,6 +474,7 @@ func findEdgeBetweenKeys(t *testing.T, g *lpg.Graph[string, float64], srcVal, ds
 // rollback. The rollback restores the version the node had before the
 // statement, which carries :Tag; stripping it would be an over-revert.
 func TestRunInTx_FailedStatementPreservesPreexistingState(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	// Seed a node carrying label :Tag and property kept=1, plus a second node so

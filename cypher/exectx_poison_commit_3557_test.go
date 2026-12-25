@@ -19,6 +19,7 @@ import (
 // survive, a later Rollback returns nil, a second Commit returns
 // ErrTxFinished, and the store closes at once.
 func TestExplicitTx_CommitRollsBackPoisonedTx_3557(t *testing.T) {
+	t.Parallel()
 	o, eng, closeStore := openPanicStore(t, nil)
 	g := o.Graph()
 	ctx := context.Background()

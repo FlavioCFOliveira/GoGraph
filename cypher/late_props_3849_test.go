@@ -28,6 +28,7 @@ func bothFail(err, late, early string) []scopeCase {
 }
 
 func TestMatchMapReadsLaterVariable_3849(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	var cases []scopeCase
 	add := func(c []scopeCase) { cases = append(cases, c...) }
 	add(bothOrders("2", "MATCH (a {k: b.k}), (b) RETURN count(*)", "MATCH (b), (a {k: b.k}) RETURN count(*)"))
@@ -71,6 +72,7 @@ func TestMatchMapReadsLaterVariable_3849(t *testing.T) {
 // The map of a shortestPath() restricts the search: the path it finds is the shortest
 // one whose relationships satisfy the map.
 func TestShortestPathMapRestrictsSearch_3849(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const graph = "CREATE (a:A)-[:R {w: 1}]->(b:B), (a)-[:R {w: 2}]->(m)-[:R {w: 2}]->(b), (:C {k: 2})"
 	checkCasesOn(t, graph, []scopeCase{
 		{query: "MATCH p = shortestPath((:A)-[*]->(:B)) RETURN length(p)", want: "1"},
@@ -92,6 +94,7 @@ func TestShortestPathMapRestrictsSearch_3849(t *testing.T) {
 }
 
 func TestCreateMapReadsLaterVariable_3849(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const undefined = "UndefinedVariable"
 	var cases []scopeCase
 	add := func(c []scopeCase) { cases = append(cases, c...) }
@@ -120,7 +123,7 @@ func TestCreateMapReadsLaterVariable_3849(t *testing.T) {
 // An undirected MERGE creates its relationship from left to right, planned from
 // either end.
 func TestMergeKeepsDirection_3849(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, "MERGE (a:N {k: b.k})-[:T]-(b:M {k: 7})")
 	if got := singleValue3040(t, eng, "MATCH (:N)-[r:T]->(:M) RETURN count(r) AS c", "c"); got.String() != "1" {
@@ -140,7 +143,7 @@ func (customRegistry) Resolve(name string) (expr.BuiltinFn, bool) {
 }
 
 func TestCustomRegistryFunction_3850(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngineWithRegistry(lpgtest.StringFloat64(t), customRegistry{})
 	for _, q := range []string{
 		"RETURN my.fn() AS x", "RETURN My.Fn() AS x", "WITH 1 AS y WHERE my.fn(y) = 8 RETURN my.fn() AS x",
@@ -161,6 +164,7 @@ func TestCustomRegistryFunction_3850(t *testing.T) {
 }
 
 func TestOrderBySubqueryBindsAnew_3851(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const undefined = "UndefinedVariable"
 	checkScopeCases(t, []scopeCase{
 		{query: "CALL { MATCH (a) RETURN DISTINCT a.k AS k ORDER BY COUNT { MATCH (a) }, k LIMIT 1 } RETURN k", want: "1"},
@@ -184,6 +188,7 @@ func TestOrderBySubqueryBindsAnew_3851(t *testing.T) {
 // The elements of a list literal have a type, so a value is refused as a graph element
 // before the statement runs, as `WITH 1 AS a MATCH (a)` is.
 func TestListLiteralElementType_3850(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const conflict = "VariableTypeConflict"
 	checkScopeCases(t, []scopeCase{
 		{query: "UNWIND [1] AS a MATCH (a) RETURN count(*)", err: conflict},

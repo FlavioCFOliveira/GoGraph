@@ -24,6 +24,7 @@ import (
 // on an aggregation binding no relationship. The relationship arena is admissible
 // only while the unit stays at one cache line.
 func TestPooledRowCtxFitsOneCacheLine(t *testing.T) {
+	t.Parallel()
 	if got := unsafe.Sizeof(pooledRowCtx{}); got > 64 {
 		t.Fatalf("pooledRowCtx is %d bytes, want <= 64: the relationship arena must not grow the pooled unit past one cache line", got)
 	}
@@ -96,6 +97,7 @@ func arenaSorted(rows []string) []string {
 // its eager twin over Cypher-created and Go-API edges and asserts identical bags
 // of rows. A non-empty answer is required, so the comparison is never vacuous.
 func TestLazyRelationshipArenaMatchesEagerEndToEnd(t *testing.T) {
+	t.Parallel()
 	for _, goAPI := range []bool{false, true} {
 		t.Run(fmt.Sprintf("goAPI=%v", goAPI), func(t *testing.T) {
 			_, e := buildArenaEquivGraph(t, goAPI)
@@ -119,6 +121,7 @@ func TestLazyRelationshipArenaMatchesEagerEndToEnd(t *testing.T) {
 // its eager twin, and the two must agree with the answer taken before the
 // writes.
 func TestLazyRelationshipArenaAtPinnedSnapshot(t *testing.T) {
+	t.Parallel()
 	_, e := buildArenaEquivGraph(t, false)
 	before := make([][]string, len(arenaEquivQueries))
 	for i, qp := range arenaEquivQueries {

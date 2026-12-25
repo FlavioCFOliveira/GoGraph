@@ -62,7 +62,7 @@ func kindOutcome(msg string, rows []string) string {
 // outcomes are those of Neo4j 5.26.35, but for two temporal values of one kind, whose
 // difference is a duration here, and for a string plus a point, which has no string here.
 func TestOperatorKinds_3920(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const (
 		numbers   = "int float"
 		temporal  = "date datetime localdatetime time localtime"
@@ -120,7 +120,7 @@ func TestOperatorKinds_3920(t *testing.T) {
 
 // TestUnaryKinds_3920 does the same for the expressions over one value.
 func TestUnaryKinds_3920(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, typeErrorSetup)
 	const noSuchComponent = "date datetime localdatetime time localtime duration point" // rmp #3931
 	for _, c := range []struct{ expr, value, null string }{                             // the kinds with a value, and with a null
@@ -152,7 +152,7 @@ func TestUnaryKinds_3920(t *testing.T) {
 // TestExpressionErrors_3920 pins the values around the errors: invalid patterns, floats,
 // and the operands and elements that decide a result whatever another one gives.
 func TestExpressionErrors_3920(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, typeErrorSetup)
 	const typeError, patternError = "InvalidArgumentType", "ArgumentError"
 	for _, c := range [][2]string{
@@ -232,7 +232,7 @@ func TestExpressionErrors_3920(t *testing.T) {
 // places a predicate is evaluated: a scan and an index, a filter above and below a hop or
 // a projection, a subquery, a comprehension, beside a predicate an index serves.
 func TestPredicateErrorsOnEveryPath_3920(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "UNWIND range(1, 1500) AS i CREATE (:P {k: i, s: 'a', f: 1.5})-[:T]->(:Q {k: i, s: 'a', f: 1.5})")
 	projectionRows(t, eng, "CREATE INDEX q1 FOR (n:Q) ON (n.k)")
 	projectionRows(t, eng, "CREATE INDEX q2 FOR (n:Q) ON (n.s)")

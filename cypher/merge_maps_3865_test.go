@@ -9,6 +9,7 @@ import (
 // The property maps of a MERGE are evaluated in the order of their references, whatever
 // end the pattern is written from (rmp #3865).
 func TestMergeMapsReadBothWays_3865(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, append([]scopeCase{
 		{query: "MERGE (a:N {k: b.k})-[:T]->(b:N {k: 7})<-[:T]-(c:N {k: b.k}) RETURN [a.k, b.k, c.k]", want: "[7, 7, 7]"},
 		{query: "MERGE p = (a:N {k: b.k})-[:T]->(b:N {k: 7})<-[:T]-(c:N {k: b.k}) RETURN [n IN nodes(p) | n.k]", want: "[7, 7, 7]"},
@@ -32,7 +33,7 @@ func TestMergeMapsReadBothWays_3865(t *testing.T) {
 
 // The search applies every map: MERGE finds what it created, and only that.
 func TestMergeMapsReadBothWaysSearch_3865(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct{ graph, merge, nodes string }{
 		{"", "MERGE (a:N {k: b.k})-[:T]->(b:N {k: 7})<-[:T]-(c:N {k: b.k})", "3"},
 		{"", "MERGE (a:N {k: 1})-[:T]->(b:N {k: a.k + c.k})-[:T]->(c:N {k: 5})", "3"},

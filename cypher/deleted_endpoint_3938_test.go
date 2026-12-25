@@ -17,9 +17,11 @@ import (
 )
 
 func TestDeletedEndpoint_3938(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	graphAfter := func(stmt string) string {
-		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+		part := cypher.NewScope(t)
+		defer part.End()
+		eng := cypher.NewEngine(lpgtest.StringFloat64(part))
 		var out []string
 		for _, s := range []string{
 			"CREATE (a:A {i: 0}), (b:B {i: 1}), (c:C {i: 2}), (a)-[:R {k: 1}]->(b), (b)-[:S {k: 2}]->(a), (a)-[:T {k: 3}]->(c)", stmt,

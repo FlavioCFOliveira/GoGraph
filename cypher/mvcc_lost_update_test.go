@@ -92,6 +92,7 @@ const (
 // exactly N*M. Anything less is an update that a successful statement failed to
 // apply.
 func TestLostUpdate_ConcurrentIncrementsAreAllApplied(t *testing.T) {
+	t.Parallel()
 	eng := lostUpdateFixture(t)
 	ctx := context.Background()
 
@@ -160,6 +161,7 @@ func TestLostUpdate_ConcurrentIncrementsAreAllApplied(t *testing.T) {
 // update, mechanically. Against the unfixed code 400 successes produced only ~200
 // distinct values, with one value written by five different statements.
 func TestLostUpdate_NoTwoStatementsWriteTheSameValue(t *testing.T) {
+	t.Parallel()
 	eng := lostUpdateFixture(t)
 	ctx := context.Background()
 

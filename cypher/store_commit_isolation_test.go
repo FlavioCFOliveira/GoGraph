@@ -55,6 +55,7 @@ func execAll(tx *cypher.ExplicitTx, q string) error {
 // record holds it. The store commit is now refused retryably while T1 holds a,
 // and succeeds once T1 has ended.
 func TestStoreCommit_CannotPublishARolledBackCypherTransactionsEdge(t *testing.T) {
+	t.Parallel()
 	o, eng := portIOpenTemp(t, nil)
 	st := o.Store()
 

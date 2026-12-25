@@ -96,7 +96,7 @@ func do3582(t *testing.T, eng *cypher.Engine, q string) {
 // relationship of the named types, and every count, rewritten or not, is the
 // expected one (rmp #3582).
 func TestRelCount_Shapes_3582(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	// T: a->b, a->b (parallel), b->a, a->a (loop), c->c (loop). U: a->c. W: b->c.
 	do3582(t, eng, "CREATE (a:A {k: 1}), (b:B {k: 2}), (c {k: 3}), (a)-[:T {w: 1}]->(b), (a)-[:T]->(b), (b)-[:T]->(a), "+
@@ -203,6 +203,7 @@ func write3582(r *rand.Rand, side string) string {
 // rolled back (rmp #3582).
 func TestRelCount_MatchesExpansion_3582(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	ctx := t.Context()
 	eng := newEngine3040(t)
@@ -256,7 +257,7 @@ func TestRelCount_MatchesExpansion_3582(t *testing.T) {
 
 // A statement counts its own writes made so far, once per row (rmp #3582).
 func TestRelCount_SeesOwnStatement_3582(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	do3582(t, eng, "CREATE ()-[:T]->(), ()-[:T]->(), ()-[:U]->()")
 	for _, tc := range []struct{ q, want string }{
@@ -294,6 +295,7 @@ func TestRelCount_SeesOwnStatement_3582(t *testing.T) {
 // (rmp #3582).
 func TestRelCount_ConcurrentWriters_3582(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
 	eng := newEngine3040(t)
 	const workers = 3
@@ -360,6 +362,7 @@ func TestRelCount_ConcurrentWriters_3582(t *testing.T) {
 // The counts hold after a crash and recovery (rmp #3582).
 func TestRelCount_AfterCrash_3582(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	s := storetest.Open[string, float64](t, env)
 	var dead atomic.Bool

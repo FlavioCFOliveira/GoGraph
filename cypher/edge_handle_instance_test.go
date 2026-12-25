@@ -64,6 +64,7 @@ func relRows(t *testing.T, eng *Engine) []string {
 }
 
 func TestEdgeHandleInstance_GoAPIEdgeNotTypedAsCypherSibling(t *testing.T) {
+	t.Parallel()
 	g, eng := mixedPairFixture(t)
 
 	// The Go-API edge was given no property, and a Cypher CREATE writes its

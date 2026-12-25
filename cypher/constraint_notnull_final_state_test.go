@@ -22,6 +22,7 @@ import (
 // or removing the constrained label, within one transaction is accepted; a
 // removal the transaction leaves in place is still refused atomically.
 func TestNotNull_FinalStateDecides(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		write  string
@@ -70,6 +71,7 @@ func TestNotNull_FinalStateDecides(t *testing.T) {
 // commit, so two statements of one explicit transaction that together leave
 // the node outside the constraint commit.
 func TestNotNull_ExplicitTx_RemovePropThenLabelAcrossStatements(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct:Tmp {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed: %v", err)

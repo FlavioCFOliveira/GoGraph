@@ -72,6 +72,7 @@ func recoveredPersonNames(t *testing.T, s *portIStore) map[string]bool {
 // is durable by reopening the store. A reader that observes a node must observe a
 // CONSISTENT node (correct label + name), never a half-built one.
 func TestRunInTx_DurableThenVisible_ConcurrentReader(t *testing.T) {
+	t.Parallel()
 	eng, _, st := walEngineWithGraph(t)
 	ctx := context.Background()
 

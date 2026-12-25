@@ -22,7 +22,7 @@ import (
 )
 
 func TestBareListComprehension_3733(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	ints := func(vs ...int64) expr.Value {
 		l := make(expr.ListValue, len(vs))
 		for i, v := range vs {
@@ -63,7 +63,7 @@ func TestBareListComprehension_3733(t *testing.T) {
 }
 
 func TestEscapedShortestPathVariable_3734(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (:S {id: 1})-[:R]->(:S {id: 2})-[:R]->(:S {id: 3})")
 	for _, q := range []string{
@@ -80,7 +80,7 @@ func TestEscapedShortestPathVariable_3734(t *testing.T) {
 }
 
 func TestNegativeZeroLiteral_3735(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	for _, lit := range []string{"-0.0", "-.0", "-0.000", "-0.0e00", "-0.0e0", "- 0.0"} {
 		got := singleValue3040(t, eng, "RETURN "+lit+" AS z", "z")

@@ -22,6 +22,7 @@ const twoKeyGraph = `CREATE (a:P {id: 1, k: 1, u: 1}), (b:P {id: 2, k: 1, u: 2})
 	(b)-[:R {id: 4, k: 1, u: 2}]->(a), (c)-[:R {id: 5, k: 2, u: 1}]->(a)`
 
 func TestEveryKeyOfAPatternMapCounts_4017(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const m = "{k: 1, u: 1}"
 	const swapped = "{u: 1, k: 1}"
 	cases := make([]scopeCase, 0, 43)
@@ -63,7 +64,7 @@ func TestEveryKeyOfAPatternMapCounts_4017(t *testing.T) {
 	)
 	checkCasesOn(t, twoKeyGraph, cases)
 	t.Run("indexed", func(t *testing.T) {
-		testfw.Begin(t)
+		t.Parallel()
 		eng := newEngine3040(t)
 		mustRun3040(t, eng, twoKeyGraph)
 		mustRun3040(t, eng, "CREATE INDEX p_k FOR (n:P) ON (n.k)")

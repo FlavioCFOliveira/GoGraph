@@ -216,7 +216,8 @@ func TestCyclicMergeDifferential_3209(t *testing.T) {
 	for seed := uint64(1); seed <= 24; seed++ {
 		r := rand.New(rand.NewPCG(seed, 3209)) //nolint:gosec // G404: a seeded, reproducible test-graph generator, not a security use
 		setup := randomGraph3209(r)
-		merged, alt := newEngine3040(t), newEngine3040(t)
+		part := cypher.NewScope(t)
+		merged, alt := newEngine3040(part), newEngine3040(part)
 		for _, e := range []*cypher.Engine{merged, alt} {
 			if setup != "" {
 				mustRun3040(t, e, setup)
@@ -235,6 +236,7 @@ func TestCyclicMergeDifferential_3209(t *testing.T) {
 		if g1, g2 := graphSignature3209(t, merged), graphSignature3209(t, alt); g1 != g2 {
 			t.Errorf("seed %d: MERGE graph %s, MATCH-or-CREATE graph %s (setup %q)", seed, g1, g2, setup)
 		}
+		part.End()
 	}
 }
 

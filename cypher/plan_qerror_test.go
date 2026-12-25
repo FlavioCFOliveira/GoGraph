@@ -508,6 +508,7 @@ func TestQError_RunAndExplainEmitNothing(t *testing.T) {
 // or if its one caller stops being [Engine.profileMaterialised] — the single funnel
 // of all three PROFILE surfaces.
 func TestQError_ObservationIsReachableOnlyFromTheProfilePath(t *testing.T) {
+	t.Parallel()
 	const (
 		fn   = "observeEstimateQuality"
 		want = "profileMaterialised"
@@ -664,6 +665,7 @@ func mustProfileTable(t *testing.T, e *Engine, q string) string {
 // formula: an unsigned difference, a one-sided ratio, or a ratio that divides by
 // zero.
 func TestQError_Formula(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		est, act int64
@@ -698,6 +700,7 @@ func TestQError_Formula(t *testing.T) {
 // TestQError_CarrierEncoding pins the duration the ratio travels in, because a
 // reader of docs/metrics.md converts a scrape back with it.
 func TestQError_CarrierEncoding(t *testing.T) {
+	t.Parallel()
 	if got := qErrorDuration(1); got != statsQErrorUnit {
 		t.Errorf("qErrorDuration(1) = %v, want %v — one unit of q-error is one %v, and "+
 			"docs/metrics.md tells a reader to divide by it", got, statsQErrorUnit, statsQErrorUnit)
@@ -720,6 +723,7 @@ func TestQError_CarrierEncoding(t *testing.T) {
 // mutation of the whole predicate cannot distinguish the four cases, so each is
 // asserted on its own.
 func TestQError_QualifyingProvenances(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		src  exec.EstimateSource
 		want bool
@@ -749,6 +753,7 @@ func TestQError_QualifyingProvenances(t *testing.T) {
 // will deviate on a statistics-derived estimate. Two numbers with the same job would
 // drift.
 func TestQError_HighFactorIsThePlannerOwnMargin(t *testing.T) {
+	t.Parallel()
 	if statsQErrorHighFactor != joinReorderStatsMargin {
 		t.Errorf("statsQErrorHighFactor = %v but joinReorderStatsMargin = %v; the "+
 			"reporting threshold is deliberately the planner's own margin for acting on a "+
@@ -764,6 +769,7 @@ func TestQError_HighFactorIsThePlannerOwnMargin(t *testing.T) {
 // TestQError_MisestimatedSetIsBounded gates the ceiling, the dedup and the reset on
 // the set itself, where they can be driven past their limits cheaply.
 func TestQError_MisestimatedSetIsBounded(t *testing.T) {
+	t.Parallel()
 	var m misestimatedPairs
 	if got := m.size(); got != 0 {
 		t.Fatalf("a zero-value set has size %d, want 0", got)
@@ -792,6 +798,7 @@ func TestQError_MisestimatedSetIsBounded(t *testing.T) {
 // execution's complete output either — and a consumer that read the structural zero
 // as a measurement would score every EXPLAIN as a total planner failure.
 func TestQError_PlanRowsIsSilentOnAnUnprofiledOperator(t *testing.T) {
+	t.Parallel()
 	if _, complete := exec.PlanRows(nil); complete {
 		t.Error("exec.PlanRows(nil) reported a complete measured row count")
 	}
@@ -814,6 +821,7 @@ func TestQError_PlanRowsIsSilentOnAnUnprofiledOperator(t *testing.T) {
 // shape does make such an estimate trustworthy, `StatsMisestimatedPairs` would start
 // counting a statistic that does not exist and tell a caller to refresh nothing.
 func TestQError_AnUnlabelledScanLeafNamesNoStatistic(t *testing.T) {
+	t.Parallel()
 	pred := &cypherast.BinaryOp{
 		Left:     &cypherast.Property{Receiver: &cypherast.Variable{Name: "n"}, Key: "grp"},
 		Operator: "=",
@@ -846,6 +854,7 @@ func TestQError_AnUnlabelledScanLeafNamesNoStatistic(t *testing.T) {
 // extraction declines one step later for a different reason. It is gated so the
 // contract is written down rather than left to that coincidence.
 func TestQError_ANonScanChildYieldsNoShape(t *testing.T) {
+	t.Parallel()
 	pred := &cypherast.BinaryOp{
 		Left:     &cypherast.Property{Receiver: &cypherast.Variable{Name: "n"}, Key: "grp"},
 		Operator: "=",

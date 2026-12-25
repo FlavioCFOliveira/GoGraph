@@ -156,6 +156,7 @@ func TestCountRows_EngagesForNormalisedCountVar(t *testing.T) {
 // MATCH that fails to match still produces a row, with a null binding, and
 // count(*) must include it while count(r) must not.
 func TestCountRows_CountsNullBearingRows(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(buildCountRowsGraph(t))
 
 	star := scalarOf(t, e, `MATCH (a) OPTIONAL MATCH (a)-[r:FRIEND]->() RETURN count(*)`)
@@ -204,6 +205,7 @@ func TestCountRows_MatchesSerialPipeline(t *testing.T) {
 // completeness gate exists to catch: without the method the rendered plan
 // truncates at CountRows and silently hides how the rows were produced.
 func TestCountRows_PlanShowsItsChild(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(buildCountRowsGraph(t))
 	plan, err := e.Explain(`MATCH ()-[]->() RETURN count(*)`, nil)
 	if err != nil {
@@ -228,6 +230,7 @@ func TestCountRows_PlanShowsItsChild(t *testing.T) {
 // query aliased AS c was correct throughout. Both forms are asserted so a
 // regression cannot hide behind the non-colliding one.
 func TestCountRows_AliasShadowingAPatternVariable(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ctx := context.Background()

@@ -51,7 +51,10 @@ func bigString(unit string, doublings int) string {
 // builds are memory of the statement: each query builds more than 32 MiB from a string of
 // a few, keeps none of it, and had no limit but one of 1 GiB for each row.
 func TestFunctionResultsCountForTheStatement(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	const mib = 1 << 20
 	queries := map[string]string{
 		"split":            bigString("a,", 21) + "RETURN size(split(s, ',')) AS x",
@@ -115,7 +118,7 @@ func TestFunctionResultsCountForTheStatement(t *testing.T) {
 // TestEvaluationHoldsWhatItKeeps pins that a loop is charged for what it keeps and not
 // for what it drops: each query builds far more than the limit in total.
 func TestEvaluationHoldsWhatItKeeps(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngineWithOptions(lpgtest.StringFloat64(t), cypher.EngineOptions{MaxStatementMemory: 32 << 20})
 	for name, q := range map[string]string{
 		"string built by appending": "RETURN size(reduce(s = '', i IN range(1, 10000) | s + 'abcdefgh')) AS x",
@@ -134,7 +137,7 @@ func TestEvaluationHoldsWhatItKeeps(t *testing.T) {
 // TestFunctionResultsWithoutLimit pins the limit an engine with default options has: a
 // function result counts for the 1 GiB of strings one evaluation may build.
 func TestFunctionResultsWithoutLimit(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := cypher.NewEngine(lpgtest.StringFloat64(t))
 	err := finishShape(e.Run(t.Context(), bigString("A", 22)+"RETURN size([i IN range(1, 10000) | size(reverse(s))]) AS x", nil))
 	if err == nil || !strings.Contains(err.Error(), "string bytes") {

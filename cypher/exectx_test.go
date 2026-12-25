@@ -58,6 +58,7 @@ func liveNodeCount(t *testing.T, g *lpg.Graph[string, float64]) int {
 // must observe :Doomed ABSENT (nothing was made durable) and the live graph must
 // also be clean.
 func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
+	t.Parallel()
 	eng, g, st := walEngineWithGraph(t)
 
 	tx, err := eng.BeginTx(context.Background())
@@ -100,6 +101,7 @@ func TestExplicitTx_Rollback_DurableAbsent(t *testing.T) {
 // the store-less wiring: a multi-statement transaction's writes are fully unwound
 // by ROLLBACK, leaving the in-memory graph exactly as it was before BEGIN.
 func TestExplicitTx_Rollback_StorelessUnchanged(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 
 	// Seed one committed node via autocommit so we can prove rollback restores to
@@ -143,6 +145,7 @@ func TestExplicitTx_Rollback_StorelessUnchanged(t *testing.T) {
 // transaction's writes are visible afterwards on the store-less wiring, and the
 // handle is finished (a second Commit/Exec returns ErrTxFinished).
 func TestExplicitTx_Commit_StorelessVisible(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 
 	tx, err := eng.BeginTx(context.Background())
@@ -183,12 +186,14 @@ func TestExplicitTx_Commit_StorelessVisible(t *testing.T) {
 // defect. What "write-write isolation" means under MVCC is that B cannot SEE A's
 // uncommitted work and that a genuine collision is REFUSED, not that B waits.
 func TestExplicitTx_WriteWriteIsolation_WALBacked(t *testing.T) {
+	t.Parallel()
 	eng, _, _ := walEngineWithGraph(t)
 	assertWriteWriteIsolation(t, eng)
 }
 
 // TestExplicitTx_WriteWriteIsolation_Storeless is the store-less analogue.
 func TestExplicitTx_WriteWriteIsolation_Storeless(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 	assertWriteWriteIsolation(t, eng)
 }
@@ -384,6 +389,7 @@ func TestExplicitTx_PanicMidStatementRollsBackAndReleases(t *testing.T) {
 // TestExplicitTx_DDLRejected confirms a DDL statement is rejected inside an
 // explicit transaction (schema changes are not transactional here).
 func TestExplicitTx_DDLRejected(t *testing.T) {
+	t.Parallel()
 	eng, _ := storelessEngineWithGraph(t)
 	tx, err := eng.BeginTx(context.Background())
 	if err != nil {
@@ -401,6 +407,7 @@ func TestExplicitTx_DDLRejected(t *testing.T) {
 // level: the handle stays open so the caller decides. A later Rollback then
 // unwinds everything.
 func TestExplicitTx_PerStatementErrorKeepsTxOpen(t *testing.T) {
+	t.Parallel()
 	eng, g := storelessEngineWithGraph(t)
 
 	// Seed two nodes so a SET has rows; install a validator that rejects the 2nd
