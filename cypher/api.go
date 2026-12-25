@@ -7356,7 +7356,7 @@ func buildPlanWithMutatorFull(
 		if err != nil {
 			return nil, nil, err
 		}
-		var op exec.Operator = &sequentialUnionAll{left: leftOp, right: rightOp}
+		var op exec.Operator = exec.NewUnionAll(leftOp, rightOp)
 		if distinct {
 			op = profileIntermediate(bopts, op)
 			op = exec.NewDistinct(op, 0)
@@ -7375,8 +7375,8 @@ func buildPlanWithMutatorFull(
 	// <linear statement>, which includes <primitive data update statement>).
 	// Neither the specification nor the TCK states how the branches interleave,
 	// and the user decided the semantics GoGraph already gives a UNION inside
-	// CALL { … }: the branches run left to right — sequentialUnionAll does not
-	// even initialise its right operand before the left one is exhausted — so a
+	// CALL { … }: the branches run left to right — [exec.UnionAll] does not even
+	// initialise its right operand before the left one is exhausted — so a
 	// branch reads every write an earlier branch made, and the statement is one transaction, so an error in
 	// any branch rolls every branch back.
 	if _, isUnion := plan.(*ir.Union); isUnion {
@@ -7411,64 +7411,6 @@ func buildPlanWithMutatorFull(
 		cols = gates.inTx.outCols
 	}
 	return child, cols, nil
-}
-
-// sequentialUnionAll concatenates two UNION branches on the write path, running
-// the right branch only after the left one is exhausted (rmp #3207).
-//
-// [exec.UnionAll] initialises both children in Init, before any row is pulled,
-// and a leading scan fixes the node set it will walk when it is initialised, so
-// a right branch such as `MATCH (w:W) RETURN w` did not see the node a left
-// branch `CREATE (:W)` wrote. Deferring the right child's Init to the moment
-// the left child is exhausted gives each branch every write of the branches to
-// its left, which is the semantics decided for a writing UNION. Rows of the
-// two branches have the same width: both are projected onto the same columns.
-//
-// sequentialUnionAll is NOT safe for concurrent use, like every operator.
-type sequentialUnionAll struct {
-	left, right exec.Operator
-	//nolint:containedctx // stored by Init for the deferred right-hand Init, as exec operators store theirs
-	ctx       context.Context
-	leftDone  bool
-	rightInit bool
-}
-
-// Init initialises the left branch only; see [sequentialUnionAll].
-func (u *sequentialUnionAll) Init(ctx context.Context) error {
-	u.ctx = ctx
-	u.leftDone, u.rightInit = false, false
-	if err := u.left.Init(ctx); err != nil {
-		return fmt.Errorf("cypher: UNION left init: %w", err)
-	}
-	return nil
-}
-
-// Next emits the left branch's rows, then initialises the right branch and
-// emits its rows.
-func (u *sequentialUnionAll) Next(out *exec.Row) (bool, error) {
-	if err := u.ctx.Err(); err != nil {
-		return false, err
-	}
-	if !u.leftDone {
-		ok, err := u.left.Next(out)
-		if err != nil || ok {
-			return ok, err
-		}
-		u.leftDone = true
-	}
-	if !u.rightInit {
-		u.rightInit = true
-		if err := u.right.Init(u.ctx); err != nil {
-			return false, fmt.Errorf("cypher: UNION right init: %w", err)
-		}
-	}
-	return u.right.Next(out)
-}
-
-// Close closes both branches, the right one even when it was never
-// initialised, and joins their errors.
-func (u *sequentialUnionAll) Close() error {
-	return errors.Join(u.left.Close(), u.right.Close())
 }
 
 // buildWriteProduceResults builds a ProduceResults root on the write path: the

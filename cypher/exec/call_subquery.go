@@ -14,9 +14,8 @@ package exec
 //     emitted once, unchanged, so the row count never changes.
 //
 // The inner plan may hold more than one Argument leaf: a UNION body carries one
-// per branch, because an Argument re-emits its row once per Init and a single
-// instance therefore cannot feed two branches (exec.UnionAll initialises both
-// sides up front). Every leaf is seeded with the same row.
+// per branch, each a part of its own branch. Every leaf is seeded with the same
+// row.
 //
 // # Concurrency
 //

@@ -6,6 +6,12 @@ package exec
 // right child, without deduplication. It validates that both children produce
 // rows with the same number of columns.
 //
+// The branches run one after the other: the right child is initialised when the
+// left one is exhausted. A child may read or write as soon as it is initialised
+// (a scan fixes the nodes it walks, an [Eager] runs its whole child), so with an
+// earlier Init the left branch would see the writes of the right one, and the
+// right branch would miss those of the left (rmp #3207, #4089).
+//
 // Union wraps UnionAll with a Distinct operator to remove duplicate rows.
 //
 // Schema validation: if the left and right children produce rows with different
@@ -44,6 +50,7 @@ type UnionAll struct {
 	// Runtime state.
 	ctx       context.Context //nolint:containedctx // stored for per-Next ctx check
 	leftDone  bool
+	rightInit bool
 	leftWidth int // width of the first emitted row from the left side; -1 = unset
 }
 
@@ -52,21 +59,19 @@ func NewUnionAll(left, right Operator) *UnionAll {
 	return &UnionAll{left: left, right: right, leftWidth: -1}
 }
 
-// Init initialises both child operators.
+// Init initialises the left child. [UnionAll.Next] initialises the right one.
 func (op *UnionAll) Init(ctx context.Context) error {
 	op.ctx = ctx
-	op.leftDone = false
+	op.leftDone, op.rightInit = false, false
 	op.leftWidth = -1
 	if err := op.left.Init(ctx); err != nil {
 		return fmt.Errorf("exec: UnionAll left init: %w", err)
 	}
-	if err := op.right.Init(ctx); err != nil {
-		return fmt.Errorf("exec: UnionAll right init: %w", err)
-	}
 	return nil
 }
 
-// Next emits rows from left until exhausted, then emits rows from right.
+// Next emits rows from left until exhausted, then initialises right and emits
+// its rows.
 // Returns ErrSchemaMismatch if the first right-side row has a different column
 // count than the first left-side row.
 func (op *UnionAll) Next(out *Row) (bool, error) {
@@ -90,6 +95,12 @@ func (op *UnionAll) Next(out *Row) (bool, error) {
 	}
 
 	// Right side.
+	if !op.rightInit {
+		op.rightInit = true
+		if err := op.right.Init(op.ctx); err != nil {
+			return false, fmt.Errorf("exec: UnionAll right init: %w", err)
+		}
+	}
 	ok, err := op.right.Next(out)
 	if err != nil {
 		return false, err
@@ -106,8 +117,8 @@ func (op *UnionAll) Next(out *Row) (bool, error) {
 	return true, nil
 }
 
-// Close closes both child operators. Both are always attempted; if both fail
-// the errors are joined.
+// Close closes both child operators, the right one even when it was never
+// initialised. Both are always attempted; if both fail the errors are joined.
 func (op *UnionAll) Close() error {
 	lErr := op.left.Close()
 	rErr := op.right.Close()
