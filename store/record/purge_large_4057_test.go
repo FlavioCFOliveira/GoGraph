@@ -121,17 +121,37 @@ func purged4057(t *testing.T, c *paged.Components) {
 	}
 }
 
+// control4057 says which file the control file of the store in dir is.
+func control4057(dir string) string {
+	path := wal.ControlPath(filepath.Join(dir, "wal"))
+	id, _, err := wal.OSIdentity{}.Identity(path)
+	if err != nil {
+		return err.Error()
+	}
+	return fmt.Sprintf("%s, %+v", path, id)
+}
+
 // sound4057 checks the closed store in dir with cross references, and returns the number of
 // RETIRED pages of props.bin that an open finds.
 func sound4057(t *testing.T, dir, what string) uint64 {
 	t.Helper()
+	before := control4057(dir)
 	rep, err := storecheck.Check(t.Context(), storecheck.Input{FS: pagefile.NewOSFS(nil), WALFS: faultfs.OSWALFS{}, Dir: dir}, storecheck.LevelCrossRef)
 	if err != nil || !rep.OK() {
 		t.Fatalf("%s: %v, %v", what, rep, err)
 	}
 	c, err := paged.Assemble(t.Context(), dir, opts4057())
 	if err != nil {
-		t.Fatalf("%s: %v", what, err)
+		// Once, on a busy host, the control file of a store that the check had just found
+		// sound was not there, and nobody knows why: say all there is to know.
+		now := control4057(dir)
+		entries, dirErr := os.ReadDir(dir)
+		again, againErr := paged.Assemble(t.Context(), dir, opts4057())
+		if againErr == nil {
+			againErr = again.Close(t.Context())
+		}
+		t.Fatalf("%s: %v\ncontrol file before the check: %s\nnow: %s\nthe directory: %v, %v\na second open and close: %v",
+			what, err, before, now, entries, dirErr, againErr)
 	}
 	defer func() {
 		if err := c.Close(t.Context()); err != nil {
