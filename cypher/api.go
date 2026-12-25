@@ -1628,6 +1628,10 @@ type Engine struct {
 	// the statement's goroutine, after batch k has committed and before batch k+1
 	// opens, so a test can observe the committed batches from another reader.
 	inTxBatchCommittedHookForTest func(batch int64)
+	// inTxBatchOpensHookForTest is a TEST SEAM for rmp #4075, set as the one above:
+	// it runs once the rows of a batch are known and checked, before the batch opens
+	// its transaction.
+	inTxBatchOpensHookForTest func()
 	// treeForTest is a TEST SEAM for rmp #4016, set only by in-package tests before
 	// the engine is shared: it wraps the operator tree of each statement, so that a
 	// test sees when the tree is closed.
@@ -4474,7 +4478,9 @@ var ErrParamNestedTooDeep = errors.New("nested deeper than the supported limit")
 //     database; [time.Local] and a [time.FixedZone] keep the offset only
 //   - time.Duration              → expr.DurationValue of seconds and nanoseconds
 //   - expr.Value (including the expr temporal values the engine returns) →
-//     passed through unchanged
+//     passed through unchanged. A node or relationship value stands for its id,
+//     and an id is used again after a deletion: do not pass one beyond the
+//     transaction that read it, or the statement can change another element
 //   - any slice or array, []any included → expr.ListValue (recursively
 //     converted); a nil slice is the empty list, not null
 //   - any map with string keys, map[string]any included → expr.MapValue

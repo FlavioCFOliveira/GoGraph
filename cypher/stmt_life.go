@@ -94,6 +94,16 @@ func (l *stmtLife) check() error {
 	return l.g.CheckSnapshot(l.snap)
 }
 
+// checkHandover is [stmtLife.check] for rows that were read through l and that another
+// snapshot is about to go on with. The caller has opened that snapshot before.
+//
+// The rows name entities by id, and an id is given to a new entity once no snapshot holds the
+// deleted one. While l is not revoked, it holds every entity it saw. So when it is found
+// unrevoked after the other snapshot was opened, no id of its rows had a new owner by then, and
+// the other snapshot does not see an owner that came later. A check made before the other
+// snapshot is open proves nothing about the time between the two (rmp #4075).
+func (l *stmtLife) checkHandover() error { return l.check() }
+
 // viewErr returns the first read failure recorded on the statement's view, or nil.
 func (l *stmtLife) viewErr() error {
 	if v, ok := l.pv.(pagedViewErr); ok {

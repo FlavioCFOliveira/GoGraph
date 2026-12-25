@@ -127,6 +127,11 @@ func (e *Engine) execPagedStatement(
 		// The batch's rows were read before the batches that ran since (rmp #3878),
 		// and may hold nodes that read through the outer query's view (rmp #4072).
 		a.src.first = inTx.first
+		if inTx.first != nil {
+			if herr := inTx.first.life.checkHandover(); herr != nil {
+				return NewErrResult(fmt.Errorf("cypher: %w", herr)), nil, nil
+			}
+		}
 		var rowsMem memtrack.Local
 		rowsMem.Bind(memtrack.FromContext(ctx))
 		defer rowsMem.Close()
@@ -466,6 +471,9 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	// Another transaction can delete a node of the rows between two batches,
 	// whatever the statement itself does (rmp #4074).
 	deleteVars := nodeVarsOf(cs)
+	if h := e.inTxBatchOpensHookForTest; h != nil {
+		h()
+	}
 	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, st, st.maxRows, st.maxBytes)

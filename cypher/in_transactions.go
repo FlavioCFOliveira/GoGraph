@@ -360,6 +360,9 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	endLife := stmtLife{g: e.g}
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
+	if serr := outerLife.checkHandover(); serr != nil {
+		return nil, fail(0, fmt.Errorf("cypher: %w", serr))
+	}
 	var rowsMem memtrack.Local
 	rowsMem.Bind(memtrack.FromContext(ctx))
 	defer rowsMem.Close()

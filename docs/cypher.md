@@ -2778,8 +2778,10 @@ node nor a relationship raises a typed error.
   keeps it for its whole life, also when the store is opened again and when others are
   deleted.
 - **An identifier is used again** for a new element some time after the deletion of the
-  old one. Do not keep it outside the database as a key; give the node a property with a
-  UNIQUE constraint.
+  old one. Do not keep it beyond the transaction that read it: a later `WHERE id(n) = $id`
+  can find another element, and a write then changes that one. The same holds for a node or
+  relationship value that a Go program passes back as a parameter, because it stands for
+  its identifier. To find an element again, give it a property with a UNIQUE constraint.
 - A migration from v0.19.0 and an import give new identifiers.
 - Node and relationship identifiers are counted apart: a node and a relationship can have
   the same number.
