@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"iter"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -338,14 +337,8 @@ func biDijkstraSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], s
 		}
 		e.done = true
 		same.m[top.node] = e
-		var seq iter.Seq[Arc[W]]
-		if forward {
-			seq = s.Out(ctx, top.node)
-		} else {
-			seq = s.In(ctx, top.node)
-		}
 		var err error
-		for a := range seq {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: top.node, in: !forward}).each {
 			if err = checkArcWeight(a.Weight); err != nil {
 				break
 			}

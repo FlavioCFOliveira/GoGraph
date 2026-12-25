@@ -528,8 +528,9 @@ func (p *StorePattern[N, W]) Collect(ctx context.Context) ([]N, error) {
 }
 
 // NodeIDs returns an iterator over the node ids of the working set, in
-// ascending order. It yields nothing once the pattern has failed; check
-// [StorePattern.Err].
+// ascending order. It reads the set when it is ranged over: a sequence kept over
+// a later step of the pattern yields the ids that step left. It yields nothing
+// once the pattern has failed; check [StorePattern.Err].
 func (p *StorePattern[N, W]) NodeIDs() iter.Seq[uint64] {
 	return func(yield func(uint64) bool) {
 		if p.err != nil || p.bm == nil {

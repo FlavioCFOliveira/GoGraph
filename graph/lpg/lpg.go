@@ -12,7 +12,9 @@ import (
 // commits when fn returns nil and is rolled back, leaving nothing, when fn
 // returns an error, calls [WriteTx.Abandon], or panics (the panic then
 // continues to the caller). fn's error is returned; otherwise the commit's
-// error is returned.
+// error is returned. When fn returns nil after a write that failed half-way, the
+// transaction is rolled back too and that write's error is returned
+// ([WriteTx.Err]).
 //
 // fn writes through the [WriteTx] it is handed ([Graph.Writer]); a direct
 // mutator called inside fn is not part of the transaction but an implicit
@@ -36,6 +38,8 @@ func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 //
 //   - apply returned an error: the transaction is rolled back, durable is
 //     not called, and apply's error is returned;
+//   - apply returned nil after a write that failed half-way ([WriteTx.Err]): the
+//     same, with the error of that write;
 //   - apply abandoned the transaction ([WriteTx.Abandon]) and returned nil:
 //     the transaction is rolled back, durable is not called, and nil is
 //     returned;
@@ -83,7 +87,9 @@ func (g *Graph[N, W]) BeginVersionedTx() WriteTx {
 // ApplyInVersionedTx runs fn as tx, a transaction opened with
 // [Graph.BeginVersionedTx]: it is the per-statement step of a multi-statement
 // transaction. Nothing commits when fn returns; [Graph.EndVersionedTx] commits
-// the transaction once. fn's error is returned and does not end tx.
+// the transaction once. fn's error is returned and does not end tx: the writes that
+// fn completed before it stay in tx, whose caller decides, unless a write failed
+// half-way ([WriteTx.Err]).
 //
 // When ctx is already done, fn does not run and ctx's error is returned; tx
 // remains open and usable.

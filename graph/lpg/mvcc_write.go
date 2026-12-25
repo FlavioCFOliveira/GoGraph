@@ -45,12 +45,14 @@ func (tx WriteTx) StartTS() uint64 {
 
 // Err returns the failure that opened or ended the storage transaction (a
 // failed begin, or a failed commit reported after [Graph.EndVersionedTx]), or
-// the failure of a write through a [WriteView] primitive that reports only a
-// bool (RemoveEdge, RemoveEdgeByHandle, RemoveAllEdgesFrom). Such a write
-// failure dooms the transaction: every later write through it is refused and
-// its end rolls it back and returns that failure. Err is nil otherwise,
-// including for the zero value: the failure of a write that returns an error is
-// returned by that write and does not doom the transaction.
+// that of a write that doomed it, and nil otherwise, including for the zero
+// value. A failed write dooms the transaction when it left a part of itself in
+// it, and always when it is one that reports only a bool ([WriteView.RemoveEdge],
+// [WriteView.RemoveEdgeByHandle], [WriteView.RemoveAllEdgesFrom]). Every later
+// write of a doomed transaction is refused with that failure, and its end rolls it
+// back and returns the failure; for a write that stopped half-way it wraps
+// paged.ErrWriteFailed and the error of the write. A write that returned an error and changed
+// nothing (a refused name or value) leaves the transaction usable, and Err nil.
 //
 // An embedder that drives the write bracket itself must check Err before it
 // makes anything durable.

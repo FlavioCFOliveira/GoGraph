@@ -365,6 +365,17 @@ that part must not commit (rmp #3968).
 - A refused UNIQUE value ends the transaction: the record that holds the value
   is written before its index entry.
 - A transaction doomed by a conflict (§7.3) returns the conflict instead.
+- A write of `lpg.WriteView` can be several writes of `paged.Tx`: `SetNodeLabel`
+  creates the node and labels it, `SetEdgeProperty` writes every relationship of a
+  pair. Each of them ends whole, so `Tx.endWrite` sees no part. `lpg.Graph.bwTx`
+  compares `Writes` around the whole (rmp #4102): after an error, or a panic, that
+  follows a change, every later write is refused, and the end rolls back, with
+  `paged.ErrWriteFailed` wrapping the error of that write. Names, values and the schema validator are
+  checked before the first of the writes, so a refusal by them changes nothing.
+- A statement of Cypher is many writes. One that fails in an explicit transaction
+  poisons it: `ExplicitTx.Commit` rolls back and returns `cypher.ErrTxPoisoned`.
+- `store/txn/pagedcommit` and the importers of `graph/io` roll the whole storage
+  transaction back at the first error.
 
 ## 9. Purge safety
 
@@ -578,7 +589,7 @@ healthy (§5, §9). Regression tests: `store/record`
 | Concurrent MERGE | `cypher/merge_race_test.go`: `TestMerge_ConcurrentSameKey_Unique`, `TestMerge_ConcurrentSameKey_NoConstraint`, `TestMerge_SerialSameKey` |
 | Writer place and wait budget (3550/3553) | `graph/lpg/paged/handoff_place_test.go`: `TestWokenWriterKeepsItsPlace`, `TestRefusedWriterKeepsItsPlace`, `TestImplicitWriteWaitBudgetExceeded` |
 | Visible on return (D577) | `graph/lpg/paged/visible_d577_test.go` `TestD577SequentialUpdatesSeeEachOther` |
-| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable` |
+| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable`; `graph/lpg/half_write_4102_test.go`: `TestInterruptedWriteIsWholeOrNothing_4102`, `TestRefusedWriteChangesNothing_4102`; `cypher/half_statement_4102_test.go`; `store/txn/pagedcommit`: `TestCommitOps_CancelAtEveryPointIsAllOrNothing` |
 | Panic settlement (D653) | `graph/lpg/paged/commit_panic_d653_test.go`: `TestCommitPanicAfterDurablePublishesTheCommit`, `TestCommitPanicBeforeTimestampRollsBack` |
 | Revocation | `store/undo/retention_engine_test.go` `TestRetention_ErrSnapshotTooOldAboveBudget` |
 | Group commit fail-all | `store/wal/syncgroup_test.go` `TestSyncGroup_FailAll` |

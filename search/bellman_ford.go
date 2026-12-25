@@ -434,7 +434,7 @@ func bellmanFordSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], 
 		m[v] = ev
 		dv := ev.dist
 		var err error
-		for a := range s.Out(ctx, v) {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: v}).each {
 			w := a.Weight
 			if floatInvalid(w) {
 				err = ErrInvalidInput

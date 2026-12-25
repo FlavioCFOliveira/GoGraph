@@ -385,7 +385,7 @@ func KShortestPathsLooplessSource[W Weight](ctx context.Context, s AdjacencySour
 			continue
 		}
 		var err error
-		for a := range s.Out(ctx, last) {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: last}).each {
 			if pathContains(top.path, a.To) {
 				continue
 			}

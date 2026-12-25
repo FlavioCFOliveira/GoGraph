@@ -3,6 +3,7 @@ package sourceconf
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"testing"
 
@@ -75,6 +76,11 @@ func Run[W comparable](t *testing.T, factory Factory[W], caps Caps) {
 		env := testfw.Begin(t)
 		f := factory(t, env)
 		runBusy(t, env, f)
+	})
+	t.Run("kept", func(t *testing.T) {
+		env := testfw.Begin(t)
+		f := factory(t, env)
+		runKept(t, env, f)
 	})
 	t.Run("break-reset", func(t *testing.T) {
 		env := testfw.Begin(t)
@@ -248,6 +254,53 @@ func runBusy[W comparable](t *testing.T, env *testfw.Env, f *Fixture[W]) {
 			t.Errorf("sourceconf: Err after a nested call inside %s(%d) = %v, want search.ErrSourceBusy", opName(outerOut), n, err)
 		}
 	}
+}
+
+// runKept is the kept row (rmp #4103).
+func runKept[W comparable](t *testing.T, env *testfw.Env, f *Fixture[W]) {
+	ctx := t.Context()
+	r := env.Rand()
+	type kept struct {
+		op   string
+		node graph.NodeID
+		seq  iter.Seq[search.Arc[W]]
+		want []search.Arc[W]
+	}
+	take := func(out bool, n graph.NodeID) kept {
+		if out {
+			return kept{"Out", n, f.Source.Out(ctx, n), f.Out[n]}
+		}
+		return kept{"In", n, f.Source.In(ctx, n), f.In[n]}
+	}
+	check := func(when string, k kept) {
+		t.Helper()
+		got := slices.Collect(k.seq)
+		if err := f.Source.Err(); err != nil || !slices.Equal(got, k.want) {
+			t.Errorf("sourceconf: a kept %s(%d), %s, yields %v, Err %v; want the arcs of its node, %v", k.op, k.node, when, got, err, k.want)
+		}
+	}
+	all := make([]kept, 0, 12)
+	for range 6 {
+		out := r.IntN(2) == 0
+		all = append(all, take(out, testfw.Pick(r, withArcs(f, out))), take(!out, testfw.Pick(r, f.Nodes)))
+	}
+	for _, i := range r.Perm(len(all)) {
+		check("after calls for other nodes", all[i])
+	}
+	for _, i := range r.Perm(len(all)) {
+		check("ranged over again", all[i])
+	}
+	// The busiest node has an arc, so the loop runs.
+	for range f.Source.Out(ctx, busiest(f, true)) {
+		for a := range all[0].seq {
+			t.Errorf("sourceconf: a kept %s(%d) ranged over inside an open iteration yields %+v; a busy source must yield nothing", all[0].op, all[0].node, a)
+		}
+		if err := f.Source.Err(); !errors.Is(err, search.ErrSourceBusy) {
+			t.Errorf("sourceconf: Err after that = %v, want search.ErrSourceBusy", err)
+		}
+		break
+	}
+	check("after it was refused", all[0])
 }
 
 // runBreakReset is the break-reset row.

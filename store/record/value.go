@@ -83,6 +83,64 @@ func AppendValue(dst []byte, v value.PropertyValue) ([]byte, error) {
 	return out, nil
 }
 
+// CheckValue returns the error, wrapping [ErrInvalidValue], with which [AppendValue]
+// refuses v, or nil when it encodes v. It encodes nothing: a caller that makes several
+// writes checks the value before the first of them.
+func CheckValue(v value.PropertyValue) error { return checkValue(v, true) }
+
+// checkValue is CheckValue; list reports whether a list is allowed at this level.
+func checkValue(v value.PropertyValue, list bool) error {
+	switch Kind(v.Kind()) {
+	case KindString:
+		if s, _ := v.String(); uint64(len(s)) > MaxValueBytes {
+			return invalid("string longer than MaxValueBytes")
+		}
+	case KindBytes:
+		if b, _ := v.Bytes(); uint64(len(b)) > MaxValueBytes {
+			return invalid("byte array longer than MaxValueBytes")
+		}
+	case KindInt64, KindFloat64, KindBool:
+	case KindTime:
+		if t, _ := v.Time(); !timeInRange(t) {
+			return invalid("time outside the int64-nanosecond range")
+		}
+	case KindTemporal:
+		if t, _ := v.Temporal(); !t.Valid() {
+			return invalid("invalid temporal")
+		}
+	case KindPoint:
+		var buf [32]byte
+		p, _ := v.Point()
+		if _, err := p.AppendBinary(buf[:0]); err != nil {
+			return invalid("invalid point")
+		}
+	case KindList:
+		if !list {
+			return invalid("nested list")
+		}
+		elems, _ := v.List()
+		if uint64(len(elems)) > MaxValueBytes {
+			return invalid("list longer than MaxValueBytes")
+		}
+		for i := range elems {
+			if err := checkValue(elems[i], false); err != nil {
+				return err
+			}
+		}
+	default:
+		if !list {
+			return invalid("unknown list element kind")
+		}
+		return invalid("unknown property kind")
+	}
+	return nil
+}
+
+// timeInRange reports whether t has an int64 count of nanoseconds since 1970.
+func timeInRange(t time.Time) bool {
+	return !t.Before(time.Unix(0, math.MinInt64)) && !t.After(time.Unix(0, math.MaxInt64))
+}
+
 // appendValueBytes appends the value bytes of v (no kind byte). list reports
 // whether a PropList is allowed (false for a list element).
 func appendValueBytes(dst []byte, v value.PropertyValue, list bool) ([]byte, error) {
@@ -108,7 +166,7 @@ func appendValueBytes(dst []byte, v value.PropertyValue, list bool) ([]byte, err
 		return append(dst, 0), nil
 	case KindTime:
 		t, _ := v.Time()
-		if t.Before(time.Unix(0, math.MinInt64)) || t.After(time.Unix(0, math.MaxInt64)) {
+		if !timeInRange(t) {
 			return dst, invalid("time outside the int64-nanosecond range")
 		}
 		return binary.AppendVarint(dst, t.UnixNano()), nil

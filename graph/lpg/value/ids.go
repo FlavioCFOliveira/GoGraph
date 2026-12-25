@@ -7,7 +7,7 @@ type LabelID uint32
 // SchemaValidator is the per-property schema hook: Validate receives the
 // property name and the value about to be written and returns a non-nil
 // error to reject the write. It enforces per-value typing only; whole-node
-// invariants are [NodeValidator]'s.
+// invariants are [NodeValidator]'s. It can run more than once for one write.
 //
 // Implementations must be safe for concurrent use.
 type SchemaValidator interface {

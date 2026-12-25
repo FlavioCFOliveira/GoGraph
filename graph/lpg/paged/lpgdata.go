@@ -480,6 +480,46 @@ func (x *lpgTx[N, W]) check(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// Writes returns the number of changes the transaction has logged (undo.Tx.Writes), 0 once
+// it has ended. An lpg write that makes several calls of x compares it before and after
+// them: x sees only that each call was whole (rmp #4102).
+func (x *lpgTx[N, W]) Writes() uint64 {
+	if x.ended || x.t.done.Load() || x.t.utx == nil {
+		return 0
+	}
+	return x.t.utx.Writes()
+}
+
+// CheckLabel returns the refusal [Tx.AddLabel] gives a label of this name, or nil. It
+// writes nothing.
+func (x *lpgTx[N, W]) CheckLabel(name string) error {
+	return record.CheckTokenName(record.TokenLabel, name)
+}
+
+// CheckRelType is CheckLabel for the relationship type of [Tx.CreateRel].
+func (x *lpgTx[N, W]) CheckRelType(name string) error {
+	return record.CheckTokenName(record.TokenRelType, name)
+}
+
+// CheckProperty returns the refusal that a write of property key with value v gets for the
+// name, the value or the installed schema validator, or nil. It writes nothing. The
+// validator runs again when the property is written.
+func (x *lpgTx[N, W]) CheckProperty(ctx context.Context, key string, v value.PropertyValue) error {
+	if x.ended {
+		return ErrTxDone
+	}
+	if v.Kind() == 0 {
+		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
+	}
+	if err := x.t.validateProp(ctx, key, v); err != nil {
+		return err
+	}
+	if err := record.CheckTokenName(record.TokenPropKey, key); err != nil {
+		return err
+	}
+	return record.CheckValue(v)
+}
+
 // NodeIDOf implements BackendReader at the transaction's snapshot.
 func (x *lpgTx[N, W]) NodeIDOf(ctx context.Context, n N) (graph.NodeID, bool, error) {
 	if err := x.check(ctx); err != nil {

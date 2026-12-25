@@ -40,7 +40,8 @@ import (
 
 var (
 	// ErrSourceBusy ends an iteration of an [AdjacencySource] that was
-	// started while another iteration of the same source was still open.
+	// started while another iteration of the same source was still open: it
+	// yields nothing.
 	// A source holds one traversal at a time; the open iteration continues
 	// and the source's Err reports this error once it ends.
 	ErrSourceBusy = errors.New("search: adjacency source already iterating")
@@ -74,10 +75,12 @@ type Arc[W any] struct {
 // and in-arcs of one node at a time (D2b: iterators plus Err).
 //
 // Out and In return a sequence over the arcs of node; ranging over it
-// performs the read. A sequence ends early on an error, which Err then
-// reports; Err is reset when Out or In starts a new iteration. A source holds
-// one iteration at a time: starting another while one is open yields nothing
-// and leaves [ErrSourceBusy] in Err.
+// performs the read. The sequence belongs to that node and direction: one that
+// is kept, or ranged over again, yields the arcs of that node whatever Out and
+// In were asked for since. A sequence ends early on an error, which Err then
+// reports; Err is reset when an iteration starts. A source holds one iteration
+// at a time: ranging over another sequence of it while one is open yields
+// nothing and leaves [ErrSourceBusy] in Err.
 //
 // Implementations are not safe for concurrent use; one goroutine owns a
 // source for the duration of an algorithm. ctx bounds the I/O the reads
@@ -94,8 +97,42 @@ type AdjacencySource[W any] interface {
 	Err() error
 }
 
-// emptyArcs is the sequence of a refused iteration.
-func emptyArcs[W any](func(Arc[W]) bool) {}
+// nodeArcs names the in-arcs or the out-arcs of one node of s, for the loops of
+// the algorithms, which range over each. A sequence that Out or In returns
+// through the interface is a closure of its own (rmp #4103), an allocation for
+// every node they expand; each allocates nothing for the two sources of this
+// package. Only their exact types are taken: a type that embeds one of them may
+// have an Out of its own.
+type nodeArcs[W any] struct {
+	s    AdjacencySource[W]
+	ctx  context.Context //nolint:containedctx // the arguments of one Out or In call, used by the statement that builds it
+	node graph.NodeID
+	in   bool
+}
+
+// each yields the arcs, as ranging over the sequence of Out or In does.
+func (a nodeArcs[W]) each(yield func(Arc[W]) bool) {
+	switch s := a.s.(type) {
+	case *CSRSource[W]:
+		s.walk(a.node, a.in, yield)
+	case *CursorSource[W]:
+		s.walk(a.ctx, a.node, direction(a.in), yield)
+	default:
+		if a.in {
+			s.In(a.ctx, a.node)(yield)
+		} else {
+			s.Out(a.ctx, a.node)(yield)
+		}
+	}
+}
+
+// direction is the kernel's name of the in-arcs or the out-arcs.
+func direction(in bool) record.Direction {
+	if in {
+		return record.Incoming
+	}
+	return record.Outgoing
+}
 
 // CSRSource is the [AdjacencySource] of an in-RAM CSR: out-arcs from the
 // forward CSR, in-arcs from its reverse ([csr.CSR.BuildReverse]), or from the
@@ -103,15 +140,13 @@ func emptyArcs[W any](func(Arc[W]) bool) {}
 //
 // A CSRSource is owned by one goroutine and is not safe for concurrent use;
 // the CSRs it reads are immutable and may be shared by any number of sources.
-// Out and In allocate nothing beyond what ranging over a function value costs.
+// Out and In allocate one function value, and none where the compiler inlines
+// the call into the range statement, as it does on a *CSRSource.
 type CSRSource[W any] struct {
 	fwd, rev *csr.CSR[W]
 
-	node    graph.NodeID
-	reverse bool
-	busy    bool
-	err     error
-	seq     iter.Seq[Arc[W]] // s.walk, built once
+	busy bool
+	err  error
 }
 
 // NewCSRSource returns the source of fwd, with rev as its reverse. rev may be
@@ -121,9 +156,7 @@ func NewCSRSource[W any](fwd, rev *csr.CSR[W]) *CSRSource[W] {
 	if rev == nil && fwd.KnownSymmetric() {
 		rev = fwd
 	}
-	s := &CSRSource[W]{fwd: fwd, rev: rev}
-	s.seq = s.walk
-	return s
+	return &CSRSource[W]{fwd: fwd, rev: rev}
 }
 
 // Has reports whether node lies within the forward CSR's id range — the
@@ -134,42 +167,36 @@ func (s *CSRSource[W]) Has(_ context.Context, node graph.NodeID) (bool, error) {
 
 // Out returns the out-arcs of node in forward-CSR order.
 func (s *CSRSource[W]) Out(_ context.Context, node graph.NodeID) iter.Seq[Arc[W]] {
-	return s.start(node, false)
+	return func(yield func(Arc[W]) bool) { s.walk(node, false, yield) }
 }
 
 // In returns the in-arcs of node in reverse-CSR order.
 func (s *CSRSource[W]) In(_ context.Context, node graph.NodeID) iter.Seq[Arc[W]] {
-	if s.rev == nil {
-		if !s.busy {
-			s.err = ErrNoReverse
-		}
-		return emptyArcs[W]
-	}
-	return s.start(node, true)
+	return func(yield func(Arc[W]) bool) { s.walk(node, true, yield) }
 }
 
 // Err returns the error that ended the last iteration, or nil.
 func (s *CSRSource[W]) Err() error { return s.err }
 
-func (s *CSRSource[W]) start(node graph.NodeID, reverse bool) iter.Seq[Arc[W]] {
+// walk is one iteration: it yields the arcs of node from the forward CSR, or
+// from the reverse one.
+func (s *CSRSource[W]) walk(node graph.NodeID, reverse bool, yield func(Arc[W]) bool) {
 	if s.busy {
 		s.err = ErrSourceBusy
-		return emptyArcs[W]
+		return
 	}
-	s.node, s.reverse, s.err = node, reverse, nil
-	return s.seq
-}
-
-// walk yields the arcs of s.node from the CSR selected by s.reverse.
-func (s *CSRSource[W]) walk(yield func(Arc[W]) bool) {
-	s.busy = true
-	defer func() { s.busy = false }()
 	c := s.fwd
-	if s.reverse {
+	if reverse {
 		c = s.rev
 	}
+	if c == nil {
+		s.err = ErrNoReverse
+		return
+	}
+	s.busy, s.err = true, nil
+	defer func() { s.busy = false }()
 	verts := c.VerticesSlice()
-	id := uint64(s.node)
+	id := uint64(node)
 	if id+1 >= uint64(len(verts)) {
 		return
 	}
@@ -221,7 +248,9 @@ type CursorConfig[W any] struct {
 // A CursorSource is owned by one goroutine and is not safe for concurrent use.
 // It holds pooled kernel cursors until [CursorSource.Close]. In the steady
 // state (cached pages, D18 weight copy or no weights) an iteration allocates
-// nothing beyond what ranging over a function value costs.
+// nothing beyond the function value of Out or In, and not that one where the
+// compiler inlines the call into the range statement, as it does on a
+// *CursorSource.
 type CursorSource[W any] struct {
 	k       *kernel.Kernel
 	snap    mvcc.Snapshot
@@ -233,18 +262,8 @@ type CursorSource[W any] struct {
 	trav *kernel.RelTraversalCursor
 	rel  *kernel.RelCursor // weight reads without the D18 copy; nil otherwise
 
-	// ctx is the context of the iteration opened by the last Out or In: start
-	// sets it and walk, which runs synchronously inside the caller's range
-	// loop, reads it. It is a field rather than a parameter because the
-	// iterator s.seq is built once, so that an Out or In call allocates no
-	// closure on the search hot path; the source is single-goroutine, so no
-	// other call observes it.
-	ctx  context.Context //nolint:containedctx // per-iteration context of a single-goroutine source; see the field comment
-	node graph.NodeID
-	dir  record.Direction
 	busy bool
 	err  error
-	seq  iter.Seq[Arc[W]] // s.walk, built once
 	wbuf [8]byte
 }
 
@@ -266,7 +285,6 @@ func NewCursorSource[W any](cfg CursorConfig[W]) (*CursorSource[W], error) {
 	if s.decode != nil && !cfg.Kernel.WeightCopy() {
 		s.rel = cfg.Kernel.RelCursor()
 	}
-	s.seq = s.walk
 	return s, nil
 }
 
@@ -302,36 +320,31 @@ func (s *CursorSource[W]) Has(ctx context.Context, node graph.NodeID) (bool, err
 // Out returns the out-arcs of node: its outgoing relationships and its
 // self-loops.
 func (s *CursorSource[W]) Out(ctx context.Context, node graph.NodeID) iter.Seq[Arc[W]] {
-	return s.start(ctx, node, record.Outgoing)
+	return func(yield func(Arc[W]) bool) { s.walk(ctx, node, record.Outgoing, yield) }
 }
 
 // In returns the in-arcs of node: its self-loops and its incoming
 // relationships.
 func (s *CursorSource[W]) In(ctx context.Context, node graph.NodeID) iter.Seq[Arc[W]] {
-	return s.start(ctx, node, record.Incoming)
+	return func(yield func(Arc[W]) bool) { s.walk(ctx, node, record.Incoming, yield) }
 }
 
 // Err returns the error that ended the last iteration, or nil.
 func (s *CursorSource[W]) Err() error { return storeerr.Map(s.err) }
 
-func (s *CursorSource[W]) start(ctx context.Context, node graph.NodeID, dir record.Direction) iter.Seq[Arc[W]] {
+// walk is one iteration: it yields the arcs of node in direction dir.
+func (s *CursorSource[W]) walk(ctx context.Context, node graph.NodeID, dir record.Direction, yield func(Arc[W]) bool) {
 	if s.busy {
 		s.err = ErrSourceBusy
-		return emptyArcs[W]
+		return
 	}
-	s.ctx, s.node, s.dir, s.err = ctx, node, dir, nil
-	return s.seq
-}
-
-// walk yields the arcs of s.node in direction s.dir.
-func (s *CursorSource[W]) walk(yield func(Arc[W]) bool) {
-	s.busy = true
+	s.busy, s.err = true, nil
 	defer func() { s.busy = false }()
-	s.trav.Init(s.ctx, s.snap, uint64(s.node), s.dir, s.types)
+	s.trav.Init(ctx, s.snap, uint64(node), dir, s.types)
 	for s.trav.Next() {
 		a := Arc[W]{To: graph.NodeID(s.trav.Other()), Rel: s.trav.RelID()}
 		if s.decode != nil {
-			w, err := s.weight(a.Rel)
+			w, err := s.weight(ctx, a.Rel)
 			if err != nil {
 				// After a revocation the record can be gone, or be another one.
 				if verr := s.validate(); verr != nil {
@@ -361,7 +374,7 @@ func (s *CursorSource[W]) walk(yield func(Arc[W]) bool) {
 }
 
 // weight decodes the weight of the traversal's current relationship rel.
-func (s *CursorSource[W]) weight(rel uint64) (W, error) {
+func (s *CursorSource[W]) weight(ctx context.Context, rel uint64) (W, error) {
 	var zero W
 	if s.rel == nil {
 		word, ok := s.trav.Weight()
@@ -375,7 +388,7 @@ func (s *CursorSource[W]) weight(rel uint64) (W, error) {
 		}
 		return w, nil
 	}
-	found, err := s.rel.Single(s.ctx, s.snap, rel)
+	found, err := s.rel.Single(ctx, s.snap, rel)
 	if err != nil {
 		return zero, s.fail(err)
 	}

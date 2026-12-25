@@ -172,6 +172,11 @@ type BackendReader[N comparable] interface {
 // the transaction's own writes. A failed write may leave the transaction
 // unable to commit; the transaction's owner then rolls it back.
 //
+// The caller of several writes that are one to its own user has to know whether the
+// first of them changed anything when a later one fails. An implementation can say so
+// with the optional method Writes() uint64, the number of changes the transaction has
+// made. For one without it, lpg takes every failed write as one that left a part.
+//
 // Implementations are driven by one goroutine.
 type BackendWriter[N comparable, W any] interface {
 	BackendReader[N]

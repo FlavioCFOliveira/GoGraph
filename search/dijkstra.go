@@ -858,7 +858,7 @@ func (r *dijkSourceRun[W]) run(ctx context.Context, src, dst graph.NodeID, stopA
 		e.done = true
 		r.m[top.node] = e
 		var err error
-		for a := range r.s.Out(ctx, top.node) {
+		for a := range (nodeArcs[W]{s: r.s, ctx: ctx, node: top.node}).each {
 			if banned != nil {
 				if _, skip := banned[edgeKey{from: top.node, to: a.To}]; skip {
 					continue

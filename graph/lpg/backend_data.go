@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 )
 
 // ErrRelTypeImmutable is returned on a graph with a storage backend by the
@@ -516,8 +517,22 @@ func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, v
 	return err
 }
 
+// writeChecker is the optional capability of a [BackendWriter] to refuse the name or the
+// property of a write without writing. A mutator that creates a node before the write that
+// names them asks it first, so that a simple refusal changes nothing (rmp #4102).
+type writeChecker interface {
+	CheckLabel(name string) error
+	CheckRelType(name string) error
+	CheckProperty(ctx context.Context, key string, v PropertyValue) error
+}
+
 // bwSetNodeLabel adds label name to the node keyed n, creating the node.
 func bwSetNodeLabel[N comparable, W any](ctx context.Context, w BackendWriter[N, W], n N, name string) error {
+	if c, ok := w.(writeChecker); ok {
+		if err := c.CheckLabel(name); err != nil {
+			return err
+		}
+	}
 	id, err := w.MergeNode(ctx, n)
 	if err != nil {
 		return err
@@ -537,6 +552,11 @@ func bwRemoveNodeLabel[N comparable, W any](ctx context.Context, w BackendWriter
 
 // bwSetNodeProperty sets property key of the node keyed n, creating the node.
 func bwSetNodeProperty[N comparable, W any](ctx context.Context, w BackendWriter[N, W], n N, key string, v PropertyValue) error {
+	if c, ok := w.(writeChecker); ok {
+		if err := c.CheckProperty(ctx, key, v); err != nil {
+			return err
+		}
+	}
 	id, err := w.MergeNode(ctx, n)
 	if err != nil {
 		return err
@@ -688,6 +708,16 @@ func bwSetRelLabel(rel BackendRel, found bool, name string) error {
 // bwAddEdge creates both endpoints when missing and a relationship of relType
 // from src to dst with props, and returns its handle.
 func bwAddEdge[N comparable, W any](ctx context.Context, w BackendWriter[N, W], src, dst N, wt W, relType string, props []BackendProp) (uint64, error) {
+	if c, ok := w.(writeChecker); ok {
+		if err := c.CheckRelType(relType); err != nil {
+			return 0, err
+		}
+		for i := range props {
+			if err := c.CheckProperty(ctx, props[i].Key, props[i].Value); err != nil {
+				return 0, err
+			}
+		}
+	}
 	s, err := w.MergeNode(ctx, src)
 	if err != nil {
 		return 0, err
@@ -772,7 +802,7 @@ func unsupportedAt(op string) error {
 
 // backendWriteTx is the storage transaction a [WriteTx] carries on a graph
 // with a storage backend. tx is the [BackendTx]; err is the failure that
-// opened or ended it (a failed BeginWrite, a failed commit), reported by
+// opened, doomed ([backendWriteTx.doom]) or ended it, reported by
 // [WriteTx.Err]. It is driven by one goroutine, like the WriteTx.
 type backendWriteTx struct {
 	tx      BackendTxInfo
@@ -781,14 +811,20 @@ type backendWriteTx struct {
 	ended   bool
 }
 
-// doom records err, the failure of a write made through a [WriteView]
-// primitive that reports a bool and so cannot return it (RemoveEdge,
-// RemoveEdgeByHandle, RemoveAllEdgesFrom): the transaction is doomed — every
+// doom records err, after which the transaction can only roll back: every
 // later write through it and its end are refused with err, the end rolls it
-// back, and [WriteTx.Err] reports err. Otherwise a write-write conflict such a
-// primitive hit would be dropped and the transaction would commit without it,
-// unreported (rmp #2354; task 3488). A nil b (a direct write, its own
-// transaction) or a nil err records nothing; the first failure is kept.
+// back, and [WriteTx.Err] reports err. Two failures of a write do so:
+//
+//   - one that left a part of the write in the transaction ([Graph.bwTx]): the
+//     part must not commit, whether or not the caller handled the error
+//     (docs/isolation-design.md §8.1, rmp #4102);
+//   - any one of a [WriteView] primitive that reports a bool and so cannot
+//     return it (RemoveEdge, RemoveEdgeByHandle, RemoveAllEdgesFrom): otherwise
+//     the transaction would commit without the write, unreported (rmp #2354;
+//     task 3488).
+//
+// A nil b (a direct write, its own transaction) or a nil err records nothing;
+// the first failure is kept.
 func (b *backendWriteTx) doom(err error) {
 	if b != nil && err != nil && b.err == nil && !b.ended {
 		b.err = err
@@ -805,8 +841,14 @@ func writerOf[N comparable, W any](b *backendWriteTx) BackendTx[N, W] {
 }
 
 // bwTx runs op on the transaction of b, or as one implicit transaction when b
-// is nil (the zero [WriteTx]). A transaction that failed to open, or has
-// ended, refuses with its error.
+// is nil (the zero [WriteTx]). A transaction that failed to open, is doomed, or
+// has ended, refuses with its error.
+//
+// op is one write of the caller and can be several writes of the storage
+// transaction, each whole or refused for itself. When op fails, or panics, after
+// the first change of them, its part of a write dooms the transaction
+// ([backendWriteTx.doom]) with an error wrapping [paged.ErrWriteFailed] and that of
+// op, as one storage write that stops half-way does. One refused before any change leaves it usable.
 func (g *Graph[N, W]) bwTx(b *backendWriteTx, op func(ctx context.Context, w BackendWriter[N, W]) error) error {
 	if b == nil {
 		return g.bw(op)
@@ -818,8 +860,28 @@ func (g *Graph[N, W]) bwTx(b *backendWriteTx, op func(ctx context.Context, w Bac
 	if b.ended || t == nil {
 		return errBackendTxEnded
 	}
-	return op(context.Background(), t)
+	c, counts := t.(changeCounter)
+	var before uint64
+	if counts {
+		before = c.Writes()
+	}
+	failed := errWritePanic // the outcome unless op returns
+	defer func() {
+		// A backend that does not count its changes may hold some.
+		if failed != nil && (!counts || c.Writes() != before) {
+			b.doom(fmt.Errorf("%w: %w", paged.ErrWriteFailed, failed))
+		}
+	}()
+	failed = op(context.Background(), t)
+	return failed
 }
+
+// changeCounter is the optional capability of a [BackendTx] to count the changes
+// it has made: one refused write leaves the number as it was.
+type changeCounter interface{ Writes() uint64 }
+
+// errWritePanic dooms a transaction in which a write panicked half-way.
+var errWritePanic = errors.New("lpg: a write of the transaction panicked")
 
 // errBackendTxEnded refuses a write through a [WriteTx] whose storage
 // transaction has ended.
@@ -882,6 +944,9 @@ func (g *Graph[N, W]) bApply(ctx context.Context, fn func(WriteTx) error, durabl
 		}
 	}()
 	err = fn(WriteTx{b: b})
+	if err == nil {
+		err = b.err // doomed: there is nothing to make durable
+	}
 	if err == nil && durable != nil && !b.abandon {
 		err = durable()
 	}

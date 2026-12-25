@@ -330,7 +330,7 @@ func aStarSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, d
 			continue
 		}
 		var err error
-		for a := range s.Out(ctx, top.node) {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: top.node}).each {
 			if err = checkArcWeight(a.Weight); err != nil {
 				break
 			}
