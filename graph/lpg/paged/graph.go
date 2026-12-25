@@ -227,6 +227,10 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 // created), started, and deleted when the graph is closed. Nothing in it
 // survives a crash or Close.
 //
+// Without a PageCacheBytes and a MemoryBudgetBytes the page cache may take a quarter of the
+// host's memory, or of the container's limit, at least [DefaultPageCacheBytes] and at most
+// 4 GiB (cachesize.go). What it cannot hold goes to the temporary directory.
+//
 // A process that is killed leaves its directory. OpenInMemory first removes the ones
 // whose owner is proven gone by a lock the owner held (memdir.go): at most 16 for one
 // call, of the same user and host. What it cannot remove is counted, not returned.
@@ -247,17 +251,18 @@ func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], op
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 	sweepMemDirs(ctx)
-	dir, lock, err := newMemDir()
-	if err != nil {
-		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
+	var o Options
+	if opts != nil {
+		o = *opts
 	}
-	c, err := createAndAssemble(ctx, dir, weight, codecNames(cfg.Codec, cfg.WeightCodec), opts)
+	c, err := openInMemorySized(&o, func(cache int64) (*Components, error) {
+		sized := o
+		sized.PageCacheBytes = cache
+		return assembleInMemory(ctx, weight, codecNames(cfg.Codec, cfg.WeightCodec), &sized)
+	})
 	if err != nil {
-		err = errors.Join(err, removeTempDir(dir))
-		_ = lock.Close() // releases a lock; nil where there is none
 		return nil, err
 	}
-	c.tempDir, c.tempLock = dir, lock
 	if err := c.Start(ctx); err != nil {
 		return nil, errors.Join(err, c.Close(context.WithoutCancel(ctx)))
 	}
@@ -266,6 +271,23 @@ func OpenInMemory[N comparable, W any](ctx context.Context, cfg Config[N, W], op
 		return nil, errors.Join(err, c.Close(context.WithoutCancel(ctx)))
 	}
 	return g, nil
+}
+
+// assembleInMemory assembles a fresh no-sync store in a directory of its own, which the
+// components own; on an error the directory is gone.
+func assembleInMemory(ctx context.Context, weight pagefile.WeightEncoding, codecs pagefile.CodecNames, opts *Options) (*Components, error) {
+	dir, lock, err := newMemDir()
+	if err != nil {
+		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
+	}
+	c, err := createAndAssemble(ctx, dir, weight, codecs, opts)
+	if err != nil {
+		err = errors.Join(err, removeTempDir(dir))
+		_ = lock.Close() // releases a lock; nil where there is none
+		return nil, err
+	}
+	c.tempDir, c.tempLock = dir, lock
+	return c, nil
 }
 
 // codecNames returns the names that a store created with key and weight records. An

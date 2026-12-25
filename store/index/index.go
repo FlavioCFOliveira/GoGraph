@@ -500,6 +500,12 @@ func (w *Writer) present(ctx context.Context, p *PropIndex, id uint64, key []byt
 	if !w.Build {
 		return w.logNoFlipInsert(ctx, p.def.TreeID, key)
 	}
+	return p.settled(ctx, id)
+}
+
+// settled decides for a build whether an entry of entity id that is there stays there
+// ([Writer.present]); the caller holds the stripe of id.
+func (p *PropIndex) settled(ctx context.Context, id uint64) error {
 	h, err := p.x.header(ctx, p.def.Entity, id)
 	if err != nil || !h.Uncommitted() {
 		return err

@@ -186,11 +186,23 @@ func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, list
 // the entry of a version another transaction wrote. settled is false, and nothing is
 // written, when the entry is there but a transaction in flight may still take it away
 // ([index.ErrEntryUnsettled]): it is to be added again once that transaction has ended.
+//
+// The entry is looked for before t becomes a writer: the bulk phase of the build has written
+// nearly all of them, and a batch that adds none has nothing to log or to sync (rmp #4019). A
+// UNIQUE constraint has no bulk phase, and its insert looks for more than the entry.
 func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (settled bool, err error) {
 	defer t.endWrite(&err)
 	t.iw.Build = true
 	defer func() { t.iw.Build = false }()
-	err = t.insertEntry(ctx, p, v, id)
+	if err := t.checkUsable(ctx); err != nil {
+		return false, err
+	}
+	if _, unique := t.g.c.Constraints.UniqueByTree(p.Def().TreeID); !unique {
+		settled, err = p.Present(ctx, &t.iw, v, id)
+	}
+	if err == nil && !settled {
+		err = t.insertEntry(ctx, p, v, id)
+	}
 	if errors.Is(err, index.ErrEntryUnsettled) {
 		return false, nil
 	}

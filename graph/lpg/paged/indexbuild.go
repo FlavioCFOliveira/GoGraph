@@ -56,7 +56,10 @@ import (
 //     it), and one a transaction in flight wrote is looked at again when that
 //     transaction has ended ([Graph.addEntries]). This covers every write committed after S that step 3 did not
 //     reach; PostgreSQL CREATE INDEX CONCURRENTLY's validation scan is the
-//     prior art (insight only).
+//     prior art (insight only). The scan is left out when no commit timestamp but
+//     that of step 4 was given out after S: whoever began before B has ended
+//     without a commit, whoever began later maintains the index, and what the
+//     newest committed state holds is what the bulk phase read (rmp #4019).
 //  6. DDL transaction: the definition becomes ONLINE at commit ts O; once it
 //     commits the populating mark is cleared and O is recorded
 //     (index.Indexes.MarkOnline). Only readers whose snapshot starts at or
@@ -319,9 +322,11 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 		return fmt.Errorf("%w: schema id %d", ErrNotPopulating, id)
 	}
 	p, registered := c.Indexes.Property(pd.TreeID)
+	var from uint64 // the snapshot the tree was loaded at, when loaded
+	loaded := false
 	switch {
 	case !registered:
-		if p, err = g.buildAndRegister(ctx, id, pd); err != nil {
+		if p, from, loaded, err = g.buildAndRegister(ctx, id, pd); err != nil {
 			return err
 		}
 	case p.Def() != pd:
@@ -338,8 +343,13 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 	if err := g.awaitSnapshotsFrom(ctx, ts); err != nil {
 		return err
 	}
-	if err := g.addEntries(ctx, id, pd, p); err != nil {
-		return err
+	// Every commit takes the next timestamp. When the state transaction took the first one after
+	// the snapshot, and still nobody has taken another, nothing was committed that the bulk
+	// phase did not read (step 5).
+	if !loaded || ts != from+1 || c.Clock.Allocated() != ts {
+		if err := g.addEntries(ctx, id, pd, p); err != nil {
+			return err
+		}
 	}
 	return g.Update(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaOnline)
@@ -347,10 +357,12 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 }
 
 // buildAndRegister runs steps 1a–3 of the file comment for the unregistered
-// index pd of definition id and returns the registered, populating index.
-func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.PropDef) (*index.PropIndex, error) {
+// index pd of definition id and returns the registered, populating index, and the timestamp of
+// the snapshot its tree was loaded at; loaded is false when the bulk phase left the tree to the
+// catch-up.
+func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.PropDef) (p *index.PropIndex, from uint64, loaded bool, err error) {
 	if err := g.addBuilding(pd); err != nil {
-		return nil, fmt.Errorf("%w: schema id %d", err, id)
+		return nil, 0, false, fmt.Errorf("%w: schema id %d", err, id)
 	}
 	defer g.removeBuilding(pd.TreeID)
 	// Before the fence, which fails when the definition is dropped already.
@@ -360,10 +372,10 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	// S stays pinned until the index is registered: no transaction that
 	// committed after S is purged before purge can see the index.
@@ -372,16 +384,15 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 	// Nothing held the tree before S: a definition dropped by then has lost it, and its tree
 	// id may name the tree of another index already (rmp #4040).
 	if !g.isEntering(id) {
-		return nil, errDropped(id)
+		return nil, 0, false, errDropped(id)
 	}
-	if err := g.bulkPhase(ctx, pd, snap); err != nil {
-		return nil, err
+	if loaded, err = g.bulkPhase(ctx, pd, snap); err != nil {
+		return nil, 0, false, err
 	}
 	tree, err := g.c.Indexes.OpenTree(ctx, pd)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
-	var p *index.PropIndex
 	registered, err := g.register(id, func() (err error) {
 		p, err = g.c.Indexes.EnrolPopulating(pd, tree)
 		return err
@@ -389,7 +400,7 @@ func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.
 	if err == nil && !registered {
 		err = errDropped(id)
 	}
-	return p, err
+	return p, snap.StartTS, loaded, err
 }
 
 // addBuilding adds pd to the building set; it fails with ErrBuildInProgress
@@ -436,12 +447,12 @@ func (g *Graph[N, W]) removeBuilding(treeID uint32) {
 
 // bulkPhase fills the empty tree of pd from one scan at snapshot snap, which
 // the caller keeps pinned, sorted and bulk-loaded. A tree that is not empty
-// is left to the catch-up.
-func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc.Snapshot) (err error) {
+// is left to the catch-up, and loaded is then false.
+func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc.Snapshot) (loaded bool, err error) {
 	c := g.c
 	tree, err := c.Directory.Open(ctx, pd.TreeID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var (
 		mem  *memtrack.Local
@@ -453,7 +464,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		chunk = sortChunk(pool)
 		bctx, stmt, berr := pool.Begin(ctx, chunk, buildAdmissionWait, 0)
 		if berr != nil {
-			return fmt.Errorf("paged: index build memory: %w", berr)
+			return false, fmt.Errorf("paged: index build memory: %w", berr)
 		}
 		defer stmt.Close()
 		ctx = bctx
@@ -479,7 +490,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 	}
 	byToken, err := g.byToken(ctx, pd)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if byToken {
 		_, err = g.scanCarriers(ctx, pd, snap, 0, 0, 0, add)
@@ -487,16 +498,19 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		err = g.scanEntities(ctx, pd, snap, 0, 0, add)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	entries, err := s.sorted(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := tree.BulkLoad(ctx, entries); err != nil && !errors.Is(err, btree.ErrNotEmpty) {
-		return fmt.Errorf("paged: bulk load index tree %d: %w", pd.TreeID, err)
+	switch err := tree.BulkLoad(ctx, entries); {
+	case errors.Is(err, btree.ErrNotEmpty):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("paged: bulk load index tree %d: %w", pd.TreeID, err)
 	}
-	return nil
+	return true, nil
 }
 
 // sortChunk returns the in-memory chunk an index build admits from pool: what

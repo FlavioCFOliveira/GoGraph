@@ -87,6 +87,31 @@ func (p *PropIndex) Insert(ctx context.Context, w *Writer, v value.PropertyValue
 	return err
 }
 
+// Present reports whether the entry (v, id) is there and stays there for a writer of a build:
+// where it returns true, [PropIndex.Insert] with [Writer.Build] would have written nothing. It
+// decides as that does, under the same stripe, and fails with [ErrEntryUnsettled] where that
+// does; but it only reads the leaf, so w needs no transaction handle yet. Of w it uses the
+// scratch alone.
+func (p *PropIndex) Present(ctx context.Context, w *Writer, v value.PropertyValue, id uint64) (bool, error) {
+	key, _, err := AppendEntryKey(w.key[:0], v, id)
+	w.key = key
+	if cap(w.key) > maxRetainedBytes {
+		defer func() { w.key = nil }()
+	}
+	if err != nil {
+		return false, err
+	}
+	mu := p.x.lockEntity(p.def.Entity, id)
+	defer mu.Unlock()
+	if _, _, found, err := p.tree.Get(ctx, key, nil); err != nil || !found {
+		return false, err
+	}
+	if err := p.settled(ctx, id); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Bound is one end of a range seek: a value and whether the range excludes
 // it. A nil *Bound is an unbounded end.
 //

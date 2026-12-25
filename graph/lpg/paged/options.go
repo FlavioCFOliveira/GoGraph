@@ -19,7 +19,7 @@ import (
 // batch, WAL buffer) stay with that component and are named on the field.
 const (
 	// DefaultPageCacheBytes is the page-cache arena of a store opened without
-	// a size: 64 MiB.
+	// a size: 64 MiB. [OpenInMemory] may take more.
 	DefaultPageCacheBytes int64 = 64 << 20
 	// MinPageCacheBytes is the smallest arena accepted: 64 frames.
 	MinPageCacheBytes int64 = 64 * pagefile.PageSize
@@ -79,9 +79,10 @@ type Options struct {
 	// selects it and any other value is refused.
 	PageSize int
 	// PageCacheBytes is the page-cache arena size in bytes, fixed at open and
-	// rounded down to whole frames; zero selects [DefaultPageCacheBytes]; at
-	// least [MinPageCacheBytes] after rounding. Read by the arena and the
-	// memory budget.
+	// rounded down to whole frames; zero selects [DefaultPageCacheBytes], or in
+	// [OpenInMemory] a share of the host's memory; at least
+	// [MinPageCacheBytes] after rounding. Read by the arena and the memory
+	// budget.
 	PageCacheBytes int64
 	// MemoryBudgetBytes is the one memory budget in bytes (D17a, task 3406):
 	// the arena plus the remainder shared by query memory and RAM metadata.
