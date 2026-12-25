@@ -1509,14 +1509,11 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// until the write deadline trips for THIS connection only (task #1350).
 	// Flushing per record adds no write amplification: the buffered path also
 	// issued one chunked write per RECORD after the handler returned. A write
-	// failure was already logged by writeResponse; returning errRecordWrite
-	// makes handlePull stop streaming and the message loop below tear the
-	// connection down.
+	// failure was already logged by respond; it makes handlePull stop streaming
+	// and the message loop below tear the connection down. A row that PackStream
+	// cannot carry (*encodeError) ends the stream with FAILURE instead.
 	sess.setRecordSink(func(rec *proto.Record) error {
-		if !s.writeResponse(cw, rb, peer, rec, remote) {
-			return errRecordWrite
-		}
-		return nil
+		return s.respond(cw, rb, peer, rec, remote)
 	})
 
 	// Per-connection cancellable context. Cancelling it stops any in-flight
@@ -1997,10 +1994,16 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// Send all response messages.
 			done := false
 			for _, resp := range responses {
-				if !s.writeResponse(cw, rb, peer, resp, remote) {
-					done = true
-					break
+				err := s.respond(cw, rb, peer, resp, remote)
+				if err == nil {
+					continue
 				}
+				// The metadata of a SUCCESS that PackStream cannot carry, such as a
+				// plan nested too deep, fail the request; nothing of the message was
+				// sent (rmp #4067).
+				var enc *encodeError
+				done = !errors.As(err, &enc) || !s.writeResponse(cw, rb, peer, sess.unencodable(enc.err), remote)
+				break
 			}
 			if done {
 				return
@@ -2199,26 +2202,62 @@ func (s *Server) flushOnTeardown(cw *proto.ChunkedWriter, peer *peerConn, remote
 	}
 }
 
-// writeResponse sets the per-message write deadline (idle ConnTimeout) and
-// writes one response, logging and returning false on a write error so the
-// caller tears the connection down. It centralises the write-deadline handling
-// the per-read deadline (now owned by the reader goroutine) no longer covers.
+// writeResponse is [Server.respond] for a message that always encodes, a FAILURE. It
+// returns false when the caller must tear the connection down.
 func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, peer *peerConn, msg any, remote string) bool {
+	err := s.respond(cw, rb, peer, msg, remote)
+	var enc *encodeError
+	if errors.As(err, &enc) {
+		s.log.Error("bolt: response not encodable", slog.String("remote", remote), slog.String("err", err.Error()))
+	}
+	return err == nil
+}
+
+// respond sets the per-message write deadline (idle ConnTimeout) and writes one
+// response. It centralises the write-deadline handling the per-read deadline (now
+// owned by the reader goroutine) no longer covers.
+//
+// An [*encodeError] means that the message cannot be encoded: nothing of it was
+// written, the framing is intact, and the caller answers with FAILURE. Every other
+// error is a failed write, logged here, after which the caller tears the connection
+// down.
+func (s *Server) respond(cw *proto.ChunkedWriter, rb *respBuf, peer *peerConn, msg any, remote string) error {
 	// Zero ConnTimeout CLEARS the write deadline rather than arming an immediate
 	// one; see readDeadlineAt.
 	_ = peer.SetWriteDeadline(readDeadlineAt(s.opts.ConnTimeout)) // a write error below tears the conn down anyway
 	if f, ok := msg.(*proto.Failure); ok {
 		noteFailure(f.Code)
 	}
-	if err := sendResponse(cw, rb, msg); err != nil {
-		peer.noteWriteError(err)
-		s.log.Warn("bolt: write error",
-			slog.String("remote", remote),
-			slog.String("err", err.Error()))
-		return false
+	err := sendResponse(cw, rb, msg)
+	if err == nil {
+		return nil
 	}
-	return true
+	var enc *encodeError
+	if errors.As(err, &enc) {
+		return err
+	}
+	peer.noteWriteError(err)
+	s.log.Warn("bolt: write error",
+		slog.String("remote", remote),
+		slog.String("err", err.Error()))
+	return err
 }
+
+// encodeError reports a response that PackStream cannot carry: a value nested deeper
+// than the limit, a length above 32 bits, or a type without an encoding. The message
+// was encoded into the buffer of the connection only, so none of it is on the wire.
+type encodeError struct {
+	msg any // the response
+	err error
+}
+
+// Error implements error.
+func (e *encodeError) Error() string {
+	return fmt.Sprintf("bolt: encode response %T: %v", e.msg, e.err)
+}
+
+// Unwrap returns the error of the encoder.
+func (e *encodeError) Unwrap() error { return e.err }
 
 // reqDecoder bundles a reusable bytes.Reader with the packstream Decoder
 // permanently bound to it, so the per-message request read path allocates
@@ -2320,7 +2359,8 @@ const maxRetainedRespBufCap = 64 << 10 // 64 KiB
 
 // sendResponse encodes a single proto response message into rb and writes it
 // as a chunked Bolt message to cw. rb must be the calling connection's own
-// respBuf (#1518, #3171).
+// respBuf (#1518, #3171). It returns an [*encodeError] when msg cannot be encoded;
+// cw was then not touched.
 func sendResponse(cw *proto.ChunkedWriter, rb *respBuf, msg any) error {
 	// Reset the encoder's internal bufio.Writer (discards any bytes left
 	// buffered by a prior mid-encode error) and clear the byte buffer.
@@ -2339,14 +2379,14 @@ func sendResponse(cw *proto.ChunkedWriter, rb *respBuf, msg any) error {
 		// any-box on an all-scalar row and is byte-identical to EncodeResponse
 		// otherwise (#1838). Every other message type uses the generic encoder.
 		if err := encodeRecordFast(rb.enc, rec.Data); err != nil {
-			return fmt.Errorf("bolt: encode response %T: %w", msg, err)
+			return &encodeError{msg: msg, err: err}
 		}
 	} else if err := proto.EncodeResponse(rb.enc, msg); err != nil {
-		return fmt.Errorf("bolt: encode response %T: %w", msg, err)
+		return &encodeError{msg: msg, err: err}
 	}
 	// Encoder uses an internal bufio.Writer; flush to buf before reading bytes.
 	if err := rb.enc.Flush(); err != nil {
-		return fmt.Errorf("bolt: flush encoder %T: %w", msg, err)
+		return &encodeError{msg: msg, err: err}
 	}
 	if err := cw.WriteMessage(rb.buf.Bytes()); err != nil {
 		return fmt.Errorf("bolt: write response %T: %w", msg, err)

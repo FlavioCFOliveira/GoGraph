@@ -567,10 +567,12 @@ func (s *Session) setBoltVersion(v proto.Version) {
 }
 
 // recordSink consumes one RECORD message produced by [Session.handlePull],
-// encoding and writing it to the client connection immediately. A non-nil
-// error reports a failed or timed-out write; the failure is terminal for the
-// connection — a partially written chunked message cannot be resumed — so the
-// caller stops streaming and surfaces [errRecordWrite].
+// encoding and writing it to the client connection immediately. An [*encodeError]
+// reports a row that PackStream cannot carry: nothing of it was written, and the
+// caller ends the stream with FAILURE. Any other error reports a failed or timed-out
+// write; the failure is terminal for the connection — a partially written chunked
+// message cannot be resumed — so the caller stops streaming and surfaces
+// [errRecordWrite].
 //
 // Contract: a sink MUST consume the *proto.Record (and its Data slice)
 // synchronously and retain no reference to either past its return. handlePull
@@ -1504,8 +1506,8 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 	// Streaming per row adds no write amplification — the buffered path also
 	// issued one chunked write per RECORD after the handler returned; only the
 	// timing changes — and the blocking write is the backpressure that keeps a
-	// slow reader from forcing the whole page into memory. A sink error is
-	// terminal: the wire may hold a partial chunk.
+	// slow reader from forcing the whole page into memory. See failRecord for
+	// what a sink error means.
 	emit := func(row []packstream.Value) error {
 		if streaming {
 			streamRec.Data = row
@@ -1531,7 +1533,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		row := *s.peeked
 		s.peeked = nil
 		if err := emit(row); err != nil {
-			return s.abortStream(err)
+			return s.failRecord(err)
 		}
 		fetched++
 	}
@@ -1576,7 +1578,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 			break
 		}
 		if err := emit(row); err != nil {
-			return s.abortStream(err)
+			return s.failRecord(err)
 		}
 		fetched++
 	}
@@ -2146,6 +2148,29 @@ func (s *Session) handleRoute(m *proto.Route) ([]any, error) {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+// failRecord ends a PULL whose record sink failed. A row that PackStream cannot carry
+// is a statement that failed: FAILURE, and FAILED until RESET; the records before it
+// have been delivered (rmp #4067). A failed write ends the connection
+// ([Session.abortStream]).
+func (s *Session) failRecord(err error) ([]any, error) {
+	var enc *encodeError
+	if errors.As(err, &enc) {
+		return s.streamFailure(enc.err), nil
+	}
+	return s.abortStream(err)
+}
+
+// unencodable answers in the place of a response that PackStream cannot carry: err is
+// the error of the encoder. The request failed, so the session enters FAILED, unless
+// the message was the last one of a session that is over.
+func (s *Session) unencodable(err error) *proto.Failure {
+	s.log.Error("bolt: response not encodable", slog.String("session", s.id), slog.String("err", err.Error()))
+	if s.state != StateDefunct {
+		s.enterFailed()
+	}
+	return s.errFailure(err)
+}
+
 // abortStream handles a record-sink write failure mid-PULL: the client
 // connection can no longer carry a well-formed message (the failed write may
 // have left a partial chunk on the wire), so the session enters FAILED —
@@ -2663,8 +2688,9 @@ func exprToPackstream(v any, boltMajor uint8) packstream.Value {
 // structurally under both negotiated versions. Nesting is NOT bounded here:
 // [expr.MaxValueDepth] caps construction at 1000 levels while the wire caps
 // encoding at packstream.maxValueDepth (128), so an over-deep value is refused
-// by [packstream.Encoder.WriteValue] with the typed packstream.ErrNestingTooDeep
-// — a clean per-query error — rather than being silently truncated here.
+// by [packstream.Encoder.WriteValue] with the typed packstream.ErrNestingTooDeep,
+// which ends the stream with FAILURE ([Session.failRecord]), rather than being
+// silently truncated here.
 //
 // dispatch over all expr.Value kinds; complexity is irreducible
 func exprValueToPackstream(v expr.Value, boltMajor uint8) packstream.Value {

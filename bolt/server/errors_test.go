@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -219,6 +220,11 @@ func TestFailureCode(t *testing.T) {
 			name: "txn.ErrTokenTooLong wrapped",
 			err:  fmt.Errorf("%w: node label is 65536 bytes, maximum 65535", txn.ErrTokenTooLong),
 			want: "Neo.ClientError.Schema.TokenLengthError",
+		},
+		{
+			name: "lpg.ErrTooManyLabels wrapped",
+			err:  fmt.Errorf("exec: SetLabels SetNodeLabel: %w: a node would have 65536, maximum 65535", lpg.ErrTooManyLabels),
+			want: "Neo.ClientError.Data.DataUnsupportedByStoreFormat",
 		},
 		{
 			// rmp #2819: a constraint violation carrying the SENTINEL only and

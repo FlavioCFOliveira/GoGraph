@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -209,7 +210,8 @@ func FailureCode(err error) string {
 	//     or property key is too long" (Status.java line 471).
 	//   - Any other field — a property value over the snapshot fold cap or the WAL
 	//     prefix ([txn.ErrValueTooLong]), or a per-edge-handle label or property
-	//     count over the snapshot's per-record cap (the umbrella alone) — is
+	//     count over the snapshot's per-record cap (the umbrella alone), or a node
+	//     with more labels than the store can count ([lpg.ErrTooManyLabels]) — is
 	//     Data.DataUnsupportedByStoreFormat, a ClientError described as "some data
 	//     added in this transaction is not supported by the store format of this
 	//     database" (Status.java line 829). Neo4j has no value-length code of its
@@ -221,7 +223,7 @@ func FailureCode(err error) string {
 	if errors.Is(err, txn.ErrTokenTooLong) {
 		return "Neo.ClientError.Schema.TokenLengthError"
 	}
-	if errors.Is(err, txn.ErrFieldTooLong) {
+	if errors.Is(err, txn.ErrFieldTooLong) || errors.Is(err, lpg.ErrTooManyLabels) {
 		return "Neo.ClientError.Data.DataUnsupportedByStoreFormat"
 	}
 
@@ -629,7 +631,8 @@ func isClientFaultErr(err error) bool {
 // [exec.ErrEagerMemoryExceeded], [exec.ErrAggMemoryExceeded],
 // [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382),
 // or the step cap of a variable-length pattern ([exec.ErrVarLenCapExceeded]).
-// All are tripped while the statement executes, before any surplus rows reach
+// The last one is a result value nested deeper than PackStream carries
+// ([packstream.ErrNestingTooDeep], rmp #4067), met when its row is encoded. All others are tripped while the statement executes, before any surplus rows reach
 // the Bolt stream, so the server rejects the query cleanly rather than letting
 // it exhaust memory.
 //
@@ -649,7 +652,8 @@ func isResourceLimitErr(err error) bool {
 		errors.Is(err, exec.ErrAggMemoryExceeded) ||
 		errors.Is(err, exec.ErrHashJoinMemoryExceeded) ||
 		errors.Is(err, exec.ErrProjectionRowTooLarge) ||
-		errors.Is(err, exec.ErrVarLenCapExceeded)
+		errors.Is(err, exec.ErrVarLenCapExceeded) ||
+		errors.Is(err, packstream.ErrNestingTooDeep)
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the

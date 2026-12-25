@@ -455,6 +455,10 @@ or `DISCARD` answers `FAILURE`, possibly after some records.
   `Neo.ClientError.General.LimitExceeded`.
 - An error raised while the rows are produced, including an internal fault,
   arrives as the `PULL` `FAILURE`; the `RUN` has already succeeded.
+- A row with a value nested deeper than 128 levels cannot be encoded. The stream sends the rows before it,
+  then `Neo.ClientError.General.LimitExceeded`, whose message names the limit. The connection goes on after
+  `RESET`. A writing statement outside an explicit transaction has been committed at `RUN` by then; inside one
+  the transaction is rolled back.
 - `MaxTxIdleTime` also bounds an open stream: a client that stops pulling has
   its stream closed and its snapshot released after that long, and its next
   message receives `Neo.ClientError.Transaction.TransactionTimedOut`.
@@ -975,13 +979,14 @@ The rules are tested in the order below; the first match wins.
 | `cypher.ErrWriteInReadOnlyTx` | `Neo.ClientError.Request.Invalid` |
 | `txn.ErrTransactionTooLarge`, `paged.ErrTxTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `txn.ErrTokenTooLong` (a label, relationship type, property key or schema identifier over 65535 bytes) | `Neo.ClientError.Schema.TokenLengthError` |
-| `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
+| `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap; `lpg.ErrTooManyLabels` (more than 65,535 labels on one node) | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
 | `wal.ErrDurabilityFailed` | `Neo.DatabaseError.General.UnknownError` |
 | `mvcc.ErrSerializationConflict` | `Neo.TransientError.Transaction.Outdated` |
 | `mvcc.ErrSnapshotTooOld` (a snapshot revoked by the MVCC retention budget) | `Neo.TransientError.Transaction.Outdated` |
 | `cypher.ErrMemoryPoolExhausted` (the statement memory pool, `EngineOptions.MemoryBudget`), `cypher.ErrGlobalMemoryExceeded` (the engine-wide result-byte ceiling, `EngineOptions.GlobalMaxResultBytes`) | `Neo.TransientError.General.MemoryPoolOutOfMemoryError` |
 | `cypher.ErrStatementMemoryExceeded` (`EngineOptions.MaxStatementMemory`) | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `cypher.ErrResultRowsExceeded`, `cypher.ErrResultBytesExceeded`, `funcs.ErrCollectItemsExceeded`, `cypher.ErrAggregateDistinctMemoryExceeded`, and the operator memory caps `exec.ErrSortMemoryExceeded`, `exec.ErrDistinctMemoryExceeded`, `exec.ErrEagerMemoryExceeded`, `exec.ErrAggMemoryExceeded`, `exec.ErrHashJoinMemoryExceeded`, `exec.ErrProjectionRowTooLarge`, the step cap of a variable-length pattern `exec.ErrVarLenCapExceeded`, and the size limit of a pattern of `=~`, `cypher.ErrRegexTooLarge` | `Neo.ClientError.General.LimitExceeded` |
+| `packstream.ErrNestingTooDeep`: a value of the result, or the plan of an `EXPLAIN` or `PROFILE`, nested deeper than 128 levels. The records before it are delivered; the session enters `FAILED` | `Neo.ClientError.General.LimitExceeded` |
 | `*exec.ConstraintViolationError` | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrConstraintViolation` (the sentinel alone, with no typed error to recover) | `Neo.ClientError.Schema.ConstraintValidationFailed` |
 | `exec.ErrDeleteNodeHasRelationships`, and `schema.ErrTypeMismatch`, `schema.ErrMissingRequired`, `schema.ErrUnknownProperty` of a schema the host declared | `Neo.ClientError.Schema.ConstraintValidationFailed` |
