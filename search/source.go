@@ -333,6 +333,10 @@ func (s *CursorSource[W]) walk(yield func(Arc[W]) bool) {
 		if s.decode != nil {
 			w, err := s.weight(a.Rel)
 			if err != nil {
+				// After a revocation the record can be gone, or be another one.
+				if verr := s.validate(); verr != nil {
+					err = verr
+				}
 				s.err = err
 				return
 			}
