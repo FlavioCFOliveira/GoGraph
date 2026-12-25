@@ -264,6 +264,7 @@ type ParallelAggregateScan struct {
 	factory     AggInputFactory
 	gov         *ParallelGovernor
 	cancel      context.CancelFunc
+	trap        *panicTrap // of the workers of this run; set by Init
 	workErr     chan error
 	estimateRow func(Row) int64
 
@@ -347,6 +348,7 @@ func (op *ParallelAggregateScan) WithByteBudget(maxBytes int64, estimateRow func
 // deferred to the first Next so every worker is joined on the Next goroutine.
 func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.trap = new(panicTrap)
 	// A re-Init drops the previous buffer rather than pooling it: workers of
 	// the previous run may not have been joined yet.
 	op.idBuf = nil
@@ -450,6 +452,8 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 
 	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.states = make([]*workerState, nWorkers)
 	op.workErr = make(chan error, nWorkers)
 	op.wg.Add(nWorkers)
@@ -457,7 +461,7 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-aggregate-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-aggregate-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
 				st, err := op.runWorker(ctx, workCh)
 				if err != nil {
 					select {
@@ -506,13 +510,15 @@ func (op *ParallelAggregateScan) startRanged(ctx context.Context, rm *nodeRangeM
 
 	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.states = make([]*workerState, nWorkers)
 	op.workErr = make(chan error, nWorkers)
 	op.wg.Add(nWorkers)
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-aggregate-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-aggregate-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
 				st, err := op.runFeed(ctx, rm.feed().nextAggMorsel)
 				if err != nil {
 					select {
@@ -991,6 +997,7 @@ func (op *ParallelAggregateScan) Next(out *Row) (bool, error) {
 
 	if !op.joined {
 		op.wg.Wait() // happens-before: every worker has written its state
+		op.trap.rethrow()
 		op.joined = true
 		if op.inlineErr != nil { // budget==1 inline path failed; surface as a worker error
 			return false, op.inlineErr

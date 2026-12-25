@@ -766,6 +766,11 @@ deprecated before.
   evaluated by one goroutine. Over more nodes than `EngineOptions.ParallelScanThreshold` (50,000 by default) the workers
   of the parallel scan shared its evaluator: the process ended with a concurrent map write or a panic, or a value was
   wrong. v0.19.0 is affected (rmp #4117).
+- A panic in a worker of a parallel scan or a parallel aggregate, as of a function of the host that is declared pure,
+  ends the statement with `cypher.ErrInternalPanic`, as in a statement without workers. It ended the process. So did a
+  panic while a streamed `Result` that nobody closed was released. New counters: `cypher.parallel.worker.panics` and
+  `cypher.result.leaked.panics`. A program that drives the operators of `cypher/exec` itself receives the panic as an
+  `*exec.WorkerPanic` from `Next`. v0.19.0 is affected (rmp #4117).
 - A variable that is not defined, an unknown function, an aggregate or a missing parameter in the `WHERE` of
   `COUNT { (n)-->(m) WHERE … }` is refused. The name counted as null and the count was 0, without an error, so
   `MATCH (n) WHERE COUNT { (n)-->(m) WHERE typo.v = 2 } = 0 DETACH DELETE n` deleted every node. So did a missing

@@ -155,6 +155,7 @@ type ParallelScanProject struct {
 	factory     SubplanFactory
 	gov         *ParallelGovernor  // adaptive worker-budget governor (nil = unbounded)
 	cancel      context.CancelFunc // cancels the worker context
+	trap        *panicTrap         // of the workers of this run; set by Init
 	workErr     chan error
 	estimateRow func(Row) int64
 
@@ -481,6 +482,7 @@ func NewParallelScanProject(g nodeWalker, factory SubplanFactory, morselSize int
 // workers' lifetime.
 func (op *ParallelScanProject) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.trap = new(panicTrap)
 	// A re-Init drops the previous buffer rather than pooling it: workers of
 	// the previous run may not have been joined yet.
 	op.idBuf = nil
@@ -610,6 +612,8 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 
 	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.results = make([][]rowBatch, nWorkers)
 	op.workErr = make(chan error, nWorkers)
 	op.wg.Add(nWorkers)
@@ -617,7 +621,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
 				rows, err := op.runWorker(ctx, workCh)
 				if err != nil {
 					select {
@@ -655,13 +659,15 @@ func (op *ParallelScanProject) startRanged(ctx context.Context, rm *nodeRangeMor
 
 	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.results = make([][]rowBatch, nWorkers)
 	op.workErr = make(chan error, nWorkers)
 	op.wg.Add(nWorkers)
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
 				f := rm.feed()
 				rows, err := op.runFeed(ctx, func(ctx context.Context) ([]graph.NodeID, bool, error) {
 					ids, _, ok, err := f.nextMorsel(ctx)
@@ -972,6 +978,7 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 
 	if !op.joined {
 		op.wg.Wait() // happens-before: every worker has returned and written its buffer
+		op.trap.rethrow()
 		op.joined = true
 		select {
 		case err := <-op.workErr:

@@ -2403,10 +2403,14 @@ func recoverQueryPanic(errp *error, entrypoint, counter string) {
 //nolint:gocritic // ptrToRefParam: errp must be the caller's named-return pointer
 func convertQueryPanic(r any, errp *error, entrypoint, counter string) {
 	cmetrics.IncCounter(counter, 1)
+	stack := debug.Stack()
+	if w, ok := r.(*exec.WorkerPanic); ok {
+		r, stack = w.Value, w.Stack // of a parallel worker: this stack only shows who waited for it
+	}
 	slog.Default().Error("cypher: recovered panic during query execution",
 		slog.String("entrypoint", entrypoint),
 		slog.Any("panic", r),
-		slog.String("stack", string(debug.Stack())))
+		slog.String("stack", string(stack)))
 	*errp = fmt.Errorf("%w: %v", ErrInternalPanic, r)
 }
 
@@ -6426,13 +6430,24 @@ func (r *Result) closeLocked() error {
 		r.globalMem.release(r.globalCharged)
 		r.globalCharged = 0
 	}
-	err := r.rs.Close()
 	if r.life != nil {
-		// A streamed Result: its operator tree is closed above, so no read can
-		// follow the snapshot's release.
-		r.life.release()
+		// A streamed Result: its operator tree is closed below, so no read can
+		// follow the snapshot's release. Deferred, because Close of the tree may panic.
+		defer r.life.release()
 	}
-	return err
+	return r.rs.Close()
+}
+
+// closeLeaked is closeLocked for a Result that its caller dropped. It runs on a goroutine of
+// the runtime or of the library, where nobody else catches a panic: it is logged and counted.
+func (r *Result) closeLeaked() {
+	defer func() {
+		if p := recover(); p != nil {
+			var err error // nobody is left to receive it
+			convertQueryPanic(p, &err, "cypher.Result (dropped)", "cypher.result.leaked.panics")
+		}
+	}()
+	_ = r.closeLocked()
 }
 
 // newResult wraps the construction of every Result returned by Run/RunInTx,
@@ -6497,10 +6512,10 @@ func finalizeResult(r *Result) {
 		// on a goroutine of its own (docs/design-statement-lifecycle.md §A.2.2).
 		// Until it ends the snapshot stays registered — revocable, so bounded by
 		// the retention budget — and the quota unit stays held.
-		go func() { _ = r.closeLocked() }()
+		go r.closeLeaked()
 		return
 	}
-	_ = r.closeLocked()
+	r.closeLeaked()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

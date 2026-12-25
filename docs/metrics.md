@@ -569,6 +569,8 @@ store, emits none of them.
 | `cypher.Run`              | Full latency of `Engine.Run` (parse + plan + materialise) per query.            |
 | `cypher.RunInTx`          | Full latency of `Engine.RunInTx` (parse + plan + write-tx materialise).         |
 | `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. |
+| `cypher.result.leaked.panics` | Panics recovered while such a dropped `*Result` was closed. |
+| `cypher.parallel.worker.panics` | Panics recovered in the workers of a parallel scan. Each ends its statement with `ErrInternalPanic`, which also counts in the `.panics` series of the call, unless the result was closed first. |
 
 Query-level series (`cypher/query_metrics.go`, rmp #2201), each labelled
 `api="run" | "run_in_tx" | "explicit_tx"` by the entry point the statement

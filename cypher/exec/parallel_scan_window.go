@@ -17,6 +17,8 @@ package exec
 //     taken and not yet consumed, and the feeder may run at most `window`
 //     morsels ahead of the workers.
 //
+// A worker that panics fills no slot; the leaf's [panicTrap] wakes the consumer.
+//
 // So, whatever the result's size: memory holds at most about 2×window morsels of
 // ids and window+1 morsels of rows; rows come out in the source's walk order, the
 // serial scan's order; a consumer that stops pulling stops the workers and then
@@ -144,17 +146,19 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeM
 	w.tokens = make(chan struct{}, window)
 	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.wg.Add(nWorkers + 1)
 	go func() {
 		defer op.wg.Done()
-		pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", "feeder"), func(ctx context.Context) {
+		trap.run(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", "feeder"), func(ctx context.Context) {
 			op.feedMorsels(ctx)
 		})
 	}()
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i), "mode", "window"), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", fmt.Sprintf("%d", i), "mode", "window"), func(ctx context.Context) {
 				op.runWindowWorker(ctx)
 			})
 		}()
@@ -164,15 +168,20 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeM
 
 // feedMorsels walks the node source and sends its ids, cut into morsels, to the
 // workers. It stops early when ctx ends. On return it records how many morsels
-// it sent and closes both the feed and fed.
+// it sent and closes both the feed and fed. When the walk panics it closes
+// neither, so that the morsels sent are not taken for all there are: the
+// [panicTrap] wakes the workers and the consumer.
 func (op *ParallelScanProject) feedMorsels(ctx context.Context) {
 	w := &op.win
-	k := 0
-	defer func() {
-		w.total = k
-		close(w.feed)
-		close(w.fed)
-	}()
+	w.total = op.sendMorsels(ctx)
+	close(w.feed)
+	close(w.fed)
+}
+
+// sendMorsels is the walk of [ParallelScanProject.feedMorsels]. It returns how
+// many morsels it sent.
+func (op *ParallelScanProject) sendMorsels(ctx context.Context) (k int) {
+	w := &op.win
 	send := func(ids []graph.NodeID) bool {
 		select {
 		case w.feed <- feedMorsel{k: k, ids: ids}:
@@ -186,10 +195,10 @@ func (op *ParallelScanProject) feedMorsels(ctx context.Context) {
 		// The ranges are known: send their indexes in ascending (= walk) order.
 		for i := uint64(0); i < rm.n; i++ {
 			if !send(nil) {
-				return
+				return k
 			}
 		}
-		return
+		return k
 	}
 	morsel := make([]graph.NodeID, 0, op.morselSize)
 	stopped := false
@@ -209,6 +218,7 @@ func (op *ParallelScanProject) feedMorsels(ctx context.Context) {
 	if !stopped && len(morsel) > 0 {
 		send(morsel)
 	}
+	return k
 }
 
 // runWindowWorker takes a token, then the next morsel of the feed, runs it, and
@@ -299,13 +309,15 @@ func (op *ParallelScanProject) nextWindowed(out *Row) (bool, error) {
 		}
 		if w.done || (w.walked && w.ci >= w.total) {
 			w.done = true
-			return false, nil
+			return false, op.ctx.Err() // which has cut the walk short, if it ended
 		}
 		slot := w.slots[w.ci%len(w.slots)]
 		var m windowMorsel
 		if w.walked {
 			select {
 			case m = <-slot:
+			case <-op.trap.died:
+				op.trap.rethrow()
 			case <-op.ctx.Done():
 				w.done = true
 				return false, op.ctx.Err()
@@ -317,6 +329,8 @@ func (op *ParallelScanProject) nextWindowed(out *Row) (bool, error) {
 				// The walk ended; total is now final. Re-check before waiting.
 				w.walked = true
 				continue
+			case <-op.trap.died:
+				op.trap.rethrow()
 			case <-op.ctx.Done():
 				w.done = true
 				return false, op.ctx.Err()
@@ -326,6 +340,7 @@ func (op *ParallelScanProject) nextWindowed(out *Row) (bool, error) {
 		<-w.tokens // the morsel is consumed: a worker may take another
 		if m.err != nil {
 			w.done = true
+			op.trap.rethrow() // the error may be the effect of the stop
 			return false, m.err
 		}
 		w.cur, w.bi, w.pos = m.batches, 0, 0
