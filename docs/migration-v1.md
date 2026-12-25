@@ -27,6 +27,7 @@ with `migrate.ErrNotFound`.
 | Change | Detail | Reported as |
 |---|---|---|
 | Node and relationship ids change | The paged store assigns dense ids. `id(n)` and `id(r)` differ from the source; every relationship keeps its endpoints, type, weight and properties. Applications that persisted ids outside the store must re-resolve them by key or property. | — |
+| Ids and relationship handles are used again | v0.19.0 never gave the id of a deleted node or relationship, or the handle of a deleted relationship, to a new one. The paged store does. A program that keeps ids or handles beyond the transaction that read them can read, change or delete another element without an error. Find elements by a property with a UNIQUE constraint instead. | — |
 | Multi-typed relationships are split | A relationship the previous engine reported with several types becomes one relationship per type, each with the same endpoints, weight and properties. | `split_rels`, `split_added_rels` |
 | Relationships without a live endpoint are dropped | A snapshot relationship whose endpoint is no live node is not carried over; the previous engine resolved no such relationship. | `dropped_rels` |
 | Legacy undirected stores become directed | Each undirected edge becomes one directed relationship. If its two directions hold different values, the migration is refused (`migrate.ErrLegacyMirrorConflict`). | — |
@@ -330,7 +331,7 @@ func main() {
    one, each with all its properties; `split_added_rels` says how many were added.
 3. Check that every expected constraint and index exists.
 4. Run the application's own read checks. Do not rely on ids from before the
-   migration.
+   migration, and do not keep new ones: they are used again after a deletion.
 5. Delete `<store>.v2-backup` once the store is accepted.
 
 ### Store errors after migration

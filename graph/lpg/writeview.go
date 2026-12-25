@@ -151,6 +151,8 @@ func (wv WriteView[N, W]) AddEdgeH(src, dst N, w W) (uint64, error) {
 
 // AddEdgeHIfAbsent is [Graph.AddEdgeHIfAbsent] inside this view's transaction,
 // or as one implicit storage transaction over the zero [WriteTx].
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (bool, error) {
 
 	wt := w
@@ -185,6 +187,8 @@ func (wv WriteView[N, W]) RemoveEdge(src, dst N) bool {
 // transaction, or as one implicit storage transaction over the zero [WriteTx].
 // It reports true only when a relationship was deleted. A failure is handled as
 // [WriteView.RemoveEdge] handles it.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) bool {
 
 	var removed bool
@@ -277,6 +281,8 @@ func (wv WriteView[N, W]) RemoveEdgeInstance(_, _ N, _ int64) error {
 
 // SetEdgeLabelByHandle is [Graph.SetEdgeLabelByHandle] inside this view's
 // transaction, or as one implicit storage transaction over the zero [WriteTx].
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name string) error {
 
 	return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
@@ -291,6 +297,8 @@ func (wv WriteView[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, name s
 
 // SetEdgePropertyByHandle is [Graph.SetEdgePropertyByHandle] inside this view's
 // transaction, or as one implicit storage transaction over the zero [WriteTx].
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key string, value PropertyValue) error {
 
 	return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
@@ -304,6 +312,8 @@ func (wv WriteView[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, key
 
 // DelEdgePropertyByHandle is [Graph.DelEdgePropertyByHandle] inside this view's
 // transaction, or as one implicit storage transaction over the zero [WriteTx].
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key string) error {
 
 	return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {
@@ -318,6 +328,8 @@ func (wv WriteView[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, key
 // RemoveEdgeInstanceByHandle is [Graph.RemoveEdgeInstanceByHandle] inside this
 // view's transaction, or as one implicit storage transaction over the zero
 // [WriteTx].
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (wv WriteView[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
 
 	return wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) error {

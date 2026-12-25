@@ -7,6 +7,10 @@ package lpg
 //
 // A view is immutable and safe for concurrent use, on the same terms as the
 // backend view it reads through ([ReadView.Paged]).
+//
+// An id or a handle read through a view is valid in every read through that view. One kept
+// from an earlier view can name another node or relationship: see [Graph.NodeLabelsByID] and
+// [Graph.SetEdgePropertyByHandle].
 type ReadView[N comparable, W any] struct {
 	g    *Graph[N, W]
 	snap *Snapshot

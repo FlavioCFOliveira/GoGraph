@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -21,7 +22,7 @@ import (
 )
 
 // readFaultFS fails one page read, the one that brings left below zero, and with all set every
-// read after it.
+// read after it. With all set, the reads of the store itself ([readOfTheStore]) neither fail nor count.
 type readFaultFS struct {
 	pagefile.FS
 	left  *atomic.Int64 // reads until the failing one; negative: none fails
@@ -45,11 +46,33 @@ func (f readFaultFS) OpenFile(path string, flag int, mode pagefile.IOMode) (page
 
 func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 	f.fs.reads.Add(1)
+	if f.fs.all.Load() && readOfTheStore() {
+		return f.File.ReadAt(p, off)
+	}
 	if f.fs.left.Load() >= 0 && f.fs.left.Add(-1) == -1 || f.fs.all.Load() && f.fs.hits.Load() > 0 {
 		f.fs.hits.Add(1)
 		return 0, &fs.PathError{Op: "read", Path: "page", Err: syscall.EIO}
 	}
 	return f.File.ReadAt(p, off)
+}
+
+// readOfTheStore reports whether the read that calls it is made for the store and not for a
+// statement: by the purger, by the pool that ends the rollback of an earlier statement, or for a
+// block of synthetic keys, which a statement goes on without.
+func readOfTheStore() bool {
+	var pcs [64]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+	for {
+		f, more := frames.Next()
+		for _, own := range []string{"/undo.(*Purger).run", "/undo.(*RollbackPool).work", ").NextSynthKeyValue"} {
+			if strings.HasSuffix(f.Function, own) {
+				return true
+			}
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 type readFaultStore struct {

@@ -27,7 +27,8 @@
 //     with its type and properties ([paged.Tx.CreateRel]); the relationship
 //     type of the paged engine is fixed at creation.
 //   - A handle names the relationship an [txn.OpAddEdgeH] earlier in the buffer
-//     created, or else an existing relationship's record id. A (src, dst) pair
+//     created, or else the record id of an existing relationship of the op's
+//     (src, dst) pair; an id of another pair names nothing. A (src, dst) pair
 //     names the first relationship from src to dst the transaction sees; a
 //     label or property op on a pair with no relationship is a no-op, as in
 //     the in-memory engine.
@@ -49,6 +50,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -198,8 +200,9 @@ type propGroup[N comparable] struct {
 	active bool
 	node   bool
 	set    bool   // it sets a value: an absent node is created
-	key    N      // of the node
-	rel    uint64 // the relationship
+	key    N      // of the node, or of the source of the relationship
+	dst    N      // the target of the relationship
+	handle uint64 // the relationship ([applier.relOfHandle])
 	// props are the ops in their order; the zero value stands for a removal.
 	props   []paged.Property
 	removes bool // there is a removal
@@ -337,13 +340,17 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 		return a.beginEdge(ctx, op.Src, op.Dst, op.Weight, op.Handle)
 
 	case txn.OpSetEdgeLabelByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			return a.typePending(op.Label)
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		return a.checkType(ctx, a.relOfHandle(op.Handle), op.Label)
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
+			return err
+		}
+		return a.checkType(ctx, id, op.Label)
 	case txn.OpSetEdgeLabel:
 		if a.pendingPair(op.Src, op.Dst) {
 			return a.typePending(op.Label)
@@ -358,14 +365,18 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 		return a.checkType(ctx, id, op.Label)
 
 	case txn.OpSetEdgePropertyByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			a.setPendingProp(op.Key, op.Value)
 			return nil
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		return a.tx.SetRelProperty(ctx, a.relOfHandle(op.Handle), op.Key, op.Value)
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
+			return err
+		}
+		return a.tx.SetRelProperty(ctx, id, op.Key, op.Value)
 	case txn.OpSetEdgeProperty:
 		if a.pendingPair(op.Src, op.Dst) {
 			a.setPendingProp(op.Key, op.Value)
@@ -381,14 +392,18 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 		return a.tx.SetRelProperty(ctx, id, op.Key, op.Value)
 
 	case txn.OpDelEdgePropertyByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			a.delPendingProp(op.Key)
 			return nil
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		_, err := a.tx.RemoveRelProperty(ctx, a.relOfHandle(op.Handle), op.Key)
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
+			return err
+		}
+		_, err = a.tx.RemoveRelProperty(ctx, id, op.Key)
 		return err
 	case txn.OpDelEdgeProperty:
 		if a.pendingPair(op.Src, op.Dst) {
@@ -409,7 +424,13 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		id := a.relOfHandle(op.Handle)
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if errors.Is(err, paged.ErrRelNotFound) {
+			return nil // the pair has no such relationship, and another one keeps its handle
+		}
+		if err != nil {
+			return err
+		}
 		if err := a.tx.DeleteRel(ctx, id); err != nil && !errors.Is(err, paged.ErrRelNotFound) {
 			return err
 		}
@@ -525,9 +546,9 @@ func (a *applier[N, W]) beginEdge(ctx context.Context, srcKey, dstKey N, w W, ha
 	return nil
 }
 
-// pendingHandle reports whether handle names the pending creation.
-func (a *applier[N, W]) pendingHandle(handle uint64) bool {
-	return a.pending.active && handle != 0 && a.pending.handle == handle
+// pendingHandle reports whether the handle and the pair of op name the pending creation.
+func (a *applier[N, W]) pendingHandle(op *txn.Op[N, W]) bool {
+	return op.Handle != 0 && a.pending.handle == op.Handle && a.pendingPair(op.Src, op.Dst)
 }
 
 // pendingPair reports whether (src, dst) names the pending creation.
@@ -563,15 +584,14 @@ func (a *applier[N, W]) groupOp(ctx context.Context, op *txn.Op[N, W]) (done boo
 			g.active, g.node, g.key = true, true, op.Src
 		}
 	case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			return false, nil
 		}
-		if rel := a.relOfHandle(op.Handle); !g.active || g.node || g.rel != rel {
+		if !g.active || g.node || g.handle != op.Handle || g.key != op.Src || g.dst != op.Dst {
 			if err := a.flush(ctx); err != nil {
 				return true, err
 			}
-			// flush may have created the relationship that the handle names.
-			g.active, g.node, g.rel = true, false, a.relOfHandle(op.Handle)
+			g.active, g.node, g.key, g.dst, g.handle = true, false, op.Src, op.Dst, op.Handle
 		}
 	default:
 		return false, a.flushGroup(ctx)
@@ -598,7 +618,12 @@ func (a *applier[N, W]) flushGroup(ctx context.Context) error {
 	}
 	defer a.dropGroup()
 	if !g.node {
-		_, _, err := a.tx.EditRelProperties(ctx, g.rel, g.edit())
+		// Resolved here and not when the ops came: the snapshot may have moved since.
+		rel, err := a.relOfHandle(ctx, g.key, g.dst, g.handle)
+		if err != nil {
+			return err
+		}
+		_, _, err = a.tx.EditRelProperties(ctx, rel, g.edit())
 		return err
 	}
 	var (
@@ -754,13 +779,66 @@ func checkFlatList(v lpg.PropertyValue) error {
 	return nil
 }
 
-// relOfHandle returns the relationship a handle names: one created by this
-// attempt, or else the relationship whose record id is the handle.
-func (a *applier[N, W]) relOfHandle(handle uint64) uint64 {
-	if id, ok := a.handles[handle]; ok {
-		return id
+// relOfHandle returns the relationship from srcKey to dstKey that handle names: one
+// created by this attempt, or else the one whose record id is the handle. Record ids
+// are used again after a deletion, so a handle the caller kept can have become that of
+// another pair: that is an error wrapping [paged.ErrRelNotFound], as for a handle
+// nothing has (rmp #4077). The answer holds until the attempt ends: its transaction
+// keeps the id of a relationship it saw from being used again.
+func (a *applier[N, W]) relOfHandle(ctx context.Context, srcKey, dstKey N, handle uint64) (uint64, error) {
+	id, own := a.handles[handle]
+	if !own {
+		id = handle
 	}
-	return handle
+	ok, err := joins(ctx, a.g, a.tx.Snapshot(), id, srcKey, dstKey, a.lookup)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: %d", paged.ErrRelNotFound, handle)
+	}
+	return id, nil
+}
+
+// joins reports whether relationship id exists at snap and goes from the node keyed
+// srcKey to the one keyed dstKey, whose ids nodeID returns.
+func joins[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], snap mvcc.Snapshot, id uint64, srcKey, dstKey N, nodeID func(context.Context, N) (uint64, bool, error)) (bool, error) {
+	cur := g.Kernel().RelCursor()
+	found, err := cur.Single(ctx, snap, id)
+	var from, to uint64
+	if found {
+		from, to = cur.Source(), cur.Target()
+	}
+	cur.Close()
+	if err != nil || !found {
+		return false, err
+	}
+	src, ok, err := nodeID(ctx, srcKey)
+	if err != nil || !ok || src != from {
+		return false, err
+	}
+	dst, ok, err := nodeID(ctx, dstKey)
+	return ok && dst == to, err
+}
+
+// Joins reports whether relationship id exists at the newest committed state and goes
+// from the node keyed src to the one keyed dst.
+//
+// Safe for concurrent use.
+func (b *Backend[N, W]) Joins(ctx context.Context, src, dst N, id uint64) (bool, error) {
+	view, err := b.g.View(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer view.Close()
+	v, isPaged := view.(*paged.ReadView[N, W])
+	if !isPaged {
+		return false, fmt.Errorf("pagedcommit: unexpected view %T", view)
+	}
+	return joins(ctx, b.g, v.Snapshot(), id, src, dst, func(ctx context.Context, key N) (uint64, bool, error) {
+		id, ok, err := v.NodeIDOf(ctx, key)
+		return uint64(id), ok, err
+	})
 }
 
 // pairRel returns the first relationship from src to dst that the

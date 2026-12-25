@@ -220,7 +220,8 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // as it would on an unsplit relationship); a metadata-only removal applies to
 // the one of the smallest type. An op whose
 // handle names no relationship the replay knows — absent from the snapshot, or
-// deleted earlier in the tail — changes nothing, as the previous engine's
+// deleted earlier in the tail — or a removal whose handle is one of another pair
+// changes nothing, as the previous engine's
 // replay of a handle naming no slot changed nothing; it is counted under
 // internal.migrate.ReplayTail.absentHandle. Schema-DDL ops are skipped: the
 // bulk build created the schema after the tail ([TailReport.Constraints],
@@ -375,6 +376,8 @@ type replayer[N comparable, W any] struct {
 	// handle; localOld is the inverse, indexed by the local sequence minus one.
 	inBatch  map[uint64]uint64
 	localOld []uint64
+	// pairs holds the ends of the relationships of localOld.
+	pairs [][2]N
 	// ops is the window: the operations of old transactions first to last that are not
 	// committed yet, of about size bytes. sorted is where they are ordered.
 	ops, sorted []txn.Op[N, W]
@@ -415,6 +418,7 @@ func (r *replayer[N, W]) collect(ctx context.Context, t *legacylog.TailTxn[N, W]
 			continue
 		case txn.OpAddEdgeH:
 			r.localOld = append(r.localOld, op.Handle)
+			r.pairs = append(r.pairs, [2]N{op.Src, op.Dst})
 			local := localHandleBit | uint64(len(r.localOld))
 			r.inBatch[op.Handle] = local
 			op.Handle = local
@@ -441,6 +445,17 @@ func (r *replayer[N, W]) collect(ctx context.Context, t *legacylog.TailTxn[N, W]
 			}
 			refs, split := r.splits[op.Handle]
 			if op.Kind == txn.OpRemoveEdgeByHandle {
+				// The previous engine logged a removal with a pair that the handle is not
+				// of, and removed nothing. It refused the other operations by handle then,
+				// so the log holds none of them (rmp #4077).
+				ok, err := r.joins(ctx, &op, h)
+				if err != nil {
+					return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
+				}
+				if !ok {
+					metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+					continue
+				}
 				// An operation after it names no relationship.
 				delete(r.inBatch, op.Handle)
 				delete(r.remap, op.Handle)
@@ -502,9 +517,20 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", r.last.seq, r.last.frame, err)
 	}
 	clear(r.inBatch)
-	r.localOld = r.localOld[:0]
+	clear(r.pairs)
+	r.localOld, r.pairs = r.localOld[:0], r.pairs[:0]
 	r.size, r.txns = 0, 0
 	return nil
+}
+
+// joins reports whether the pair of op is that of the relationship h, which [replayer.resolve]
+// returned.
+func (r *replayer[N, W]) joins(ctx context.Context, op *txn.Op[N, W], h uint64) (bool, error) {
+	if h&localHandleBit != 0 {
+		return r.pairs[h&^localHandleBit-1] == [2]N{op.Src, op.Dst}, nil
+	}
+	// It is in the store since an earlier window, and so are its ends.
+	return r.backend.Joins(ctx, op.Src, op.Dst, h)
 }
 
 // resolve returns the handle the paged commit path must see for old handle h:

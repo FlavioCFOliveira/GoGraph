@@ -1065,6 +1065,9 @@ func (t *Tx[N, W]) AddEdgeWithHandle(src, dst N, w W, handle uint64) error {
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when label
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle].
 func (t *Tx[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, label string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1083,6 +1086,16 @@ func (t *Tx[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, label string)
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// # How long a handle is valid
+//
+// The handle is one that [Tx.AddEdgeWithHandle] gave a relationship of this transaction, or the
+// record id of an existing relationship. The latter is valid only while that relationship
+// exists: some time after its deletion a new relationship gets the same id. When it is one of
+// another pair, the commit fails with an error wrapping graph/lpg/paged.ErrRelNotFound. One of
+// the SAME pair cannot be told from the old one, and is changed. This transaction reads nothing,
+// so a handle that was read before it may be out of date: to change a relationship that others
+// can delete, read and write it in one transaction of [lpg.Graph.ApplyVersioned], or in Cypher.
 func (t *Tx[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, propKey string, value lpg.PropertyValue) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1107,6 +1120,9 @@ func (t *Tx[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, propKey st
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle].
 func (t *Tx[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, propKey string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1135,6 +1151,9 @@ func (t *Tx[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
 // sibling instances untouched. It is the instance-precise counterpart of
 // [Tx.RemoveEdge]; emitted for DELETE of a specifically-bound parallel
 // relationship so the exact instance is gone after recovery (rmp #2018).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle]. Of a handle the pair does not have, nothing is removed.
 func (t *Tx[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) error {
 	if t.finished {
 		return ErrTxFinished

@@ -30,6 +30,8 @@ func (g *Graph[N, W]) EdgeLabelsAsOf(src, dst N, s *Snapshot) []string {
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil (see the
 // package documentation).
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
 
 	return g.bEdgeLabelsByID(nil, nil, srcID, dstID)
@@ -40,6 +42,8 @@ func (g *Graph[N, W]) EdgeLabelsByID(srcID, dstID graph.NodeID) []string {
 // newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) EdgeLabelsByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot) []string {
 
 	return g.bEdgeLabelsByID(snap, nil, srcID, dstID)
@@ -52,6 +56,8 @@ func (g *Graph[N, W]) EdgeLabelsByIDAsOf(srcID, dstID graph.NodeID, snap *Snapsh
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing (see
 // the package documentation).
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func(name string)) {
 
 	bVisitLabels(g.bEdgeLabelsByID(nil, nil, srcID, dstID), visit)
@@ -62,6 +68,8 @@ func (g *Graph[N, W]) ForEachEdgeLabelByID(srcID, dstID graph.NodeID, visit func
 // reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachEdgeLabelByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string)) {
 
 	bVisitLabels(g.bEdgeLabelsByID(snap, nil, srcID, dstID), visit)

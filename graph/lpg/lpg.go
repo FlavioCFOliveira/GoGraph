@@ -259,6 +259,8 @@ func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key s
 //
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error, with a zero handle.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
 
 	wt := w
@@ -288,6 +290,8 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 // deleted. A handle of 0 deletes the first relationship from src to dst in
 // traversal order. It reports false when none matched: an absent endpoint, a
 // handle the pair does not have, or a relationship already deleted.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 //
 // It runs as one implicit storage transaction (see the package documentation);
 // on an error it reports false and nothing was deleted.
@@ -384,6 +388,13 @@ func (g *Graph[N, W]) NodeLabels(n N) []string {
 // that already hold the id (the Cypher result-materialisation path).
 //
 // It is lossy: a storage failure reads as nil (see the package documentation).
+//
+// # How long an id is valid
+//
+// An id is valid only while its node exists: some time after the deletion of the node a new
+// one gets the same id, and a call with the old id then reads or changes the new node,
+// without an error. So use an id only as long as the snapshot or the transaction that gave
+// it, and find a node again later by its key or by a property with a UNIQUE constraint.
 func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
 
 	return g.bLabelsByID(nil, nil, id)
@@ -396,6 +407,8 @@ func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
 //
 // It is lossy: a storage failure visits nothing (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name string)) {
 
 	bVisitLabels(g.bLabelsByID(nil, nil, id), visit)
@@ -406,6 +419,8 @@ func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name stri
 // snap reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, visit func(name string)) {
 
 	bVisitLabels(g.bLabelsByID(snap, nil, id), visit)
@@ -417,6 +432,8 @@ func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, 
 //
 // It is lossy: a storage failure reads as false (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 
 	return slices.Contains(g.bLabelsByID(nil, nil, id), name)

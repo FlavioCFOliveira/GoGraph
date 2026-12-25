@@ -101,6 +101,11 @@ func (h *history4068) step() {
 		set := op4068{Kind: txn.OpSetEdgePropertyByHandle, Src: key, Dst: dst, Handle: handle, Key: prop, Value: val}
 		typ := op4068{Kind: txn.OpSetEdgeLabelByHandle, Src: key, Dst: dst, Handle: handle, Label: "T"}
 		h.ops = append(h.ops, typ, set)
+	case c == 16 && len(rels) > 0: // the removal of a relationship by the pair of others: the old engine logged it and removed nothing
+		r := h.m.rels[rels[h.r.IntN(len(rels))]]
+		if src, dst := fmt.Sprint("n", h.r.IntN(6)), fmt.Sprint("n", h.r.IntN(6)); src != r.src || dst != r.dst {
+			h.add(&op4068{Kind: txn.OpRemoveEdgeByHandle, Src: src, Dst: dst, Handle: r.handle})
+		}
 	default:
 		name := rels[h.r.IntN(len(rels))]
 		r := h.m.rels[name]

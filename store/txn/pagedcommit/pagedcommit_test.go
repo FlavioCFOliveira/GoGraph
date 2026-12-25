@@ -647,3 +647,72 @@ func TestCommitOps_EdgeOpOnAbsentPairIsNoOp(t *testing.T) {
 	sameLines(t, "after the no-op edge ops", want, after.lines)
 	checkCounts(t, e.g, after)
 }
+
+// TestHandleOfAnotherPair_4077: record ids are used again, so a handle that a caller kept can have
+// become the relationship of another pair. An op that names it with the old pair changes nothing.
+func TestHandleOfAnotherPair_4077(t *testing.T) {
+	t.Parallel()
+	e := openEnv(t)
+	var other uint64
+	if err := e.b.CommitOpsCreated(t.Context(), []pOp{
+		opEdge("a", "b", 1),
+		opEdgeH("c", "d", 2, 11), opEdgeLabelH("c", "d", 11, "T"), opEdgePropH("c", "d", 11, "k", 7),
+	}, func(_, id uint64) { other = id }); err != nil {
+		t.Fatal(err)
+	}
+	want := readState(t, e.g).lines
+	for _, pair := range [][2]string{{"a", "b"}, {"d", "c"}, {"c", "nobody"}, {"nobody", "d"}} {
+		for name, op := range map[string]pOp{
+			"set":    opEdgePropH(pair[0], pair[1], other, "k", 1),
+			"delete": opDelEdgePropH(pair[0], pair[1], other, "k"),
+			"type":   opEdgeLabelH(pair[0], pair[1], other, "T"),
+			"remove": opRemoveEdgeH(pair[0], pair[1], other),
+		} {
+			err := e.b.CommitOps(t.Context(), []pOp{op})
+			if name == "remove" { // of nothing: as for a relationship that is gone
+				if err != nil {
+					t.Errorf("%s of %v: %v", name, pair, err)
+				}
+			} else if !errors.Is(err, paged.ErrRelNotFound) {
+				t.Errorf("%s of %v: %v, want ErrRelNotFound", name, pair, err)
+			}
+			sameLines(t, name, want, readState(t, e.g).lines)
+		}
+	}
+	// Beside ops with its own pair, with which it could be written at once.
+	for _, ops := range [][]pOp{
+		{opEdgePropH("c", "d", other, "x", 1), opEdgePropH("a", "b", other, "x", 2)},
+		{opEdgePropH("a", "b", other, "x", 2), opEdgePropH("c", "d", other, "x", 1)},
+		{opEdgePropH("c", "d", other, "x", 1), opDelEdgePropH("a", "b", other, "k"), opEdgePropH("c", "d", other, "x", 3)},
+	} {
+		for name, commit := range map[string]func() error{
+			"CommitOps":        func() error { return e.b.CommitOps(t.Context(), ops) },
+			"CommitOpsCreated": func() error { return e.b.CommitOpsCreated(t.Context(), ops, nil) },
+		} {
+			if err := commit(); !errors.Is(err, paged.ErrRelNotFound) {
+				t.Errorf("%s of two pairs: %v, want ErrRelNotFound", name, err)
+			}
+			sameLines(t, name, want, readState(t, e.g).lines)
+		}
+	}
+	// Of a relationship that the same commit creates, before and after it is written.
+	for _, wrong := range []pOp{opEdgePropH("a", "b", 21, "x", 2), opDelEdgePropH("a", "b", 21, "x"), opEdgeLabelH("a", "b", 21, "")} {
+		for _, between := range [][]pOp{nil, {opAddNode("n")}} {
+			ops := append([]pOp{opEdgeH("e", "f", 1, 21)}, append(between, wrong)...)
+			if err := e.b.CommitOps(t.Context(), ops); !errors.Is(err, paged.ErrRelNotFound) {
+				t.Errorf("op kind %d on a new relationship of another pair: %v, want ErrRelNotFound", wrong.Kind, err)
+			}
+			sameLines(t, "new relationship", want, readState(t, e.g).lines)
+		}
+	}
+	e.commitOps(t, opEdgeH("e", "f", 1, 21), opRemoveEdgeH("a", "b", 21), opEdgePropH("e", "f", 21, "x", 2))
+	if got := readState(t, e.g).lines; !slices.Contains(got, "R e-[]->f w=1 {x=i2}") {
+		t.Errorf("a removal with another pair took the new relationship: %v", got)
+	}
+	e.commitOps(t, opRemoveEdge("e", "f"), opRemoveNode("e"), opRemoveNode("f"))
+	e.commitOps(t, opEdgePropH("c", "d", other, "k", 8), opDelEdgePropH("c", "d", other, "none"))
+	e.commitOps(t, opRemoveEdgeH("c", "d", other))
+	if got := readState(t, e.g).lines; len(got) != len(want)-1 {
+		t.Errorf("with its own pair the relationship stays: %v", got)
+	}
+}
