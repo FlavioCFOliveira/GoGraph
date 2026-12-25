@@ -203,6 +203,15 @@ func (a *Allocator) Extent() uint64 { return a.extent.Load() }
 // another reason, with a *[CorruptError] for a malformed space-map image, and
 // with the reader's error.
 func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocation) error) (uint64, error) {
+	return a.AllocKeep(ctx, hint, 0, apply)
+}
+
+// AllocKeep is [Allocator.Alloc] for a caller that leaves the last keep pages of the file
+// to those that must get a page when the file cannot grow, which call Alloc. Before it
+// hands out one of them the file grows, so that keep pages lie behind the page; when the
+// file cannot grow, it fails with an error wrapping [ErrDiskFull]. The pages kept are FREE
+// ones: they are no state of the allocator or of the file.
+func (a *Allocator) AllocKeep(ctx context.Context, hint uint32, keep uint64, apply func(Allocation) error) (uint64, error) {
 	select {
 	case a.pending <- struct{}{}:
 	case <-ctx.Done():
@@ -216,7 +225,7 @@ func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocatio
 	}
 	defer a.images.Put(img)
 
-	al, err := a.reserve(ctx, hint, img)
+	al, err := a.reserve(ctx, hint, keep, img)
 	if err != nil {
 		return 0, err
 	}
@@ -228,8 +237,8 @@ func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocatio
 			a.cancel(al)
 		}
 	}()
-	if al.Page >= a.extent.Load() {
-		if err := a.grow(al.Page); err != nil {
+	if last := min(al.Page+keep, maxPageNo); last >= a.extent.Load() {
+		if err := a.grow(last); err != nil {
 			return 0, err
 		}
 	}
@@ -287,11 +296,12 @@ func (a *Allocator) Free(pageNo uint64, apply func(Allocation) error) error {
 }
 
 // reserve finds and reserves a FREE page. First pass: the groups that
-// intersect the current extent, starting at hint's group, pages below the
-// extent only (no growth while free pages exist). Second pass: the lowest
-// free pages at or beyond the extent.
-func (a *Allocator) reserve(ctx context.Context, hint uint32, img *[PageSize / 8]uint64) (Allocation, error) {
+// intersect the current extent, starting at hint's group, pages below its last
+// keep only (no growth while free pages exist). Second pass: the lowest free
+// pages at or beyond those.
+func (a *Allocator) reserve(ctx context.Context, hint uint32, keep uint64, img *[PageSize / 8]uint64) (Allocation, error) {
 	ext := a.extent.Load()
+	ext -= min(keep, ext)
 	if groups := (ext + spaceMapGroupPages - 1) / spaceMapGroupPages; groups > 0 {
 		start := uint64(hint) % groups
 		for i := range groups {

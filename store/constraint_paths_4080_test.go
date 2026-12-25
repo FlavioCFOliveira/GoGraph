@@ -160,7 +160,7 @@ func refused4080[W any](t *testing.T, opts store.Options[string, W], kind string
 	if len(labels) > 0 {
 		t.Errorf("the refused node is stored with labels %v", labels)
 	}
-	if rep, err := check.Verify(ctx, dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() {
+	if rep, err := check.Verify(ctx, dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 		t.Errorf("the store is not sound: %v, %v", rep, err)
 	}
 }

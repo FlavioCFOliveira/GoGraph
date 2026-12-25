@@ -59,7 +59,8 @@ type VerifyFinding struct {
 	Rule string
 	// Text describes the finding.
 	Text string
-	// Harmless marks what a crash leaves and the next open puts right.
+	// Harmless marks what a crash leaves and the next open puts right, and a stale index
+	// entry (VerifyReport.StaleIndexEntries).
 	Harmless bool
 }
 
@@ -85,6 +86,12 @@ type VerifyReport struct {
 	// went through: the next open does the same. What the crash left and the recovery puts
 	// right is among the findings, as harmless.
 	Recovered bool
+	// StaleIndexEntries counts the entries of indexes that no version of their node or
+	// relationship justifies; at most 100 harmless findings name them. The answers of the
+	// store are right, because every reader checks an entry against the record. A write that
+	// was rolled back while the disk was full can leave one. docs/persistence.md says how to
+	// remove them.
+	StaleIndexEntries uint64
 	// Pages and Frames are the pages and the records of the log that were read.
 	Pages, Frames uint64
 }
@@ -145,7 +152,7 @@ func verify(ctx context.Context, dir string, o VerifyOptions) (*VerifyReport, er
 	if err != nil {
 		return nil, fmt.Errorf("check: verify %q: %w", dir, err)
 	}
-	out := &VerifyReport{Truncated: rep.Truncated, Recovered: recovered, Pages: rep.Stats.Pages, Frames: rep.Stats.Frames}
+	out := &VerifyReport{Truncated: rep.Truncated, Recovered: recovered, StaleIndexEntries: rep.Stats.StaleEntries, Pages: rep.Stats.Pages, Frames: rep.Stats.Frames}
 	for i := range rep.Findings {
 		f := &rep.Findings[i]
 		page := int64(-1)

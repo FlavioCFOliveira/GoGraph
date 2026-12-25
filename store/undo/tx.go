@@ -311,7 +311,11 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 		// ([CLRLogger.Tx]).
 		return tx.s.spaceErr()
 	}
-	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
+	keep := tx.s.reserve
+	if !tx.undoNxt.IsNull() {
+		keep = 0 // a rollback
+	}
+	_, err := tx.s.alloc.AllocKeep(ctx, uint32(tx.stream), keep, func(al pagefile.Allocation) error {
 		return tx.linkPage(ctx, al)
 	})
 	if err == nil {

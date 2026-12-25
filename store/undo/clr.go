@@ -72,8 +72,8 @@ func (l *CLRLogger) bind(tx *Tx) {
 // undo record before it changes anything: one that rollback ignores and that purge
 // of the transaction reads (store/index, rmp #3972). The caller holds no latch and
 // has not taken the credits of the step. The undo limits of a transaction and of
-// the store do not apply to such a record; a full disk still refuses the undo page
-// it may need. After a crash the record is either lost with the rest of the step or
+// the store do not apply to such a record, and undo.bin keeps pages for it (space.go); a
+// full disk refuses it once they are used up. After a crash the record is either lost with the rest of the step or
 // passed over, and the step runs again.
 func (l *CLRLogger) Tx(ctx context.Context) (*Tx, error) {
 	if !l.active || l.taken {

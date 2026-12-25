@@ -178,7 +178,7 @@ func TestVerifyOfAnUnclosedStore(t *testing.T) {
 			before := state4049(t, dir)
 			for _, cross := range []bool{false, true} {
 				rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: cross})
-				if err != nil || !rep.OK() || !rep.Recovered {
+				if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 || !rep.Recovered {
 					t.Errorf("cross %t: Verify = %+v, %v; want a sound store that was recovered", cross, rep, err)
 				}
 			}
@@ -254,7 +254,7 @@ func TestVerifyRefusesWhatDoesNotFit(t *testing.T) {
 			refused++
 			continue
 		}
-		if err != nil || !rep.OK() {
+		if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 			t.Errorf("Verify with %d bytes = %+v, %v", memory, rep, err)
 		}
 		break
@@ -262,7 +262,7 @@ func TestVerifyRefusesWhatDoesNotFit(t *testing.T) {
 	if refused < 3 {
 		t.Errorf("only %d of the bounds were refused", refused)
 	}
-	if rep, err := check.Verify(t.Context(), live, check.VerifyOptions{MemoryBytes: 1 << 20}); err != nil || !rep.OK() || rep.Recovered {
+	if rep, err := check.Verify(t.Context(), live, check.VerifyOptions{MemoryBytes: 1 << 20}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 || rep.Recovered {
 		t.Errorf("Verify of a closed store = %+v, %v; want no need of the memory", rep, err)
 	}
 }
@@ -293,7 +293,7 @@ func TestDamageInAnUnclosedStore(t *testing.T) {
 		}
 		return rep
 	}
-	if rep := verify(true); !rep.OK() || !rep.Recovered {
+	if rep := verify(true); !rep.OK() || rep.StaleIndexEntries != 0 || !rep.Recovered {
 		t.Fatalf("before any damage: %+v", rep)
 	}
 	pagesPerFile := int64(3)
@@ -317,7 +317,7 @@ func TestDamageInAnUnclosedStore(t *testing.T) {
 			flip4049(t, path, off)
 			rep := verify(false)
 			switch {
-			case !rep.OK():
+			case !rep.OK() || rep.StaleIndexEntries != 0:
 				damaged++
 			case strings.Contains(fmt.Sprintf("%+v", rep.Findings), "torn on disk"):
 				torn++

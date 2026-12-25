@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -133,12 +134,17 @@ const (
 	// KindProperty: a property block, value or property key is invalid
 	// (§8.4, §10.4).
 	KindProperty Kind = "property"
-	// KindTokenIndex: a token-index bit is missing for a live entity, or set
-	// without any version justifying it (§12.5).
+	// KindTokenIndex: a token-index bit is missing for a live entity, or names an
+	// entity that never was (§12.5).
 	KindTokenIndex Kind = "token-index"
 	// KindPropertyIndex: a property-index entry is missing for a live value,
-	// or present without any version justifying it (§12.6).
+	// or an entry is malformed or names an entity that never was (§12.6).
 	KindPropertyIndex Kind = "property-index"
+	// KindStaleEntry: an entry of a property index, or a bit of a token index,
+	// that no version justifies and purge does not know of. Benign: every reader
+	// checks an entry against the version it sees, and rejects this one (D9a). A
+	// rollback leaves it when a full disk refuses the record for purge (rmp #4091).
+	KindStaleEntry Kind = "stale-index-entry"
 	// KindConstraint: live data violates a UNIQUE, NOT NULL or PROPERTY TYPE
 	// constraint.
 	KindConstraint Kind = "constraint"
@@ -161,7 +167,9 @@ const (
 
 // Benign reports whether a finding of kind k is informational rather than
 // corruption.
-func (k Kind) Benign() bool { return k == KindTornTail || k == KindTornPage }
+func (k Kind) Benign() bool {
+	return k == KindTornTail || k == KindTornPage || k == KindStaleEntry
+}
 
 // NoPage is the [Finding.Page] of a finding that is not bound to a page.
 const NoPage = ^uint64(0)
@@ -222,6 +230,9 @@ type Stats struct {
 	// LiveNodes and LiveRels are the nodes and relationships live at the
 	// latest committed state (level 3).
 	LiveNodes, LiveRels uint64
+	// StaleEntries is the number of [KindStaleEntry] findings, those left out of the
+	// report included.
+	StaleEntries uint64
 }
 
 // Report is the outcome of a [Check].
@@ -241,17 +252,14 @@ type Report struct {
 	Unclosed bool
 }
 
-// OK reports whether the store passed: no finding other than a benign one.
-func (r *Report) OK() bool {
-	if r.Truncated {
-		return false
-	}
-	for i := range r.Findings {
-		if !r.Findings[i].Kind.Benign() {
-			return false
-		}
-	}
-	return true
+// OK reports whether the store passed: no finding other than those that the next open puts
+// right. A stale index entry does no harm ([Report.Damaged]), but nothing takes it away, and
+// a store that never had a full disk has none: OK is false.
+func (r *Report) OK() bool { return !r.Damaged() && r.Stats.StaleEntries == 0 }
+
+// Damaged reports whether a finding is not a benign one.
+func (r *Report) Damaged() bool {
+	return r.Truncated || slices.ContainsFunc(r.Findings, func(f Finding) bool { return !f.Kind.Benign() })
 }
 
 // String renders the report, one finding per line.

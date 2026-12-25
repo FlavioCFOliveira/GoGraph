@@ -37,7 +37,7 @@ func TestBuildManyRelTypes_4061(t *testing.T) {
 			sound := func(when string) {
 				t.Helper()
 				rep, err := check.Verify(t.Context(), bulkDir, check.VerifyOptions{CrossReferences: true})
-				if err != nil || !rep.OK() {
+				if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 					t.Errorf("%s: the built store is not sound: %v\n%.600v", when, err, rep)
 				}
 			}

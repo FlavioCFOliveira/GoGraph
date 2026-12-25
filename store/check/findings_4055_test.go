@@ -91,7 +91,7 @@ func TestVerifyLeavesTheMetricsAlone(t *testing.T) {
 	metrics.SetBackend(backend)
 	t.Cleanup(func() { metrics.SetBackend(nil) })
 	rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true})
-	if err != nil || !rep.OK() || !rep.Recovered {
+	if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 || !rep.Recovered {
 		t.Fatalf("Verify = %+v, %v; want a store that its recovery puts right", rep, err)
 	}
 	if got := backend.recovery(); len(got) > 0 {

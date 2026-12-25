@@ -204,7 +204,7 @@ func TestReplayKeepsTheOldOrder(t *testing.T) {
 		if err != nil {
 			t.Fatalf("round %d, window %d: %v", round, window, err)
 		}
-		if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() {
+		if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 			t.Fatalf("round %d, window %d: %v, %v", round, window, rep, err)
 		}
 		assertMigrated(t, dir, h.m, false)

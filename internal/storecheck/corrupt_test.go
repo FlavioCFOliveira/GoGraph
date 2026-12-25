@@ -372,6 +372,21 @@ func crossRefRows() []corruptRow {
 				})
 				return indexFile, e.page, nil
 			}},
+		{name: "malformed-stale-property-index-entry", level: LevelCrossRef, kind: KindPropertyIndex,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, f *fixture, b *backend) (string, uint64, *Input) {
+				ents := c.tree(indexTree(t, c, "idx_a_i"))
+				e := &ents[len(ents)-1]
+				id := f.keyed[0]
+				if id == entryID(e.key) {
+					id = f.keyed[1]
+				}
+				ko := keyOff(16, e)
+				editPage(t, c, b, pagefile.FileKindIndex, e.page, true, func(p *page) {
+					binary.BigEndian.PutUint64(p[ko+len(e.key)-8:], id)
+					p[ko-4] |= byte(btree.FlagOversize) // without the length of an oversize key
+				})
+				return indexFile, e.page, nil
+			}},
 		{name: "unique-duplicate", level: LevelCrossRef, kind: KindConstraint,
 			apply: func(t *testing.T, _ *testfw.Env, c *checker, f *fixture, b *backend) (string, uint64, *Input) {
 				a, dup := f.uniq[0], f.uniq[1]

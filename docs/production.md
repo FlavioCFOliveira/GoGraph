@@ -275,7 +275,9 @@ go build -o gograph-check github.com/FlavioCFOliveira/GoGraph/cmd/gograph-check
 ```
 
 It exits with 0 for a sound store, 1 for a damaged one and 2 when it could not run. It also judges a store
-whose process was killed, with `-cross` too.
+whose process was killed, with `-cross` too. A finding marked `(harmless)` does not change the answer: the backup is good.
+Keep it. `stale-index-entry` is such a finding: a write that was rolled back while the disk was full left an entry in an
+index. Queries reject it; [persistence.md §11](persistence.md#check-and-repair) says how to remove it.
 
 **Restore** with the server stopped, into a directory that does not exist:
 

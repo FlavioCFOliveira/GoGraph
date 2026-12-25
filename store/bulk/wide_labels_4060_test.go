@@ -38,7 +38,7 @@ func TestBuildWideNodes_4060(t *testing.T) {
 	sound := func(when string) {
 		t.Helper()
 		rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true})
-		if err != nil || !rep.OK() {
+		if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 			t.Errorf("%s: the store is not sound: %v\n%.600v", when, err, rep)
 		}
 	}

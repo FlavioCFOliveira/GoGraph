@@ -122,6 +122,12 @@ func printReport(out, errw io.Writer, rep *check.VerifyReport, sound string) int
 			return exitFailed
 		}
 	}
+	if n := rep.StaleIndexEntries; n > 0 {
+		if _, err := fmt.Fprintf(out, "%d stale index entries (harmless): queries reject them; docs/persistence.md says how to remove them\n", n); err != nil {
+			_, _ = fmt.Fprintf(errw, "gograph-check: %v\n", err)
+			return exitFailed
+		}
+	}
 	code, state := exitSound, sound
 	if rep.Recovered {
 		state += " (it was not closed: an open recovers it, as this check did in memory)"

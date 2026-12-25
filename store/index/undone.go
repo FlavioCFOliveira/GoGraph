@@ -33,6 +33,11 @@ import (
 // record of the version, and rollback frees that chain first. The records are therefore
 // logged before the head of such a chain is freed: the head is allocated last, so the
 // whole version can still be read then.
+//
+// A record needs undo space. undo.bin keeps pages for it that no writer gets, so a disk that
+// is full refuses it only when they are used up (rmp #4091). The rollback then goes on, and
+// the entry may stay for good: every reader rejects it, and the check of a store reports it
+// as harmless.
 
 // undoneLog is the working memory of one [Indexes.LogUndone].
 type undoneLog struct {

@@ -74,6 +74,18 @@ import (
 // The limit is soft by at most one page per stream: a writer admitted below
 // the limit may still link pages until its own MaxTxUndoBytes, but each new
 // page is refused once the limit is reached.
+//
+// # A disk that is full
+//
+// A rollback may have to log records that purge needs to find the index entries of what it
+// undoes ([CLRLogger.Tx]), and so may need a page when undo.bin cannot grow. The last pages
+// of the file are kept for that, one for each stream and at most maxReservePages: a writer
+// that would get one of them makes the file grow first, and fails when it cannot (rmp
+// #4091). The pages come back with purge. They can still run out, when a snapshot holds
+// purge back while write after write fails.
+
+// maxReservePages bounds the pages kept for rollbacks: half of a growth step of the file.
+const maxReservePages = pagefile.FileGrowthBytes / pagefile.PageSize / 2
 
 // Admission backoff of [Store.Begin] under space pressure: the bounded wait of
 // the previous in-memory engine's vacuum.

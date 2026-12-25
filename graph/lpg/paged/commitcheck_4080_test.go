@@ -295,7 +295,7 @@ func TestCommitCheckBesideSchemaChanges_4080(t *testing.T) {
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err := check.Verify(ctx, dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() {
+	if rep, err := check.Verify(ctx, dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 		t.Fatalf("the store is not sound: %v, %v", rep, err)
 	}
 }

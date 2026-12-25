@@ -241,7 +241,7 @@ func TestVerifyNamesPagesNewerThanTheLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep, err := check.Verify(t.Context(), x, check.VerifyOptions{})
-	if err != nil || !rep.OK() {
+	if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 		t.Fatalf("the store before the cut: %v, %+v", err, rep)
 	}
 	recs, seg, end := frames(t, x)
@@ -284,7 +284,7 @@ func TestVerifyRefusals(t *testing.T) {
 	if err := o.CloseCtx(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() || rep.Pages == 0 || rep.Frames == 0 {
+	if rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 || rep.Pages == 0 || rep.Frames == 0 {
 		t.Errorf("Verify of a sound store = %+v, %v", rep, err)
 	}
 	f, err := os.OpenFile(filepath.Join(dir, pagefile.PagesDir, "nodes.bin"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own store

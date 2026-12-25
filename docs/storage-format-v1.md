@@ -421,6 +421,7 @@ It then mints a new `lineage` and runs the end-of-recovery checkpoint, which rec
 * Retirement [D542, 3436]: the record that unlinks a B+tree page also sets its field ALLOCATED → RETIRED (§11.5); a `SYS PAGE_FREE` record sets RETIRED → FREE once no reader can hold the page number. The space maps are therefore the durable retired list: after recovery the reclaimer scans the SPACE_MAP pages of dense.bin, index.bin and props.bin [D545, 3443] (one per 1 022 MiB of file) and queues every RETIRED page (§15.7).
 * Dynamic-page retirement [D542, 3436]: when purge frees the last run of a DYNAMIC page, the same `PURGE REMOVE` record applies `DYN_RETIRE` to the page (§10.1, §14.4) and sets its field OPEN/ALLOCATED → FREE. Under churn every emptied dynamic page returns to FREE.
 * Growth: when allocation needs a page ≥ EOF, the file is extended by `FileGrowthBytes` (8 MiB) with `ftruncate`; reads past EOF are all-zero; the checkpoint `fsync` covers the size change.
+* Reserve of undo.bin [rmp #4091]: a writer gets one of the last pages of the file, one for each stream and at most 256, only after the file has grown. While it cannot grow, only a rollback gets them, for the no-flip records of §13.3 that it owes to purge. They are FREE pages: the format has no field for the reserve, and a store that an older build wrote needs no change.
 
 ---
 

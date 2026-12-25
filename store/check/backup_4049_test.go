@@ -48,7 +48,7 @@ func TestVerifyOfABackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, cross := range []bool{false, true} {
-		if rep, err := check.Verify(t.Context(), dst, check.VerifyOptions{CrossReferences: cross}); err != nil || !rep.OK() {
+		if rep, err := check.Verify(t.Context(), dst, check.VerifyOptions{CrossReferences: cross}); err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 			t.Errorf("cross %t: Verify of the backup = %+v, %v; want a sound store", cross, rep, err)
 		}
 	}

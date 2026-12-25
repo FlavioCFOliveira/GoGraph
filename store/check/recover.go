@@ -117,7 +117,7 @@ func verifyStore(ctx context.Context, fsys pagefile.FS, walFS storecheck.WALFS, 
 	files := slices.ContainsFunc(rep.Findings, func(f storecheck.Finding) bool {
 		return f.Level == storecheck.LevelChecksum && !f.Kind.Benign()
 	})
-	if files || !rep.Unclosed && rep.OK() {
+	if files || !rep.Unclosed && !rep.Damaged() {
 		return rep, false, nil
 	}
 	o, err := newOverlay(fsys, memory)

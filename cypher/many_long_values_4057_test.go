@@ -123,7 +123,7 @@ func TestStatementsOnManyLongValues(t *testing.T) {
 					}
 				}
 				rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{CrossReferences: true})
-				if err != nil || !rep.OK() {
+				if err != nil || !rep.OK() || rep.StaleIndexEntries != 0 {
 					t.Errorf("Verify: %+v, %v", rep, err)
 				}
 			})

@@ -448,7 +448,7 @@ Source: `store/index/undone.go`.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full (rmp #3972). Such an entry may stay in the index; every reader rejects it. |
+| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full and the pages that `undo.bin` keeps for rollbacks were used up (rmp #3972, #4091), among them those that the failed write had recorded itself. Such an entry may stay in the index; every reader rejects it, and `check.Verify` reports it as harmless. |
 
 ### `store/pagecache`
 

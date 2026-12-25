@@ -143,6 +143,7 @@ type Store struct {
 	streams    []stream
 	maxTxBytes int64
 	spaceLimit int64
+	reserve    uint64 // pages of undo.bin kept for rollbacks (space.go)
 
 	// livePages counts the undo pages linked into streams and not yet freed
 	// by purge (space.go); floorPages the idle-stream pages among them that
@@ -217,6 +218,7 @@ func New(cfg *Config) (*Store, error) {
 		att:        cfg.ATT,
 		maxTxBytes: maxTx,
 		spaceLimit: limit,
+		reserve:    min(uint64(cfg.Streams), maxReservePages),
 		acct:       cfg.Acct,
 	}
 	need := int64(cfg.Streams) * streamStateBytes

@@ -357,7 +357,7 @@ func (c *checker) bitTree(id uint32) []bitEntry {
 
 // checkTokenIndexes checks LABEL_INDEX and RELTYPE_INDEX in both directions
 // (§12.5): every live entity's bit is set, and every set bit is justified by
-// a version of its entity.
+// a version of its entity, or stale.
 func (c *checker) checkTokenIndexes() error {
 	x := c.s3
 	for _, tree := range []uint32{btree.TreeLabelIndex, btree.TreeRelTypeIndex} {
@@ -378,7 +378,11 @@ func (c *checker) checkTokenIndexes() error {
 				id := be.w1<<6 | uint64(b)
 				set[[2]uint64{tok, id}] = true
 				if !c.tokenBitJustified(tree, uint32(tok), id) && !c.recheckPending(tree, tokenRecheck(uint32(tok), id)) {
-					c.addEntry(KindTokenIndex, be.e, "tree %d bit of token %d id %d set, but no version of the entity carries the token", tree, tok, id)
+					k := pagefile.FileKindNodes
+					if tree == btree.TreeRelTypeIndex {
+						k = pagefile.FileKindRels
+					}
+					c.addStale(KindTokenIndex, be.e, k, id, "tree %d bit of token %d id %d set, but no version of the entity carries the token", tree, tok, id)
 				}
 			}
 		}
@@ -487,7 +491,7 @@ func propOf(props []record.Prop, key uint32) (lpg.PropertyValue, bool) {
 
 // checkPropertyIndexes checks every ONLINE property index and UNIQUE
 // backing tree in both directions (§12.6): each live value has its entry,
-// and each entry is justified by a version of its entity.
+// and each entry is justified by a version of its entity, or stale.
 func (c *checker) checkPropertyIndexes() error {
 	for _, sd := range c.indexed() {
 		d := &sd.def
@@ -530,7 +534,15 @@ func (c *checker) checkPropertyIndexes() error {
 				continue
 			}
 			if id := entryID(e.key); !justified[i] && !c.recheckPending(d.TreeID, string(e.key)) {
-				c.addEntry(KindPropertyIndex, e, "index %q entry of entity %d is stale: no version of the entity holds its value", d.Name, id)
+				if len(e.val) != 0 || e.flags != 0 && (e.flags != btree.FlagOversize || len(e.key) != oversizeKeyBytes) {
+					c.addEntry(KindPropertyIndex, e, "index %q entry of entity %d is malformed: flags %d, a key of %d bytes and a value of %d", d.Name, id, e.flags, len(e.key), len(e.val))
+					continue
+				}
+				k := pagefile.FileKindNodes
+				if d.Entity != record.SchemaNodes {
+					k = pagefile.FileKindRels
+				}
+				c.addStale(KindPropertyIndex, e, k, id, "index %q entry of entity %d is stale: no version of the entity holds its value", d.Name, id)
 			}
 		}
 	}
@@ -542,7 +554,21 @@ const (
 	// minEntryKey the shortest key: a class byte and the id.
 	entryIDBytes = 8
 	minEntryKey  = 1 + entryIDBytes
+	// oversizeKeyBytes is the length of the key of an oversize entry (§12.6).
+	oversizeKeyBytes = index.PrefixBytes + index.HashBytes + entryIDBytes
 )
+
+// addStale reports that no version justifies e, an entry for id of data file k:
+// [KindStaleEntry], which readers reject, or damage of the given kind when no entity ever had
+// the id, so that no transaction can have left the entry.
+func (c *checker) addStale(damage Kind, e *entry, k pagefile.FileKind, id uint64, format string, args ...any) {
+	if id == 0 || c.s2.metaOK[k] && id >= c.s2.meta[k].Slots[pagefile.MetaSlotIDHighWater] {
+		c.addEntry(damage, e, format+", and there never was one with this id", args...)
+		return
+	}
+	c.rep.Stats.StaleEntries++
+	c.addEntry(KindStaleEntry, e, format, args...)
+}
 
 func entryID(key []byte) uint64 { return binary.BigEndian.Uint64(key[len(key)-entryIDBytes:]) }
 
