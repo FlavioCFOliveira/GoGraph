@@ -175,12 +175,12 @@ Files are opened with `O_NOFOLLOW` (`store/pagefile/nofollow_unix.go`), mode 060
 
 ### 3.2 Creation commit point [c4279]
 A durable store is created by the bulk builder (`store/bulk.Build`); `store.OpenCtx` on an absent or empty directory runs it with no input. The builder takes the lock of the store, `<store>/wal.lock`, before it checks that the directory is empty, and holds it until the creation has ended; when the creation fails it removes only the files it made [rmp #3993].
-1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 4, `wal.d/`, `wal.lock`); the control file mints the store id and the lineage. `fsync(<store>)` right after the staging directory is created: **it is the mark of a creation that has not committed**, and must be durable before any data file gets its name in step 2 [rmp #4044].
+1. Create the staging directory `<store>/.bulk-build/` (`bulk.StagingDirName`) and, inside it, the WAL (`wal.control` version 4, `wal.d/`, `wal.lock`); the control file mints the store id and the lineage. `fsync(<store>)` right after the staging directory is created: **it is the mark of a creation that has not committed**, and must be durable before any data file gets its name in step 2 [rmp #4044]. Then `fsync` the parent of `<store>`: the mark is in the directory before its name is made durable, so a directory whose name was lost in a failed fsync (§15.7 step 2a) is never taken for an empty one [rmp #4053].
 2. `pagefile.Create`: remove a leftover `pages.tmp/`; create `<store>/pages.tmp/` (0700) and the six files with `O_EXCL|O_NOFOLLOW` (0600); write page 0 (§5.1, with the stamp of checkpoint 1, §5.5) and page 1 (§5.2, all slots 0, page LSN 0) of each; `fsync` each file; `fsync` `pages.tmp/`; `rename(pages.tmp, pages)`; `fsync(<store>)`.
 3. Build and checkpoint the store through the staging WAL.
 4. Rename `.bulk-build/wal.d` to `<store>/wal.d`, `fsync(<store>)`; rename `.bulk-build/wal.control` to `<store>/wal.control`, `fsync(<store>)`. **The durable rename of the control file is the commit point.** Then remove `.bulk-build/`; when a crash prevents that, the next open does it.
 
-A creation that fails cleans up in an order that keeps the mark until the end: it moves a control file already published back into `.bulk-build/` and syncs, removes `wal.d/`, `pages/` and `pages.tmp/`, syncs `<store>`, and removes `.bulk-build/` last. When a step fails, `.bulk-build/` stays [rmp #4044]. One case is left: when the last sync of a creation, the move of the control file back and then the power fail one after the other, the open can report a store that lost its control file; no commit is concerned.
+A creation that fails cleans up in an order that keeps the mark until the end: it moves a control file already published back into `.bulk-build/` and syncs, removes `wal.d/`, `pages/` and `pages.tmp/`, syncs `<store>`, and removes `.bulk-build/` last. When a step fails, `.bulk-build/` stays [rmp #4044]. When the fsync of the parent failed, a directory that the creation made is renamed to `<store>.failed-<number>` and removed there; one that existed before keeps `.bulk-build/` [rmp #4053]. One case is left: when the last sync of a creation, the move of the control file back and then the power fail one after the other, the open can report a store that lost its control file; no commit is concerned.
 
 An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary directory: the WAL is created first, then the data files (`pagefile.Create`); nothing is fsynced, and the directory is deleted at Close.
 
@@ -189,7 +189,7 @@ An in-memory graph (`lpg.New`, D3a) uses the same layout in a temporary director
 
 | State found | Meaning | Action |
 |---|---|---|
-| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/`, `.bulk-build/` or `.unfinished-copy/` is removed once every check has passed |
+| control v4 + `pages/` | paged store | open (§15.7); a leftover `pages.tmp/`, `.bulk-build/` or `.unfinished-copy/` is removed once every check has passed. When `.bulk-build/` or `.unfinished-copy/` is there, the process that published `wal.control` may have died in the fsync of its name, so Open first publishes the control file anew, with the same content [rmp #4053] |
 | control v3, or `formatMajor` 1 in page 0 | store of a development build before format 2.0; no released version wrote one [rmp #3996] | refused with `*store.LegacyFormatError`, which says that no conversion exists |
 | control absent + `.bulk-build/` or `pages.tmp/`, unless the next row applies | uncommitted creation | refused with `*store.UncommittedStoreError` (wraps `store.ErrUncommittedStore`); never repaired |
 | control absent + `.unfinished-copy/` | a backup or a repaired copy that was cut (§15.10) [rmp #4045] | refused with `*store.UncommittedStoreError`, whose `Copy` is set |
@@ -1158,7 +1158,18 @@ A backup is a store: a copy of the data files made while the store is in use, an
 5. Copy the segments from the one that holds P0(c), cut at E.
 6. Write the control file last: sequence c, P0(c), `durableFloor` = E, the new lineage, its own identity.
 
-Before step 3 the directory of the backup gets the empty directory `.unfinished-copy/` (`pagefile.CopyDir`), durably; it goes after step 6. Without a control file beside it the copy was never finished (§3.3). The copy that `check.Repair` writes has the same mark [rmp #4045].
+Before step 3 the directory of the backup gets the empty directory `.unfinished-copy/` (`pagefile.CopyDir`), durably; it goes after step 6. Without a control file beside it the copy was never finished (§3.3). The copy that `check.Repair` writes has the same mark [rmp #4045]. Then the parent of the directory is fsynced, also when the directory was there before. A directory that already has the mark was taken by a process that ended in between: its name may be lost, so it is made anew first, by a rename to `<dir>.failed-<number>` and back [rmp #4053].
+
+**Names are durable before the first commit** [rmp #4053, #4054]. Before an open or a creation returns, every name from the parent of the store down to its files is durable. The control file proves it: whoever publishes one has made all names durable before, so an open whose control file carries the identity of its own place (§5.6) syncs nothing for this. The first open of a copy (§5.6) does the work once all checks have passed, with its progress in the directory `.unsynced-copy-<inode>-<birth time>` of the control file it read, as the names of empty directories; where files have no identity the name holds a checksum of the path of the store.
+
+| Name | Meaning | The next open |
+|---|---|---|
+| `<file>.begun-<digest>` | the fsync of the data file was begun; the digest is a CRC-64 over its page headers and page 0 | writes the pages again and fsyncs them, 256 MiB at a time, while the digest is the same and each piece is what the check of this open read; else refuses the copy |
+| `<file>.at-<page>` | that is done below this page | goes on there |
+| `<file>.done-0` | the file is durable | leaves it out |
+| `names` | the fsyncs of `pages/`, `wal.d/`, the store directory and its parent were begun; without a file identity: one of them failed | refuses the copy |
+
+Then the open makes `.unfinished-copy/log-<end of the log>`, removes the progress, runs recovery with the end of the log written again (§15.7 step 2a), and removes `.unfinished-copy/` when its checkpoint has published a control file. An open of a copy whose log ends before the noted position refuses it. In a copy of such a directory the control file is another one, so the progress means nothing there.
 
 **Why it is right.** Every change below P0(c) is in the files before step 3. A page read later has an LSN ≤ E: from a file, because a page is written only when the log is durable to its LSN; from the page cache, because its record was reserved before the read. The first change of a page after P0(c) is an image, so redo rebuilds an old or mixed page. A bound in B was published after its record was appended and is read before P0(c), so checkpoint c has written every page below B. `durableFloor` = E makes a shortened log a refusal. The backup holds exactly the commits whose COMMIT record ends at or below E; transactions in flight at E are rolled back when it is opened.
 

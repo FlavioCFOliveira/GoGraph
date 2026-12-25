@@ -259,6 +259,7 @@ type DataFiles struct {
 	store   string
 	stamps  [FileKindUndo + 1][2]Stamp
 	stamped [FileKindUndo + 1][2]bool
+	digests [FileKindUndo + 1][]uint64 // of the pieces of each file, by the last ScanCopy
 }
 
 // OpenAll opens the six data files of the committed store in storeDir with
@@ -335,6 +336,22 @@ func OpenAll(storeDir string, opts OpenOptions) (*DataFiles, error) {
 // metricLeftoverFailures counts the marks of a creation or of a copy that an open could not
 // remove from a committed store.
 const metricLeftoverFailures = "pagefile.leftover.remove_failures"
+
+// Unfinished reports whether the store holds the mark of a creation or of a copy: the process
+// that made the store has not seen its WAL control file durable, or died before it removed
+// the mark. It is true when that cannot be read.
+func (d *DataFiles) Unfinished() bool {
+	dirs, ok := d.fsys.(DirFS)
+	if !ok {
+		return false
+	}
+	for _, mark := range [2]string{StagingDir, CopyDir} { // not the store itself: it may be a link
+		if _, err := dirs.ReadDir(filepath.Join(d.store, mark)); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
 
 // RemoveLeftover removes the PagesTmpDir and the StagingDir that a creation, and the CopyDir
 // that a backup, may have left when it was cut behind its commit. The caller has made the WAL control file durable: a

@@ -15,7 +15,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -50,8 +52,12 @@ type store4050 struct {
 	dir          string
 	acked, tried int64
 	history      []string
-	lost         int  // pages that some failed fsync lost
-	created      bool // an open has succeeded
+	fresh        bool   // a copy that no open has returned yet
+	refused      bool   // an open refused a fresh copy that may not be on the disk
+	evicted      bool   // pages of a fresh copy that an fsync lost have left the cache
+	noIdentity   bool   // the files have no identity
+	onNames      func() // runs at every fsync of the directory of the data files
+	lost         int    // pages that some failed fsync lost
 }
 
 // syncs4050 are the fsyncs of one process: the change and the path.
@@ -63,10 +69,29 @@ type sync4050 struct {
 func open4050(t *testing.T, env *testfw.Env) *store4050 {
 	t.Helper()
 	s := &store4050{t: t, env: env, d: simdisk.NewDisk(env.Rand().Uint64(), 0)}
+	s.d.SetDirSyncFaultLoses(true)
 	root := filepath.Join(env.TempDir(), "sim")
 	simRoot(t, s.d, root)
 	s.dir = filepath.Join(root, "store")
 	return s
+}
+
+// mayRefuse reports whether err refuses a fresh copy that may not be on the disk.
+func (s *store4050) mayRefuse(err error) bool {
+	return s.fresh && (s.evicted || errors.Is(err, store.ErrIOFailure) && strings.Contains(err.Error(), "copy the directory once more"))
+}
+
+// anonymous4054 is a WAL filesystem whose files have no identity.
+type anonymous4054 struct{ paged.WALFS }
+
+func (s *store4050) open(ctx context.Context, l *life3992) (*store.Opened[int, int64], error) {
+	if !s.noIdentity {
+		return l.open(ctx, s.d, s.dir)
+	}
+	return store.OpenPagedCtx(ctx, s.dir, store.Options[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()}, &paged.Options{
+		FS: l.c.PageFS(s.d.PageFS()), WALFS: anonymous4054{l.c.WALFS(s.d.WALFS())}, PageCacheBytes: paged.MinPageCacheBytes, Streams: 2,
+		CheckpointInterval: 1000 * time.Hour, CheckpointWALBytes: 1 << 40,
+	})
 }
 
 func (s *store4050) fatalf(format string, args ...any) {
@@ -127,6 +152,9 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 			return errDied3992
 		}
 		n := l.ops.Add(1)
+		if s.onNames != nil && op.Kind == faultfs.KindSyncDir && filepath.Base(op.Path) == "pages" {
+			s.onNames()
+		}
 		isSync := op.Kind == faultfs.KindSync || op.Kind == faultfs.KindSyncDir
 		if isSync && f.at == 0 {
 			syncs = append(syncs, sync4050{n, op.Path})
@@ -154,9 +182,6 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 			if op.Kind == faultfs.KindSync {
 				s.d.ArmSyncFaultForPath(op.Path)
 			} else {
-				// While the store is created the names stay pending: a directory whose name is
-				// lost for good cannot be made again. An existing store survives the harsher rule.
-				s.d.SetDirSyncFaultLoses(s.created)
 				s.d.ArmDirSyncFaultForPath(op.Path)
 				s.d.ArmParentDirSyncFaultForPath(op.Path)
 			}
@@ -174,7 +199,7 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 		return errDied3992
 	})
 	hit := func() bool { return failed.Load() || l.dead.Load() }
-	o, err := l.open(ctx, s.d, s.dir)
+	o, err := s.open(ctx, l)
 	open = l.ops.Load()
 	s.history = append(s.history, "")
 	defer func() {
@@ -183,10 +208,13 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 	switch {
 	case errors.Is(err, store.ErrUncommittedStore) && s.acked == 0:
 		return syncs, open, open, true // the open says that the creation was cut short
+	case err != nil && !hit() && s.mayRefuse(err):
+		s.refused = true
+		return syncs, open, open, true
 	case err != nil && !hit():
 		s.fatalf("open refused: %v", err)
 	case err == nil:
-		s.created = true
+		s.fresh = false
 		if n := o.PagedRecovery(); n != nil && n.Stats.Skipped != 0 {
 			s.fatalf("recovery skipped %d changes because the page read looked newer", n.Stats.Skipped)
 		}
@@ -223,7 +251,9 @@ func (s *store4050) life(f fault4050) (syncs []sync4050, all, open int64, gone b
 	s.d.ArmDirSyncFaultForPath("")
 	s.d.ArmParentDirSyncFaultForPath("")
 	r := s.env.Rand()
-	s.d.EvictLost(func(string, int64) bool { return r.IntN(4) < f.evict })
+	if n := s.d.EvictLost(func(string, int64) bool { return r.IntN(4) < f.evict }); n > 0 && s.fresh {
+		s.evicted = true
+	}
 	return syncs, all, open, false
 }
 
@@ -236,7 +266,7 @@ func (s *store4050) finish() {
 		return
 	}
 	l := &life3992{c: faultfs.NewController(faultfs.Config{Rand: s.env.Fork()})}
-	o, err := l.open(ctx, s.d, s.dir)
+	o, err := s.open(ctx, l)
 	if err != nil {
 		s.fatalf("last open refused: %v", err)
 	}

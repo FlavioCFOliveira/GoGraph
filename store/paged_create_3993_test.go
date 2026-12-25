@@ -67,7 +67,7 @@ func TestLateCreatorLeavesLiveStoreAlone(t *testing.T) {
 		first bool
 	}{
 		{"before the lock", false, func(dir string, op faultfs.Op) bool {
-			return op.Kind == faultfs.KindSyncDir && op.Path == filepath.Dir(dir)
+			return op.Kind == faultfs.KindMkdirAll && op.Path == dir
 		}, false},
 		{"at the staging directory", true, func(_ string, op faultfs.Op) bool {
 			return op.Kind == faultfs.KindMkdirAll && strings.HasSuffix(op.Path, bulk.StagingDirName)

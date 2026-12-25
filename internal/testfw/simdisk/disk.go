@@ -1364,7 +1364,7 @@ func (d *Disk) Rename(oldPath, newPath string) error {
 			moved[newPath+"/"+p[len(prefix):]] = f
 		}
 	}
-	if len(moved) == 0 {
+	if len(moved) == 0 && !d.dirExistsLocked(oldPath) {
 		return &fs.PathError{Op: "rename", Path: oldPath, Err: fs.ErrNotExist}
 	}
 	// Directory entries nested inside the moved tree travel with it and keep
@@ -1420,6 +1420,7 @@ func (d *Disk) Rename(oldPath, newPath string) error {
 	// creation, mirroring root-level files (see [isRootLevel]). An armed
 	// write-back (see above) links it durably here instead.
 	d.dirs[newPath] = durable
+	d.moveLostDirsLocked(oldPath, newPath)
 	if durable {
 		d.pinAllDirentUndosLocked()
 	} else {
@@ -1619,6 +1620,7 @@ func (d *Disk) hardenDurableDirentLocked(rec *direntUndo) {
 	if rec.rename.dirRename {
 		if _, tracked := d.dirs[rec.rename.newPath]; tracked {
 			d.dirs[rec.rename.newPath] = true
+			d.forgetLostLocked(rec.rename.newPath)
 		}
 		return
 	}
@@ -2076,6 +2078,7 @@ func (d *Disk) MkdirAll(dir string, _ fs.FileMode) error {
 		// names keep the exemption settled by #2539: nothing can fsync the root.
 		d.pinRemovedAncestorsLocked(c)
 		d.dirs[c] = isRootLevel(c)
+		delete(d.lostDirs, c) // a new name
 	}
 	return nil
 }
@@ -2241,6 +2244,9 @@ func (d *Disk) pruneGhostDirEntriesLocked(path string) map[string]bool {
 	for dp, durable := range d.dirs {
 		if durable || (dp != path && !strings.HasPrefix(path, dp+"/")) {
 			continue
+		}
+		if _, lost := d.lostDirs[dp]; lost && dp != path {
+			continue // the directory is still there, and what is made in it goes with its name
 		}
 		if !d.hasSubtreeLocked(dp) {
 			if pruned == nil {
@@ -2673,6 +2679,9 @@ func (d *Disk) dirSyncLocked(dir, child string) error {
 	for dp := range d.dirs {
 		if _, lost := d.lostDirs[dp]; pathpkg.Dir(dp) == dir && !lost {
 			d.dirs[dp] = true
+			if len(d.lostDirents) > 0 {
+				d.forgetLostLocked(dp)
+			}
 		}
 	}
 	// A mutation that has reached stable storage can no longer be reversed.

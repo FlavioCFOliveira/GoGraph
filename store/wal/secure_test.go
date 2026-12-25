@@ -325,6 +325,77 @@ func TestOpenRewritesOnlyWhatIsNotProved(t *testing.T) {
 	}
 }
 
+// logBytes4054 returns the size of all segments.
+func logBytes4054(d *simdisk.Disk) (n int) {
+	for p, b := range d.Snapshot() {
+		if filepath.Ext(p) == ".wal" {
+			n += len(b)
+		}
+	}
+	return n
+}
+
+// TestLeftoverThatStaysDoesNotKeepTheLog: a segment that an earlier process left and that cannot
+// be removed is reported, and the segments of this writer go all the same (rmp #4054).
+func TestLeftoverThatStaysDoesNotKeepTheLog(t *testing.T) {
+	env := testfw.Begin(t)
+	path := tailDir + "/wal"
+	d, _, _ := lose4050(t, env.Rand(), 0, false)
+	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
+	stays := true
+	c.FailOn(func(op faultfs.Op) error {
+		if stays && op.Kind == faultfs.KindRemove && op.Path == wal.SegmentPath(path, 1) {
+			return syscall.EACCES
+		}
+		return nil
+	})
+	checkpoint := func(w *wal.Writer) error {
+		t.Helper()
+		p0, err := w.BeginCheckpoint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.MarkCheckpoint(p0, p0); err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.ReclaimSegments()
+		return err
+	}
+	w, err := wal.OpenFSWithOptions(c.WALFS(d.WALFS()), path, tailOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkpoint(w); !errors.Is(err, syscall.EACCES) { // segment 1 is its own here
+		t.Fatalf("reclaim = %v, want EACCES", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w, err = wal.OpenFSWithOptions(c.WALFS(d.WALFS()), path, tailOpts); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	for i := uint64(100); i < 100+recs4050; i++ { // two more rollovers
+		if err := add4050(w, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := logBytes4054(d)
+	if err := checkpoint(w); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("reclaim = %v, want the error of the leftover", err)
+	}
+	if n := logBytes4054(d); n >= first || d.Exists(wal.SegmentPath(path, 3)) {
+		t.Errorf("the log holds %d bytes after the checkpoint and %d before: its own segments stay", n, first)
+	}
+	stays = false
+	if err := checkpoint(w); err != nil {
+		t.Errorf("reclaim once the leftover can be removed: %v", err)
+	}
+	if d.Exists(wal.SegmentPath(path, 1)) {
+		t.Error("the leftover is still there")
+	}
+}
+
 // TestSegmentsStayAfterLostControlFile: the directory fsync that should have made a new control
 // file durable fails, and a power failure will bring the old one back, whose log begins earlier.
 // The next writer reads the new one, yet it keeps the segments that the old one needs until it

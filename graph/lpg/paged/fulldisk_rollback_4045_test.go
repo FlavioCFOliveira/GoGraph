@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
@@ -93,6 +94,77 @@ func TestRollbackOnAFullDisk_4045(t *testing.T) {
 			return put(tx, 1, "c")
 		})
 		if err != nil {
+			t.Errorf("a write after the rollback: %v", err)
+		}
+		if err := o.CloseCtx(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestNoUndoStreamNamesTheFullDisk: a rollback that waits for a full disk holds its undo stream.
+// A new writer that finds no stream says so, with the error of the disk (rmp #4054).
+func TestNoUndoStreamNamesTheFullDisk(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "s")
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		fsys := &fullFS{OSFS: pagefile.NewOSFS(nil)}
+		o, err := store.OpenPagedCtx(ctx, dir, store.Options[int, float64]{Codec: codec.Int(), WeightCodec: codec.Float64Weight()},
+			&paged.Options{FS: fsys, Streams: 1, PageCacheBytes: paged.MinPageCacheBytes, CheckpointInterval: 100 * time.Hour, CheckpointWALBytes: 1 << 40})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := o.Paged()
+		put := func(tx *paged.Tx[int, float64], k int, c string) error {
+			id, _, err := tx.MergeNode(ctx, k)
+			if err != nil {
+				return err
+			}
+			return tx.SetNodeProperty(ctx, id, "p", value.StringValue(strings.Repeat(c, 12000)))
+		}
+		if err := g.Update(ctx, func(tx *paged.Tx[int, float64]) error { return put(tx, 0, "a") }); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := g.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 1
+		for ; n <= 300; n++ {
+			if err := put(tx, n, "b"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fsys.full.Store(true)
+		for err == nil {
+			err = put(tx, n, "b")
+			n++
+		}
+		if !errors.Is(err, store.ErrDiskFull) {
+			t.Fatalf("a write on the full disk = %v", err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- tx.Rollback(ctx) }()
+		time.Sleep(time.Minute)
+		write := func() error {
+			return g.Update(ctx, func(tx *paged.Tx[int, float64]) error {
+				_, err := tx.CreateNode(ctx, []string{"X"}, nil)
+				return err
+			})
+		}
+		if err := write(); !errors.Is(err, mvcc.ErrNoUndoStream) || !errors.Is(err, store.ErrDiskFull) {
+			t.Errorf("a write while the rollback waits = %v, want ErrNoUndoStream and ErrDiskFull", err)
+		}
+		fsys.full.Store(false)
+		time.Sleep(time.Minute)
+		if err := <-done; err != nil && !errors.Is(err, store.ErrDiskFull) {
+			t.Errorf("Rollback = %v", err)
+		}
+		if err := g.Components().Rollback.Retrying(); err != nil {
+			t.Errorf("a rollback still reports %v after it ended", err)
+		}
+		if err := write(); err != nil {
 			t.Errorf("a write after the rollback: %v", err)
 		}
 		if err := o.CloseCtx(ctx); err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	pathpkg "path"
 	"slices"
+	"strings"
 )
 
 // disk_lost.go — what a failed fsync leaves behind (rmp #2540, #4050).
@@ -167,6 +168,23 @@ func (d *Disk) loseDirentsLocked(dir string) {
 		}
 	}
 	d.direntUndos = kept
+}
+
+// moveLostDirsLocked follows the rename of a directory: its own name is a new one, and the lost
+// names in it move along. The caller holds d.mu.
+func (d *Disk) moveLostDirsLocked(oldPath, newPath string) {
+	delete(d.lostDirs, oldPath)
+	for dp := range d.lostDirs {
+		if dp == newPath || strings.HasPrefix(dp, newPath+"/") {
+			delete(d.lostDirs, dp) // replaced
+		}
+	}
+	for dp := range d.lostDirs {
+		if rest, ok := strings.CutPrefix(dp, oldPath+"/"); ok {
+			delete(d.lostDirs, dp)
+			d.lostDirs[newPath+"/"+rest] = struct{}{}
+		}
+	}
 }
 
 // name returns the path whose directory entry the record changed.

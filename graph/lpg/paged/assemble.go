@@ -327,12 +327,19 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	if !o.NoSync && !o.AssertNotCopied {
 		copied = c.copyReason(&ctl)
 	}
+	if copied != "" {
+		if err := c.checkNames(fsys, copied); err != nil {
+			return err
+		}
+	}
 	bad, err := c.openWAL(ctx, o, &ctl, lock, copied)
 	if err != nil {
 		return err
 	}
-	if err := c.Files.RemoveLeftover(); err != nil {
-		return fmt.Errorf("paged: %w", err)
+	if copied == "" { // a copy keeps its mark until its control file is published, at the end
+		if err := c.Files.RemoveLeftover(); err != nil {
+			return fmt.Errorf("paged: %w", err)
+		}
 	}
 	c.spill = newSpillFS(fsys, c.Files.Dir())
 
@@ -390,7 +397,15 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 	if err := c.assembleServices(ctx, o); err != nil {
 		return err
 	}
-	return c.endOfRecoveryCheckpoint(ctx, copied != "")
+	if err := c.endOfRecoveryCheckpoint(ctx, copied != ""); err != nil {
+		return err
+	}
+	if copied != "" {
+		if err := c.Files.RemoveLeftover(); err != nil {
+			return fmt.Errorf("paged: %w", err)
+		}
+	}
+	return nil
 }
 
 // endOfRecoveryCheckpoint runs step 6 of the open protocol ([Assemble]): one
@@ -465,8 +480,12 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	walOpts := wal.Options{
 		FrameVersion: wal.PagedVersion, StoreID: ctl.StoreID, RefuseUncleanTail: true,
 		BufferBytes: bufBytes, SyncLatency: o.SyncLatency, Lock: lock,
-		Copied:      copied != "",
-		DurableHint: int64(proved), DurableHintBy: "the checkpoint stamp of " + by.String(),
+		Copied: copied != "",
+		// A mark says that the creation, or the copy, may not have seen its control file
+		// durable. That of a copy made by hand is a new file already, except where files
+		// have no identity and every open sees a copy.
+		RenewControl: (copied == "" || copied == wal.CopyNoIdentity) && c.Files.Unfinished(),
+		DurableHint:  int64(proved), DurableHintBy: "the checkpoint stamp of " + by.String(),
 		BeforeWrite: func(end int64) error {
 			if copied == "" {
 				return nil
@@ -474,7 +493,10 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 			metrics.IncCounter("store.open.copy_check", 1)
 			var err error
 			bad, err = c.Files.ScanCopy(ctx, uint64(end), func(n uint64) { metrics.IncCounter("store.open.copy_check.pages", n) })
-			return err
+			if err != nil {
+				return err
+			}
+			return c.secureCopy(ctx, c.Files.FS(), copied, end)
 		},
 	}
 	switch {

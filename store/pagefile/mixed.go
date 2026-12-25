@@ -2,8 +2,11 @@ package pagefile
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/crc64"
 	"io"
 )
 
@@ -146,6 +149,18 @@ func (d *DataFiles) ScanCopy(ctx context.Context, end uint64, progress func(page
 	for _, k := range FileKinds() {
 		f := d.files[k]
 		n := uint64(0)
+		// Page 0 was read at the open; it must be the same still.
+		if _, err := f.ReadAt(page[:], 0); err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("pagefile: check copy: read %s page 0: %w: %w", k, ErrIOFailure, err)
+		}
+		if h, err := DecodeFileHeader(page, k); err != nil || h.StoreID != d.header.StoreID {
+			return nil, errors.Join(corrupt(k, 0, "the header changed while the copy was read"), err)
+		}
+		if stamps, ok, err := DecodeStamps(page, k, d.header.StoreID); err != nil || stamps != d.stamps[k] || ok != d.stamped[k] {
+			return nil, errors.Join(corrupt(k, 0, "the checkpoint stamps changed while the copy was read"), err)
+		}
+		sums := newPieceSums()
+		sums.add(0, page, false)
 		for p := uint64(1); ; p++ {
 			if p%batch == 0 {
 				if err := ctx.Err(); err != nil {
@@ -166,6 +181,7 @@ func (d *DataFiles) ScanCopy(ctx context.Context, end uint64, progress func(page
 			n++
 			clear(page[got:])
 			empty, verr := VerifyCRC(page, p, k, seed)
+			sums.add(p, page, verr != nil)
 			switch {
 			case verr != nil:
 				if len(bad) == maxBadPages {
@@ -189,8 +205,101 @@ func (d *DataFiles) ScanCopy(ctx context.Context, end uint64, progress func(page
 		if progress != nil && n > 0 {
 			progress(n)
 		}
+		d.digests[k] = sums.done
 	}
 	return bad, nil
+}
+
+// rewritePages is the piece that [DataFiles.Rewrite] makes durable at a time: 256 MiB.
+const rewritePages = 256 << 20 / PageSize
+
+// pieceSums builds one checksum for each piece of a file, over the header of each page, which
+// holds the checksum of the page, and whether that is right; and over the whole of page 0.
+type pieceSums struct {
+	sum  hash.Hash64
+	done []uint64 // of the pieces so far, the last one included
+}
+
+func newPieceSums() *pieceSums {
+	return &pieceSums{sum: crc64.New(crc64.MakeTable(crc64.ECMA))}
+}
+
+// add adds page p, the one after the last one added.
+func (s *pieceSums) add(p uint64, page *[PageSize]byte, damaged bool) {
+	if len(s.done) == 0 || p%rewritePages == 0 {
+		s.sum.Reset()
+		s.done = append(s.done, 0)
+	}
+	b := page[:PageHeaderBytes]
+	if p == 0 {
+		b = page[:]
+	}
+	_, _ = s.sum.Write(b) // a hash returns no error
+	if damaged {
+		_, _ = s.sum.Write([]byte{1})
+	}
+	s.done[len(s.done)-1] = s.sum.Sum64()
+}
+
+// Digest returns a checksum of file k as the last [DataFiles.ScanCopy] read it. Another open of
+// the same files gives the same one while no page has changed.
+func (d *DataFiles) Digest(k FileKind) uint64 {
+	sum := crc64.New(crc64.MakeTable(crc64.ECMA))
+	for _, piece := range d.digests[k] {
+		_, _ = sum.Write(binary.LittleEndian.AppendUint64(nil, piece)) // as above
+	}
+	return sum.Sum64()
+}
+
+// Rewrite writes the pages of file k from page from on again, each as it reads it, and fsyncs
+// them in pieces of rewritePages; done is called with the first page not yet durable after each
+// piece. from is 0 or such a page. The pages an earlier fsync could not write are clean in the
+// cache of the operating system, and no later fsync writes them: only this makes them dirty
+// again (rmp #4050, #4054).
+//
+// Such a page can leave the cache at any moment, and a read then gives what the disk holds: an
+// older page, or zeros, which both look sound. So each piece is compared with what
+// [DataFiles.ScanCopy] read before it counts as durable. When they differ, the page is on no
+// disk any more: a *[CorruptError], and the next ScanCopy gives another [DataFiles.Digest].
+func (d *DataFiles) Rewrite(ctx context.Context, k FileKind, from uint64, done func(next uint64) error) error {
+	f, page, seed := d.files[k], alignedPage(), SeedOf(d.header.StoreID)
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("pagefile: write %s again: %w: %w", k, ErrIOFailure, err)
+	}
+	end := pagesOf(fi.Size())
+	for p := from; p < end; {
+		start, sums := p, newPieceSums()
+		for stop := min(p+rewritePages, end); p < stop; p++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			clear(page[:])
+			got, err := f.ReadAt(page[:], int64(p)*PageSize) //nolint:gosec // G115: p is below the size of the file
+			if err != nil && !errors.Is(err, io.EOF) {
+				return fmt.Errorf("pagefile: write %s again: read page %d: %w: %w", k, p, ErrIOFailure, err)
+			}
+			damaged := false
+			if p > 0 {
+				_, verr := VerifyCRC(page, p, k, seed)
+				damaged = verr != nil
+			}
+			sums.add(p, page, damaged)
+			if _, err := f.WriteAt(page[:got], int64(p)*PageSize); err != nil { //nolint:gosec // G115: as above
+				return fmt.Errorf("pagefile: write %s again: page %d: %w: %w", k, p, ErrIOFailure, WrapDiskFull(err))
+			}
+		}
+		if i := start / rewritePages; start%rewritePages != 0 || i >= uint64(len(d.digests[k])) || sums.done[0] != d.digests[k][i] {
+			return corrupt(k, start, "a page from here on is not what the check of the copy read: it was lost by an fsync that failed")
+		}
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("pagefile: write %s again: %w: %w", k, ErrIOFailure, err)
+		}
+		if err := done(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkLinks refuses a data file with more than one link.

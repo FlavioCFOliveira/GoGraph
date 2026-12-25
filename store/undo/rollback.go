@@ -181,6 +181,8 @@ type RollbackPool struct {
 	alive                                                atomic.Int64
 	completed, handedOff, losers, abandoned, failedCount atomic.Uint64
 	steps, clrs, retries                                 atomic.Uint64
+	// retrying is the error of the last step that a rollback waits to repeat.
+	retrying atomic.Pointer[error]
 }
 
 // NewRollbackPool returns the rollback pool of cfg.Store. It validates the
@@ -523,6 +525,12 @@ func containPanic(fn func()) {
 // a full disk, above all) is repeated for as long as it takes: to stop the store would end
 // its reads too, and an open would meet the same rollback (rmp #4045).
 func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuffers) {
+	var mine *error
+	defer func() { // another rollback that still waits reports its own error again
+		if mine != nil {
+			p.retrying.CompareAndSwap(mine, nil)
+		}
+	}()
 	wait := minRetryWait
 	attempts := 0
 	for {
@@ -546,6 +554,8 @@ func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuf
 			return
 		}
 		p.retries.Add(1)
+		mine = &err
+		p.retrying.Store(mine)
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -556,6 +566,15 @@ func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuf
 		}
 		wait = min(2*wait, maxRetryWait)
 	}
+}
+
+// Retrying returns the error of the last step that a running rollback repeats, or nil. Such a
+// rollback holds its undo stream until the cause has gone. Safe for concurrent use.
+func (p *RollbackPool) Retrying() error {
+	if e := p.retrying.Load(); e != nil {
+		return *e
+	}
+	return nil
 }
 
 // fatal reports whether err stops the rollback for good: the store failed or

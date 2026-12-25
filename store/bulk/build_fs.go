@@ -81,6 +81,20 @@ func (f *buildFS) syncWALDir(dir string) error {
 	return f.data.SyncDir(dir)
 }
 
+// createFS is the filesystem that creates the data files. The builder has made the name of the
+// store directory durable already, so its parent is not synced again.
+type createFS struct {
+	pagefile.FS
+	parent string
+}
+
+func (f createFS) SyncDir(dir string) error {
+	if dir == f.parent {
+		return nil
+	}
+	return f.FS.SyncDir(dir)
+}
+
 // target is the locked directory of a build.
 type target struct {
 	lock *wal.DirLock // nil through a WAL filesystem, which has no lock
@@ -104,12 +118,9 @@ func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 		if _, err := f.dirs.ReadDir(parent); err != nil {
 			return t, fmt.Errorf("bulk: create build target: parent: %w", err)
 		}
+		// The mark of the creation goes into it before its name is made durable (builder.open).
 		if err := f.data.MkdirAll(dir); err != nil {
 			return t, fmt.Errorf("bulk: create build target: %w", err)
-		}
-		if err := f.data.SyncDir(parent); err != nil {
-			_ = f.data.Remove(dir) // the sync error is the one reported
-			return t, fmt.Errorf("bulk: sync parent of build target: %w", err)
 		}
 		t.created = true
 	case errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP):

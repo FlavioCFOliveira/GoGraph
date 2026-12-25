@@ -30,6 +30,67 @@ type Dir struct {
 	wal  string         // base path of its log
 	lock *wal.DirLock
 	made bool // this call created the directory
+	lost bool // the fsync that makes the name of the directory durable failed
+}
+
+// RealDir returns the absolute path of dir without symbolic links, so that [filepath.Dir] of it
+// is the directory that holds its name: not so for ".", or for a link to a directory. The last
+// element need not exist. A path that the operating system does not know, that of a file system
+// in memory, is only cleaned.
+func RealDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(parent, filepath.Base(abs))
+	}
+	return filepath.Clean(dir)
+}
+
+// Renew makes the name of dir anew, by renaming it away and back, and durable. A process that
+// was killed in the fsync of its parent leaves a directory that every process sees, that a
+// power failure takes away, and that a later fsync does not save (rmp #4053). dir holds a
+// mark, so a crash in between leaves nothing of value under the other name.
+func Renew(fsys pagefile.FS, dir string) error {
+	dir = RealDir(dir)
+	aside, err := asideName(dir)
+	if err != nil {
+		return err
+	}
+	if err := fsys.Rename(dir, aside); err != nil {
+		return err
+	}
+	if err := fsys.Rename(aside, dir); err != nil {
+		return err
+	}
+	return fsys.SyncDir(filepath.Dir(dir))
+}
+
+// RemoveAside removes dir, which the caller has created, with all in it. It renames it first:
+// at no moment is there a directory of that name without the mark in it.
+func RemoveAside(fsys pagefile.FS, dirs pagefile.DirFS, dir string) error {
+	dir = RealDir(dir)
+	aside, err := asideName(dir)
+	if err != nil {
+		return err
+	}
+	if err := fsys.Rename(dir, aside); err != nil {
+		return err
+	}
+	return dirs.RemoveAll(aside)
+}
+
+// asideName returns a new name beside dir.
+func asideName(dir string) (string, error) {
+	id, err := wal.NewID()
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s.failed-%016x", filepath.Clean(dir), id), nil
 }
 
 // taken returns the first of the names in a target directory that keeps it from being used,
@@ -47,12 +108,24 @@ func taken(names []string, lockName string, locked bool) string {
 }
 
 // begin marks the directory as an unfinished copy, durably, before any file of the store is
-// written: an open that finds the mark and no control file says so (rmp #4045).
-func (d *Dir) begin() error {
+// written: an open that finds the mark and no control file says so (rmp #4045). The name of
+// the directory itself becomes durable after the mark is in it, so a directory whose name was
+// lost always holds one. again says that the mark was there before.
+func (d *Dir) begin(again bool) error {
 	if err := d.fsys.MkdirAll(filepath.Join(d.path, pagefile.CopyDir)); err != nil {
 		return err
 	}
-	return d.fsys.SyncDir(d.path)
+	if err := d.fsys.SyncDir(d.path); err != nil {
+		return err
+	}
+	var err error
+	if again {
+		err = Renew(d.fsys, d.path)
+	} else {
+		err = d.fsys.SyncDir(filepath.Dir(RealDir(d.path)))
+	}
+	d.lost = err != nil
+	return err
 }
 
 // Finish removes the mark of an unfinished copy. The caller has made the control file of the
@@ -86,17 +159,15 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 		if err := fsys.MkdirAll(dir); err != nil {
 			return nil, err
 		}
-		if err := fsys.SyncDir(parent); err != nil {
-			return nil, err
-		}
 		d.made = true
 	case err != nil:
 		return nil, err
 	case taken(names, lockName, false) != "":
 		return nil, fmt.Errorf("%w: %s holds %s", ErrTarget, dir, taken(names, lockName, false))
 	}
+	again := slices.Contains(names, pagefile.CopyDir)
 	if !osFiles {
-		if err := d.begin(); err != nil {
+		if err := d.begin(again); err != nil {
 			return nil, errors.Join(err, d.Discard())
 		}
 		return d, nil
@@ -114,7 +185,7 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 		d.lock.Unlock()
 		return nil, err
 	}
-	if err := d.begin(); err != nil {
+	if err := d.begin(again || slices.Contains(names, pagefile.CopyDir)); err != nil {
 		err = errors.Join(err, d.Discard())
 		d.lock.Unlock()
 		return nil, err
@@ -159,12 +230,22 @@ func (d *Dir) Discard() error {
 	if err := d.fsys.SyncDir(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
 	}
-	if len(errs) == 0 {
-		remove(filepath.Join(d.path, pagefile.CopyDir))
-	}
-	remove(wal.LockPath(d.wal))
-	if d.made {
-		remove(d.path)
+	if d.lost {
+		// The name of the directory may be lost. So the mark stays in it, and whoever takes the
+		// directory next makes the name anew.
+		if names, err := d.dirs.ReadDir(d.path); d.made && len(errs) == 0 && err == nil && taken(names, filepath.Base(wal.LockPath(d.wal)), true) == "" {
+			if err := RemoveAside(d.fsys, d.dirs, d.path); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else {
+		if len(errs) == 0 {
+			remove(filepath.Join(d.path, pagefile.CopyDir))
+		}
+		remove(wal.LockPath(d.wal))
+		if d.made {
+			remove(d.path)
+		}
 	}
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("remove the unfinished copy: %w", err)

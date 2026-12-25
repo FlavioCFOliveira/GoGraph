@@ -8,10 +8,12 @@ import (
 	"iter"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -615,6 +617,21 @@ func (b *builder) publish() error {
 	return nil
 }
 
+// discardLost ends [builder.discard] when the name of the directory may be lost: the name must
+// be made anew before a store is acknowledged under it. A directory that the build has made
+// goes away with its mark, and the next creation makes another. Any other one is not the
+// build's to remove, so its mark stays, and the opens refuse it as an uncommitted creation.
+func (b *builder) discardLost(tgt *target, errs []error) error {
+	names, err := b.fs.dirs.ReadDir(b.dir)
+	others := slices.ContainsFunc(names, func(n string) bool {
+		return n != stagingDirName && n != filepath.Base(wal.LockPath(walBaseName))
+	})
+	if err == nil && tgt.created && len(errs) == 0 && !others {
+		err = claimdir.RemoveAside(b.fs.data, b.fs.dirs, b.dir)
+	}
+	return errors.Join(append(errs, err)...)
+}
+
 // discard removes everything the failed build created in b.dir, and b.dir
 // itself when the build created it and nobody else has put anything there. When something
 // cannot be removed, the staging directory stays too, and the store opens refuse the
@@ -642,6 +659,9 @@ func (b *builder) discard(tgt *target) error {
 		keep(b.fs.dirs.RemoveAll(path))
 	}
 	keep(b.fs.data.SyncDir(b.dir))
+	if b.nameLost {
+		return b.discardLost(tgt, errs)
+	}
 	if len(errs) == 0 {
 		keep(b.fs.dirs.RemoveAll(b.staging))
 	}

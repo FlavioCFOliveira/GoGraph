@@ -21,14 +21,14 @@ import (
 // hookedFS calls back at two places of a backup.
 type hookedFS struct {
 	*pagefile.OSFS
-	made func(dir string)        // after the directory that holds dir was synced
+	made func(dir string)        // after a directory was made in dir
 	open func(path string) error // before a file is opened
 }
 
-func (h *hookedFS) SyncDir(dir string) error {
-	err := h.OSFS.SyncDir(dir)
+func (h *hookedFS) MkdirAll(dir string) error {
+	err := h.OSFS.MkdirAll(dir)
 	if h.made != nil {
-		h.made(dir)
+		h.made(filepath.Dir(dir))
 	}
 	return err
 }

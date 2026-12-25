@@ -275,6 +275,7 @@ whose process was killed, with `-cross` too.
 ```bash
 mv /var/lib/gograph/store /var/lib/gograph/store.damaged
 cp -Rp /backup/20261224T030000Z /var/lib/gograph/store
+sync
 ```
 
 Commits after the backup are not in it. Practise this before you need it.

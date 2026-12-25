@@ -125,6 +125,9 @@ type Options struct {
 	// Copied says that the files are a copy of a store: what the log tells of its own
 	// durability is about the original, so the open trusts none of it (secure.go).
 	Copied bool
+	// RenewControl publishes the control file once more before the open returns: the process
+	// that published it may have died in the fsync of its name (rmp #4053). [PagedVersion] only.
+	RenewControl bool
 }
 
 // ErrUncleanTail reports a log whose open-time scan stopped at a frame that
@@ -577,6 +580,14 @@ func openSegmented(walPath string, fsys walFS, dirFsync func(string) error, lat 
 		w.closeFiles()
 		return nil, err
 	}
+	if opts.RenewControl && version == PagedVersion {
+		c := w.ctl
+		if err := w.publishControl(&c, "wal.control.tmp-written-pre-rename", "wal.control.renamed-pre-dirfsync"); err != nil {
+			w.closeFiles()
+			return nil, err
+		}
+		w.ctl, w.marked = c, true
+	}
 	if err := w.settleLegacy(); err != nil {
 		w.closeFiles()
 		return nil, err
@@ -678,9 +689,10 @@ func legacyHasBytes(lfs LogFS, walPath string) (bool, error) {
 	return n > 0, nil
 }
 
-// attachSegments enumerates the segments, deletes interrupted spares, establishes the end of the log from a full validating
-// scan, truncates a benign torn tail, opens the active segment, and makes what
-// it found durable: the names of the segments and the end of the log.
+// attachSegments enumerates the segments, deletes interrupted spares,
+// establishes the end of the log from a full validating scan, truncates a
+// benign torn tail, opens the active segment, and makes what it found durable:
+// the names of the segments and the end of the log.
 //
 // It takes the end of the log as durable only after it has made it so ([Writer.secureEnd]).
 func (w *Writer) attachSegments(lfs LogFS, opts *Options) error {
@@ -2021,18 +2033,23 @@ func (w *Writer) removeLeftoversLocked() error {
 	if !w.marked || len(w.leftovers) == 0 {
 		return nil
 	}
+	var errs []error
+	var left []string
 	for _, p := range w.leftovers {
 		if err := w.fsys.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			metrics.IncCounter("store.wal.ReclaimSegments.errors", 1)
-			return fmt.Errorf("wal: remove leftover segment %q: %w", p, err)
+			left = append(left, p)
+			errs = append(errs, fmt.Errorf("wal: remove leftover segment %q: %w", p, err))
 		}
 	}
 	if err := w.dirFsync(w.leftovers[0]); err != nil {
-		metrics.IncCounter("store.wal.ReclaimSegments.errors", 1)
-		return fmt.Errorf("wal: fsync segment directory: %w", err)
+		errs = append(errs, fmt.Errorf("wal: fsync segment directory: %w", err))
+	} else {
+		w.leftovers = left
 	}
-	w.leftovers = nil
-	return nil
+	if len(errs) > 0 {
+		metrics.IncCounter("store.wal.ReclaimSegments.errors", 1)
+	}
+	return errors.Join(errs...)
 }
 
 // ReclaimSegments unlinks every segment whose frames all lie below the oldest
@@ -2055,9 +2072,6 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 	}
 	w.ctlMu.Lock()
 	defer w.ctlMu.Unlock()
-	if err := w.removeLeftoversLocked(); err != nil {
-		return 0, err
-	}
 	or := int64(w.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded
 	w.segMu.Lock()
 	if w.held {
@@ -2089,6 +2103,10 @@ func (w *Writer) ReclaimSegments() (int64, error) {
 		reclaimed = w.segs[0].start - victims[0].start
 		w.segMu.Unlock()
 		metrics.IncCounter("store.wal.ReclaimSegments.segments", uint64(len(victims)))
+	}
+	// Last, so that a leftover that cannot be removed does not keep the log from shrinking.
+	if err := w.removeLeftoversLocked(); err != nil {
+		return reclaimed, err
 	}
 	if w.ctl.Flags&ControlLegacyV1Pending != 0 {
 		if err := writeFileDurably(w.fsys, w.dirFsync, w.path, sealFrameBytes(LegacySeal{StoreID: w.storeID}),

@@ -375,6 +375,10 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 	}
 	txid, info, err := g.c.Status.Begin(ctx, t.flags&(mvcc.ImplicitTxBit|mvcc.BoundedTxBit))
 	if errors.Is(err, mvcc.ErrNoUndoStream) {
+		if cause := g.c.Rollback.Retrying(); cause != nil {
+			// Rollbacks hold the streams, and wait for what this error names (rmp #4054).
+			return fmt.Errorf("paged: begin write transaction: %w; rollbacks wait: %w%s", err, cause, g.c.heldText())
+		}
 		return fmt.Errorf("paged: begin write transaction: %w%s", err, g.c.heldText())
 	}
 	if err != nil {

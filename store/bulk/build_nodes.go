@@ -48,6 +48,7 @@ type builder struct {
 	dir       string
 	staging   string
 	published bool // the control file has been moved out of staging
+	nameLost  bool // the fsync that makes the name of dir durable failed
 	spoolPath string
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal

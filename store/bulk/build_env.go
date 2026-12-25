@@ -11,6 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
@@ -87,6 +88,13 @@ func (b *builder) open(ctx context.Context) error {
 	if err := b.fs.data.SyncDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: sync store directory: %w", err)
 	}
+	// Then the name of the store directory, when the mark is in it: a process that dies in an
+	// fsync that fails leaves a directory whose name a power failure takes away, whatever a
+	// later process syncs (rmp #4053). No open may take it for an empty directory.
+	if err := b.fs.data.SyncDir(filepath.Dir(claimdir.RealDir(b.dir))); err != nil {
+		b.nameLost = true
+		return fmt.Errorf("bulk: sync parent of build target: %w", err)
+	}
 	if err := b.fs.data.MkdirAll(b.scratch.dir); err != nil {
 		return fmt.Errorf("bulk: create scratch directory: %w", err)
 	}
@@ -99,7 +107,7 @@ func (b *builder) open(ctx context.Context) error {
 		return fmt.Errorf("bulk: open WAL: %w", err)
 	}
 	e.wal = w
-	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: b.fs.data, StoreID: w.StoreID(), Lineage: w.Control().Lineage, Weight: b.cfg.weight, Codecs: b.cfg.codecs}); err != nil {
+	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: createFS{b.fs.data, filepath.Dir(filepath.Clean(b.dir))}, StoreID: w.StoreID(), Lineage: w.Control().Lineage, Weight: b.cfg.weight, Codecs: b.cfg.codecs}); err != nil {
 		return fmt.Errorf("bulk: create data files: %w", err)
 	}
 	weight := b.cfg.weight
