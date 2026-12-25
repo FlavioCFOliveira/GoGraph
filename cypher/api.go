@@ -12017,62 +12017,27 @@ func projectionItemsAreScalar(items []ir.ProjectionItem) bool {
 // projection item from the morsel-parallel fused scan: an aggregate function
 // call, a non-deterministic / clock-dependent function
 // ([ir.IsNonDeterministicCall]),
-// an EXISTS/COUNT subquery, a pattern comprehension, a list comprehension, or a
+// a subquery, a pattern, a pattern comprehension, a list comprehension, or a
 // reduce (the latter two evaluate per element but are excluded conservatively so
 // the fused set stays the simple per-row pure-scalar shapes signed off).
 //
-// A zero-argument call to a temporal constructor is the clock form (rejected); the
-// argument-bearing form is pure (accepted), so the deny-set membership is gated on
-// len(Args) == 0 for the temporal names while rand/randomUUID reject unconditionally.
-func exprHasNonScalar(e ast.Expression) bool { // per-AST-node dispatch; no hidden branches
-	switch n := e.(type) {
-	case nil:
-		return false
-	case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery, *ast.PatternComprehension,
-		*ast.ListComprehension, *ast.ReduceExpr:
-		return true
-	case *ast.FunctionInvocation:
-		if ir.IsAggregateFunc(n.Builtin()) || n.CountStar {
+// It walks the whole of e and names the nodes that are safe; any other is not. It used to
+// name the unsafe ones and to descend by hand, so that a pattern comprehension in a map
+// projection was not seen, and the workers shared its evaluator (rmp #4117).
+func exprHasNonScalar(e ast.Expression) bool {
+	for node := range ast.Walk(e) {
+		switch n := node.(type) {
+		case *ast.FunctionInvocation:
+			if ir.IsAggregateFunc(n.Builtin()) || n.CountStar || ir.IsNonDeterministicCall(n) {
+				return true
+			}
+		case *ast.Variable, *ast.Parameter, *ast.Property,
+			*ast.BinaryOp, *ast.UnaryOp, *ast.CaseExpression, *ast.SubscriptExpr, *ast.SliceExpr,
+			*ast.ListLiteral, *ast.MapLiteral, *ast.MapProjection, *ast.LabelPredicate,
+			*ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral, *ast.NullLiteral:
+			// safe by itself; its parts are walked too
+		default:
 			return true
-		}
-		if ir.IsNonDeterministicCall(n) {
-			return true
-		}
-		for _, a := range n.Args {
-			if exprHasNonScalar(a) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return exprHasNonScalar(n.Left) || exprHasNonScalar(n.Right)
-	case *ast.UnaryOp:
-		return exprHasNonScalar(n.Operand)
-	case *ast.Property:
-		return exprHasNonScalar(n.Receiver)
-	case *ast.SubscriptExpr:
-		return exprHasNonScalar(n.Expr) || exprHasNonScalar(n.Index)
-	case *ast.SliceExpr:
-		return exprHasNonScalar(n.Expr) || exprHasNonScalar(n.From) || exprHasNonScalar(n.To)
-	case *ast.ListLiteral:
-		for _, el := range n.Elements {
-			if exprHasNonScalar(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, v := range n.Values {
-			if exprHasNonScalar(v) {
-				return true
-			}
-		}
-	case *ast.CaseExpression:
-		if exprHasNonScalar(n.Subject) || exprHasNonScalar(n.ElseExpr) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprHasNonScalar(alt.Condition) || exprHasNonScalar(alt.Consequent) {
-				return true
-			}
 		}
 	}
 	return false

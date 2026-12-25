@@ -762,6 +762,10 @@ deprecated before.
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
   least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
   were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
+- A pattern comprehension or a subquery in a map projection, as in `MATCH (n:A) RETURN n {.v, l: [(n)-->(m) | m.v]}`, is
+  evaluated by one goroutine. Over more nodes than `EngineOptions.ParallelScanThreshold` (50,000 by default) the workers
+  of the parallel scan shared its evaluator: the process ended with a concurrent map write or a panic, or a value was
+  wrong. v0.19.0 is affected (rmp #4117).
 - A variable that is not defined, an unknown function, an aggregate or a missing parameter in the `WHERE` of
   `COUNT { (n)-->(m) WHERE … }` is refused. The name counted as null and the count was 0, without an error, so
   `MATCH (n) WHERE COUNT { (n)-->(m) WHERE typo.v = 2 } = 0 DETACH DELETE n` deleted every node. So did a missing
