@@ -137,8 +137,8 @@ const (
 
 	// OpAddNode buffers an AddNode(key) mutation.
 	OpAddNode
-	// OpRemoveNode buffers a logical node removal (strips labels and
-	// properties; the mapper entry is permanent).
+	// OpRemoveNode buffers the deletion of a node, see [Tx.RemoveNode]. In a log
+	// of the previous engine it stripped the labels and properties.
 	OpRemoveNode
 	// OpRemoveNodeLabel buffers a RemoveNodeLabel(node, label) mutation.
 	// The label is carried in the Label field of the Op.
@@ -193,7 +193,9 @@ const (
 	// edge-no-tail body followed by the 8-byte handle.
 	OpRemoveEdgeInstanceByHandle
 
-	// Schema-DDL op kinds. They are appended AFTER the Stage-2 handle ops so
+	// Schema-DDL op kinds. [Tx.Commit] refuses them ([ErrNotSupportedByPagedStore]);
+	// what follows describes them in a log of the previous engine, which the
+	// migration reads. They are appended AFTER the Stage-2 handle ops so
 	// every pre-existing OpKind value keeps its stable wire identity; a WAL
 	// written by an older binary never carries these kinds, and a reader that
 	// predates them surfaces them as unknown kinds. Unlike every mutation kind
@@ -841,9 +843,14 @@ func (t *Tx[N, W]) AddNode(key N) error {
 	return nil
 }
 
-// RemoveNode buffers a logical node removal: strips all labels and properties
-// from key. The mapper entry is permanent; this op records the intent so WAL
-// replay can reproduce the stripped state.
+// RemoveNode buffers the deletion of the node key, with its labels and properties.
+// A key without a node is a no-op.
+//
+// The node must have no relationships by then: otherwise [Tx.Commit] fails with an
+// error that wraps paged.ErrNodeHasRelationships, and nothing of the transaction is
+// applied. Remove its relationships, those that end at it too, earlier in the same
+// transaction or in one before. A node added later under the same key is a new one,
+// without the labels and properties of the deleted node.
 func (t *Tx[N, W]) RemoveNode(key N) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1162,13 +1169,10 @@ func (t *Tx[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) error {
 	return nil
 }
 
-// CreateConstraint buffers an [OpCreateConstraint] schema change recording that
-// a constraint of the given kind, named name, is declared on (label).property.
-// The op carries no node endpoints and mutates no graph state on
-// [Tx.Commit]; its sole effect is the durable WAL record that
-// an open replays to re-register the constraint in the engine's
-// registry, so a constraint created before a crash survives recovery
-// (Durability + Consistency).
+// CreateConstraint buffers an [OpCreateConstraint], which no store accepts:
+// [Tx.Commit] fails with an error that wraps [ErrNotSupportedByPagedStore], and
+// nothing of the transaction is applied. Declare a constraint with the Cypher
+// statement CREATE CONSTRAINT.
 func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1178,11 +1182,8 @@ func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name s
 }
 
 // CreatePropertyTypeConstraint buffers an [OpCreateConstraint] of kind
-// [ConstraintPropertyType] (rmp #2202): a property-type constraint named name
-// on (label).property requiring the canonical type propertyType. Like
-// [Tx.CreateConstraint] it mutates no graph state; its effect is the durable
-// record recovery replays. propertyType is stored verbatim; validating and
-// normalising it is the caller's job (the Cypher engine does).
+// [ConstraintPropertyType]. [Tx.Commit] refuses it as it refuses
+// [Tx.CreateConstraint].
 func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyType string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1194,10 +1195,8 @@ func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyT
 	return nil
 }
 
-// DropConstraint buffers an [OpDropConstraint] schema change recording that the
-// constraint of the given kind, named name, on (label).property is removed. On
-// recovery the record suppresses an earlier [OpCreateConstraint] for the same
-// key. The op carries no node endpoints and mutates no graph state.
+// DropConstraint buffers an [OpDropConstraint], which [Tx.Commit] refuses as it
+// refuses [Tx.CreateConstraint]. Use the Cypher statement DROP CONSTRAINT.
 func (t *Tx[N, W]) DropConstraint(kind ConstraintKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1206,19 +1205,8 @@ func (t *Tx[N, W]) DropConstraint(kind ConstraintKind, label, property, name str
 	return nil
 }
 
-// CreateIndex buffers an [OpCreateIndex] schema change recording that a
-// secondary index named name of the given kind is declared on
-// (label).property. The op carries no node endpoints and mutates no graph
-// state on [Tx.Commit]; its sole effect is the durable WAL record that
-// an open surfaces as a recovered index DEFINITION, from which the
-// engine re-registers the index on reopen — so a user-created index survives a
-// crash and a restart.
-//
-// How the re-registered index is POPULATED is the engine's decision, not this
-// record's: it hydrates the index from the snapshot's indexes/<name>.bin payload
-// when recovery certified that payload still describes the recovered graph, and
-// otherwise re-backfills it by scanning. Either way the definition, and the
-// resulting contents, are the same.
+// CreateIndex buffers an [OpCreateIndex], which [Tx.Commit] refuses as it refuses
+// [Tx.CreateConstraint]. Use the Cypher statement CREATE INDEX.
 func (t *Tx[N, W]) CreateIndex(kind IndexKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1227,10 +1215,8 @@ func (t *Tx[N, W]) CreateIndex(kind IndexKind, label, property, name string) err
 	return nil
 }
 
-// DropIndex buffers an [OpDropIndex] schema change recording that the named
-// index is removed. On recovery the record suppresses an earlier
-// [OpCreateIndex] for the same name. The op carries no node endpoints and
-// mutates no graph state.
+// DropIndex buffers an [OpDropIndex], which [Tx.Commit] refuses as it refuses
+// [Tx.CreateConstraint]. Use the Cypher statement DROP INDEX.
 func (t *Tx[N, W]) DropIndex(name string) error {
 	if t.finished {
 		return ErrTxFinished

@@ -48,6 +48,10 @@ n, err = csv.Write(out, adj, csv.DefaultOptions())
 
 A third optional column is parsed as an `int64` edge weight.
 
+**A file that lost its end is often read without an error.** When it is cut inside the last row, the last key or the
+weight is wrong (`alice,bob,12` of `alice,bob,1234`), and the number of rows is right. Compare the size or a checksum of
+the file with those of the export.
+
 The byte cap (`Options.MaxBytes`) draws at most cap+1 bytes from the source; once exceeded, every later read fails with `ErrInputTooLarge` without reading.
 
 A node key containing a carriage return followed by a line feed (CR LF) is refused: `Write`, `WriteCtx`, `WriteStore` and `WriteStoreCtx` fail with `csv.ErrCRLFInKey`. The reader parses with `encoding/csv`, which removes the CR of every CR LF, inside a quoted field too, and CSV has no escape that could carry it (rmp #3761). A lone CR or LF in a key round-trips. In a file written by another tool, a CR LF inside a quoted field is read as LF.
@@ -140,6 +144,79 @@ One JSON object per line:
 `edgeproperty` records may stand between the two: parallel relationships have nothing
 else to tell them apart. Anywhere else it stops the import with
 `jsonl.ErrStrayEdgeProperty`. **Do not sort or filter the lines of such a file.**
+
+**A file that lost its end can look whole.** Cut inside a line it is refused; cut at the end of a line it is imported
+without an error, and what followed is missing. An export has one line for each record, so keep the number that
+`WriteStoreWithProps` returns and compare it with the number that `BuildStore` or `ImportStore` returns:
+
+```go
+// Command copyjsonl exports a store with int64 weights to a file and builds a
+// new store from it: copyjsonl STORE FILE NEW-STORE
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+func main() {
+	if len(os.Args) != 4 {
+		log.Fatal("usage: copyjsonl STORE FILE NEW-STORE")
+	}
+	written, err := export(os.Args[1], os.Args[2])
+	if err != nil {
+		log.Fatal(err)
+	}
+	read, err := build(os.Args[2], os.Args[3])
+	if err != nil {
+		log.Fatal(err)
+	}
+	if read != written {
+		log.Fatalf("%s is not whole: %d records of %d; remove %s", os.Args[2], read, written, os.Args[3])
+	}
+	fmt.Println("records:", read)
+}
+
+func export(dir, file string) (n int, err error) {
+	if _, err := os.Stat(dir); err != nil {
+		return 0, err // Open would create an empty store
+	}
+	opened, err := store.Open(dir, store.Options[string, int64]{
+		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { err = errors.Join(err, opened.Close()) }()
+	f, err := os.Create(file)
+	if err != nil {
+		return 0, err
+	}
+	n, err = jsonl.WriteStoreWithProps(f, opened.Paged())
+	return n, errors.Join(err, f.Sync(), f.Close())
+}
+
+func build(file, dir string) (int, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return jsonl.BuildStore(context.Background(), f, dir, 0)
+}
+```
+
+When the import runs somewhere else, send the number with the file. `ImportStore` has committed the records when it
+returns their number. For a store that holds other data, count the lines first: `wc -l FILE` gives the same number.
+
+GraphML needs no such check: a document without its end is refused.
 
 The reader/writer accept the `Record` shape and the writer
 suppresses HTML escaping so the output matches conventional JSON

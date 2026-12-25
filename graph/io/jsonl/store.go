@@ -288,6 +288,12 @@ func (sw *storeWriter) props(ctx context.Context) error {
 // the returned count is 0. RAM is independent of the input's size. It
 // returns the number of rows imported.
 //
+// A file that lost its end at the end of a line cannot be told from a whole one: it
+// is imported without an error. Compare the returned number with the one that
+// [WriteStoreWithProps] returned for the export. The rows are committed by then, so
+// for a store that holds other data count the lines of the file before the import: an
+// export has one for each record.
+//
 // Concurrency: ImportStore is safe to call concurrently with any reader or
 // writer of g; the import is serialisable against them.
 func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64], maxBytes int64) (int, error) {
@@ -313,7 +319,8 @@ func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64]
 // guard of [ReadWithPropsCappedCtx] — and writes it as a new paged store at
 // dir through the bulk builder (store/bulk.Build). dir must be absent or an
 // empty directory whose parent exists. The store is published atomically: on
-// any error nothing remains at dir. It returns the number of rows read.
+// any error nothing remains at dir. It returns the number of rows read; compare it
+// with the number of records of the export, as for [ImportStore].
 //
 // Node keys are encoded with txn.NewStringCodec and weights with
 // txn.NewInt64WeightCodec; open the store with those codecs. Nodes with their
