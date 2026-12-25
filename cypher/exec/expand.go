@@ -1208,7 +1208,7 @@ func (op *Expand) advanceRevEdge() (src, edge, dst int64, st edgeStatus) {
 // `()<-[r:T1]-()` counted BOTH slots and `()<-[r:T2]-()` counted NEITHER — a
 // silent over-count on one type and a silent zero on every other, while the
 // forward direction of the identical data was correct. That is the same class of
-// defect [revTypeAdmitSet] was built for on the shortestPath side (#2236): a
+// defect that shortestPath had (#2236): a
 // reverse-side type test that resolves the position first is either slow or
 // permissive, and permissive is indistinguishable from correct until someone
 // counts.

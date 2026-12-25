@@ -174,8 +174,8 @@ func parkUntil(ctx context.Context, release <-chan struct{}) error {
 	}
 }
 
-// TestSlowStepIsNotBlocked: a step that takes longer than the old 2 s
-// DefaultBlockTimeout but waits in no wait queue is reported finished at its
+// TestSlowStepIsNotBlocked: a step that takes longer than the 2 s after
+// which a step once counted as blocked, but waits in no wait queue is reported finished at its
 // launch point, not `<waiting ...>` (task 3488, D607: DD05 and AB02 flipped
 // under host load). The delay is real, not simulated: it is the property.
 func TestSlowStepIsNotBlocked(t *testing.T) {

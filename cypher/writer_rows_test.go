@@ -117,8 +117,7 @@ func TestWriteRows_LaterRowsObserveEarlierRows(t *testing.T) {
 
 // TestWriteRows_LaterStatementsObserveEarlierStatements is criterion 3's
 // across-a-transaction half. Every statement of one explicit write transaction
-// shares one stamp window and therefore one transaction id (lpg.Graph.LockBarrier
-// opens it, UnlockBarrier closes it), so statement N must see statements 1..N-1
+// has one transaction id, so statement N must see statements 1..N-1
 // even though none of them has committed.
 func TestWriteRows_LaterStatementsObserveEarlierStatements(t *testing.T) {
 	t.Parallel()

@@ -162,7 +162,7 @@ type bindMeta struct {
 // those maps carried, and its entry in the closure's scalar-use analysis.
 //
 // The variable's position in the walk is also its slot in the [expr.RowContext]
-// the plan builds: [rowBindPlan.layout] names slot i after vars[i].name, so the
+// the plan builds: the plan's row schema names slot i after vars[i].name, so the
 // per-row path stores by index and never by name (rmp #2876).
 type boundVar struct {
 	name string
@@ -506,7 +506,7 @@ func (b *buildOpts) allocBindPlan() *rowBindPlan {
 // it does not spell — yields the ungated plan, exactly as before.
 //
 // A named variable is loaded exactly as the ungated plan loads it, because
-// [populateRowCtx], [relLazyRoute] and [buildEdgeProps] treat a needsWholeNode use
+// [populateRowCtx] treats a needsWholeNode use
 // as no use at all; the plan differs only by the variables it omits, which the
 // expression cannot read. Its contexts are always built on fresh slots (see
 // [rowBindPlan.fresh]).

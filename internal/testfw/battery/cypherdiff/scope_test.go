@@ -64,7 +64,7 @@ var scopeShapes = []string{
 }
 
 // scopeGates are the families of defects that are open, by the shape of the
-// reduced statement ([cyphergen.ScopeQuery.Family]). Remove a line when its fix
+// reduced statement (package cyphergen, scope_family.go). Remove a line when its fix
 // is merged: the duel then fails on the family again.
 var scopeGates = map[string]string{}
 

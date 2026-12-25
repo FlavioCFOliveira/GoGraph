@@ -348,7 +348,7 @@ type buildOpts struct {
 	// nodeResolver backs [expr.LazyNodeValue] for the lazy node-materialisation
 	// fast path. It is created once per build (it depends only on the graph) and
 	// shared across every row and every node column, so the lazy path costs no
-	// per-row resolver allocation. nil until first use; see [bopts.lazyResolver].
+	// per-row resolver allocation. nil until first use; see [lazyResolver].
 	nodeResolver expr.NodeResolver
 	// relResolver backs [expr.LazyRelationshipValue] for the lazy
 	// relationship-materialisation fast path (rmp #2388). Like nodeResolver it
@@ -1295,16 +1295,9 @@ type EngineOptions struct {
 	// wired into the planner.
 	DisableParallelScan bool
 
-	// DisableParallelBackfill turns OFF the morsel-parallel phase-2 of a
-	// CREATE INDEX backfill ([Engine.backfillNodeHashIndex]). When false (the
-	// default) a backfill over at least backfillParallelMinNodes nodes is
-	// partitioned across a bounded worker pool (capped at GOMAXPROCS); setting it
-	// true forces the serial single-goroutine backfill. The two paths populate
-	// byte-identical index contents (insertion is set-semantic and
-	// order-independent), so this exists for the differential test that proves
-	// serial and parallel backfill agree, and as an operational escape hatch. It
-	// never changes durability or the registered index — only the backfill's
-	// internal concurrency.
+	// DisableParallelBackfill has no effect: the store builds an index itself, and
+	// the engine backfill whose parallel phase this switched off was removed with
+	// the previous in-memory engine. The field stays for source compatibility.
 	DisableParallelBackfill bool
 
 	// DisableAdjacencyCountRewrites turns OFF both runtime rewrites that answer a
@@ -2745,7 +2738,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 // the parallel tier, and the result-memory budget.
 //
 // It is the SINGLE build path for reads. [Engine.Run] calls it to execute, and
-// the plan-rendering surfaces ([Engine.ExplainPhysical], [Engine.Profile]) call
+// the plan-rendering surfaces ([Engine.Explain], [Engine.Profile]) call
 // it to render, so a rendered plan cannot diverge from the plan that runs. That
 // divergence was a real defect in both directions (rmp #2222): the old
 // IR-based rendering reported NodeByIndexSeek where a label scan ran, and
@@ -3645,7 +3638,7 @@ func explainWithIndexesNode(
 		// delta. It passes indexSeekEnabled: true and a nil delta — i.e. it renders the
 		// access path the plan WOULD take with nothing pending — because this renderer
 		// is reached from the EXPLAIN paths, which plan against a fresh COMMITTED
-		// snapshot in the first place ([Engine.explainPrefixed] passes a nil pinned view
+		// snapshot in the first place (with a nil pinned view
 		// for a statement inside an open write transaction, cypher/exectx.go). Making
 		// the rendered access path depend on a delta the rendering does not read the
 		// graph through would make the tree disagree with itself, not agree with the
@@ -3812,7 +3805,7 @@ func guardDDLLength(query string) error {
 // A CREATE/DROP CONSTRAINT on a WAL-backed engine is made durable: after the
 // in-memory registry change succeeds, a typed constraint op is appended to the
 // WAL and fsynced, so the schema change survives a crash and is re-registered
-// by [store/recovery.Open] (audit gap H1). A CREATE CONSTRAINT also validates
+// when the store is opened (audit gap H1). A CREATE CONSTRAINT also validates
 // the pre-existing data and seeds the UNIQUE value-set by scanning the graph,
 // so a constraint added to a non-empty dataset is enforced rather than silently
 // inert (audit gap H2). The whole constraint sequence runs under the engine's
@@ -3841,7 +3834,7 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 	return e.runPagedDDL(ctx, pg, ddlPlan, params)
 }
 
-// runDDLOpCounted is [Engine.runDDLOp] with the schema effect this statement applied
+// runDDLOpCounted runs op, with the schema effect this statement applied
 // (#2212). record, when non-nil, is invoked on the returned Result's counters after the
 // DDL has succeeded, so Bolt can report indexes-added / constraints-added and the
 // driver's ContainsUpdates is true for a schema write.
@@ -3858,7 +3851,7 @@ func (e *Engine) runDDL(ctx context.Context, query string, params map[string]exp
 // chooses the recorder, so the caller owns that decision. This godoc used to claim the
 // opposite — that "an IF NOT EXISTS / IF EXISTS statement that resolved to a no-op is
 // counted by its operator reporting nothing to count" — and DROP INDEX was the standing
-// counter-example: both branches of [Engine.runDropIndex] passed the indexes-removed
+// counter-example: both of its branches passed the indexes-removed
 // bump unconditionally, so `DROP INDEX <missing> IF EXISTS` reported indexesRemoved: 1
 // across an index listing that was identical before and after (rmp #2818). The operator
 // absorbed the IF EXISTS; it reported nothing to this function either way.
@@ -3920,17 +3913,14 @@ func applyDDLOp(ctx context.Context, op exec.Operator) error {
 // SITES, not of this helper (rmp #2824). Every site was re-read when this was written,
 // and each reaches this function only on a branch that applied the effect:
 //
-//   - [Engine.runCreateBTreeIndex] and [Engine.runCreateHashIndex] return
-//     [emptyDDLResult] on an IF NOT EXISTS absorbed by an existing index;
-//   - [Engine.runCreateConstraint] does the same for an already-registered constraint;
+//   - CREATE INDEX and CREATE CONSTRAINT (paged_ddl.go) return [emptyDDLResult] on an
+//     IF NOT EXISTS absorbed by an existing index or constraint;
 //   - [Engine.dropConstraintLocked] resolves the NAME first and returns [emptyDDLResult]
 //     when it resolves to no constraint, so its IF EXISTS absorption never reaches here
 //     (which is why DROP CONSTRAINT never had the #2818 defect — rmp #2820).
 //
-// [Engine.runDropIndex] is the one path that could not be written this way: its operator
-// absorbs IF EXISTS internally, so the statement cannot be diverted before the operator
-// runs. It takes the [Engine.runDDLOpCounted] route with [dropIndexCounter] instead,
-// which suppresses the counter for the same outcome (rmp #2818).
+// [Engine.dropPagedIndex] is the exception: it takes the [Engine.runDDLOpCounted] route,
+// whose recorder suppresses the counter when no index was removed (rmp #2818).
 func countedDDLResult(count func(*exec.QueryCounters)) *Result {
 	r := emptyDDLResult()
 	r.counters = &exec.QueryCounters{}
@@ -3942,7 +3932,7 @@ func countedDDLResult(count func(*exec.QueryCounters)) *Result {
 // INDEX: the indexes-removed bump when an index was actually removed, and nil —
 // which records NOTHING — when it was not (rmp #2818).
 //
-// Both branches of [Engine.runDropIndex] used to pass the bump unconditionally,
+// Both branches of DROP INDEX used to pass the bump unconditionally,
 // so `DROP INDEX <missing> IF EXISTS` reported indexesRemoved: 1 while the index
 // listing was byte-identical before and after. The counter is the statement's
 // report of the effect it APPLIED, so an absorbed IF EXISTS reports nothing —
@@ -6930,10 +6920,8 @@ func (s *lpgLabelResolver) ResolveLabelCountAsOfContext(ctx context.Context, nam
 }
 
 // ResolveLabelCountPlan implements [labelPlanCounter]: the count a plan-choice site
-// reads (rmp #3010). It is the O(1) exact count when that answers; otherwise the
-// exact snapshot count through the statement's cancellable, memoised correction
-// while the graph's history backlog is at most [planExactBacklog]; otherwise —
-// or when the statement is cancelled meanwhile — the O(1) upper bound.
+// reads (rmp #3010). It is the exact count at the snapshot, or an unbounded, inexact
+// figure when that count fails or the statement is cancelled meanwhile.
 func (s *lpgLabelResolver) ResolveLabelCountPlan(name string) (int64, bool) {
 	ps := pagedOf(s.g)
 	// Paged engine (task 3458): the durable counter, or — when it declines
@@ -10887,9 +10875,6 @@ func buildOperatorRec(
 		}
 		if len(p.RelTypes) > 0 {
 			cfg.EdgeType = p.RelTypes[0]
-			// The FILTER is not set here: it travels with the adjacency, resolved at
-			// execution time by [expandAdjacencySource], because it is keyed to that
-			// adjacency's edge positions (rmp #2317).
 		}
 		// Cyphermorphism: pass the schema columns of every sibling
 		// relationship variable already bound in this MATCH pattern so
@@ -11046,7 +11031,7 @@ func buildOperatorRec(
 		//  1. A Projection is DESTRUCTIVE. buildIRProjection's post-projection
 		//     reset deletes every key it does not keep and rebases the survivors
 		//     to 0..len(items)-1, so a body ending in a RETURN (which
-		//     [ir.existsSubPlan] must translate — the other half of #2779) wipes
+		//     the translator of package ir must translate — the other half of #2779) wipes
 		//     the outer variables out of the map, or rebinds one of their names to
 		//     an inner-side index. Downstream reads of an outer variable then land
 		//     on a slot the forwarded outer row does not carry, and evaluate to
@@ -12143,9 +12128,7 @@ func tryBuildParallelScanProject(
 			}
 			// Screen on the CHEAP count before materialising anything.
 			//
-			// A gate must cost less than the decision it informs — the same rule
-			// [exactIntersectionCardinality] states for the multi-label sibling, and
-			// for the same measured reason. newLabelWalker below obtains the label's
+			// A gate must cost less than the decision it informs. newLabelWalker below obtains the label's
 			// bitmap, and obtaining it CLONES the label's live set; the threshold is a
 			// strict card > parallelScanThreshold (50 000 by default), so every graph
 			// smaller than that paid a full clone for an answer that was always "no"
@@ -12510,55 +12493,6 @@ func (b *buildOpts) forWorker() *buildOpts {
 // the wrong slots. pendingPathPred is worse than useless: it is keyed by path
 // variable NAME, so an inner shortestPath() binding a path variable the outer plan
 // also named would consume the OUTER clause's pending predicate.
-//
-// # Why the adjacency cache IS carried
-//
-// csrPairCache — and, since rmp #2251, the relationship-type column stored inside
-// it — was added to the allowlist by rmp #2646, and the reason it is safe is
-// precisely the reason the fields below are not: IT IS NOT KEYED TO A SCOPE. Every
-// field this function omits is keyed either to the OUTER ROW LAYOUT (a column
-// index, or a path-variable name) or to *ir node pointers belonging to the OUTER
-// plan, so carrying it would have the inner build read the wrong slot or gate on
-// the wrong node. This one is keyed to [csrPairKey] — {epoch, startTS, versioned}
-// — which describes GRAPH STATE. A scope has no bearing on it: the pair the inner
-// Expand needs at a given epoch and start timestamp IS the pair the outer one
-// needs. The type is documented safe for concurrent use, so sharing it across the
-// boundary adds no new contract.
-//
-// It used to be TWO caches: the pair, and a separate per-relationship-type-set LRU
-// holding the position-keyed filter map. rmp #2251 replaced that map with a
-// type-set-independent column stored beside the pair, so there is one cache to
-// carry where there were two, and one mutex on the per-outer-row path where there
-// were two.
-//
-// What this fixes is a per-outer-row Θ(V+E) rebuild. [exec.Expand.Init] runs once
-// per outer row under Apply and resolves its adjacency through the closure
-// [expandAdjacencySource] returns, so with the field nil every outer row rebuilt
-// the forward CSR, its reverse transpose, and the whole per-slot type resolution.
-// MEASURED on a fixture with out-degree pinned at 1:
-// `MATCH (a:P) RETURN a.sid, COUNT { MATCH (a)-[:R]->(:P) }` performed exactly one
-// pair build and one filter build PER ROW — 250 of each at n=250, 500 at n=500 —
-// which fitted a complexity exponent of 1.924 against the 1.0 every sibling shape
-// fits. TestSubqueryAdjacencyRebuild_ScalesWithGraph is the structural gate.
-//
-// Three properties survive the change, and none of them rests on the caches being
-// absent:
-//
-//   - FRESHNESS (#2317) is unaffected because resolution still happens at
-//     EXECUTION time — this changes what the closure finds in the cache, never
-//     when the closure runs — and because the cache key IS the freshness token: a
-//     change of the topology changes the key's epoch component, and the pair and
-//     its position-keyed type column miss and rebuild TOGETHER, which is what
-//     keeps #2293 sound.
-//   - A WRITE TRANSACTION still shares nothing (#2446). Both entry points refuse
-//     independently of this allowlist: [csrPairCachedAt] and
-//     [csrPairAndColumnCachedFor] each test [viewCarriesOwnWrites] before
-//     consulting the cache. A statement that writes therefore keeps the per-row
-//     rebuild, which is also why the freshness case above is protected by
-//     EXCLUSION and not merely by the key.
-//   - PLAN SHAPE is untouched. The field is read by no recogniser and no gate, and
-//     every consumer of it runs after the plan exists: the adjacency closures
-//     [expandAdjacencySource] and [intersectAdjacencySource] return.
 //
 // # What it carries, and what it deliberately does not
 //
@@ -14036,7 +13970,7 @@ func newAggregationEval(
 		// so that materialisation was pure waste. A CPU profile of
 		// examples/26_social_scale_bench attributed 17.16% of ALL samples to
 		// buildRelationshipValueFromRow, reached only from populateRowCtx, of which
-		// 46.8% was buildEdgeProps alone.
+		// 46.8% was building the property map alone.
 		//
 		// analyseNodeScalarUse runs ONCE at build time and a bailout restores the
 		// previous eager path exactly. The context is populated with a nil arena
@@ -16434,12 +16368,9 @@ func buildRowCtx(row exec.Row, bp *rowBindPlan) expr.RowContext {
 // is exactly what needsWholeNode records. Omitting a variable, and gating one
 // used only through scalar shapes, are sound on any caller.
 //
-// Enforcement lives at two points, and both must keep the needsWholeNode term:
-// [upgradeNodeIDToValuePartial] for nodes, and [relLazyRoute] for relationships,
-// whose needsWholeNode check is the ONLY thing standing between collect(r) and a
-// partially-materialised relationship in a result row. Such a value would not
-// merely serialise a truncated property map: it also carries a reference to the
-// pinned ReadView past the end of the query.
+// Enforcement for nodes is [upgradeNodeIDToValuePartial], which must keep the
+// needsWholeNode term: without it collect(n) could put a partially materialised
+// node, which also holds the statement's read view, in a result row.
 func buildRowCtxWithUse(row exec.Row, bp *rowBindPlan) expr.RowContext {
 	slots := make([]expr.Value, bp.rs.width)
 	// arena nil: this path allocates fresh slots (escaping/eager callers) and so
@@ -16638,7 +16569,7 @@ func evalRowPooledOwned(e ast.Expression, row exec.Row, bp *rowBindPlan, params 
 
 // populateRowCtx fills slots (which the caller sized to bp.rs.width and cleared)
 // with the row's variable bindings: slots[i] receives the value of the walk's
-// i-th variable, the slot [rowBindPlan.layout] names after it, and stays nil when
+// i-th variable, the slot the plan's row schema names after it, and stays nil when
 // the variable is unbound. It is the shared core of [buildRowCtxWithUse] and the
 // pooled non-escaping evaluation sites.
 //
@@ -18920,7 +18851,7 @@ func buildScalarPassthroughChunkFiller(srcCol int) exec.ChunkColumnFiller {
 // for a scalar-property projection `var.propName` whose receiver node occupies
 // CHUNK column nodeChunkCol of the source batch (#1704 P3). For a row whose source
 // cell is a resolvable int64 NodeID it reads the raw property and routes it exactly
-// as [fillScalarProperty] does — plain scalar unboxed, everything else through the
+// as [pagedFillScalarProperty] does — plain scalar unboxed, everything else through the
 // canonical converter — so the sink value is byte-identical to the row path. For a
 // source cell that is not a resolvable int64 NodeID (a non-int64 column, an
 // out-of-graph id) it boxes the whole source row and defers to the item's
@@ -20483,8 +20414,7 @@ func (a *execLabelAdapter) ResolveLabelsCardinality(names []string) (uint64, boo
 // ResolveLabelsBitmap satisfies [exec.LabelIntersectResolver] by delegating the
 // k-way label AND to the underlying resolver when it supports one (#2133). A
 // resolver that does not — a stub in a unit test — yields an empty bitmap, and
-// the planner never selects the intersection path for it because
-// [labelIntersectResolverFor] declines first.
+// the planner never selects the intersection path for it.
 func (a *execLabelAdapter) ResolveLabelsBitmap(names []string) *roaring64.Bitmap {
 	if isect, ok := a.labelSrc.(exec.LabelIntersectResolver); ok {
 		return isect.ResolveLabelsBitmap(names)
@@ -20719,15 +20649,6 @@ func (e *Engine) runInTxAttempt(ctx context.Context, sess *lpg.Session[string, f
 	return e.runInTxPaged(ctx, pg, sess, entry, params, prof, stmtNow)
 }
 
-// setMutatorWriteTx hands a write adapter the transaction its statement is
-// running as, so every read it makes resolves through that transaction rather
-// than through the graph's ambient slot (rmp #2304).
-//
-// It is a type switch over the two write adapters for the same reason
-// [mutatorCounters] is: those are the only mutators that carry a transaction at
-// all, and a read-only mutator reaching here would have nothing to do with the
-// handle. Silently ignoring anything else is therefore the correct behaviour and
-// not a swallowed error.
 // attachWriteProfile captures the measured plan of a PROFILED writing statement
 // onto r (rmp #2790); with no profiler it does nothing.
 //
@@ -20748,8 +20669,7 @@ func attachWriteProfile(r *Result, op exec.Operator, prof *exec.Profiler) {
 // statement: the node walker and the label resolver the physical builder reads
 // the graph through. Both are two-word values whose only per-statement content
 // is the writer view, so allocating them fresh inside the bracket cost two
-// mallocs per commit for nothing (rmp #2339). The write adapters carry one
-// inline and hand it back through [mutatorBuildScratch].
+// mallocs per commit for nothing (rmp #2339).
 type buildScratch struct {
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver

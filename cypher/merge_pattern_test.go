@@ -331,7 +331,7 @@ func TestMergePattern_NonLiteralRelationshipProperty(t *testing.T) {
 // cycle, and that a second identical MERGE issued against the REPLAYED graph
 // still matches the whole pattern rather than duplicating it — the latter
 // exercises the same __cx_merge_<hex> global-counter reseed
-// ([seedGlobalNodeCounter]) that [CreateNode]/[Merge] already rely on across
+// that [CreateNode]/[Merge] already rely on across
 // a process boundary (rmp #1460), now also exercised by MergePattern's own
 // fresh-node minting.
 func TestMergePattern_WALDurability(t *testing.T) {

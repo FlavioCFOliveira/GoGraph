@@ -463,8 +463,8 @@ func (p *pipeline[N, W]) sideProps(st *scanState, dir byte) []bulk.Property {
 }
 
 // foldGroup folds the two directions of the current handle group, h ≠ 0 of
-// an unordered pair lo < hi, into one relationship lo→hi (legacy_fold.go
-// foldLegacyPair), after the conflict checks of legacyConflicts.
+// an unordered pair lo < hi, into one relationship lo→hi , after the
+// conflict checks, as the previous engine's recovery did.
 func (p *pipeline[N, W]) foldGroup(st *scanState) error {
 	f, r := &st.arcs[dirFwd], &st.arcs[dirRev]
 	var (

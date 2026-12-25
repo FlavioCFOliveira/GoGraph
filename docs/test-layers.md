@@ -1448,4 +1448,4 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: the layers, tags, timeouts, budgets, `make` targets and file names; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-25 against commit `67091c9b`: the text on the CPU time of `./cypher` was read again; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

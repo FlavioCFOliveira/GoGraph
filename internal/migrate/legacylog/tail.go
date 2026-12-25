@@ -6,7 +6,7 @@ package legacylog
 // The migration replays the WAL tail written after the old store's last
 // snapshot into the paged store it built from that snapshot. Only this package
 // knows the op-record layouts (frame versions 2-4, op markers V2/V3/V4), and
-// its replay core ([replayWALInto]) applies them to an in-memory lpg.Graph. The
+// the previous engine's replay applied them to an in-memory graph. The
 // scan below walks the same frames with the same grouping and the same
 // classification of every stop reason, but decodes each committed transaction
 // into typed [txn.Op] values and hands it to a callback instead of applying it.
@@ -256,8 +256,8 @@ type tailScan[N comparable, W any] struct {
 	closed     int
 }
 
-// run is the frame loop of [ScanTail]; it mirrors [replayWALInto] frame by
-// frame, with decode-and-deliver in place of apply.
+// run is the frame loop of [ScanTail]; it mirrors the previous engine's replay
+// frame by frame, with decode-and-deliver in place of apply.
 func (s *tailScan[N, W]) run(ctx context.Context, r wal.FrameSource) error {
 	crossed, belowPending := s.redo < 0, 0
 	frameIdx := 0
@@ -465,7 +465,7 @@ func (s *tailScan[N, W]) decodeOp(dst []txn.Op[N, W], op *Op) ([]txn.Op[N, W], b
 }
 
 // decodeTypedBody decodes the body of op after its two endpoints, following the
-// layouts [applyDecodedOp] and its by-handle helpers walk, and appends the
+// layouts the previous engine wrote, and appends the
 // typed op(s). A kind that no build of the previous engine wrote is refused.
 func decodeTypedBody[N comparable, W any](dst []txn.Op[N, W], op *Op, src, dstKey N, rest []byte, wcodec txn.WeightCodec[W]) ([]txn.Op[N, W], bool) {
 	base := txn.Op[N, W]{Kind: op.Kind, Src: src, Dst: dstKey}

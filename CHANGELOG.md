@@ -2,7 +2,11 @@
 All notable changes to GoGraph are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
-
+- Exports and imports of a paged store that do not hold it in memory: `WriteStore` in `graph/io/csv`, `dot`, `graphml` and
+  `jsonl`, `WriteStoreWithProps` in the last two, and `ImportStore` and `BuildStore` in all but `dot`. `WriteStore` fails
+  with `ErrLossy`, which names what the format cannot carry; `Options.AllowLoss` of CSV and DOT allows it. New errors:
+  `ErrGeneratedKey`, `graphml.ErrElementTooLarge` and `ErrLateEdgeData`, and `jsonl.ErrStrayEdgeProperty`
+  (rmp #4062, #4069, #4070).
 ## [Unreleased]
 
 ### Breaking changes since v0.19.0
@@ -119,6 +123,17 @@ no second type on a relationship. Address a relationship by its handle.
   accepted, with `csv.ErrRecordTooLarge` and its line, or that of the quote that is not closed. Set
   `csv.Options.MaxRecordBytes` or `gograph-import -max-record` to accept longer ones. `gograph-import` also refuses a row
   of more than 262,144 cells (rmp #4030).
+- The writers of `graph/io` refuse what their readers would refuse: a line of JSON Lines or an element of GraphML of more
+  than 128 MiB (`jsonl.MaxLineBytes`, `graphml.MaxElementBytes`), a CSV row over `csv.Options.MaxRecordBytes`, and a
+  list nested deeper than the reader accepts. `ReadWithProps` of GraphML and JSON Lines has no limit for the whole file
+  any more, as its memory does not grow with it; pass one to `ReadWithPropsCappedCtx` for untrusted input. The bounds
+  are in [docs/io.md](docs/io.md#bounds) (rmp #4062).
+- **v0.19.0 reads a file that this version exports and drops the relationship types without an error**, and from GraphML
+  the relationship properties too; it refuses JSON Lines with relationship properties. Files of v0.19.0 are read as
+  before (rmp #4069).
+- An import refused files that the export had written without an error: a JSON Lines record of more than 16 MiB, and a
+  GraphML file with more than 65,536 property names or as many values in one node. Reader and writer have the same
+  bounds now; see *Breaking changes*. Earlier versions are affected (rmp #4062).
 - `store/wal.Writer.MarkCheckpoint` takes, as a second argument, the position up to which the log is durable (rmp
   #3996).
 - Values that were changed without an error on their way in or out are refused or kept
@@ -138,6 +153,20 @@ no second type on a relationship. Address a relationship by its handle.
   - The JSON Lines reader refuses a lone surrogate escape (`\ud800`), and GraphML refuses it in labels and
     lists; it became U+FFFD. Both refuse a list element that is not a pair of strings.
   - The DOT writers refuse a node key that is not valid UTF-8; its bytes became U+FFFD.
+
+**Bolt server.**
+
+- `bolt/server` refuses a message of more than 16 KiB from a client that is not logged in, with
+  `Neo.ClientError.Request.Invalid`, and closes the connection; the limit was `MaxMessageBytes` (16 MiB). 73
+  connections without credentials could hold 2 GB of memory for 30 s, again and again. Set
+  `Options.MaxUnauthenticatedMessageBytes` for larger credentials (rmp #4051).
+- `bolt/server.Options.MaxInboundDecodeBytes` also counts messages that wait to be handled and the
+  text and parameters of a `RUN` until its result ends. A server under pressure now refuses a statement with
+  `Neo.TransientError.General.OutOfMemoryError`, which drivers retry, where its memory grew without a limit
+  before: one connection could hold more than 1 GB in one transaction. A result that was read to its end no
+  longer keeps its parameters until `COMMIT`. A message of several chunks needs about twice its size from this
+  limit; one configured below that refuses it. A message refused while it arrives is answered with the same
+  error; the connection was closed without one (rmp #4051).
 
 **Removed packages.** `store/bulkimport`; use `store/bulk.Build` or `cmd/gograph-import`. Outside the API that
 [docs/semver.md](docs/semver.md) defines: `cmd/sim`, `cmd/sim-xrelease-helper`, `bench/csrorder` and `examples/`.
@@ -373,7 +402,7 @@ deprecated before.
   in memory (rmp #4030):
   - A header of 200,000 columns is read in a fraction of a second; it took 23 to 58 s.
   - An interrupt takes effect within a row, also while the header is read.
-  - A quote that is never closed is refused at the new limit of a record (under *Changed*). Such a file of 300 MB took
+  - A quote that is never closed is refused at the new limit of a record (see *Breaking changes*). Such a file of 300 MB took
     1.3 GB of memory.
   - Many labels on one key no longer take a time that grows with their square: 60,000 took 5.5 s. A key with more
     than 65,535 labels, which was refused at the end, is refused there.
@@ -475,17 +504,6 @@ deprecated before.
   15 min in the middle of a message or of reading a response, is closed. Before, neither had a limit.
   Idle connections after `LOGON` are not affected. Set `Options.AuthTimeout` or `Options.StallTimeout`
   to change them, or to `NoTimeout` for the old behaviour (rmp #3989, #3990).
-- **Breaking:** `bolt/server` refuses a message of more than 16 KiB from a client that is not logged in, with
-  `Neo.ClientError.Request.Invalid`, and closes the connection; the limit was `MaxMessageBytes` (16 MiB). 73
-  connections without credentials could hold 2 GB of memory for 30 s, again and again. Set
-  `Options.MaxUnauthenticatedMessageBytes` for larger credentials (rmp #4051).
-- **Breaking:** `bolt/server.Options.MaxInboundDecodeBytes` also counts messages that wait to be handled and the
-  text and parameters of a `RUN` until its result ends. A server under pressure now refuses a statement with
-  `Neo.TransientError.General.OutOfMemoryError`, which drivers retry, where its memory grew without a limit
-  before: one connection could hold more than 1 GB in one transaction. A result that was read to its end no
-  longer keeps its parameters until `COMMIT`. A message of several chunks needs about twice its size from this
-  limit; one configured below that refuses it. A message refused while it arrives is answered with the same
-  error; the connection was closed without one (rmp #4051).
 - `bolt/server`: after the refusal of a message that is too large, does not fit in the memory limit, is nested too
   deeply or cannot be decoded, the session is `FAILED`: the messages sent behind it are `IGNORED` until `RESET`, and
   an open transaction is rolled back. Before, the `PULL` that drivers send with a `RUN` was a protocol error, and
@@ -577,28 +595,17 @@ deprecated before.
   affected (rmp #4026).
 - `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
   `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
-- **The exports lost relationship types and relationship properties without an error.** GraphML and JSON Lines carry both
-  now, and an import brings them back: a field `reltype` and records `edgeproperty` in JSON Lines, keys and `<data>` of
-  the edges in GraphML. `csv.WriteStore`, `dot.WriteStore`, and `WriteStore` of the other two fail with `ErrLossy`,
-  which names what they cannot carry; `Options.AllowLoss` of CSV and DOT allows it. **v0.19.0 reads a new file and
-  drops the relationship types without an error**, and from GraphML the relationship properties too; it refuses JSON
-  Lines with relationship properties. Files of v0.19.0 are read as before. What each format holds is in
+- `WriteWithProps` of GraphML and JSON Lines lost relationship types and relationship properties without an error. Both
+  formats carry them now, and an import brings them back: a field `reltype` and records `edgeproperty` in JSON Lines,
+  keys and `<data>` of the edges in GraphML. What each format holds is in
   [docs/io.md](docs/io.md#what-a-format-carries). Earlier versions are affected (rmp #4069).
 - A GraphML file of another tool: the declared data of an edge were ignored and are now properties of the relationship.
   A value that does not fit its declared type stops the import, as it does on a node (rmp #4069).
 - Two exports joined into one file were read as one graph, and nodes that have nothing in common became one, with the
   labels of both and the properties of the last. Cypher numbers its nodes from one in every graph (`__cx_1`, ...), so
-  both files hold the same keys. A second node record with such a key is refused with `ErrGeneratedKey`; other keys are
-  merged as before. `ImportStore` refuses such a key also when the store has it, and
-  `gograph-import` two rows of it. Two CSV files that are joined cannot be
-  told apart: see [docs/io.md](docs/io.md#merging-with-the-nodes-of-a-store). Earlier versions are affected (rmp #4070).
-- An import refused files that the export had written without an error. JSON Lines had a limit of 16 MiB for a line on
-  the side of the reader only, so a longer value could not be read back; GraphML had one of 65,536 property names, and
-  of as many values in one node. Both sides have the same bounds now, 128 MiB for a line or an element, and an export
-  refuses what is over them: `jsonl.MaxLineBytes`, `graphml.MaxElementBytes`, `graphml.ErrElementTooLarge`. The CSV
-  writers refuse a row over `Options.MaxRecordBytes`. `ReadWithProps` of both formats has no limit for the whole file
-  any more, as its memory does not grow with it; pass one to `ReadWithPropsCappedCtx` for untrusted input. The bounds
-  are in [docs/io.md](docs/io.md#bounds). Earlier versions are affected (rmp #4062).
+  both files hold the same keys. A second node record with such a key is refused with `ErrGeneratedKey`, and by
+  `gograph-import` too; other keys are merged as before. Two CSV files that are joined cannot be told apart: see
+  [docs/io.md](docs/io.md#merging-with-the-nodes-of-a-store). Earlier versions are affected (rmp #4070).
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).
@@ -624,19 +631,6 @@ deprecated before.
   to its square. 64 nested `CASE` took 3 s to parse, 240 nested `NOT (` 10 s, and 154 nested `CALL` 10 s to
   plan. In a statement that is refused as it stands and has more than 32 of the words `CASE`, `NOT`, `ALL`,
   `ANY`, `NONE` and `SINGLE`, a variable with such a name needs backticks (rmp #4007).
-- `gograph-migrate` refuses a store of which a part is missing (a log segment, `wal.control`, the snapshot's manifest or
-  one of its components, or a snapshot left in `snapshot.bak`), and one whose log ends inside a record or a transaction.
-  It could publish the rest as the whole store, without a word. `-accept-torn-tail` migrates the second kind and reports
-  where the log ends (rmp #4024).
-- `gograph-migrate` compares the counts in the manifest of a snapshot of v0.18.0 or v0.19.0 with what it reads and refuses
-  a difference. Its summary has a second line with the nodes, relationships, labels, properties, constraints and indexes
-  counted in the new store (rmp #4024).
-- Two runs of `gograph-migrate` with one `-scratch` directory, on stores of the same base name, no longer delete each
-  other's files: each works in a private folder of random name (rmp #4024).
-- A Cypher statement outside an explicit transaction, a DDL statement included, no longer returns the error of
-  its context when its write is already committed. It did when the context ended while the commit waited for
-  earlier commits to become visible, so a caller that ran it again applied the write twice. The wait is now
-  finished without the context (rmp #4002).
 - A log segment that could not be prepared, for example on a full disk, no longer stops the store at a later
   commit with `file exists`. On Linux an `fdatasync` that a signal interrupts is repeated (rmp #3994).
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at

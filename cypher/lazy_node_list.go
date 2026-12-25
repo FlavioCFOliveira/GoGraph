@@ -9,7 +9,7 @@ package cypher
 // map, every label — although a statement often reads the list only through
 // properties of its elements. Q032 of the Portal BASE catalogue reads
 // `collect(DISTINCT c)` with `reduce(total = 0.0, x IN cs | total + x.price)`:
-// 1.26 GiB allocated at N=1, 1.21 GiB of it in nodePropsToExprMap under the
+// 1.26 GiB allocated at N=1, 1.21 GiB of it building property maps under the
 // collect argument (q-fixes-prof/n1/allocs). rmp #3335 carries the list as ids
 // when size() or UNWIND are its only readers; any other reader kept it whole.
 //
@@ -17,7 +17,7 @@ package cypher
 //
 // On a read-only statement at a pinned snapshot ([buildOpts.pinnedRead]) the
 // argument of collect(n), n a plain node binding, is a DETACHED
-// [expr.LazyNodeValue]: the node id plus a [listNodeResolver] over the
+// [expr.LazyNodeValue]: the node id plus a [pagedListNodeResolver] over the
 // statement's read view, which answers a property or label read on its own and
 // builds the whole node on request ([expr.NodeMaterializer]). A list rmp #3335
 // carries as ids keeps that form.
@@ -74,7 +74,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// pagedListNodeResolver is [listNodeResolver] on the paged engine (task 3456):
+// pagedListNodeResolver answers the reads of a lazy node of a list (task 3456):
 // single reads through [pagedNodeResolver], the whole node as
 // [pagedUpgradeNodeID] builds it, all at the statement's snapshot. Safe for
 // concurrent use.

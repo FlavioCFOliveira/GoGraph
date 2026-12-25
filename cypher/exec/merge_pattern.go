@@ -163,7 +163,7 @@ func (h *mergePatternHop) storageOrder(i int) (srcIdx, dstIdx int) {
 // walking from a chain position's key: forward only for a plain hop,
 // reverse only when reversed, or both when undirected. Shared by
 // [MergePattern.expandCandidates] (neighbour walk) and
-// [MergePattern.hopMultiplicity] (parallel-edge count) so the two stay in
+// [MergePattern.appendHopInstances] (parallel-edge count) so the two stay in
 // lockstep.
 func (h *mergePatternHop) directions() (checkForward, checkReverse bool) {
 	return h.undirected || !h.reversed, h.undirected || h.reversed
@@ -184,7 +184,7 @@ type MergePattern struct {
 	// [MergeActionEvalKey]) to a per-row RHS evaluator for a non-literal
 	// ON CREATE / ON MATCH SET expression targeting any chain node or hop
 	// relationship variable (e.g. `ON MATCH SET n.num = n.num + 1`). nil
-	// when every action's RHS is a literal. See [MergePattern.applyAction].
+	// when every action's RHS is a literal. See [MergePattern.applyItems].
 	onCreateEvals map[string]ValueEvalFn
 	onMatchEvals  map[string]ValueEvalFn
 
@@ -545,7 +545,7 @@ func (op *MergePattern) WithSetAllActions(onCreate, onMatch []MergeSetAllAction)
 
 // applySetAllAction applies one whole-entity SET action to the chain node OR
 // chain relationship it names (resolved via b), dispatching on the target
-// variable exactly as [MergePattern.applyAction] does for the per-property
+// variable exactly as [MergePattern.applyItems] does for the per-property
 // form.
 //
 // The relationship arm used to be absent: a relationship target was skipped as

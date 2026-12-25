@@ -100,7 +100,7 @@ var dropIndexCounterSteps = []dropIndexStep{
 }
 
 // TestDropIndexIfExists_CounterIsAppliedNotAttempted_InMemory drives the
-// no-store branch of runDropIndex.
+// store-less engine.
 //
 // It fails on the pre-fix engine at the very first step: `DROP INDEX
 // missing_idx IF EXISTS` reported indexesRemoved = 1 with SHOW INDEXES empty

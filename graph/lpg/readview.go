@@ -147,7 +147,7 @@ func nodePropertyScalarHintedAny(view any, id uint64, keys []string, h *scalarse
 
 // nodePropertyScalarHinted is [ReadView.NodePropertyScalarByID] for keys[0]
 // through the caller-owned position memo h, which is bound to this view (rmp
-// #3346): see [Graph.nodePropertyScalarHintedAsOf].
+// #3346).
 func (v *ReadView[N, W]) nodePropertyScalarHinted(id graph.NodeID, keys []string, _ *scalarseam.Hint) (PropertyScalar, bool) {
 
 	pv, ok := v.g.bPropByID(v.snap, v.paged, id, keys[0])
@@ -170,8 +170,7 @@ func nodePropertyScalarsHintedAny(view any, id uint64, keys []string, h *scalars
 }
 
 // nodePropertyScalarsHinted is [ReadView.NodePropertyScalarsByID] through the
-// caller-owned position memo h, which is bound to this view (rmp #3342): see
-// [Graph.nodePropertyScalarsHintedAsOf].
+// caller-owned position memo h, which is bound to this view (rmp #3342).
 func (v *ReadView[N, W]) nodePropertyScalarsHinted(id graph.NodeID, keys []string, _ *scalarseam.Hint, out []PropertyScalar, present []bool) {
 
 	v.g.bScalars(v.snap, v.paged, id, keys, out, present)
@@ -562,7 +561,7 @@ func (v *ReadView[N, W]) OutDegreeByTypeBoundedByID(_ graph.NodeID, _ LabelID, _
 }
 
 // OutDegreeMatchingBoundedByID counts id's live out-edges whose far endpoint
-// satisfies farOK at this view's instant, capped at limit.
+// satisfies the given function at this view's instant, capped at limit.
 func (v *ReadView[N, W]) OutDegreeMatchingBoundedByID(
 	_ graph.NodeID, _ LabelID, _ bool, _ int, _ func(graph.NodeID) bool,
 ) (int, bool) {

@@ -204,7 +204,7 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 //
 // # Why this test exists here, and the negative finding it carries
 //
-// rmp #2354's technical requirements also asked for `hadLabel` — the adapter's
+// rmp #2354's technical requirements also asked for hadLabel — the former adapter's
 // pre-call check at cypher/api.go SetNodeLabel/RemoveNodeLabel — to be resolved
 // through the committing transaction's view (HasNodeLabelInTx) rather than the raw
 // graph, so a peer's uncommitted label add could not suppress this transaction's
@@ -216,13 +216,13 @@ func TestLabelStore_ConflictIsAttributedInMVCCStats(t *testing.T) {
 // divergence means node n's delta chain carries a head that does not belong to this
 // transaction, and the now-unconditional conflict test dooms the transaction for
 // exactly that reason. A doomed transaction never reaches the NOT NULL check, so the
-// suppression the requirement aimed at cannot occur. `hadLabel` was therefore left
+// suppression the requirement aimed at cannot occur. That check was therefore left
 // as the raw read: it is the read the PHYSICAL undo journal wants, since the journal
 // un-applies eager mutations on the shared structure and so must describe what this
 // transaction actually did to it.
 //
-// One thing that measurement did surface, and it is why the ErrUndoFailed assertion
-// exists in assertLabelStoreConflict: with the tx-visible read the journal records
+// One thing that measurement did surface, and it is why assertLabelStoreConflict
+// also requires that the undo did not fail: with the tx-visible read the journal records
 // an inverse for a write that never happened, that inverse is then REFUSED at replay
 // — and cypher/undo_record.go discards its error (`_ = m.wv.SetNodeLabel(...)`), so
 // the rollback reports success either way. The final state came out right by
@@ -378,7 +378,7 @@ func TestLabelStore_ConcurrentRemove(t *testing.T) {
 //
 // The conflict backstop exists in two places, because two code paths drive the write
 // bracket themselves: cypher/exectx.go for ExplicitTx.Commit, and cypher/api.go
-// commitUnderBarrier for the autocommit RunInTx path. The tests above all go through
+// for the autocommit RunInTx path. The tests above all go through
 // ExplicitTx, so without this one half the fix is unpinned — and it is the half the
 // common caller uses.
 //
@@ -496,9 +496,8 @@ func TestLabelStore_DifferentNodesDoNotConflict(t *testing.T) {
 // TestLabelStore_PeerUncommittedLabelDoesNotSuppressNotNullCheck closes the second
 // consequence of the same raw read (audit GAP-2).
 //
-// The adapter's pre-check `hadLabel := a.g.HasNodeLabel(n, label)` is a raw
-// present-time read, and cypher/undo_record.go recordSetNodeLabel returns EARLY
-// when it is true — which would remove the node from this transaction's
+// The pre-check of the previous engine's adapter was a raw present-time read, and
+// nothing was recorded when it was true — which would remove the node from this transaction's
 // commit-time NOT NULL check. A peer's UNCOMMITTED add of the constrained label
 // could therefore let a violating state through.
 //

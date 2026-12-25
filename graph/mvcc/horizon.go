@@ -96,7 +96,7 @@ import (
 // The cost is up to 128 KiB per [Horizon], allocated lazily in 8 KiB pages of 64
 // slots as concurrency demands them (rmp #3168; see horizon_pages.go): a graph
 // read by one goroutine at a time holds one page.
-// TestHorizon_ExhaustionCliffAtCapacity pins the capacity so it cannot regress
+// TestHorizon_CapacityIsPinned pins the capacity so it cannot regress
 // silently.
 const horizonSlots = 1024
 
@@ -395,7 +395,7 @@ func (h *Horizon) Publish(slot int, startTS uint64) {
 // the watermark UNDER-REPORT for that window, and an under-reporting watermark is
 // indistinguishable from the one corruption that matters. Measured: with the
 // residue in place the watermark was seen to move BACKWARDS 1 734 to 4 165 times
-// per 30-second run of TestIsolation_ApplyAtomically_View_NoPartialReads, all of
+// per 30-second run of a test of concurrent readers and writers, all of
 // it benign, which left no way to assert the invariant that a live reader is never
 // passed (rmp #2420).
 //
@@ -520,8 +520,8 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 // would be assuming in the unsafe direction. The window is one store wide, and since
 // [Horizon.Leave] invalidates the timestamp it is the ONLY state in which an occupied
 // slot reads zero — so this branch is what makes the returned watermark either exact
-// or "reclaim nothing", never a stale value from a previous occupant. That is the
-// property [MVCCStats.WatermarkRegressions] rests on.
+// or "reclaim nothing", never a stale value from a previous occupant. That is what
+// makes a watermark that moves backwards a defect.
 func (h *Horizon) Oldest(fallback uint64) uint64 {
 	// THE FALLBACK IS A CEILING, NOT A DEFAULT, and that is a correctness fix
 	// (rmp #2420).

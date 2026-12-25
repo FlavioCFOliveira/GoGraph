@@ -98,8 +98,7 @@ var planBuilderFrames = []string{
 // The comparison is by SUFFIX because runtime.CallersFrames reports fully
 // qualified names ("github.com/…/cypher.newSchemaWalk"). An equality test here
 // matched nothing, counted every derivation as zero, and made this gate pass on
-// a tree it had not examined — the exact failure mode
-// [TestSchemaWalkGateIsNotBlind] now rules out.
+// a tree it had not examined without a word.
 func isPlanBuildStack(frames []string) bool {
 	for _, f := range frames {
 		for _, want := range planBuilderFrames {

@@ -125,7 +125,7 @@ func applyWholeEntityValueToNode(
 // a property or an all-literal map of the relationship (rmp #2510).
 //
 // Each write names the instance ([editEdgeProps]) and counts one +properties. This is
-// the rule [MergePattern.applyRelAction] and [SetAllProperties] use.
+// the rule [MergePattern.applyItems] and [SetAllProperties] use.
 func applyWholeEntityValueToEdge(
 	mut GraphMutator,
 	targetVar, srcKey, dstKey string,

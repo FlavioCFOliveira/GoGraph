@@ -13,9 +13,7 @@ import (
 )
 
 // runWithDeadline runs fn and fails the test if it does not return within d. A
-// timeout is the signature of a held visibility barrier (a writer that errored
-// inside ApplyAtomically without releasing visMu would wedge every later reader
-// and writer), so this watchdog turns a deadlock into a clear test failure
+// timeout is the signature of a lock that a failed writer left held, so this watchdog turns a deadlock into a clear test failure
 // instead of a hung run.
 func runWithDeadline(t *testing.T, d time.Duration, what string, fn func()) {
 	t.Helper()
@@ -137,7 +135,7 @@ func TestConcurrent_ParallelBackfill_NoStarvation(t *testing.T) {
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
 
-	// Seed > backfillParallelMinNodes (8192) labelled+named nodes so CREATE INDEX
+	// Seed more than 8192 labelled+named nodes so CREATE INDEX
 	// engages the parallel backfill phase.
 	const n = 12_000
 	if _, err := eng.RunInTxAny(ctx, fmt.Sprintf("UNWIND range(1, %d) AS i CREATE (:P {name: 'p' + toString(i)})", n), nil); err != nil {

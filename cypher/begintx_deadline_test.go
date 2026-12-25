@@ -37,9 +37,8 @@ import (
 // indefinitely on a contended acquisition and a direct call would burn the whole
 // package timeout instead of failing with a message. rmp #2305 retired the last
 // acquisition BeginTx made, so it cannot block and the helper had no callers left;
-// it is deleted rather than kept for a case that no longer exists. The property it
-// protected now lives at the statement seam, in
-// [TestExplicitTxExec_HonoursDeadlineUnderAnExclusiveBarrierHolder].
+// it is deleted rather than kept for a case that no longer exists. A wait
+// bounded by the deadline is now the statement's concern.
 
 // beginTxFixture builds a small engine with a few nodes to read.
 func beginTxFixture(t *testing.T) (*lpg.Graph[string, float64], *cypher.Engine) {

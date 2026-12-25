@@ -13,8 +13,7 @@ package cypher
 //     reads.
 //
 // Before this fix each was populated by its own read of the LIVE graph — the
-// value-set from [Engine.scanLabelProperty], the index from
-// [Engine.backfillNodeHashIndex] — and the live graph carries an explicit
+// value-set and the index each by a scan of its own — and the live graph carries an explicit
 // transaction's EAGER, UNCOMMITTED mutations. [ExplicitTx.Rollback] then
 // discarded that transaction's [exec.IndexBuffer] WITHOUT inverting it, correctly,
 // since the buffer describes changes that were never fanned out to any index — so
@@ -52,10 +51,9 @@ package cypher
 //
 // The backfill now runs through a read view bound to ONE snapshot, opened INSIDE
 // the visibility barrier, and it RECORDS THE VALUES IT READS into a
-// [uniqueValueSeed] that the value-set is then seeded from. So the two structures
+// seed that the value-set is then seeded from. So the two structures
 // come not merely from the same instant but from the SAME READ of each node, and
-// cannot disagree about a node even in principle. See [uniqueValueSeed] and
-// [Engine.createConstraintLocked].
+// cannot disagree about a node even in principle.
 //
 // The VALIDATION scan reads committed state as well since rmp #2946; an open
 // transaction's eager duplicate is refused at its own commit instead — see

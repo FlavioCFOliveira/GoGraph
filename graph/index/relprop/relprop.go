@@ -40,7 +40,7 @@
 //
 // # Concurrency
 //
-// An Index is safe for concurrent use. Reads ([Index.Seek], [Index.SeekRange],
+// An Index is safe for concurrent use. Reads ([Index.SeekString], [Index.SeekStringRange],
 // [Index.SeekType], [Index.Count], [Index.Unresolved]) take no lock: the trees
 // publish immutable copy-on-write snapshots and the endpoint table is a
 // sync.Map, whose reads of stable keys are lock-free. Writes serialise on one

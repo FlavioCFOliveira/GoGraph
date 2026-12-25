@@ -1020,4 +1020,4 @@ under concurrent load.
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: every metric name, in both directions; the descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-25 against commit `b581f3d6`: every metric name, in both directions, and the metrics of undo and purge that changed; the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

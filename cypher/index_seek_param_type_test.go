@@ -15,7 +15,7 @@ package cypher_test
 //     is accepted and a String parameter is rejected (symmetric with the
 //     pre-existing rejection of an Integer parameter against a String-keyed
 //     property — see TestRun_ParamTypeMismatch_Error).
-//   - tryNewHashSeek declines a seek whose value kind does not match the index
+//   - the previous engine's planner declined a seek whose value kind does not match the index
 //     key type, so a type-incompatible *literal* (which the parameter type
 //     check never sees) falls back to scan+filter and yields zero rows per
 //     openCypher, instead of failing at operator Init.

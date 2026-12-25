@@ -55,7 +55,7 @@ const (
 	PropBlockMaxBytes = pagefile.PropBlockMaxBytes
 	// MaxValueBytes bounds every length the codec writes or accepts: a string,
 	// byte array, list count, list element or chain. It matches the bound of
-	// the current durable engine (store/txn checkWALValueLen, MaxUint32).
+	// the previous durable engine (MaxUint32).
 	MaxValueBytes = math.MaxUint32
 	// outOfLine is the bit set on the kind byte of an out-of-line value (§8.4).
 	outOfLine = 0x80

@@ -662,7 +662,7 @@ import (
 //     VarLengthExpand) report only their own (RelVar, ToVar) additions
 //     from [LogicalPlan.Vars]; a non-recursive `child.Vars()` therefore
 //     missed leading-bound nodes (e.g. the NodeByLabelScan beneath a
-//     chain of Expands). [newOptionalInnerCtx] and the
+//     chain of Expands). The inner context of an OPTIONAL MATCH and the
 //     [matchPattern] boundVars seed now use the new [collectAllVars]
 //     helper that walks the whole plan subtree, so OPTIONAL MATCH and
 //     multi-pattern MATCH correctly classify the leading node of a

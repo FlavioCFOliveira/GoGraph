@@ -4,7 +4,7 @@ package expr
 // cache (improvement I6, task #1237).
 //
 // These are white-box tests (package expr) so they can drive the unexported
-// regexCache directly: count compilations through the compileFn seam, assert
+// regexCache directly: count compilations, assert
 // the boundedness invariant, and verify match/invalid-pattern semantics match
 // the previous regexp.MatchString behaviour. End-to-end behaviour through
 // Eval(`=~`) is covered alongside, using the shared cache.

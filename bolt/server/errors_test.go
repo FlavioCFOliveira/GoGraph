@@ -228,7 +228,7 @@ func TestFailureCode(t *testing.T) {
 		},
 		{
 			// rmp #2819: a constraint violation carrying the SENTINEL only and
-			// no typed error, exactly as cypher/api.go validatePreExisting
+			// no typed error, exactly as the engine
 			// builds its NOT NULL refusal. The typed-error row above this table
 			// covers the UNIQUE arm; this one covers the arm errors.As misses.
 			name: "exec.ErrConstraintViolation sentinel-only",

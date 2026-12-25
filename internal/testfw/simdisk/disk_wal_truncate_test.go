@@ -12,7 +12,7 @@ import (
 // This file proves, over the in-memory [Disk], that a segmented WAL writer
 // built via wal.OpenFS reclaims log space by unlinking whole segments: the
 // control-file write, the segment rollover and the unlink all route through
-// [simWALFS], so the reclaimed state is durable in the in-memory image and
+// the disk, so the reclaimed state is durable in the in-memory image and
 // survives a crash (docs/design-wal-v2.md §2.4, rmp #2195).
 
 // TestWAL_OpenFS_ReclaimSegmentsOverSimDisk appends three frames, durably syncs

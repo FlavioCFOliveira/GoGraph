@@ -137,7 +137,7 @@ type ChainStoreConfig struct {
 	Dyn *DynStore
 	// Pack enables packed chains for writes that ask for them
 	// ([ChainWrite.Pack]): the store's format is 1.1
-	// ([pagefile.FileHeader.PacksChains]). It requires Dyn.
+	// or later. It requires Dyn.
 	Pack bool
 }
 

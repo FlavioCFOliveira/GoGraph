@@ -314,11 +314,15 @@ the [CHANGELOG](../CHANGELOG.md). Identifiers from `id()` change.
 | Write transactions at one time | 256 (`paged.Options.Streams`), fewer with a small budget; more wait, and fail after 5 s in which none ended | [persistence.md §5.2](persistence.md#52-admission) |
 | Write transactions behind the oldest open one | 65,536, then writes fail | [persistence.md §5.5](persistence.md#55-undo-space-and-retention) |
 | Undo records | 8 GiB (`UndoSpaceLimit`); one transaction 2 GiB (`MaxTxUndoBytes`) | [persistence.md §3.1](persistence.md#31-options) |
+| Changes of one transaction | bounded by its undo records and by the counters it changes; do a large delete in parts | [operations-larger-than-ram.md](operations-larger-than-ram.md#per-transaction-limits) |
 | Text of a statement | 1 MiB; 20,000 steps; 2,000 levels of an expression | [cypher.md](cypher.md#statement-size) |
 | Result of a statement | 10,000,000 rows, 1 GiB | [cypher.md](cypher.md#resource-budgets) |
-| Labels of one node | 65,535 | [migration-v1.md](migration-v1.md#limits-of-the-new-store) |
+| Labels of one node | 65,535; more than 32 cost the planner its exact counts | [cypher.md](cypher.md#nodes-with-more-than-32-labels) |
 | Label, type, property name | 65,535 bytes | [bolt.md](bolt.md#common-error-codes) |
 | Constraints and indexes | one label and one property; no relationship constraints; 4,080 indexes and UNIQUE constraints together | [cypher.md](cypher.md) |
+| Names in a schema statement | shorter than the names of data | [cypher.md](cypher.md#create-index) |
+| Values and messages over Bolt | bounded in nesting and in size, more tightly before the login | [bolt.md](bolt.md) |
+| Import and export files | bounded for one line, element or record | [io.md](io.md#bounds) |
 | Users | one check of name and password; no roles | [bolt.md](bolt.md) |
 | Encryption of the files | none; use an encrypted disk | no package implements it |
 | Platforms | Windows and 32-bit systems are not supported | [semver.md](semver.md#supported-platforms) |
@@ -327,4 +331,4 @@ Before you go live, read the checklist in [SECURITY.md](../SECURITY.md#checklist
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: the program, its limits, the backup, the check, the restore and the migration were run; the thresholds of §5 are proposals and were not measured.*
+*Last reviewed: 2026-12-25 against commit `b581f3d6`: the program, the backup, the check of a backup and of a killed store, the restore and the migration were run again, and the table of §9 was compared with the code; the thresholds of §5 are proposals and were not measured.*

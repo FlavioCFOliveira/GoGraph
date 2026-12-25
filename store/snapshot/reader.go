@@ -15,7 +15,7 @@ import (
 // or shorter than expected.
 var ErrCorrupted = errors.New("snapshot: directory corrupted")
 
-// LoadedCSR is the result of [LoadCSR] / [Open]: the parsed CSR
+// LoadedCSR is the result of opening a snapshot: the parsed CSR
 // arrays plus the manifest entry that produced them.
 type LoadedCSR struct {
 	CSR      CSRReadback

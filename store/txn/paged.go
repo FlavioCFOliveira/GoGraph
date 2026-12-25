@@ -70,8 +70,7 @@ type PagedBackend[N comparable, W any] interface {
 // graph's lpg skeleton, which carries its backend — and validates property
 // values with; it may be nil. opts.Codec is required; opts.WeightCodec may be
 // nil (then [Tx.AddEdge] refuses a non-zero weight with [ErrNoWeightCodec]);
-// opts.ResumeTxnSeq is ignored, because a paged store mints no transaction
-// sequence. maxTxnOps: 0 selects [DefaultMaxTxnOps] and [MaxTxnOpsUnlimited] disables the cap.
+// maxTxnOps: 0 selects [DefaultMaxTxnOps] and [MaxTxnOpsUnlimited] disables the cap.
 //
 // A paged store has no WAL writer of its own and no node-id reservation
 // annex: ids come from the paged engine's dense allocators, and durability is

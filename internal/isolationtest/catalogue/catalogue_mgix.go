@@ -8,8 +8,7 @@ package catalogue
 // Every row of this file runs through the Cypher engine alone. The lpg API has
 // none of the shapes these rows exercise: it has no MERGE, the UNIQUE and NOT
 // NULL constraints are the Cypher engine's registry, and a secondary index is
-// maintained only by the change fan-out the Cypher engine drives at commit (see
-// lpg.ErrIndexedRawWrite). A write made through the lpg API on an indexed graph
+// maintained only by the change fan-out the Cypher engine drives at commit. A write made through the lpg API on an indexed graph
 // is therefore either refused or invisible to the index by contract, so an lpg
 // arm would test that contract rather than the row.
 //

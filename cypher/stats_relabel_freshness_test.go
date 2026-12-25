@@ -8,9 +8,8 @@ package cypher
 // # What was wrong
 //
 // [statsSnapshotFresh] screened a most-common-value count on Δ, the accumulated
-// write counter, and Δ is bumped from ONE place: the four
-// [recordStatsNodePropertyWrite] call sites in cypher/api.go, all on the node-property
-// write path. A `REMOVE p:Person` writes no property, so it passes none of them, and
+// write counter, and Δ is bumped on ONE path: the
+// node-property writes. A `REMOVE p:Person` writes no property, so it passes none of them, and
 // the snapshot stayed pristine by every counter it maintains while its MCV entry
 // became an arbitrary over-count. Measured at rmp #2785 on the seedStaleMCVGraph
 // shape, 990 of 1400 :Person rows taken out of the predicate by each of the four

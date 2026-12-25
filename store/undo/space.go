@@ -76,8 +76,7 @@ import (
 // page is refused once the limit is reached.
 
 // Admission backoff of [Store.Begin] under space pressure: the bounded wait of
-// the current engine's vacuum (graph/lpg/mvcc_vacuum.go vacuumWaitYields,
-// vacuumWaitSleeps, vacuumWaitSleep).
+// the previous in-memory engine's vacuum.
 const (
 	admitYields = 256
 	admitSleeps = 64

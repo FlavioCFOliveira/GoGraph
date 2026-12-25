@@ -19,7 +19,7 @@ import (
 // through the seeder. Each lpg call is made to fail here the way the module
 // really refuses it: a token longer than lpg.MaxTokenLen, or a direct write onto
 // an object another transaction holds an uncommitted write on
-// (lpg.ErrDirectWriteConflict). A seeder that swallowed an error would hand a
+// (mvcc.ErrSerializationConflict). A seeder that swallowed an error would hand a
 // benchmark a silently incomplete fixture.
 
 // longToken is one byte past the longest label, type or key lpg accepts.

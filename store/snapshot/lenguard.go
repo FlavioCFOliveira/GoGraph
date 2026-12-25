@@ -18,7 +18,7 @@ import (
 // more than a locally nicer name.
 //
 // It reaches the caller from every snapshot component writer, and from there
-// out through the checkpointer, whose phase-2 writeSnapshot failure returns
+// out through the checkpointer, whose phase-2 write failure returned
 // BEFORE the phase-3 WAL prefix truncation. That ordering is the whole point of
 // the guard: the refusal happens at the one choke point where the WAL still
 // holds the data, so an unwritable value costs a failed checkpoint and an
@@ -64,10 +64,8 @@ const maxStringTableLen = 1 << 20
 // bound.
 //
 // The refusal therefore now happens at COMMIT, where the caller can still act on
-// it: store/txn declares this same number as maxSnapshotPerRecordCount
-// (handle_record_count.go) and rejects the transaction before it mints a
-// sequence. This constant and that one are pinned to each other by
-// TestSnapshotPerRecordCountCapAgreement_2784, so neither can be moved alone.
+// it: the previous engine's store/txn declared this same number and rejected the
+// transaction before it minted a sequence.
 // The check here remains, as the writer's half of the reader's ceiling and as
 // the backstop for any path that reaches capture without passing store/txn.
 const maxPerRecordCount = 1 << 20

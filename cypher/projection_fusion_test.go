@@ -16,7 +16,7 @@ package cypher
 //     number of contexts they built before — for the fast paths, none at all.
 //
 //  3. THE PER-EXPRESSION LAZY GATE SURVIVES. rmp #2388 pinned the gate as per
-//     EXPRESSION ([TestLazyRelationshipGateIsPerExpressionNotPerQuery]), so a body
+//     EXPRESSION, so a body
 //     mixing a field extractor with a scalar read of the same variable must NOT be
 //     collapsed onto one materialisation level. Fusion declines there, and the
 //     decline is asserted rather than assumed.
@@ -322,8 +322,8 @@ func TestProjectionFusionLeavesSingleItemAndFastPathsAlone(t *testing.T) {
 // 3. The per-expression lazy gate survives
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestProjectionFusionDeclinesWhenItWouldDemoteAnItem is the counterpart to
-// [TestLazyRelationshipGateIsPerExpressionNotPerQuery]. Each shape below mixes, in
+// TestProjectionFusionDeclinesWhenItWouldDemoteAnItem pins the gate per
+// expression. Each shape below mixes, in
 // ONE body, two uses of the SAME variable that want DIFFERENT materialisation
 // levels. Fusion must decline: the shared level would have to be the more eager of
 // the two, which is sound but measurably worse, and rmp #2388 bought that

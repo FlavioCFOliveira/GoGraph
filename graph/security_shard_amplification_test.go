@@ -49,8 +49,7 @@ import (
 // secDeriveShardZeroKeys brute-forces n distinct string keys that all
 // route to mapper shard 0 under the FNV-1a scheme. Acceptance is
 // 1/MapperShardCount per candidate, so n in the low thousands is cheap
-// (well under a few hundred ms). It mirrors shapegen.computeShardZeroKeys
-// but stays inside package graph to avoid the import cycle.
+// (well under a few hundred ms).
 func secDeriveShardZeroKeys(tb testing.TB, n int) []string {
 	tb.Helper()
 	m := NewMapper[string]()

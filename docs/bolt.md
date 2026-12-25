@@ -1111,7 +1111,7 @@ behind a build tag:
 go test -tags=drivercompat -run TestDriverCompatibility -v ./bolt/server/
 ```
 
-The position at the time of this review (2026-12-24, commit `e11ab547`) is **PASS=32,
+The position at the time of this review (2026-12-25, commit `67091c9b`) is **PASS=32,
 FAIL=4, DEGRADED=1** against a floor of 32. Temporal (rmp #2200) and `Point2D`
 (rmp #2048) parameters round-trip. Each remaining failure is a known gap with a
 cause:
@@ -1137,4 +1137,4 @@ cause:
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: every section was read again and compared with `bolt/server`; the driver suite and the programs were run. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-25 against commit `67091c9b`: the sections that changed since `e11ab547` were read again and compared with `bolt/server`, the others were compared at `e11ab547`; the driver suite and the programs were run again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

@@ -19,8 +19,8 @@ package cypher_test
 //     pairwise path: the per-pair store changed while the instance's bag —
 //     which reads route through — kept the pre-SET map.
 //
-// Both write paths are covered: the store-less lpgMutatorAdapter and the
-// WAL-backed walMutatorAdapter.
+// Both write paths are covered: an engine without a store and an
+// engine on a store.
 //
 // Layer: short. goleak-clean (engines/graphs are local; the WAL writer is
 // closed via t.Cleanup).

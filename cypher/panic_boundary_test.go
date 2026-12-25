@@ -147,9 +147,8 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 	eng, _ := newBoomWALEngine(t)
 
 	probe := withPanicProbe(t, func() {
-		// boom() is evaluated during exec.Run, which RunInTx executes inside the
-		// ApplyAtomically barrier AFTER the store's single-writer transaction is
-		// opened — exactly the window in which the writer mutex could leak.
+		// boom() is evaluated during exec.Run, which RunInTx executes after the
+		// transaction is opened — exactly the window in which it could leak.
 		res, err := eng.RunInTx(context.Background(), "CREATE (n:N) SET n.v = boom() RETURN n", nil)
 		if err == nil {
 			if res != nil {

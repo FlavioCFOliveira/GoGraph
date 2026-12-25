@@ -1373,7 +1373,7 @@ func (w *Writer) Discarded() *DiscardedRange { return w.discarded }
 // construction and safe for concurrent use.
 func (w *Writer) FrameVersion() uint16 { return w.frameVersion }
 
-// AppendRecord appends one v5 record (assembled by [AppendRecordBytes]) as one
+// AppendRecord appends one v5 record (already assembled) as one
 // frame and returns its LSN: the log position immediately after the frame
 // (storage format §14.1). The LSN is the page LSN the caller stores in every
 // page the record changed, before it releases their exclusive latches, and the

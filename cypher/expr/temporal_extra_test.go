@@ -470,7 +470,7 @@ func TestParseTime_All(t *testing.T) {
 		{in: "13:14:15+02:0", wantError: true},
 		// Invalid offset (length < 3 after sign omission).
 		{in: "13:14:15+0", wantError: true},
-		// Invalid HMS triggers parseTimeComponents error path.
+		// An invalid time is an error.
 		{in: "ab:cd:ef+00:00", wantError: true},
 	}
 	for _, c := range cases {

@@ -40,7 +40,8 @@ type WALFile interface {
 // write. Preallocate allocates the n bytes from offset off on without changing the size
 // or the content of the file, and fails with an error that wraps syscall.ENOSPC when the
 // disk is full. An *os.File needs no implementation; a wrapper of one has to pass the
-// call on with [PreallocateFile].
+// call on with [PreallocateFile]. The writer calls it from one goroutine at a time, so an
+// implementation need not be safe for concurrent use.
 type Preallocator interface {
 	Preallocate(off, n int64) error
 }

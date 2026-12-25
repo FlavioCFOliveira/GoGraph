@@ -159,7 +159,7 @@ type Result[N comparable, W any] struct {
 	// disagree with the log after a torn tail.
 	//
 	// Do not wire it by hand. the deleted Result.NewStore applies it for you; reporting it
-	// and trusting every embedder to feed it back to [txn.Options.ResumeTxnSeq]
+	// and trusting every embedder to feed it back to txn.Options
 	// is what rmp #2522 found had failed at every call site in the module. The
 	// field stays exported because a scenario may want to ADJUDICATE the floor
 	// against the durable record (the simulation harness does), not because a
@@ -290,7 +290,7 @@ func (r Result[N, W]) IsClean() bool {
 //
 // Every other member of the true set above is also fail-stop: [openCodec]
 // returns it as the function error, so the store does not open. This one does
-// not — see [tailErrIsOpenFatal], which is the predicate the open path uses.
+// not — the open path of that engine excluded it by name.
 //
 // The departure was decided deliberately, on rmp #2794, and is recorded here so
 // it is not re-litigated as an oversight. CLAUDE.md's "fail-stop, never
@@ -304,13 +304,12 @@ func (r Result[N, W]) IsClean() bool {
 // What the mandate actually forbids is the SILENCE, and that is what rmp #2794
 // removed: the state is classified not-clean here, a counter is incremented, and
 // a structured warning naming the frame and the transaction is logged at the
-// detection site in [replayWALInto]. The loss is now countable, logged, and
+// detection site. The loss is now countable, logged, and
 // visible to every caller that checks [Result.IsClean] — which is every shipped
 // example and both simulator reopen paths.
 //
-// If this trade-off is ever revisited, revisit it as a decision: move the
-// sentinel into [tailErrIsOpenFatal] and accept that affected directories stop
-// opening.
+// If this trade-off is ever revisited, revisit it as a decision: make the
+// sentinel fail-stop and accept that affected directories stop opening.
 func tailErrIsCorruption(err error) bool {
 	if err == nil {
 		return false
@@ -341,7 +340,7 @@ func tailErrIsCorruption(err error) bool {
 		errors.Is(err, ErrCommittedTxnCorruptOp),
 		isWALV2Corruption(err):
 		// ErrCommittedTxnCorruptOp is not-clean but not fail-stop; see the
-		// recorded-departure section above and [tailErrIsOpenFatal]. The WAL v2
+		// recorded-departure section above. The WAL v2
 		// container and snapshot-reaches-WAL sentinels are fail-stop.
 		return true
 	default:
@@ -525,7 +524,7 @@ var ErrTransactionTooLarge = errors.New("recovery: v3 transaction exceeds the pe
 // [ReplayResult.TailErr] when an op INSIDE an already-durable, already-committed
 // v3 transaction cannot be decoded and applied — a frame that passed its CRC and
 // sits before a written [txn.OpCommit] marker, but whose body cannot be walked
-// through the codec (or whose apply the graph refuses; see [applyOpCodec]).
+// through the codec (or whose apply the graph refuses).
 //
 // Replay cannot continue past it. The transaction carrying the op is not
 // applicable as a unit, so applying its other ops would publish a state no
@@ -615,7 +614,7 @@ func checkIndexKind(op Op, err error) (Op, error) {
 // acceptV4=false reproduces the dispatch of every build that predates the
 // marker (rmp #2202), which refuses it through the default branch below; the
 // tests use it to prove such a build refuses a store holding a v4 frame
-// rather than misreading it (see [replayAcceptsV4]).
+// rather than misreading it.
 func decodeWith(payload []byte, acceptV4 bool) (Op, error) {
 	if len(payload) < 1 {
 		metrics.IncCounter("store.recovery.Decode.errors", 1)
@@ -675,8 +674,8 @@ func decodeWith(payload []byte, acceptV4 bool) (Op, error) {
 //	...    body, byte-identical to the v2 body for this kind...
 //
 // The body (everything after the txnSeq word) matches the v2 layout, so it
-// is copied verbatim into [Op.Body] and walked by the same typed apply
-// path ([applyOpCodec]). The recovery replay loop reads an [txn.OpCommit]
+// is copied verbatim into [Op.Body] and walked by the same typed
+// decoder. The recovery replay loop reads an [txn.OpCommit]
 // marker to apply the buffered transaction.
 //
 // An [txn.OpCommit] body carries the 8-byte MVCC commit timestamp since rmp #2309,
@@ -699,7 +698,7 @@ func decodeV3(payload []byte) (Op, error) {
 // layer: locating the boundaries between them requires walking the
 // codec (and the weight codec for [txn.OpAddEdgeWeighted]), so
 // [Decode] returns the entire post-header region in [Op.Body] and
-// leaves [Op.Label] empty. The typed apply path ([applyOpCodec]) is
+// leaves [Op.Label] empty. The typed decoder ([ScanTail]) is
 // responsible for invoking the codec on [Op.Body] to extract src, dst,
 // the optional weight, then reading the uint16 label length prefix and
 // label bytes from the remaining tail.
@@ -740,7 +739,7 @@ type ConstraintRecord struct {
 }
 
 // decodeConstraintBody parses the body of an [txn.OpCreateConstraint] /
-// [txn.OpDropConstraint] frame produced by [txn.appendOpConstraintBody]:
+// [txn.OpDropConstraint] frame, as the previous engine wrote it:
 //
 //	uint8  constraintKind
 //	uint16 labelLen || label
@@ -898,7 +897,7 @@ type IndexRecord struct {
 }
 
 // decodeIndexBody parses the body of an [txn.OpCreateIndex] /
-// [txn.OpDropIndex] frame produced by [txn.appendOpIndexBody]:
+// [txn.OpDropIndex] frame, as the previous engine wrote it:
 //
 //	uint8  indexKind ([txn.IndexKind])
 //	uint16 nameLen  || name
@@ -1087,7 +1086,7 @@ func trailingHandle(rest []byte) (uint64, bool) {
 // edgeHTail parses the mandatory tail of an [txn.OpAddEdgeH] body: a
 // uint16-length-prefixed label followed by the 8-byte stable handle. The
 // tail must consume rest exactly — an OpAddEdgeH body ends at the handle —
-// which is what lets [applyAddEdgeH] discriminate the weighted layout from
+// which is what lets a reader discriminate the weighted layout from
 // the weight-less codec-only layout deterministically.
 func edgeHTail(rest []byte) (uint64, bool) {
 	if len(rest) < 2 {
@@ -1157,7 +1156,7 @@ func decodeEdgePropertiesByHandle(rest []byte, legacyTags bool, entries []edgePr
 // wal.CurrentVersion.
 const walTemporalKindVersion uint16 = 3
 
-// decodeReplayPropertyValue is [decodeRecoveryPropertyValue] for a value read
+// decodeReplayPropertyValue decodes a property value read
 // from a WAL frame. legacyTags is the frame's [Op.LegacyTags]: a frame older than
 // walTemporalKindVersion may carry a temporal as a tagged string, which is converted
 // to the PropTemporal it encodes (rmp #3186); a current frame's strings are
@@ -1253,8 +1252,8 @@ func recoveryListCapHint(count uint32, remaining int) int {
 }
 
 // decodeRecoveryListProp parses a PropList value from buf (the kind byte has
-// already been consumed by [decodeRecoveryPropertyValue]).
-// Format matches [txn.encodeTxnListProp]:
+// already been consumed by the caller). The
+// format is the one the previous engine wrote:
 //
 //	uint32 LE element-count
 //	element-count × ( uint8 elem-kind | uint32 elem-payload-len | [elem-payload-len]byte elem-payload )

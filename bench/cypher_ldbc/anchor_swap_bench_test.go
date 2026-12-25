@@ -18,7 +18,7 @@ package cypher_ldbc_test
 // cypher/anchor_swap_diff_test.go.
 //
 // The count-store the swap consults is recomputed at engine construction from the
-// live graph (cypher.NewEngineWithOptions → recomputeCountStore, O(V+E)), so the
+// live graph (cypher.NewEngineWithOptions, O(V+E)), so the
 // benchmark builds the fixture through the lpg API — no write path needed — and
 // the exact D(label,relType,dir) cells are populated identically to production.
 //

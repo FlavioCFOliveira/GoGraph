@@ -18,7 +18,7 @@ import (
 //
 // Root cause, for the reader who finds this test failing again: the adjacency
 // label column holds at most ONE label per (src, dst) pair, because
-// AdjList.SetEdgeLabelSlot scans for the first dst-matching slot and stops. The
+// the previous engine wrote it to the first dst-matching slot and stopped. The
 // authoritative per-edge type lives in the handle-keyed store that
 // CreateRelationship writes (SetEdgeLabelByHandle), which is what
 // Graph.slotCarriesType consults first.

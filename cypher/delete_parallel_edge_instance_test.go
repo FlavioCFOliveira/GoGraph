@@ -13,7 +13,7 @@ package cypher_test
 // Pre-fix: TestDeleteParallelEdgeInstance_DeleteT2_LeavesT1 and the same-type
 // case FAIL (the wrong instance survives). Post-fix: all pass.
 //
-// Layer: short. In-memory multigraph engine (lpgMutatorAdapter path) — the
+// Layer: short. In-memory multigraph engine — the
 // helpers inMemParallelEdgeEngine / mustRunWrite / keyNode live in
 // byhandle_edge_prop_mutation_test.go.
 

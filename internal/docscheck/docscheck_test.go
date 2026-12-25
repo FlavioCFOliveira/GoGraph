@@ -2,7 +2,9 @@
 // the GoGraph repository. The tests assert that the top-level docs
 // (README.md, SECURITY.md, CONTRIBUTING.md, docs/benchmarks/) stay
 // faithful to the code and to the current release, so a stale or broken
-// doc fails `go test ./...` instead of shipping silently.
+// doc fails `go test ./...` instead of shipping silently. One of them
+// covers the comments of the Go files: the links and the names in
+// backticks have to exist.
 //
 // The package is test-only by design; it has no production surface.
 package docscheck

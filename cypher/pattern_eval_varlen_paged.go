@@ -98,8 +98,7 @@ func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.Relationsh
 
 // pagedRelPropsMatch reports whether relationship relID carries every property
 // of props with an equal value (openCypher equality: a missing property or a
-// NULL wanted value never matches), as [patternEvaluator.slotPropsMatch] does
-// on the old engine.
+// NULL wanted value never matches).
 func pagedRelPropsMatch(ctx context.Context, ps exec.PagedSource, relID uint64, props expr.MapValue) (bool, error) {
 	r := pagedRead{ps: ps, ctx: ctx}
 	for k, want := range props {
@@ -114,8 +113,7 @@ func pagedRelPropsMatch(ctx context.Context, ps exec.PagedSource, relID uint64, 
 	return true, nil
 }
 
-// pagedVarLenCandidates is [patternEvaluator.varLenCandidates] on the paged
-// engine: it appends to buf every relationship the hop s may cross from cur in
+// pagedVarLenCandidates lists the candidates of one variable-length hop: it appends to buf every relationship the hop s may cross from cur in
 // direction dir — of an accepted type, satisfying the hop's property map and
 // not already on used — reserving each appended candidate in mem first. Every
 // relationship read is charged to the traversal budget.
@@ -163,7 +161,7 @@ func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.P
 	return buf, nil
 }
 
-// pagedHopRelValue is [relValueFromHop] on the paged engine: the record of the
+// pagedHopRelValue is the value of a crossed hop: the record of the
 // relationship the hop crossed, with its stored endpoints, type and properties.
 // A read failure is recorded on the view, which fails the statement; a
 // relationship absent at the snapshot keeps the hop's identity and endpoints.

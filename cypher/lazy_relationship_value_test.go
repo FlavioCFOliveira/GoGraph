@@ -50,8 +50,8 @@ var lazyRelTempProps = map[string]string{
 
 // buildLazyRelPerPairGraph seeds a graph the way examples/26_social_scale_bench
 // does — through the public Go API, which stamps an edge handle but records
-// properties in the PER-PAIR store only, leaving the by-handle store empty. That
-// is the route relLazyRoute reaches through its latch-is-false arm.
+// properties in the PER-PAIR store only, leaving the by-handle store empty.
+// The previous engine had a route of its own for each kind of graph.
 func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -99,9 +99,7 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 
 // buildLazyRelByHandleGraph seeds the same shape through CYPHER, which records
 // the relationship's mandatory type by-handle and so routes every property read
-// to the PER-INSTANCE store. That is the route relLazyRoute reaches through its
-// hasByHandleEntry arm — and, measured at HEAD, the route 217 of the TCK's 218
-// value-key relationship materialisations take.
+// to the PER-INSTANCE store.
 func buildLazyRelByHandleGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -371,7 +369,7 @@ func TestLazyRelationshipReversedHopReadsTheStorageEndpoints(t *testing.T) {
 // TestLazyRelationshipEachBindingIsItsOwnInstance pins that two relationship
 // variables bound in one row are independent values on the freshly allocated
 // (arena-less) path. The pooled path's arena (rmp #3104) must keep the same
-// property; TestBorrowLazyRelDistinctSlotsAndFullRebind pins it there.
+// property.
 func TestLazyRelationshipEachBindingIsItsOwnInstance(t *testing.T) {
 	t.Parallel()
 	src1 := expr.RelSource{StartKey: "a", EndKey: "b"}

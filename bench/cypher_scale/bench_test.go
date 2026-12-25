@@ -155,7 +155,7 @@ func runQuery(b *testing.B, query string) {
 // runQueryColdEngine executes query against the shared benchmark graph for
 // b.N iterations, constructing a FRESH Engine (and therefore a fresh, empty
 // edge-type-filter cache) on every iteration. This isolates the
-// [edgeTypeFilterFor] cold-miss cost — the residual, halved-but-still-O(V+E)
+// cold-miss cost — the residual, halved-but-still-O(V+E)
 // rebuild — from the steady-state amortised cost runQuery measures with one
 // shared, warming Engine (rmp #1871).
 func runQueryColdEngine(b *testing.B, query string) {
@@ -228,7 +228,7 @@ func BenchmarkExpand1Hop(b *testing.B) {
 // edges. Uses one shared, warming Engine across b.N iterations (the same
 // pattern runQuery already uses for every other benchmark in this file), so
 // after the first iteration every subsequent one hits
-// [edgeTypeFilterFor]'s cache instead of rebuilding — the realistic
+// the cache of edge-type filters instead of rebuilding — the realistic
 // steady-state cost for a read-mostly workload repeating a query against an
 // unchanged graph.
 func BenchmarkExpand1HopSelective_Warm(b *testing.B) {

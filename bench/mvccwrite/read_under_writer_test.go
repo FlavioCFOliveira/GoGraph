@@ -50,7 +50,7 @@ func seedFixedPopulation(tb testing.TB, eng *cypher.Engine) {
 	ctx := context.Background()
 	// An INDEX on :Acct(id) so the writer's MATCH is a SEEK, not a scan. The id is an
 	// INTEGER, so the seek is the RANGE path and not the hash one: a Cypher CREATE
-	// INDEX builds a STRING-keyed hash index and tryNewHashSeek declines a non-string
+	// INDEX builds a STRING-keyed hash index and the previous engine's planner declined a non-string
 	// seek against it. That matters because the range path is population-gated — it was
 	// suppressed below 1024 nodes until #2367 lowered the floor to 64 — so
 	// readUnderWriterNodes must stay above the floor or the writer silently becomes

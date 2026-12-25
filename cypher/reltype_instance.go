@@ -7,8 +7,7 @@ import (
 
 // reltype_instance.go — the type of ONE relationship instance (rmp #3356).
 //
-// A relationship's type is resolved per slot, by the rule MATCH applies
-// ([lpg.Graph.slotCarriesTypeAsOf]): the by-handle type record is authoritative
+// A relationship's type is resolved per slot, by the rule MATCH applies: the by-handle type record is authoritative
 // for its slot, else the slot's own label-column type, else the pair's
 // overflow list. A relationship created through the Go API
 // ([lpg.Graph.AddEdgeLabeled] and its relatives) has no record: its type lives

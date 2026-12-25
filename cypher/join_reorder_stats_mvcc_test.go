@@ -15,7 +15,7 @@ package cypher
 //
 // Nothing in the failing test wrote to the graph after the build. The records the
 // gate tripped on were the BUILD's own: version records are reclaimed by an
-// ASYNCHRONOUS vacuum goroutine ([Graph.wakeVacuum]), so under whole-module
+// ASYNCHRONOUS vacuum goroutine of the engine of that time, so under whole-module
 // parallel load the vacuum lags and the 7 000 birth records the seed pushed are
 // still live when the query is planned. Measured on this host with the machine
 // deliberately saturated: 303 unreclaimed life records at gate time, and the

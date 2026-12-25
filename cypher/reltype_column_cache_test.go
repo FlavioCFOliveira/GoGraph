@@ -87,7 +87,7 @@ func TestRelTypeColumn_InvalidatesOnPositionShift(t *testing.T) {
 	// Shift: X (NodeID 0, currently edge-free) gains an outgoing edge,
 	// pushing every subsequent node's forward-CSR range — including A's —
 	// one slot later. This is also an edge addition, so it bumps
-	// lpg.Graph.TopoGeneration, which must invalidate the cached LIKES entry.
+	// the topology, which must invalidate the cached LIKES entry.
 	drainRunInTx(t, eng, `MATCH (x:P {name: 'X'}), (c:P {name: 'C'}) CREATE (x)-[:KNOWS]->(c)`)
 
 	// Query 2: must still find exactly the real (A,B) LIKES edge — not the
@@ -118,7 +118,7 @@ func TestRelTypeColumn_InvalidatesOnRemoval(t *testing.T) {
 	assertCount(ctx, t, eng, `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`, 1)
 
 	// Remove X's KNOWS edge: A's LIKES edge shifts from position 1 back to
-	// position 0. This is an edge removal, so it too bumps TopoGeneration.
+	// position 0. This is an edge removal, so it changes the topology too.
 	drainRunInTx(t, eng, `MATCH (:P {name: 'X'})-[r:KNOWS]->(:P {name: 'C'}) DELETE r`)
 
 	assertCount(ctx, t, eng, `MATCH (n)-[:LIKES]->(m) RETURN count(*) AS n`, 1)

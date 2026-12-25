@@ -98,7 +98,7 @@ package cypher
 //
 // # Which resolver the estimate is read through, and why it is NOT the build's
 //
-// The estimate is read through a LIVE resolver — [Engine.estimateResolver], the
+// The estimate is read through a LIVE resolver, the
 // same `&lpgLabelResolver{g: e.g.ReadAt(nil), eng: e}` [Engine.explainInputsFor]
 // builds for the logical walk — and NOT through the resolver the physical build
 // binds to the query's pinned snapshot.

@@ -55,7 +55,7 @@ package mvccwrite
 //
 //     RESOLVED — IT WAS THE FIXTURE, and the mechanism is a documented contract.
 //     A Cypher CREATE INDEX builds a STRING-KEYED hash index, and
-//     cypher.tryNewHashSeek declines a seek whose value kind does not match the index
+//     the previous engine's planner declined a seek whose value kind does not match the index
 //     key type (see its #F-CY2 contract note: "a Cypher CREATE INDEX never builds" an
 //     int64 hash index). The pool was keyed on an INTEGER, so every lookup fell back to
 //     a label scan with a row filter — which is why the cost tracked the graph size and
@@ -269,7 +269,7 @@ func readArmStats(tb testing.TB, g *lpg.Graph[string, float64]) armStats {
 // key packs a writer's id space so the ranges are disjoint, exactly as the
 // pre-existing arm does.
 // It returns a STRING, and that is load-bearing rather than cosmetic. A Cypher
-// CREATE INDEX builds a STRING-KEYED hash index, and cypher.tryNewHashSeek declines a
+// CREATE INDEX builds a STRING-KEYED hash index, and the previous engine's planner declined a
 // seek whose value kind does not match the index key type — a documented contract, not
 // a defect. Keying the pool on an INTEGER therefore made every lookup fall back to a
 // label scan with a row filter, which is what produced this file's whole cascade of

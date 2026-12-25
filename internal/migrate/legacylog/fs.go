@@ -20,7 +20,7 @@ import (
 // in-memory backend to recover a snapshot + WAL image entirely from an
 // in-memory disk and crash across the snapshot-promote boundary.
 //
-// LoadSnapshot is a method on the backend (rather than recovery forwarding a
+// Loading a snapshot is the backend's (rather than recovery forwarding a
 // snapshot filesystem itself) so the unexported-interface satisfaction check
 // for the snapshot package's own seam happens inside the package that owns the
 // concrete backend, exactly as wal.OpenWith resolves the backend's file type

@@ -161,7 +161,8 @@ func (s *Source) HasRels(ctx context.Context, node uint64) (_ bool, err error) {
 	return false, s.trav.Err()
 }
 
-// Rel is one relationship that [Source.OutRels] visits. It is valid during the call only.
+// Rel is one relationship that [Source.OutRels] visits. It is valid during the call only. It is NOT
+// safe for concurrent use.
 type Rel struct {
 	s *Source
 	// Dst is the key of the target node.

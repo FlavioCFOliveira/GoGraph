@@ -11,8 +11,7 @@ import (
 // sameValue reports whether a and b are the same property value: the same
 // kind and the same payload, a float compared by its bits and a time by its
 // instant and zone offset. It is the folding conflict rule of the previous
-// engine's recovery (store/recovery legacy_fold.go sameLegacyValue, copied:
-// unexported there).
+// engine's recovery (removed with that engine).
 func sameValue(a, b lpg.PropertyValue) bool {
 	if a.Kind() != b.Kind() {
 		return false

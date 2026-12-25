@@ -267,10 +267,9 @@ func TestIndexSeekUncommittedWrite_FabricatedRow(t *testing.T) {
 // needs no BEGIN at all: ONE statement writes and then reads its own write back
 // through a seek.
 //
-// It is the case a buffer-only guard cannot reach, and the reason
-// [pendingIndexDelta.addPlanWrites] exists: the plan is chosen before the
+// It is the case a buffer-only guard cannot reach, because the plan is chosen before the
 // statement's first row flows, so the change buffer is empty at that moment, and
-// the autocommit index drain happens later still (Result.commitUnderBarrier runs
+// the autocommit index drain happens later still (at the commit,
 // after materialize). The WITH is a pipeline breaker, so the CREATE has fully
 // drained by the time the MATCH's access path is exercised.
 func TestIndexSeekUncommittedWrite_SingleAutocommitStatement(t *testing.T) {

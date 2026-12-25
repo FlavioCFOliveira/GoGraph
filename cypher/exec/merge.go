@@ -81,7 +81,7 @@ type Merge struct {
 	// onCreateEvals / onMatchEvals map an action's target (via
 	// [MergeActionEvalKey]) to a per-row RHS evaluator for a non-literal
 	// ON CREATE / ON MATCH SET expression (e.g. `SET n.num = n.num + 1`).
-	// nil when every action's RHS is a literal. See [Merge.applyAction].
+	// nil when every action's RHS is a literal. See [Merge.applyItems].
 	onCreateEvals map[string]ValueEvalFn
 	onMatchEvals  map[string]ValueEvalFn
 
@@ -411,7 +411,7 @@ func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn,
 }
 
 // applySetAllAction applies one whole-entity SET action to the node it names,
-// resolved from row exactly as [Merge.applyAction] resolves a property action,
+// resolved from row exactly as [Merge.applyItems] resolves a property action,
 // falling back to a relationship bound by a preceding clause (rmp #2511).
 func (op *Merge) applySetAllAction(a MergeSetAllAction, row Row) error {
 	nodeKey, ok := op.resolveActionNodeKey(a.TargetVar, row)

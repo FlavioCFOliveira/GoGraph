@@ -28,9 +28,9 @@ import (
 
 // TestAudit2166_ExplicitTxStraddlesCreate: an explicit transaction writes a
 // relationship before CREATE INDEX registers the index and commits after it.
-// enqueueEdgeTyped and enqueueEdgeRemoval are gated on indexFanoutActive at
-// WRITE time, and CREATE INDEX does not wait for undecided explicit
-// transactions (only for decided ones), so the transaction's change is never
+// In the previous engine the change was recorded only when an index existed at
+// WRITE time, and CREATE INDEX did not wait for undecided explicit
+// transactions (only for decided ones), so the transaction's change was never
 // enqueued, and the backfill read a snapshot without it. After the commit the
 // index must equal the graph.
 func TestAudit2166_ExplicitTxStraddlesCreate(t *testing.T) {

@@ -25,7 +25,7 @@ import (
 
 func TestMapperShard0_Storm(t *testing.T) {
 	// keysTotal is set to 50_000 for the soak layer (down from the 1e6 cited
-	// in the task title). The limiting factor is computeShardZeroKeys: generating
+	// in the task title). The limiting factor is the keys: generating
 	// n shard-0 preimage strings requires ~n * 256 FNV-1a evaluations + Mapper
 	// interns for each candidate. Under the race detector this is ~50× slower
 	// than normal, making 1e6 keys take > 4 minutes. 50k keys require ~12.8M

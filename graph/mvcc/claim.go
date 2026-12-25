@@ -16,16 +16,16 @@ package mvcc
 // wait itself ([WaitTable]), or the attempt loop that aborts, waits and runs
 // again (the engine).
 //
-// # The ruling (gap analysis §13.1, current-engine mapping)
+// # The ruling (gap analysis §13.1, mapping from the previous in-memory engine)
 //
-//	current engine (graph/lpg)                 paged engine (this file)
+//	previous engine (removed)                  paged engine (this file)
 //	writeCtx.conflicts(headTS)                 [Claimant.Check](store, stamp)
 //	  mvcc.Conflicts(head, startTS, txID)        Conflicts(StampTS(stamp), startTS, txID)
 //	writeCtx.conflictErr (first CAS wins)      [Claimant.Doom] (first CAS wins)
 //	writeCtx.err / doomed                      [Claimant.Err] / [Claimant.Doomed]
 //	implicitBlocker(c.HeadTS)                  [CommitStatus.MayWait](c.HeadTS)
 //
-// The predicate is the current one, unchanged: the stamp is first mapped into
+// The predicate is that engine's, unchanged: the stamp is first mapped into
 // the timestamp space of [Visible] by the commit-status table, so a committed
 // txid becomes its commit timestamp, an in-flight one (ACTIVE or ABORTING)
 // stays a txid, a rolled-back one becomes [AbortedTS], and a forgotten one
@@ -161,8 +161,8 @@ func (c *Claimant) Err() error {
 // blocker that runs no caller code before it ends:
 //
 //   - an implicit transaction ([IsImplicitTx]) or a bounded one
-//     ([IsBoundedTx]), in flight — today's implicitBlocker rule;
-//   - [AbortedTS], a version being withdrawn — today's rule as well;
+//     ([IsBoundedTx]), in flight — the previous engine's rule;
+//   - [AbortedTS], a version being withdrawn — that engine's rule as well;
 //   - any transaction whose rollback is running (ABORTING), a recovery loser
 //     included: rollback is bounded and never waits for a client (format
 //     §15.7 step 8).

@@ -42,9 +42,9 @@ package cypher
 // D(label,relType,dir), so a reverse-INTRODUCING swap could be slower than the
 // written order and could not be faithfully costed. An OUT-ward swap instead
 // REMOVES the reverse overhead, so the modelled win was a lower bound on the real
-// win — no regression. The reverse-CSR build cost is O(V+E) but paid
-// unconditionally on every expand (csrPairFromGraph builds both directions), so it
-// cancels between the two anchors.
+// win — no regression. The engine these measurements were made on built both CSR
+// directions on every expand, so that O(V+E) cost cancelled between the two anchors;
+// the paged engine builds neither.
 //
 // #2142 made both lookups binary searches over a destination-ordered run, and that
 // is a change in KIND, not merely in magnitude. An unmodelled Θ(out-degree) term

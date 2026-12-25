@@ -9,7 +9,7 @@ package cypher_test
 // THE PREMISE DOES NOT REPRODUCE. The two paths are built differently:
 //
 //   - DROP INDEX cannot decide the outcome before the operator runs, because
-//     exec.DropIndexOp absorbs IF EXISTS itself. runDropIndex therefore probes
+//     exec.DropIndexOp absorbs IF EXISTS itself. DROP INDEX therefore probes
 //     the manager separately and hands runDDLOpCounted a recorder that #2818 had
 //     to teach to return nil (dropIndexCounter).
 //   - DROP CONSTRAINT must resolve the NAME to its (kind, label, property) before
@@ -23,9 +23,7 @@ package cypher_test
 // Every counter assertion is cross-checked against the SHOW CONSTRAINTS listing,
 // so it reports what the schema actually LOST rather than agreeing with itself.
 //
-// Both engine flavours run, because runDropConstraint splits in two before
-// dropConstraintLocked: the store-less engine and the WAL-backed one, whose
-// branch additionally appends the durable drop op.
+// Both engine flavours run: the store-less engine and the one on a store.
 //
 // Layer: short.
 
@@ -89,7 +87,7 @@ var dropConstraintCounterSteps = []dropConstraintStep{
 }
 
 // TestDropConstraintIfExists_CounterIsAppliedNotAttempted_InMemory drives the
-// store-less branch of runDropConstraint.
+// store-less engine.
 func TestDropConstraintIfExists_CounterIsAppliedNotAttempted_InMemory(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)

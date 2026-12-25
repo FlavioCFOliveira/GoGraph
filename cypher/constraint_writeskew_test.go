@@ -215,13 +215,12 @@ func TestConstraint_DisjointNodesUnderConstraintDoNotConflict(t *testing.T) {
 //	MATCH (n:Acct) RETURN n.k             -> one ROW, k='n1'
 //	MATCH (n {k:'n1'}) WHERE n:Acct       -> 0
 //
-// Not a bad count — an actual row. Graph.setNodeLabelInfo adds to the label bitmap
+// Not a bad count — an actual row. The previous engine added to the label bitmap
 // IMMEDIATELY, but its undo's removal was DEFERRED, stamped with the aborting
-// transaction's record, and then CANCELLED by withdrawAbortedIndexRemovals on the
+// transaction's record, and then CANCELLED on the
 // reasoning that "a removal the transaction never committed must not fire" — true
 // for new work, false for the withdrawal of the transaction's own add.
-// deferLabelIndexRemoval now declines to defer while the transaction is unwinding,
-// the same exemption writeCtx.undoing already grants the conflict test.
+// The fix did not defer while the transaction was unwinding.
 //
 // It is pinned by TestConstraint_NotNullWriteSkewAcrossSubstores above, whose
 // CONSISTENCY assertion fails against a build carrying the constraint stamp but not

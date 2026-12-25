@@ -22,7 +22,7 @@ package cypher_test
 // # The defect
 //
 // Transaction A appends Z→X and does not commit. Transaction B detach-deletes
-// X. B's in-edge loop calls RemoveEdge(Z, X); [Graph.removeEdgeInfo] refuses it
+// X. B's in-edge loop calls RemoveEdge(Z, X); the graph refuses it
 // on Z's adjacency claim (rmp #2300) and mutates nothing — that half was always
 // correct. The adapter could not see the refusal, because RemoveEdge was void,
 // so it recorded an undo inverse anyway. Then:

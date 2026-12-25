@@ -330,7 +330,7 @@ func isNaNValue(v expr.Value) bool {
 //
 // The drift numerator is Δ PLUS the population SHRINKAGE max(0, N0 − live), and the
 // second term is not decoration. Δ is bumped on the node-property write path alone
-// (the four [recordStatsNodePropertyWrite] call sites in cypher/api.go), so a
+// only, so a
 // `REMOVE p:Person` — which touches no property — leaves the snapshot pristine by
 // every counter it maintains while its most-common-value entry silently becomes an
 // over-count. Measured at rmp #2785 over the four routes that can invalidate the
@@ -357,7 +357,7 @@ func isNaNValue(v expr.Value) bool {
 //
 // Under DETACH DELETE both terms count the same rows, so the numerator double-counts.
 // That is deliberate and costs nothing observable: over-counting only closes the
-// firing region sooner — the direction [recordStatsNodePropertyWrite] already takes
+// firing region sooner — the direction already taken
 // for a replayed write — and any delete large enough to matter has already tripped
 // [stats.Stats.NeedsRebuildForDeletes] at its 1% tolerance.
 //

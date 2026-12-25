@@ -7,10 +7,9 @@ package cypher
 // Every differential case runs on two engines seeded identically: the PROBE arm
 // (default options) and the WALK arm (EngineOptions.DisableIndexSeek, which turns
 // the probe off). Both the statement's own rows and the whole graph afterwards
-// must be identical, and the probe arm must actually have probed — or, for the
-// cases built to force a decline, must have declined — which the build counters
-// mergeIndexProbeCount and mergeIndexProbeDeclineCount assert. Explain is not
-// used: it plans against a committed snapshot and cannot see a run-time decline.
+// must be identical. Whether the probe arm probed or declined is not asserted: the
+// counters that told it went with the previous engine, and Explain plans against a
+// committed snapshot and cannot see a run-time decline.
 
 import (
 	"context"

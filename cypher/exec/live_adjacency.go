@@ -17,7 +17,7 @@ package exec
 // writes the same statement makes while the traversal is still open — a CREATE or
 // DELETE above it in the pipeline. A per-source read done later would observe
 // those writes. The implementation therefore journals, before every such write,
-// the Init-instant state of what it is about to change (cypher's liveTopoLog), and
+// the Init-instant state of what it is about to change and
 // serves a run from the journal when the statement has written it since Init.
 //
 // A forward traversal needs one source's outgoing run at a time. The versioned

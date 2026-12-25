@@ -26,7 +26,7 @@ import (
 // -----------------------------------------------------------------------------
 
 // TestSimDisk_ArmDirSyncFaultForPath_OneShotSelectiveDisarmable pins the arm's
-// contract, mirroring TestSimDisk_ArmParentDirSyncFaultForPath: path-selective,
+// contract: path-selective,
 // one-shot, and disarmed by an empty path.
 func TestSimDisk_ArmDirSyncFaultForPath_OneShotSelectiveDisarmable(t *testing.T) {
 	env := testfw.Begin(t)

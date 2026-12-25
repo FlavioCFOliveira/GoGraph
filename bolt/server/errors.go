@@ -234,8 +234,7 @@ func FailureCode(err error) string {
 	// closure, so no statement a Bolt client sends can return it. Every field a
 	// commit accepts is already bounded at or below the snapshot's caps by
 	// store/txn (tokens at 65535 against a 1 MiB string-table cap; values at the
-	// same 1 GiB, pinned by TestSnapshotValueCapAgreement_2750; per-record counts
-	// at the same 1 Mi, pinned by TestSnapshotPerRecordCountCapAgreement_2784). If
+	// same 1 GiB; per-record counts at the same 1 Mi). If
 	// it ever did arrive here it would mean the store accepted data it cannot fold
 	// — a server invariant breach, not a client fault — so the DatabaseError
 	// fallback, with the message masked, is the correct answer.
@@ -312,8 +311,8 @@ func FailureCode(err error) string {
 	// enum Transaction: Outdated(TransientError, "Transaction has seen state which
 	// has been invalidated by applied updates while transaction was active.
 	// Transaction may succeed if retried."). Not on the driver's reclassify() list
-	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline,
-	// wrapUndoFailure), hence errors.Is.
+	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline),
+	// hence errors.Is.
 	if errors.Is(err, mvcc.ErrSnapshotTooOld) {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
@@ -364,8 +363,7 @@ func FailureCode(err error) string {
 	// pre-existing data before it registers anything, and its two arms are not
 	// symmetric: the UNIQUE arm returns SeedUniqueValues' *ConstraintViolationError,
 	// which errors.As above already matches, while the NOT NULL arm builds its
-	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone (cypher/api.go,
-	// validatePreExisting). A presence constraint refused over pre-existing null data
+	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone. A presence constraint refused over pre-existing null data
 	// therefore fell through to the server-fault code while the identical uniqueness
 	// refusal explained itself — an asymmetry no client can predict. Matching the
 	// sentinel as well as the type closes it for every wrap shape, and keeps the two

@@ -740,9 +740,7 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 }
 
 // checkFlatList refuses a list property value with a list element, with an
-// error wrapping [txn.ErrNestedPropertyList] — the in-memory engine's refusal
-// (store/txn checkFlatPropertyList), so a caller tests one sentinel on both
-// engines. It inspects only the first level: any list element is refused.
+// error wrapping [txn.ErrNestedPropertyList]. It inspects only the first level: any list element is refused.
 func checkFlatList(v lpg.PropertyValue) error {
 	if v.Kind() != lpg.PropList {
 		return nil

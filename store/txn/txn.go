@@ -200,8 +200,8 @@ const (
 	// above, a constraint op carries NO node-identifier endpoints — it is a
 	// schema record, so its body is three length-prefixed strings (label,
 	// property, name) preceded by a one-byte [ConstraintKind] tag, encoded
-	// independently of the node [Codec] (see [appendOpConstraintBody]). The
-	// recovery decoder surfaces the record via [store/recovery.Result] rather
+	// independently of the node [Codec]. The
+	// recovery decoder returned the record beside the graph rather
 	// than applying it to the graph, because constraint definitions are engine
 	// schema, not graph topology.
 
@@ -231,14 +231,14 @@ const (
 	// edge's per-instance property bag while leaving sibling handles untouched.
 	// It is the single-key removal analogue of [OpSetEdgePropertyByHandle] and
 	// the handle-keyed analogue of [OpDelEdgeProperty]: the body is the
-	// edge-property body (NO value — the value-append guard in
-	// [encodeOpEdgeProperty] omits it for any kind other than the two Set kinds)
+	// edge-property body (NO value — the encoder
+	// omitted it for any kind other than the two Set kinds)
 	// followed by the 8-byte little-endian handle, byte-symmetric to how
 	// [OpDelEdgeProperty] relates to [OpSetEdgeProperty]. It is appended after the
 	// schema-DDL kinds so every pre-existing OpKind value keeps its stable wire
 	// identity; a WAL written by an older binary never carries it, and a reader
-	// that predates it surfaces it as an unknown kind. Emitted by the Cypher
-	// write path (walMutatorAdapter) for REMOVE r.x / SET r.x = null on a bound
+	// that predates it surfaces it as an unknown kind. Emitted by the previous
+	// engine's Cypher write path for REMOVE r.x / SET r.x = null on a bound
 	// parallel relationship, so the per-instance removal survives recovery.
 	OpDelEdgePropertyByHandle
 
@@ -266,7 +266,7 @@ const (
 	// applies its entries in order, exactly as it would apply the n frames. The
 	// body is the two codec-encoded endpoints, the 8-byte little-endian handle, a
 	// uint16 entry count (at least 2), then per entry a uint16-length-prefixed
-	// key and the encoded property value (see [encodeEdgePropertiesByHandleInto]).
+	// key and the encoded property value.
 	// It is written only in WAL frame version 3, which every build that predates
 	// it refuses.
 	OpSetEdgePropertiesByHandle
@@ -339,8 +339,7 @@ const (
 	// OpRecordV1 is the reserved logical version of the legacy untagged
 	// record format. This format is no longer produced — the v1 store
 	// constructor and its encoder were removed — and any v1 frame found
-	// on disk is rejected on read by [store/recovery.Decode] with
-	// [store/recovery.ErrUnsupportedRecordVersion]. The constant is
+	// on disk is rejected on read by the migration (internal/migrate/legacylog). The constant is
 	// retained (value 0) as a RESERVED sentinel so the rejection path and
 	// its tests can name the version they refuse; it is never written to
 	// disk and must not be reused for a new record version.
@@ -532,7 +531,7 @@ func (s *Store[N, W]) MaxTxnOps() int { return s.maxTxnOps }
 // ([lpg.Graph.BeginRead] plus [lpg.Graph.ReadAt], released with
 // [lpg.Graph.EndRead]).
 // A direct accessor call made outside a snapshot (HasNodeLabel, NodeProperties,
-// AdjList().Neighbours, NodeIndex().Scan, and the like) remains per-operation
+// AdjList().Neighbours, and the like) remains per-operation
 // atomic, but may observe a multi-operation transaction half-applied — for
 // example the edge of an edge-plus-labels write before its endpoint labels.
 // An embedding application that reads this graph concurrently with committing
@@ -785,7 +784,7 @@ type Tx[N comparable, W any] struct {
 // The registration is taken once, in [Store.BeginCtx], and two paths can reach
 // its release: [Tx.Commit] and [Tx.Rollback] — and, on a panic, a containment
 // boundary that calls Rollback after the commit's own deferred release has
-// already run (cypher's recoverFinishPanic, rmp #2707). The guard keeps the
+// already run (rmp #2707). The guard keeps the
 // decrement single: an unpaired exitWriter would drive the in-flight count
 // negative, and drainInflight waits for exactly zero, so it would never return.
 func (t *Tx[N, W]) releaseWriter() {
@@ -886,8 +885,7 @@ func (t *Tx[N, W]) RemoveNodeLabel(node N, label string) error {
 // That breaks the Consistency half of the ACID contract, which names
 // label/property typing among the invariants a committed transaction must
 // leave satisfied. Validating here also makes this path agree with the Cypher
-// one, where walMutatorAdapter.SetNodeProperty has always validated before
-// buffering its WAL op.
+// one, which has always validated before it buffered.
 //
 // The cost is deliberate and stated: the error now surfaces at BUFFER time
 // rather than from Commit.
@@ -902,7 +900,7 @@ func (t *Tx[N, W]) validateProperty(propKey string, value lpg.PropertyValue) err
 // schema validator, for a caller that has ALREADY validated the value against
 // the same graph.
 //
-// It exists for the Cypher engine's walMutatorAdapter, which performs the
+// It was written for the Cypher engine, which performed the
 // validated [lpg.WriteView] write and only then buffers the WAL op. Routing that
 // caller through the validating [Tx.SetNodeProperty] would validate the same
 // value TWICE, and a [lpg.SchemaValidator] is permitted to be stateful — a
@@ -1044,11 +1042,10 @@ func (t *Tx[N, W]) DelEdgeProperty(src, dst N, propKey string) error {
 
 // AddEdgeWithHandle buffers an [OpAddEdgeH] operation: an AddEdge(src, dst,
 // w) carrying the supplied durable stable per-edge handle. The handle must
-// be a value the caller minted from the graph's [lpg.Graph.NextEdgeHandle]
+// be a value the caller minted from the graph's handle
 // counter (or replayed from a durable record); it is written verbatim into
 // the WAL frame and re-inserted on recovery via
-// [lpg.Graph.AddEdgeHIfAbsent]. Used by the Cypher write path
-// (walMutatorAdapter) so a parallel CREATE's handle is durable; the direct
+// [lpg.Graph.AddEdgeHIfAbsent]. It exists so a parallel CREATE's handle is durable; the direct
 // [Tx.AddEdge] path mints its own handle. Requires a weight codec.
 func (t *Tx[N, W]) AddEdgeWithHandle(src, dst N, w W, handle uint64) error {
 	if t.finished {
@@ -1150,7 +1147,7 @@ func (t *Tx[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) error {
 // a constraint of the given kind, named name, is declared on (label).property.
 // The op carries no node endpoints and mutates no graph state on
 // [Tx.Commit]; its sole effect is the durable WAL record that
-// [store/recovery.Open] replays to re-register the constraint in the engine's
+// an open replays to re-register the constraint in the engine's
 // registry, so a constraint created before a crash survives recovery
 // (Durability + Consistency).
 func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name string) error {
@@ -1194,7 +1191,7 @@ func (t *Tx[N, W]) DropConstraint(kind ConstraintKind, label, property, name str
 // secondary index named name of the given kind is declared on
 // (label).property. The op carries no node endpoints and mutates no graph
 // state on [Tx.Commit]; its sole effect is the durable WAL record that
-// [store/recovery.Open] surfaces as a recovered index DEFINITION, from which the
+// an open surfaces as a recovered index DEFINITION, from which the
 // engine re-registers the index on reopen — so a user-created index survives a
 // crash and a restart.
 //
@@ -1417,7 +1414,7 @@ func errFieldTooLong(kind error, what string, n int, maxLen uint64) error {
 }
 
 // errFieldTooLongN is [errFieldTooLong] for a length that is already an int64,
-// which [checkSnapshotFoldableLen] needs because it sums a list's elements and
+// for a sum of the lengths of a list's elements;
 // that sum must not be truncated on a 32-bit platform. It holds the ONE format
 // string, so the two refusal shapes cannot drift apart.
 func errFieldTooLongN(kind error, what string, n int64, maxLen uint64) error {

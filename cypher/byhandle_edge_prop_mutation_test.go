@@ -27,7 +27,7 @@ import (
 )
 
 // inMemParallelEdgeEngine builds a store-less (in-memory) engine over a fresh
-// directed multigraph, exercising the lpgMutatorAdapter write path.
+// directed multigraph, exercising the Cypher write path.
 func inMemParallelEdgeEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)

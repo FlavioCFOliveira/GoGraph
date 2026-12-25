@@ -211,7 +211,7 @@ func TestRunInTx_EdgeWithProperties(t *testing.T) {
 	drainTx(t, eng, `CREATE (n:Alice)`)
 	drainTx(t, eng, `CREATE (n:Bob)`)
 
-	// CREATE relationship with a property → exercises lpgMutatorAdapter.SetEdgeProperty.
+	// CREATE relationship with a property → exercises SetEdgeProperty of the mutator.
 	drainTx(t, eng, `MATCH (a:Alice), (b:Bob) CREATE (a)-[:KNOWS {since: 2020}]->(b)`)
 
 	if lpgtest.Order(t, g) < 2 {

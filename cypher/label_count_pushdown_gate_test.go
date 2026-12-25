@@ -15,10 +15,8 @@ package cypher
 //     ParallelScanThreshold (DefaultParallelScanThreshold = 50 000).
 //
 // Neither condition has anything to do with whether the read is correct —
-// exactness is enforced one layer down by lpg.Graph.LabelCountExact, which is
-// exact-or-nothing, with exec.LabelCountScan falling back to the cardinality of
-// LabelBitmapAsOf under this query's pinned snapshot, the same snapshot-aware
-// source exec.NodeByLabelScan reads. Nor has either anything to do with whether
+// exactness is enforced one layer down, by the count at this query's pinned
+// snapshot, the one exec.NodeByLabelScan reads. Nor has either anything to do with whether
 // the read is worth doing: LabelCountScan spawns no worker at all.
 //
 // Every test below FAILS on the pre-#2654 build. That was verified, not assumed:

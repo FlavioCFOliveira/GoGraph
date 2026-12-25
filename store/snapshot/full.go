@@ -116,7 +116,7 @@ func WriteCaptureFS[W any](fsys fileSystem, dir string, capt *Capture[W], constr
 // bytes, their sizes and their CRC32Cs were all fixed at capture time, so the
 // published bytes are identical to those a streaming write of the same instant
 // would have produced, and no component can observe a later state than another.
-// The exception is a Capture built by [streamedCapture] for the one-shot
+// The exception is a Capture built for the one-shot
 // present-time writer, whose components are serialised from the graph here,
 // under the caller's exclusion (rmp #3303).
 //

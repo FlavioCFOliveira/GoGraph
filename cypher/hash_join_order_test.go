@@ -8,7 +8,7 @@ package cypher
 // [exec.HashJoin]'s own contract claims only MULTISET identity with the
 // nested-loop Cartesian product it replaces: "only emission ORDER differs, which
 // openCypher leaves unspecified absent ORDER BY". The planner therefore carried
-// an order-safety guard ([hashJoinOrderSafe]) that disabled the substitution for
+// an order-safety guard, since removed, that disabled the substitution for
 // the whole query whenever a bare LIMIT/SKIP or a collect() could observe the
 // order — and the write path refused the substitution outright, because `SET` is
 // last-write-wins and a reordering would change the final graph state.

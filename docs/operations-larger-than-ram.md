@@ -76,6 +76,11 @@ Split the work: delete relationships before their nodes, and in parts. Detail:
 | Undo bytes of one transaction | `MaxTxUndoBytes` | 2 GiB (`undo.DefaultMaxTxUndoBytes`), or a quarter of a smaller `UndoSpaceLimit` | `undo.ErrTxUndoLimit`; the transaction must roll back |
 | Ops of one `txn.Store` transaction | `store.Options.MaxTxnOps` | 16 000 000 (`txn.DefaultMaxTxnOps`); `txn.MaxTxnOpsUnlimited` (−1) disables | `txn.ErrTransactionTooLarge` |
 
+A large delete reaches the undo bound first. Deleting one relationship of a node with
+many takes about 330 bytes of undo, so by calculation the default holds some 6 million
+deletions in one transaction. Delete more than that in parts, with
+[`CALL { … } IN TRANSACTIONS`](cypher.md).
+
 ## Undo space and purge
 
 Undo records live in `undo.bin` ([storage format §13](storage-format-v1.md#13-undo-store-undobin-c4302))

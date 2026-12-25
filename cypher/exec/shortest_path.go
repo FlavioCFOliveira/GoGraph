@@ -364,7 +364,7 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// slots to resolve each one's forward position first, which is either slow
 	// (O(deg) per slot) or, where the mapping is unknown, permissive — and
 	// permissive is how a typed shortestPath came to route over an excluded edge
-	// (#2236, obstacle 2). [revTypeAdmitSet] answered that by building a
+	// (#2236, obstacle 2). An earlier version answered that by building a
 	// reverse-position bitset per query, O(V+E) each time and once per type set.
 	//
 	// The type COLUMN carries the reverse answer already, built once per CSR pair

@@ -103,7 +103,7 @@ func BenchmarkAppend(b *testing.B) {
 // position the control file records ([Writer.ReclaimSegments]); it holds no
 // commit lock, so no committer waits on it. The redo position and the control
 // write are set up outside the timer. The benchmark of the same name on the
-// pre-segment build timed [Writer.TruncatePrefix], which copied the suffix
+// pre-segment build timed a truncation that copied the suffix
 // under the commit lock.
 func BenchmarkPhase3Truncate(b *testing.B) {
 	const prefix, suffix, frame = 32 << 20, 56_500_000, 64 << 10

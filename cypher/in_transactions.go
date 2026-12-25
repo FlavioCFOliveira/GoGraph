@@ -81,7 +81,7 @@ var errInTxPlanPrefix = errors.New("cypher: EXPLAIN and PROFILE are not supporte
 // The value is immutable once returned and safe for concurrent reads.
 type InTransactionsError struct {
 	// Err is the cause: the batch's own error, a revoked outer snapshot
-	// ([lpg.ErrSnapshotTooOld]), a cancelled context, or a result cap.
+	// ([mvcc.ErrSnapshotTooOld]), a cancelled context, or a result cap.
 	Err error
 	// Batch is the 1-based number of the batch that failed, or 0 when the
 	// failure lies after the last batch, in the read of the clauses that follow

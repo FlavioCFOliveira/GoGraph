@@ -8,8 +8,7 @@ package exec
 // in-process stubs and avoids coupling the exec package to the lpg generic
 // instantiation.
 //
-// The concrete binding (*lpg.Graph[string, float64]) is provided by
-// cypher/api.go via the lpgMutatorAdapter type.
+// The concrete binding is provided by package cypher (paged_mutator.go).
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"

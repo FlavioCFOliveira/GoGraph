@@ -4,21 +4,9 @@ package cypher
 // (rmp #2166, docs/design-schema-indexes-376.md §6).
 //
 // The index structure and its maintenance live in graph/index/relprop. This
-// file is the engine's side of it:
-//
-//   - how a relationship instance is READ ([relResolver]): the stable edge
-//     handle, the per-handle type record and the per-handle property, exactly
-//     the route a query reads a bound relationship through (lazyRelResolver's
-//     ByHandle route), so the index can never disagree with the scan it
-//     replaces;
-//   - the DDL ([Engine.runCreateRelIndex]), the backfill and the recovery
-//     rebuild ([Engine.registerRecoveredRelIndex]).
-//
-// # Atomic DDL and backfill under concurrent writes
-//
-// CREATE INDEX for a relationship index uses the catch-up build protocol; see
-// [Engine.runCreateRelIndex]. Writers are not held during the O(E) backfill
-// (audit F5 of rmp #2166).
+// file maps a parsed CREATE INDEX to an index kind and projects a property value
+// to its key. The store builds and keeps the index; the statement itself is in
+// paged_ddl.go.
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"

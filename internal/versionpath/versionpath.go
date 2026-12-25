@@ -56,7 +56,7 @@ const (
 	// maxSteps bounds the steps kept over all records: 3 MiB.
 	maxSteps = 1 << 17
 	// maxMarks and minMarks bound the marks of one chain, maxWindow the distance between
-	// two of them. maxMarks and minMarks are even ([Paths.add]).
+	// two of them. maxMarks and minMarks are even ([walk.add]).
 	maxMarks, minMarks = 512, 8
 	maxWindow          = 1 << 14
 	// minSteps is the shortest path worth keeping: a shorter walk costs little more

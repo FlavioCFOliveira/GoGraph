@@ -310,8 +310,8 @@ var seed = maphash.MakeSeed()
 // the removal under the entry lock, then the reap under the shard writer lock —
 // where it used to be one. A concurrent reader can therefore observe the value
 // present in the table with an empty set. [Index.DistinctValues] is defined not
-// to count such an entry, because a caller depends on its zero
-// (cypher.hashIndexKind, rmp #1983); every other read path answers the same for
+// to count such an entry, because a caller may depend on its zero
+// (rmp #1983); every other read path answers the same for
 // an empty entry as for an absent one.
 type Index[V comparable] struct {
 	// binding, when non-nil, ties the index to one (label, property)
@@ -906,7 +906,7 @@ func (e *entry) publishInline(m uint64) {
 //
 // It is kept as a helper anyway, on three grounds. The cost lands on a WRITE
 // holding the entry lock, not on the lock-free read path the un-inlined
-// [hashShard.lookup] was moved off. Spelling it out would put the tier decoding
+// lookup was moved off. Spelling it out would put the tier decoding
 // in three places — here, insertLocked and deleteLocked — and one image with
 // one decoder is the property round three was built to get. And the same change
 // that pays this 0.87 ns took BenchmarkIndex_InsertByTier/Create from 37.74 ns
@@ -1084,8 +1084,8 @@ func (e *entry) deleteLocked(id uint64) (nowEmpty bool) {
 // takes the entry read lock only for a bitmap-tier image. Unlike them it is a
 // helper rather than being spelled out at its call site, because Serialize
 // already allocates a copy of every key and sorts the result, so one
-// un-inlined call is unmeasurable against it (see [hashShard.lookup] for the
-// measurement that decided the other way on the hot paths).
+// un-inlined call is unmeasurable against it (on the hot
+// paths a measurement decided the other way).
 func (e *entry) toArray() []uint64 {
 	for {
 		m := e.meta.Load()
@@ -1963,7 +1963,7 @@ func (i *Index[V]) Contains(value V, node graph.NodeID) bool {
 // [Index.Delete] removes the last NodeID under the entry lock and drops the key
 // under the shard writer lock, in that order, so a key can transiently be
 // present with an empty set (see [Index]). This method must not count it:
-// cypher.hashIndexKind reads DistinctValues() == 0 as the authoritative "this
+// a caller may read DistinctValues() == 0 as the authoritative "this
 // string hash index holds no data" test, and a false non-zero would pin a
 // parameter compared against that property to String and reject an integer
 // parameter with a spurious ParamTypeError — rmp #1983, the regression that
@@ -2032,8 +2032,8 @@ func (*Index[V]) Kind() string { return "hash" }
 // # What makes CONCURRENT Apply calls safe, restated (rmp #2345)
 //
 // This used to say "writers are serialised upstream by the engine's single-writer
-// transaction contract". THAT IS FALSE since rmp #2320: commitUnderBarrier runs under
-// a SHARED hold, so two transactions flush their index buffers concurrently and two
+// transaction contract". THAT IS FALSE since rmp #2320: commits are not
+// serialised, so two transactions flush their index buffers concurrently and two
 // Apply calls can interleave.
 //
 // It is nonetheless sound, and the reason is worth stating because it is not the one
@@ -2488,7 +2488,7 @@ func (i *Index[V]) Serialize(w io.Writer) error {
 // cypher confines every hydration to engine construction, before the
 // index.Manager the planner reads is published to any other goroutine, and
 // panics on a later attempt rather than degrading silently
-// (cypher/index_hydration.go, errHydrationAfterPublish). Making this atomic
+// (rmp #2345). Making this atomic
 // across shards would make that comment and its guard wrong; making it less
 // atomic would break the per-shard consistency each reader does rely on.
 //

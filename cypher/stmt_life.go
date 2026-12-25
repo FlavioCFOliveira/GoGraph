@@ -82,7 +82,7 @@ func (l *stmtLife) borrow(snap *lpg.Snapshot) {
 }
 
 // check validates every read made through the snapshot so far: nil proves they
-// were exact, and [lpg.ErrSnapshotTooOld] means the snapshot was revoked and the
+// were exact, and [mvcc.ErrSnapshotTooOld] means the snapshot was revoked and the
 // results must be discarded ([lpg.Graph.CheckSnapshot]). On the paged engine it
 // also returns the first read failure recorded on the statement's view (an I/O
 // or corruption error, a cancelled cursor, or a revoked snapshot), so a row

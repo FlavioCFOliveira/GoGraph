@@ -67,7 +67,7 @@ import (
 //     key makes the pushed equality evaluate to NULL, which fails the filter and
 //     yields no rows; the outer filter reaches the same verdict for the same
 //     reason, so the answers agree. A key whose type the index cannot serve makes
-//     tryNewHashSeek decline, leaving the pushed Selection as an ordinary filter
+//     the seek decline, leaving the pushed Selection as an ordinary filter
 //     over the scan — the pre-rewrite plan plus one redundant, correct test.
 //
 //     A parameter that was never supplied is a third case and is NOT a NULL key:

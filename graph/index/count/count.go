@@ -44,10 +44,10 @@
 //
 // The Store is safe for concurrent use, and it no longer rests on any exclusion
 // the engine provides. This contract used to say that all MUTATIONS were
-// serialised by the engine's write barrier (visMu.Lock in commitUnderBarrier) and
+// serialised by the engine's write barrier (visMu.Lock) and
 // that all READS ran under a read barrier (visMu.RLock in Graph.View). BOTH HALVES
 // ARE FALSE, and have been since sprint 334 made MVCC the module's concurrency
-// control: commitUnderBarrier now runs inside a SHARED hold, so two writers mutate
+// control: a commit runs inside no exclusive hold, so two writers mutate
 // this store concurrently, and an ordinary query read takes no barrier at all.
 // rmp #2344 then removed Graph.View outright.
 //

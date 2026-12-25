@@ -4,8 +4,8 @@ package server_test
 // result-row cap to clients as a clean, typed FAILURE instead of materialising an
 // unbounded result set.
 //
-// The engine applies a finite MaxResultRows inside its visibility barrier during
-// materialisation (cypher.Engine.RunInTx → execUnderBarrier → Result.materialize),
+// The engine applies a finite MaxResultRows during
+// materialisation (cypher.Engine.RunInTx → Result.materialize),
 // so the cap trips and Result.Err() reports cypher.ErrResultRowsExceeded BEFORE
 // any surplus RECORD is chunked onto the wire. This test drives that path end to
 // end through the neo4j-go-driver and asserts:

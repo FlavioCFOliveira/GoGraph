@@ -347,8 +347,8 @@ func resolveRelBinding(rc *RelCols, row Row, mut GraphMutator) (entityBinding, e
 // `(b)-[:R]->(a)` both present, `MATCH (n)-[r:R]-(m {key:'b'}) SET r.stamp = …`
 // bound both edges and counted two property writes, yet both writes were keyed
 // (a, b): one edge was stamped twice and the other never. The read path has
-// always normalised this (see relStoredInverted in package cypher, and
-// removeEdgeEitherDirection for DELETE); SET did not.
+// always normalised this (removeEdgeEitherDirection does it for
+// DELETE); SET did not.
 //
 // The handle is the exact disambiguator and is consulted first: whichever
 // orientation holds a slot carrying it IS the storage orientation — which is

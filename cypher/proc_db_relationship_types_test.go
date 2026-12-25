@@ -5,7 +5,7 @@ package cypher_test
 //
 // db.relationshipTypes() yields one row per distinct relationship type borne
 // by an edge with both endpoints live, sourced from the engine graph via
-// lpg.Graph.RelationshipTypesInUse. Order is unspecified.
+// the graph's live relationship types. Order is unspecified.
 
 import (
 	"context"
@@ -43,7 +43,7 @@ func TestProcDbRelationshipTypes_AfterCreatingEdges(t *testing.T) {
 	eng := cypher.NewEngine(g) // installs the index.Manager on g
 
 	// Seed nodes and typed edges directly on the graph; db.relationshipTypes()
-	// reads the engine graph's live edge-label shards via RelationshipTypesInUse.
+	// reads the engine graph's live edge-label shards.
 	for _, n := range []string{"alice", "bob", "acme"} {
 		if err := g.AddNode(n); err != nil {
 			t.Fatalf("AddNode(%q): %v", n, err)

@@ -28,7 +28,7 @@ import (
 // row, and for an edge variable that means its type, its endpoints AND its whole
 // property map. A CPU profile of examples/26_social_scale_bench attributed 17.16 %
 // of all samples to buildRelationshipValueFromRow, reached only from
-// populateRowCtx, of which 46.8 % was buildEdgeProps alone.
+// populateRowCtx, of which 46.8 % was building the property map alone.
 //
 // So the observable is allocation, measured per matched row.
 //

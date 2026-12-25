@@ -5,7 +5,7 @@ package cypher_test
 //
 // # What was there, and what it cost
 //
-// `Engine.writeMu` was held for the whole of every autocommit statement and, worse,
+// The writer lock of the engine was held for the whole of every autocommit statement and, worse,
 // from BEGIN to COMMIT of every explicit transaction. That made a store-less engine
 // single-writer by construction — exactly what the store semaphore does on a
 // WAL-backed one — and it SURVIVED rmp #2320's removal of the visibility barrier: the
@@ -13,7 +13,7 @@ package cypher_test
 // write-scaling arm measured 0.750x at sixteen writers while the WAL arm reached
 // 7.886x.
 //
-// It also stalled callers without bound. `Engine.lockWriter` took it with a plain
+// It also stalled callers without bound. The engine took it with a plain
 // Lock and was NOT context-aware, so an autocommit write blocked for the entire
 // tenure of an open explicit transaction with the caller's deadline IGNORED —
 // measured at TEN MINUTES against a 200 ms deadline, the unfixed sibling of the

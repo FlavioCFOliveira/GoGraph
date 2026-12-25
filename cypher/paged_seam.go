@@ -518,7 +518,7 @@ func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
 	return ok
 }
 
-// pagedFillScalarProperty is the paged fillScalarProperty for node id, which
+// pagedFillScalarProperty writes one scalar property of node id, which
 // the caller has not checked: handled is false when id names no node at the
 // snapshot, and the caller then takes its row-at-a-time fallback.
 func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {

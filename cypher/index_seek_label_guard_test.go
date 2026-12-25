@@ -23,8 +23,7 @@ package cypher_test
 // assumption that membership in a label-scoped index implies the label. An index is
 // a CANDIDATE source and over-reports: removing a label leaves the node's entries in
 // that label's property indexes behind. The label SCAN never had this problem
-// because it resolves through lpg's snapshot-aware LabelBitmapAsOf, which filters
-// the over-reporting bitmap; the seek bypassed that path entirely.
+// because it resolved through the graph's labels at the snapshot; the seek bypassed that path entirely.
 //
 // So the seek now carries a residual per-candidate label check, and a rewrite that
 // cannot obtain one DECLINES rather than emitting candidates it cannot qualify.

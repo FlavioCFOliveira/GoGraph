@@ -41,7 +41,7 @@ const (
 	// (checkSetPropertyLocked).
 	pagedNullValueDetail = "value is null"
 	// pagedMissingDetail is the commit-time NOT NULL detail
-	// (cypher/constraint_check.go, checkNotNullConstraints).
+	// (cypher/paged_write.go, pagedCommitChecks).
 	pagedMissingDetail = "property is null on a node carrying the constrained label in its committed state"
 )
 

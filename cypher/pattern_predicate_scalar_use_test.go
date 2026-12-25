@@ -6,7 +6,7 @@ package cypher
 //
 // Before #3319 a pattern predicate made [analyseNodeScalarUse] bail, and a bare
 // variable under `=` marked the node needsWholeNode, so either one copied every
-// property of every node in the row (`nodePropsToExprMap`, 41% of CPU in the #3300
+// property of every node in the row (41% of CPU in the #3300
 // Q069 workload). The tests pin the classification, the values the binding path
 // actually builds from it, the result of each shape, and the allocation the change
 // removes.

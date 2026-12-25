@@ -81,8 +81,7 @@ func buildTypedFixture(tb testing.TB, n int) *lpg.Graph[string, float64] {
 //
 // Layer: soak (rmp #3152). It is a measurement: its output is the logged
 // retained-heap delta, and its assertions only check that the workload ran and
-// the heap grew. The structural size check it is read against,
-// TestRelTypeColumnSize, stays in the short layer.
+// the heap grew.
 func TestRelTypeResidentMemory(t *testing.T) {
 	testlayers.RequireSoak(t)
 	ctx := context.Background()

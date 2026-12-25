@@ -526,4 +526,4 @@ To recover, close the store and open it again. `Close` returns the cause; that i
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: every section was read again and compared with the code; the backup, verify, restore and repair steps and the programs were run. The measurement in §3.2 was not repeated. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-25 against commit `b581f3d6`: the sections that changed since `e11ab547` were read again and compared with the code, the others were compared at `e11ab547`; the backup, verify and restore steps and the programs were run again; the repair of a damaged log was last run at `e11ab547`. The measurement in §3.2 was not repeated. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

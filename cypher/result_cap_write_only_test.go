@@ -11,8 +11,7 @@ package cypher_test
 //
 // The fix adds a row counter to the write-only drain; when the counter exceeds
 // maxRows the loop sets r.rowsErr = ErrResultRowsExceeded and breaks.
-// commitUnderBarrier already treats a non-nil rowsErr as a failure and calls
-// rollbackUnderBarrier, so the atomic rollback is obtained for free.
+// The commit already treats a non-nil rowsErr as a failure and rolls back, so the atomic rollback is obtained for free.
 
 import (
 	"context"

@@ -20,7 +20,7 @@ import (
 // external sorts, then the slots are joined with their label-column records.
 //
 // The sorts, and what the previous engine's restore made of each record
-// (store/snapshot ApplyLabelsToGraph, deleted, and legacy_undirected.go,
+// (store/snapshot legacy_undirected.go, and code removed with it:
 // internal/snaprestore appliers, graph/lpg edge_slot_reltype*.go and
 // SetEdgeLabel, cypher/reltype_instance.go):
 //
@@ -32,16 +32,16 @@ import (
 //     only).
 //   - slots (src ‖ dst ‖ handle ‖ pos): csr.bin edge slots. Within a pair the
 //     order (handle, pos) is the canonical slot order the per-slot label
-//     ordinals index (graph/lpg canonicalPairSlots). A legacy undirected
+//     ordinals index. A legacy undirected
 //     csr.bin without a handle column first gets the mirror handles the
 //     previous engine's loader assigned (mirror.go).
 //   - cells (src ‖ dst ‖ ordinal ‖ seq): version-2 labels.bin per-slot types.
 //     The first record of an ordinal fills the slot's cell; a later record
 //     with another name finds the cell occupied and joins the pair's overflow
-//     list (lpgrestore.LabelSlotOccupied); a record naming no slot changes
+//     list; a record naming no slot changes
 //     nothing. A version-1 labels.bin names pairs instead (pair kind
 //     kindPairLabel): its first type fills every cell of the pair, every later
-//     distinct one joins the overflow list (graph/lpg setEdgeLabelLocked).
+//     distinct one joins the overflow list.
 //   - pairs (a ‖ b ‖ class ‖ …): the pair aggregates and, per handle, the
 //     edgehandles.bin records and the slots with their cells.
 type pipeline[N comparable, W any] struct {

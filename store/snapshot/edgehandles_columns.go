@@ -29,7 +29,7 @@ package snapshot
 // order the record's properties are restored (ascending key name, as the writer
 // sorts them). A key column's block is one encoding byte and its body; a cell is
 // a property kind byte, a uvarint value length and the value bytes the
-// properties.bin codec writes ([encodePropertyValueInto]):
+// properties.bin codec writes:
 //
 //	CONST    one cell, repeated for every value of the column
 //	DICT     uvarint d; d cells; one uvarint dictionary index per value

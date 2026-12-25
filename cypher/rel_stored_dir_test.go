@@ -2,7 +2,7 @@ package cypher
 
 // rel_stored_dir_test.go — the gate for rmp #2864: the stored orientation of a
 // bound relationship is resolved at PLAN time for a directed hop, and the change
-// is ANSWER-IDENTICAL to the per-row [relStoredInverted] ladder it replaces.
+// is ANSWER-IDENTICAL to the per-row recovery it replaces.
 //
 // DIFFERENTIAL — every query runs with the plan-time path on and off over the
 // same binary ([relDirPlanDisabled]) and must agree row for row. (The

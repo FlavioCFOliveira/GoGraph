@@ -112,7 +112,7 @@ var dbHitsCensus = map[string]struct {
 		"consumed). The charge is one add per Init and none per record"},
 	// rmp #2777 left this "?" because ResolveLabelCountAsOf reports only (count, ok):
 	// the operator cannot tell whether the raw counter answered or
-	// lpg.Graph.LabelCountAsOf resolved the filtered bitmap below the interface
+	// the graph resolved the filtered bitmap below the interface
 	// (measured 0.00 against 14.00 allocs/op), and the bitmap arm reads containers,
 	// not node references. rmp #2789 settles it by the UNIT rather than the arm: one
 	// db-hit per count read, which is what Neo4j 5.26.0 charges per

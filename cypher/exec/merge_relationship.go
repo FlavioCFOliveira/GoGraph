@@ -707,7 +707,7 @@ func (op *MergeRelationship) currentRelValue(srcKey, dstKey string, handle uint6
 // REPLACE for `SET r = {…}` / `SET r = node` (#1687).
 //
 // The keys are those of the instance's own slot ([relClearKeys], as the SET
-// clause uses), and each removal goes through [MergeRelationship.delEdgeProp],
+// clause uses), and they are removed together through [editProps],
 // which writes through the statement's storage transaction — so a rolled-back
 // statement restores the cleared values exactly — and counts -properties on
 // the instance's OWN cells rather than on the pair aggregate a parallel

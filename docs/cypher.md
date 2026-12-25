@@ -578,6 +578,19 @@ rows before emitting any output. The number of distinct groups is bounded by
 - A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
   which is a syntax error.
 
+### Functions of the host
+
+A program can give the engine functions of its own: an `expr.FunctionRegistry` in
+`EngineOptions.Registry`, or as an argument of `NewEngineWithRegistry`. The engine evaluates such a function once for
+each row, where the query writes it. A registry that implements `expr.PureFunctionRegistry` names
+the functions that have no effect and give the same value for the same arguments; the planner may
+move those, or evaluate them twice.
+
+A host function should have no side effects. When a page of the store cannot be read, a function can
+still be called with a stand-in for the value that was not read, before the statement is refused with
+the error of the read. The result of that call is never given out or stored, but what the function did
+elsewhere is not undone. Neither is it undone when a transaction rolls back.
+
 ## Writing data
 
 Write queries must be executed through `Engine.RunInTx` (or via an explicit
@@ -812,7 +825,8 @@ SET    p.price = item.price
 ### CREATE INDEX
 
 Creates a property index on a label. The index name is optional; when omitted
-it is derived as `<label>_<property>_<type>`.
+it is derived as `<label>_<property>_<type>`. The name, the label and the property of a schema
+statement have at most 4,096 bytes each; a longer one is refused before anything runs.
 
 ```cypher
 // named
@@ -2836,4 +2850,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: every section was read again and its statements on concurrency, transactions, plans, indexes, limits, memory, instants and identifiers were compared with the code or run; the gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-25 against commit `b581f3d6`: the sections that changed since `e11ab547` were read again and compared with the code, the others were compared at `e11ab547`; the program was run again, and the gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

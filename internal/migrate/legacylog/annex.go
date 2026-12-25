@@ -53,10 +53,10 @@ type annexPlacement[N comparable] struct {
 }
 
 // decodeAnnex decodes a commit marker's id annex against the transaction's ops
-// without placing anything: the decode half of [placeAnnex], shared with the
-// migration tail scan ([ScanTail]). skip reports an entry that refers to an op
-// whose own body does not decode; the annex is then skipped, as placeAnnex
-// documents. Every count and length is bounded by the annex bytes.
+// without placing anything: for the migration tail
+// scan ([ScanTail]). skip reports an entry that refers to an op
+// whose own body does not decode; the annex is then skipped,
+// as the previous engine did. Every count and length is bounded by the annex bytes.
 func decodeAnnex[N comparable](committed []Op, annex []byte, codec txn.Codec[N]) (entries []annexPlacement[N], skip bool, err error) {
 	n, read := binary.Uvarint(annex)
 	if read <= 0 || n > uint64(len(annex)) {

@@ -74,7 +74,7 @@ const (
 // Cypher CREATE INDEX over (n:Account).id.
 //
 // The id is an INTEGER deliberately. A Cypher CREATE INDEX builds a
-// STRING-keyed hash index and tryNewHashSeek declines a non-string seek against
+// STRING-keyed hash index and the previous engine's planner declined a non-string seek against
 // it, so an integer key cannot reach the hash path at all and the RANGE path is
 // the only index access available — which is precisely the path the floor
 // governed. A string-keyed fixture would seek through the hash path at every

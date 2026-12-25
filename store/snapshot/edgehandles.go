@@ -404,9 +404,8 @@ func readEdgeHandleRow(br *bufio.Reader, labels, keys []string, legacyTags bool,
 	// protection and provided none, and the append loop below grew unclamped for
 	// any count a large enough body could satisfy. maxPerRecordCount is
 	// reachable by a uint32, so a crafted header is now rejected here, on the
-	// count, before a single label index is read. The writer refuses the same
-	// ceiling (checkSnapshotPerRecordCount in ehGroupWriter.add), so the two
-	// halves admit exactly the same records.
+	// count, before a single label index is read. The writer refused the same
+	// ceiling, so the two halves admit exactly the same records.
 	if uint64(labelCount) > maxPerRecordCount {
 		return fmt.Errorf("implausible label count %d (max %d)", labelCount, maxPerRecordCount)
 	}
@@ -484,8 +483,8 @@ func readEdgeHandleProp(br *bufio.Reader, keys []string, legacyTags bool, scratc
 }
 
 // feedEdgeHandleRecords hands every record to sink in order, each record's
-// properties in ascending key-name order: the order [streamEdgeHandleGroups]
-// writes them and the streamed restore reads them. The applier interns a key
+// properties in ascending key-name order: the order the writer
+// wrote them in and the streamed restore reads them. The applier interns a key
 // on its first write, so ranging over the Properties map instead made the
 // restored key registry, and the key table of every later properties.bin,
 // follow Go's randomised map order (rmp #3137).

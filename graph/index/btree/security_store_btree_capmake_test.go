@@ -19,7 +19,7 @@ import (
 // indexes/<name>.bin reaches this decoder when a hostile snapshot directory is
 // restored: recovery reports the payload and the Cypher engine deserialises it
 // into the index registered under the same name
-// (cypher.Engine.hydrateRecoveredIndex; before rmp #2490 the entry point was the
+// (before rmp #2490 the entry point was the
 // since-deleted, and in fact unreachable, store/recovery.applySnapshotIndexes).
 // A 20-byte CRC-valid payload with entryCount == 2^40 drives a
 // single ~16 TiB reservation before the per-entry loop reads a single byte

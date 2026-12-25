@@ -15,8 +15,7 @@ package cypher
 //
 // # Where it is enforced
 //
-// This file holds no code. The touched-node check it used to hold
-// (touchedNodes.checkNotNullConstraints) belonged to the former in-memory engine
+// This file holds no code. The touched-node check it used to hold belonged to the former in-memory engine
 // and was removed with it. On the paged engine, [pagedCommitChecks]
 // (paged_write.go) runs before every commit: it checks each NOT NULL and
 // PROPERTY TYPE constraint on the entities the transaction wrote

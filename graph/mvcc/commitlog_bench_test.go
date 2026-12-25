@@ -12,9 +12,8 @@ package mvcc
 // previous commit, so both implementations run in ONE process against the same
 // allocator, the same CPU state and the same run-to-run conditions. A
 // back-to-back A/B across two builds on this project's hardware has manufactured
-// phantom regressions from a byte-identical control before, which is why
-// graph/lpg carries the unexported disarmMVCCForTest seam for exactly this purpose
-// (rmp #2311 removed the exported switch).
+// phantom regressions from a byte-identical control before, so the two
+// are compared here in one process.
 
 import (
 	"sync/atomic"

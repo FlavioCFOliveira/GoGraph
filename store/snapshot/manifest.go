@@ -67,8 +67,7 @@ const ManifestVersionSlotProps = 6
 // ships, and is what the deleted WriteSnapshotFull stamps into
 // [Manifest.IndexBuilderEpoch] on every full snapshot it writes. A reader
 // hydrates an `indexes/<name>.bin` payload only when the manifest names THIS
-// epoch; see [Manifest.IndexBuilderEpoch] for why, and
-// store/recovery.indexImageReason for where the refusal is applied.
+// epoch; see [Manifest.IndexBuilderEpoch] for why.
 //
 // # When to bump it
 //
@@ -440,7 +439,7 @@ const WALFormatSegmented = 2
 // existed (and the CSR-only legacy writer, which has no live graph to
 // read) is therefore byte-identical to what it would have been. A
 // reader that finds the field absent must default the configuration to
-// the default [adjlist.Config]; see [store/recovery.Open]. Only NEW snapshots
+// the default [adjlist.Config]. Only snapshots
 // produced by the full writer carry the real config.
 type Manifest struct {
 	CreatedAt   time.Time        `json:"created_at"`
@@ -543,10 +542,8 @@ type Manifest struct {
 	//	engine construction only, rebuild vs hydrate
 	//	                   26.59m ±3% vs 10.54m ±4%  (+152%, p=0.000, n=10)
 	//
-	// against a same-code noise floor of about 3% on the same host. The two
-	// benchmarks are BenchmarkIndexBuilderEpochFirstOpen (which drives this field
-	// directly) and BenchmarkRecoveredIndexPopulation (which isolates the
-	// rebuild-versus-hydrate step), both in package cypher.
+	// against a same-code noise floor of about 3% on the same host. The
+	// benchmarks were removed with the engine they measured.
 	//
 	// NO MANIFEST VERSION BUMP and no migration, for the reason
 	// [Manifest.CommitTS] gives two fields up: the manifest is JSON, an older

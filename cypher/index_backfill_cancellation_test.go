@@ -20,8 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// indexBackfillTestKey generates a distinct node key, matching
-// seedLabeledNamed's own "k<i>" convention (index_binding_parallel_test.go).
+// indexBackfillTestKey generates a distinct node key.
 func indexBackfillTestKey(i int) string {
 	return fmt.Sprintf("k%d", i)
 }
@@ -41,8 +40,7 @@ func drainIndexBackfillResult(res *Result) error {
 
 // TestCreateConstraint_NotNull_EndToEnd_StillWorks is an end-to-end sanity
 // check (not a cancellation test) that CREATE CONSTRAINT ... IS NOT NULL
-// still functions correctly through the full engine after scanLabelProperty's
-// signature change — a live context must not spuriously trip the new check.
+// still functions correctly through the full engine: a live context must not spuriously trip the new check.
 func TestCreateConstraint_NotNull_EndToEnd_StillWorks(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)

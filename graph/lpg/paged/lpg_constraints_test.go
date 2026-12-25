@@ -3,9 +3,7 @@ package paged_test
 // lpg_constraints_test.go — coordinator follow-up to D565 (task 3434): the
 // schema constraints of a paged store (UNIQUE, NOT NULL, PROPERTY TYPE) hold
 // for *lpg.Graph writes routed to the store, whose NoteConstraintTouch is a
-// no-op, and the explicit-transaction barrier helpers (LockBarrier,
-// ApplyInsideLockedTx, AmbientWriteTx) refuse on a paged graph instead of
-// running each write as its own storage transaction.
+// no-op, without any help of the caller.
 
 import (
 	"errors"

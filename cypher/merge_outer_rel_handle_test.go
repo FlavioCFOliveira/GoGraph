@@ -115,8 +115,8 @@ func (f *handleCollisionFixture) assertLandedOnTheRelationship(t *testing.T, stm
 
 // TestMergeOuterRelHandleCollision_OnMatch: the ON MATCH branch of a node-only
 // MERGE, for all three SET forms. Each form reaches a different writer — the
-// per-property form travels [Merge.applyActions], the two whole-entity forms
-// travel [Merge.applySetAllActions] — and all three resolved the target through
+// per-property form is an action, the two whole-entity forms
+// are set-all actions — and all three resolved the target through
 // the same node-first lookup.
 func TestMergeOuterRelHandleCollision_OnMatch(t *testing.T) {
 	t.Parallel()
@@ -153,7 +153,7 @@ func TestMergeOuterRelHandleCollision_OnCreate(t *testing.T) {
 }
 
 // TestMergeOuterRelHandleCollision_LabelActionIsRejectedAtAnalysis records why
-// the label arm of [Merge.applyActions] needs no collision guard of its own: a
+// the label arm of the actions of a MERGE needs no collision guard of its own: a
 // label action on a relationship never reaches the operator, because the semantic
 // analyser rejects it as a type mismatch while the statement is still being
 // planned. Pinned here so that, if that rejection is ever relaxed, this test

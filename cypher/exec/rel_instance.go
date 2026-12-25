@@ -9,8 +9,7 @@ package exec
 // properties, its stored endpoint order, and its removal, so MERGE, DELETE,
 // SET and REMOVE all name the instance the read path resolves.
 //
-// The instance rule is the read path's rule (see buildEdgeProps in package
-// cypher): a relationship whose handle a stored slot carries owns that slot's
+// The instance rule is the read path's rule (package cypher): a relationship whose handle a stored slot carries owns that slot's
 // property cells, the one home of its properties (rmp #3137), so it is read and
 // written by handle and never through the per-pair surface, which names any one
 // of the parallel relationships of the pair. A handle no slot carries names a

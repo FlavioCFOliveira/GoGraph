@@ -4,7 +4,7 @@ package cypher_test
 //
 // These tests drive write queries end-to-end through the Engine to verify that
 // the IR translation, physical build, and graph mutation are wired together
-// correctly. They also exercise the lpgMutatorAdapter methods indirectly via
+// correctly. They also exercise the mutator methods indirectly via
 // the full pipeline.
 
 import (

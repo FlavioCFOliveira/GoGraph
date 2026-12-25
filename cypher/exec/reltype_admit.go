@@ -301,11 +301,10 @@ func relTypeAdmitFromPositions(fwd, rev CSRAdjacency, accepted map[uint64]string
 }
 
 // transposeRevCodes projects a forward code column onto reverse-CSR positions by
-// replaying [csr.CSR.BuildReverse]'s counting-sort scatter ([fwdToRevByTranspose]),
+// replaying [csr.CSR.BuildReverse]'s counting-sort scatter ([projectFwdToRevByTranspose]),
 // or returns nil when that replay declines.
 //
-// The replay is used rather than a per-slot scan for the reason
-// [revTypeAdmitSet] documents: every other reverse→forward mapping in this package
+// The replay is used rather than a per-slot scan because every other reverse→forward mapping in this package
 // has a case it cannot resolve, and for a TYPE test an unresolved case can only be
 // answered permissively — which is precisely the defect rmp #2236 removed. The
 // replay validates every slot or declines outright, so a nil result here means
@@ -332,7 +331,7 @@ func transposeRevCodes(fwd, rev CSRAdjacency, fwdCodes []uint32) []uint32 {
 // It is the constructor a query planner uses: resolving an arc's type is the
 // planner's job (it needs the graph), while pairing a reverse slot with its
 // forward counterpart is this package's, because the pairing machinery
-// ([fwdToRevByTranspose], [buildRevToFwd]) lives here and every other consumer of
+// ([projectFwdToRevByTranspose], [buildRevToFwd]) lives here and every other consumer of
 // it does too.
 //
 // # The reverse derivation, and its decline path

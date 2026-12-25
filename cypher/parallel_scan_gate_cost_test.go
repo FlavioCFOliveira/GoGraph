@@ -13,8 +13,8 @@ package cypher
 // So every graph below the threshold paid a full bitmap clone for a verdict that
 // was fixed at "no" before the question was asked, then threw the clone away.
 // The multi-label sibling had already been fixed for exactly this reason;
-// [exactIntersectionCardinality] states the rule — "a gate must cost less than
-// the decision it informs" — and records +85.8% B/op on a query the gate then
+// its rule was — "a gate must cost less than
+// the decision it informs" — with a record of +85.8% B/op on a query the gate then
 // declined.
 //
 // # What it cost, measured

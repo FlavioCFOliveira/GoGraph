@@ -25,8 +25,7 @@
 // # Loader pre-sizing
 //
 // When Options.MaxRows > 0 the loader treats the cap as a capacity hint
-// and pre-sizes the adjacency builder and its interning table via
-// [adjlist.AdjList.Reserve], eliminating most slice/map re-growths on
+// and pre-sizes the adjacency builder and its interning table, eliminating most slice/map re-growths on
 // the ingest hot path. Pre-sizing is a pure allocation optimisation: it
 // never changes which NodeID a key receives nor the order of edges in
 // the resulting CSR.

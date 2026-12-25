@@ -355,7 +355,7 @@ func TestWritePathSubqueryAndPatternPredicate(t *testing.T) {
 }
 
 // TestWritePathSubquery_ExplicitTx pins the SAME three constructs on the OTHER
-// write entry point. Both reach the plan build through Engine.execUnderBarrier,
+// write entry point. Both reach the plan build through one function,
 // but by different callers — RunInTx commits per statement, an explicit
 // transaction's Exec does not — and only the autocommit one is exercised above.
 // A fix wired on one and not the other would pass every case in this file

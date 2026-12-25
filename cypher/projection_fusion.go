@@ -9,7 +9,7 @@ package cypher
 // and every closure that lands on the general path builds its OWN row binding
 // context (evalRowPooled → populateRowCtx). `RETURN r.a, r.b` therefore resolved
 // the SAME relationship twice per row: two mapper resolutions, two
-// [relStoredInverted] orientation decisions, two by-handle routing decisions —
+// orientation decisions, two by-handle routing decisions —
 // once per column, per row. rmp #2388 made each of those rebuilds cheap; it did
 // not make them happen once.
 //
@@ -106,7 +106,7 @@ var projRowCtxBuildCount atomic.Uint64
 
 // relRowBindCount counts the CALLS to [buildRelationshipValueFromRow] — each one
 // an attempt to resolve one bound relationship into a value, costing a mapper
-// resolution pair, a [relStoredInverted] orientation decision and a by-handle
+// resolution pair, an orientation decision and a by-handle
 // routing decision. Calls, not successes: a call that refuses the row (no edge
 // column, a non-integer cell) is counted too, so the counter can never
 // under-report the resolutions a shape performs. It is
@@ -309,7 +309,7 @@ const (
 )
 
 // classOf reports the materialisation class of use, mirroring the branch order in
-// [populateRowCtx] / [upgradeNodeIDToValuePartial] / [relLazyRoute].
+// [populateRowCtx] / [upgradeNodeIDToValuePartial].
 func classOf(use *nodeScalarUse) fusionClass {
 	switch {
 	case use == nil || use.needsWholeNode:

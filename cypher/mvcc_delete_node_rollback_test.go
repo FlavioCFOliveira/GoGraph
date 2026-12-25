@@ -18,7 +18,7 @@ package cypher_test
 // # The defect
 //
 // Transaction B is DOOMED — by a write-write conflict on some other node — and
-// then deletes node X. [lpg.Graph.removeNodeInfo] refuses the death claim,
+// then deletes node X. The graph refuses the death claim,
 // strictly BEFORE any mutation (rmp #2444), so B changes nothing; that half was
 // always correct. B's adapter could not see the refusal, because RemoveNode was
 // void, so it recorded an undo inverse anyway. Then:

@@ -33,7 +33,7 @@ import (
 // the guard under test. #1887.
 func TestSec_IO_GraphMLDataFloodRejected(t *testing.T) {
 	t.Parallel()
-	const data = 70000 // > maxDataPerElement (1<<16 = 65536)
+	const data = 70000 // > 1<<16 = 65536, the limit of v0.19.0
 
 	buildFlood := func(elem string) string {
 		var b strings.Builder

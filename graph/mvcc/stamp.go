@@ -15,8 +15,8 @@ package mvcc
 // # Why the state is per-TRANSACTION and the stamp is only a slot
 //
 // Until rmp #2301 the record, the version count and the pending transaction id
-// were fields ON the [WriteStamp], one set per graph, and [WriteStamp.Begin]
-// said so in its own doc: "the caller must be the only writer for the window's
+// were fields ON the [WriteStamp], one set per graph, and its method Begin, since
+// removed, said so in its own doc: "the caller must be the only writer for the window's
 // duration … so Begin never overwrites a live record". Audit finding E3
 // (docs/audit-mvcc-sole-cc-2026-08-02.md §6.1) is what that costs the moment two
 // writers overlap, and it is not a data race — every field is atomic — it is
@@ -47,7 +47,7 @@ package mvcc
 // # Why the allocation is lazy
 //
 // The obvious shape allocates the record when the transaction opens. That put
-// one allocation on [lpg.Graph.ApplyAtomically], which had been allocation-free
+// one allocation on the previous engine's empty write bracket, which had been allocation-free
 // and is guarded by a test that says so — and it charged that allocation to
 // applies that version nothing at all, which is every read-only bracket and
 // every write that changes no value.
@@ -67,7 +67,7 @@ package mvcc
 // # Why one field carries three states
 //
 // The obvious shape is a bool for "armed" beside a pointer for the record, and
-// it cost 4.6 ns on [lpg.Graph.ApplyAtomically] — a bracket that had been
+// it cost 4.6 ns on that write bracket — a bracket that had been
 // 9.6 ns, so a 48 % regression on an apply that versions nothing at all.
 // Five atomic read-modify-writes per bracket is what that buys.
 //
@@ -404,7 +404,7 @@ func (st *TxState) OpenRecord() *CommitInfo {
 // WriteStamp resolves how the version records a write creates are timestamped
 // when the write does not carry its own transaction.
 //
-// Between [WriteStamp.Begin] and [WriteStamp.End] it names the open
+// Between [WriteStamp.Publish] and [WriteStamp.End] it names the open
 // transaction's [TxState], and every version resolved through it takes that
 // transaction's shared record. Outside that window each version takes a fresh
 // commit timestamp of its own, which is the correct reading of a direct mutation
@@ -418,7 +418,7 @@ func (st *TxState) OpenRecord() *CommitInfo {
 type WriteStamp struct {
 	clock *Clock
 	// cur names the transaction currently stamping, or nil. A SLOT, not state:
-	// it is replaced by [WriteStamp.Begin] and [WriteStamp.End] and never
+	// it is replaced by [WriteStamp.Publish] and [WriteStamp.End] and never
 	// mutated, so two concurrent writers cannot corrupt each other's record or
 	// version count. See the file comment for what the per-graph shape lost.
 	cur atomic.Pointer[TxState]
