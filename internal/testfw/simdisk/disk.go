@@ -488,8 +488,11 @@ func (d *Disk) ArmSyncGateAt(at int64) *SyncGate {
 // separately by the per-Sync fault and the torn-write sector bitmap; this flag
 // is only about the name's link surviving a crash.
 type simFile struct {
-	faulted map[int]bool
-	data    []byte
+	// allocated is the end of the space that [FileHandle.Preallocate] took for the file; it
+	// counts against the capacity of the disk until the file is truncated.
+	allocated int64
+	faulted   map[int]bool
+	data      []byte
 	// durableData is the EXPLICIT durable image, materialised lazily and nil in
 	// the common case. While it is nil the durable image is data[:durableLen] —
 	// the O(1) watermark representation that costs an append-only writer such as
@@ -727,6 +730,7 @@ func (f *simFile) revertToDurable() int64 {
 
 	discarded := int64(len(f.data)) - int64(len(buf))
 	f.data = buf
+	f.allocated = 0
 	f.durableData = nil
 	f.durableLen = int64(len(buf))
 	// A truncation that never reached stable storage did not happen (#2542).
@@ -1169,10 +1173,13 @@ func (d *Disk) SyncCount() int64 {
 func (d *Disk) totalBytesLocked() int64 {
 	var total int64
 	for _, f := range d.files {
-		total += int64(len(f.data))
+		total += f.held()
 	}
 	return total
 }
+
+// held returns the space the file takes from the disk.
+func (f *simFile) held() int64 { return max(int64(len(f.data)), f.allocated) }
 
 // enospc builds the ENOSPC [os.PathError] the eager and delayed paths return.
 // It matches the shape internal/testfs uses, so both errors.Is(err,
@@ -3204,8 +3211,8 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		//
 		// The partial record is emergent either way, because the bytes that fit
 		// are in the file before the error is returned.
-		if h.disk.wouldExceedLocked(oldLen, end) {
-			fits := h.disk.bytesThatFitLocked(oldLen, h.pos)
+		if held := h.file.held(); h.disk.wouldExceedLocked(held, end) {
+			fits := h.disk.bytesThatFitLocked(held, h.pos)
 			if fits <= 0 {
 				return 0, enospc("write", h.path)
 			}
@@ -3263,6 +3270,22 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		return len(p), enospc("write", h.path)
 	}
 	return len(p), nil
+}
+
+// Preallocate implements wal.Preallocator against the bound of [Disk.SetCapacity]: it fails
+// with ENOSPC when a file grown to off+n would not fit, and holds the space for the file until
+// a truncation or a crash.
+func (h *FileHandle) Preallocate(off, n int64) error {
+	h.disk.mu.Lock()
+	defer h.disk.mu.Unlock()
+	if err := h.deadLocked(); err != nil {
+		return err
+	}
+	if h.disk.wouldExceedLocked(h.file.held(), off+n) {
+		return enospc("fallocate", h.path)
+	}
+	h.file.allocated = max(h.file.allocated, off+n)
+	return nil
 }
 
 // bytesThatFitLocked returns how many bytes a write starting at pos can still
@@ -3340,6 +3363,7 @@ func (h *FileHandle) Truncate(size int64) error {
 	if err := h.deadLocked(); err != nil {
 		return err
 	}
+	h.file.allocated = 0
 	if size <= int64(len(h.file.data)) {
 		h.file.mod = h.disk.tickLocked()
 		h.file.truncatePendingTo(size)

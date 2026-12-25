@@ -628,9 +628,8 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 			return err
 		}
 	}
-	t.deltas.Add(count.NodesKey(), 1)
+	t.deltas.AddNode(labels, 1)
 	for _, l := range labels {
-		t.deltas.Add(count.NodesByLabelKey(l), 1)
 		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
 			return err
 		}
@@ -695,7 +694,6 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 	if err != nil || !changed {
 		return false, err
 	}
-	t.deltas.Add(count.NodesByLabelKey(tok), 1)
 	if err := t.relabelCounts(ctx, id); err != nil {
 		return true, err
 	}
@@ -725,9 +723,6 @@ func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_
 		_, had := slices.BinarySearch(t.scratch.oldLbl, l)
 		return had
 	})
-	for _, l := range added {
-		t.deltas.Add(count.NodesByLabelKey(l), 1)
-	}
 	if err := t.relabelCounts(ctx, id); err != nil {
 		return len(added), err
 	}
@@ -757,7 +752,6 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 	if err != nil || !changed {
 		return false, err
 	}
-	t.deltas.Add(count.NodesByLabelKey(tok), -1)
 	return true, t.relabelCounts(ctx, id)
 }
 
@@ -863,10 +857,7 @@ func (t *Tx[N, W]) deleteNode(ctx context.Context, id uint64) error {
 	if err := t.claims.CheckDenseDelete(ctx, id); err != nil {
 		return err
 	}
-	t.deltas.Add(count.NodesKey(), -1)
-	for _, l := range t.scratch.oldLbl {
-		t.deltas.Add(count.NodesByLabelKey(l), -1)
-	}
+	t.deltas.AddNode(t.scratch.oldLbl, -1)
 	return nil
 }
 
@@ -891,6 +882,9 @@ func (t *Tx[N, W]) DetachDeleteNode(ctx context.Context, id uint64) (err error) 
 	}
 	for _, r := range rels {
 		if err := t.deleteRel(ctx, r); err != nil {
+			return err
+		}
+		if err := t.deltasErr(); err != nil {
 			return err
 		}
 	}
@@ -920,14 +914,19 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 	return out, err == nil, err
 }
 
-// relabelCounts moves the relationship counters of node id's relationships
-// from its old label set to its new one (t.scratch.oldLbl → newLbl): each
-// relationship's D and T counters are retracted under the old labels and
-// added under the new ones (§12.7). It reads the node's relationships at the
-// transaction's snapshot: O(degree).
+// relabelCounts moves the counters of node id from its old label set to its new
+// one (t.scratch.oldLbl → newLbl): the node's own, and the D and T counters of
+// each of its relationships, retracted under the old labels and added under the
+// new ones (§12.7). It reads the node's relationships at the transaction's
+// snapshot: O(degree). A node that was and stays wide has no part in D and T, so
+// its relationships are not read.
 func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 	oldL := append([]uint32(nil), t.scratch.oldLbl...)
 	newL := append([]uint32(nil), t.scratch.newLbl...)
+	t.deltas.AddRelabel(oldL, newL)
+	if len(count.Narrow(oldL))+len(count.Narrow(newL)) == 0 {
+		return nil
+	}
 	cur := t.g.c.Kernel.RelTraversalCursor()
 	defer cur.Close()
 	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
@@ -955,11 +954,14 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 				srcOld, srcNew, dstOld, dstNew = other, other, oldL, newL
 			}
 		}
-		for k := range relCountKeys(srcOld, rt, dstOld, false) {
+		for k := range count.RelKeys(srcOld, rt, dstOld, false) {
 			t.deltas.Add(k, -1)
 		}
-		for k := range relCountKeys(srcNew, rt, dstNew, false) {
+		for k := range count.RelKeys(srcNew, rt, dstNew, false) {
 			t.deltas.Add(k, 1)
+		}
+		if err := t.deltasErr(); err != nil {
+			return err
 		}
 	}
 	if err := cur.Err(); err != nil {

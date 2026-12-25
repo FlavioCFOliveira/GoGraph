@@ -534,8 +534,11 @@ Hence: durable before acknowledged, and durable before visible.
   allocation zeroed (rmp #3950); a failure fail-stops the pager (`store/pagecache/pager.go`).
   Uncommitted pages may be written back (steal, D1a); their undo is
   WAL-logged, so recovery can undo them.
-- A COMMIT record larger than half of the WAL buffer is refused before
-  anything is logged: `paged.ErrTxTooLarge`, rollback, store usable (D654).
+- A transaction that changes more than 524 288 distinct counters is refused
+  before anything of its commit is logged: `paged.ErrTxTooLarge`, rollback, store
+  usable (D654, rmp #4060). A COMMIT record above half of the WAL buffer is
+  written whole by its committer; without disk space for it, it is refused with
+  `store.ErrDiskFull`, rollback, store usable.
 
 ### 11.5 Panics and recovery
 

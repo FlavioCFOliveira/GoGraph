@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -715,6 +716,12 @@ func (tx *Tx) Cancel() {
 // commit-status table (format §15.4). The caller holds no latch. After
 // LogCommit the transaction appends nothing more.
 //
+// A record above half of the WAL buffer is written to the log by LogCommit
+// itself, and every other commit waits for the end of that write. ctx is not
+// observed while the record is written. When the disk has no space for such a
+// record, LogCommit returns an error that wraps pagefile.ErrDiskFull; nothing is
+// logged, and the transaction can be rolled back.
+//
 // It fails with [ErrInvalidRecord] for a commit timestamp outside
 // [1, mvcc.TxIDBase) or deltas that do not fit a frame, [ErrTxState] while a
 // record is prepared or after commit, a *[CorruptError] when the TXHDR is not
@@ -737,6 +744,9 @@ func (tx *Tx) LogCommit(ctx context.Context, commitTS uint64, deltas []wal.Count
 	}
 	tx.main = main
 	lsn, err := tx.logTxHdrState(ctx, wal.RecCommit, TxCommitted, commitTS, flags)
+	if cap(tx.main) > maxRetainedMain {
+		tx.main = nil // it must not stay with the pooled transaction
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -763,7 +773,16 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	if err != nil {
 		return 0, err
 	}
-	if err := tx.takeCredits(ctx, int64(len(tx.main))); err != nil {
+	// Credits for the whole record while they can be taken in advance. A larger
+	// COMMIT (above half of the WAL buffer) takes them for its page part only and
+	// is written directly, or waits for the log to be written: both wait for
+	// nothing that needs a latch (store/wal, insert_v5.go), and the latches held
+	// here are the transaction's own undo page and its ATT shard.
+	err = tx.takeCredits(ctx, int64(len(tx.main)))
+	if errors.Is(err, wal.ErrCreditsTooLarge) {
+		err = tx.takeCredits(ctx, 0)
+	}
+	if err != nil {
 		return 0, err
 	}
 	defer tx.dropCredits()
@@ -810,11 +829,22 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	}
 	lsn, err := tx.logRecord(&tx.credits, typ)
 	logged = true
-	if err == nil {
+	noRoom := errors.Is(err, wal.ErrNoRoom)
+	switch {
+	case err == nil:
 		s.att.ClearLocked(tx.txid)
+	case noRoom:
+		// The disk has no space for a very large COMMIT record. Nothing was
+		// appended, so the change is taken back as above, and the transaction is
+		// as it was: the caller rolls it back.
+		atomic.StoreUint64(&words[base+2], oldTS)
+		atomic.StoreUint64(&words[base+4], oldState)
 	}
 	s.att.UnlockTx(tx.txid)
 	s.frames.ExclusiveRelease(f)
+	if noRoom {
+		return 0, pagefile.WrapDiskFull(err)
+	}
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
 	}
@@ -884,6 +914,9 @@ func (tx *Tx) logRecord(c *wal.Credits, typ wal.RecordType) (int64, error) {
 	return lsn, err
 }
 
+// maxRetainedMain bounds the record buffer a pooled Tx keeps.
+const maxRetainedMain = 256 << 10
+
 // ownRecordCredits is the WAL space the Tx takes before latching for one of
 // its own records (TX_BEGIN, UNDO_PAGE_INIT, COMMIT): a frame of at most
 // wal.MaxWriteRecordBytes — UNDO_PAGE_INIT carries at most three page images
@@ -892,7 +925,8 @@ const ownRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // takeCredits fills tx.credits for one own record, holding no latch
 // (format §15.1, 3390 C8). extra is added for a record larger than
-// ownRecordCredits (a COMMIT with many count deltas).
+// ownRecordCredits (a COMMIT with many count deltas); wal.ErrCreditsTooLarge
+// refuses more than half of the WAL buffer.
 func (tx *Tx) takeCredits(ctx context.Context, extra int64) error {
 	need := ownRecordCredits + extra - tx.credits.Bytes()
 	if need <= 0 {

@@ -286,6 +286,21 @@ func (wf *walFile) Truncate(size int64) error {
 	return nil
 }
 
+// Preallocate implements wal.Preallocator: the quota decides first, then the backend, when it
+// can allocate. It is no operation of its own, so no rule or rate fails it.
+func (wf *walFile) Preallocate(off, n int64) error {
+	if err := wf.c.roomFor(wf.h.path, off+n); err != nil {
+		return err
+	}
+	switch f := wf.f.(type) {
+	case wal.Preallocator:
+		return f.Preallocate(off, n)
+	case *os.File:
+		return wal.PreallocateFile(f, off, n)
+	}
+	return errors.ErrUnsupported
+}
+
 func (wf *walFile) Close() error {
 	wf.c.closeHandle(wf.h)
 	return wf.f.Close()

@@ -73,7 +73,8 @@ type Config struct {
 // reservation of the append, holds it across the append, then records the
 // transaction's new chain head with SetLocked — or removes it with
 // ClearLocked when the record ends the transaction (COMMIT, END) — and calls
-// UnlockTx. The section under the lock does no I/O.
+// UnlockTx. The section under the lock does no I/O, except for a COMMIT record
+// above half of the WAL buffer ([Tx.LogCommit]).
 //
 // Implementations are safe for concurrent use by any number of goroutines.
 type ActiveTxTable interface {

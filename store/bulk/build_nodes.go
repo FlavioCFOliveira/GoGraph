@@ -693,10 +693,11 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 			return err
 		}
 	}
-	b.agg.add(count.NodesKey(), 1)
+	for k := range count.NodeKeys(b.labels) {
+		b.agg.add(k, 1)
+	}
 	for _, l := range b.labels {
 		b.labelN[l]++
-		b.agg.add(count.NodesByLabelKey(l), 1)
 		if err := b.addTokenWord(b.labelWord, uint16(btree.TreeLabelIndex), l, id); err != nil {
 			return err
 		}

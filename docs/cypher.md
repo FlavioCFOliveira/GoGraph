@@ -1801,6 +1801,16 @@ exact heap accounting.
   twice what it holds, but never for more than 8 MiB beyond it
   (`internal/memtrack`).
 
+**Counters of a transaction.** The engine keeps a counter for each label, each
+relationship type, and each combination of a label or a pair of labels with a type. A
+transaction holds one entry, 72 bytes, for each counter it changes, charged to its running
+statement and to the store's budget. A statement that needs more than its limit fails with
+`ErrStatementMemoryExceeded` or `ErrMemoryPoolExhausted`, and one whose transaction changes more than
+524,288 counters with `paged.ErrTxTooLarge`; the text says to split the work. Data that
+many transactions made can need this, for example a node with relationships of a hundred thousand
+types. Run `MATCH ()-[r]->() WITH r LIMIT 10000 DELETE r` until no relationship is left,
+with the pattern of the relationships in question, and delete the nodes then.
+
 The plan cache is not part of the budget. It keeps at most `PlanCacheCapacity` plans, and
 at most 256 MiB of them, in 16 equal parts, by an estimate that counts the text, the
 operators and the columns of each projection. A plan estimated
@@ -1881,6 +1891,22 @@ walk outside one.
 planning when `ctx` is cancelled or its deadline passes; it then returns no plan
 and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
 `ExplainCtx` with `context.Background()`.
+
+### Nodes with more than 32 labels
+
+The planner reads exact counts of the relationships of a type, of those with a label at one
+end, and of those with a label at both ends. The counts with labels leave out nodes that
+carry more than 32 labels. While one such node exists, the counts that involve any of its
+labels, with any type, give no answer, in the whole store. Results are not affected. The
+planner then uses its default plan for a choice that needs such a count, which can be a
+slower plan: it can start a pattern at the larger of two labels, and
+`db.schema.visualization` reads every relationship. One node with 33 labels among a million
+is enough for that, for its 33 labels.
+
+`Explain` then shows a derived estimate or none in place of an exact count, and the counter
+`cypher.countstore.lookup.veto` grows. Counts without a label, and the count of the nodes of
+a label, stay exact. When the last such node loses its labels or is deleted, the counts
+answer again. Put values that differ from node to node in a property, not in labels.
 
 ### `Engine.ExplainLogical` — what the planner thought
 

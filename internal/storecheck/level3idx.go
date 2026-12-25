@@ -188,15 +188,14 @@ func (c *checker) checkDegrees() error {
 }
 
 // checkCounts compares the count store with a recount of the live graph
-// (§12.7): nodes, nodes by label, E(type), D(label, type, dir) and
-// T(labelA, type, labelB), each also under the any-type wildcard.
+// (§12.7): nodes, nodes by label, WIDE(label), E(type), D(label, type, dir) and
+// T(labelA, type, labelB), the last three also under the any-type wildcard.
 func (c *checker) checkCounts() error {
 	x := c.s3
 	want := map[count.Key]uint64{}
 	for _, n := range x.nodes {
-		want[count.NodesKey()]++
-		for _, l := range n.labels {
-			want[count.NodesByLabelKey(l)]++
+		for k := range count.NodeKeys(n.labels) {
+			want[k]++
 		}
 	}
 	for _, r := range x.rels {
@@ -210,19 +209,8 @@ func (c *checker) checkCounts() error {
 		if n, ok := x.nodes[r.slot.Dst]; ok {
 			dst = n.labels
 		}
-		for _, rt := range [2]uint32{r.slot.Type, count.AnyType} {
-			want[count.EdgesKey(rt)]++
-			for _, a := range src {
-				want[count.DegreeSumKey(a, rt, count.DirOut)]++
-			}
-			for _, b := range dst {
-				want[count.DegreeSumKey(b, rt, count.DirIn)]++
-			}
-			for _, a := range src {
-				for _, b := range dst {
-					want[count.TripleKey(a, rt, b)]++
-				}
-			}
+		for k := range count.RelKeys(src, r.slot.Type, dst, true) {
+			want[k]++
 		}
 	}
 	stored := c.counts()

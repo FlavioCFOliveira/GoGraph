@@ -103,6 +103,9 @@ type noSyncWALFile struct {
 // Sync implements wal.WALFile; it does nothing (in-memory mode).
 func (noSyncWALFile) Sync() error { return nil }
 
+// Preallocate implements wal.Preallocator.
+func (f noSyncWALFile) Preallocate(off, n int64) error { return wal.PreallocateFile(f.File, off, n) }
+
 // removeTempDir deletes the in-memory mode's temporary directory. A directory
 // already gone is not an error.
 func removeTempDir(dir string) error {

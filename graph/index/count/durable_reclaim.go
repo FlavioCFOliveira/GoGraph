@@ -177,6 +177,9 @@ func (r *chunkReclaimer) retireAt(s int, chunks []*chunk) {
 	// before calling retire) and under mu, so tags stay non-decreasing.
 	tag := r.epoch.Load()
 	for _, c := range chunks {
+		if len(c.e) != chunkEntries {
+			continue // one of the first chunks of a stripe, too small to serve again
+		}
 		if p.n == poolChunks {
 			break
 		}
@@ -214,7 +217,7 @@ func (r *chunkReclaimer) getAt(s int) *chunk {
 	}
 	p.allocated++
 	p.mu.Unlock()
-	return new(chunk)
+	return newChunk()
 }
 
 // counts returns the chunks served from the pools and the chunks allocated.

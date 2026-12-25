@@ -388,9 +388,10 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 
 	// Counts: degree sums of the node's labels (D), dense degrees (DEGREE),
 	// and the triple halves of its outgoing relationships (T).
+	narrow := count.Narrow(n.labels)
 	for i := range types {
 		tc := &types[i]
-		for _, l := range n.labels {
+		for _, l := range narrow {
 			for _, t := range [2]uint32{tc.typ, count.AnyType} {
 				b.agg.add(count.DegreeSumKey(l, t, count.DirOut), int64(tc.out+tc.loop))
 				b.agg.add(count.DegreeSumKey(l, t, count.DirIn), int64(tc.in+tc.loop))
@@ -405,7 +406,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 	if err := b.agg.err(); err != nil {
 		return err
 	}
-	if len(n.labels) > 0 {
+	if len(narrow) > 0 {
 		var tr [triRecBytes]byte
 		err := na.each(n.id, func(e *adjEntry) error {
 			if e.dir == record.DirIn {
@@ -413,7 +414,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 			}
 			binary.BigEndian.PutUint64(tr[0:], e.nbr)
 			binary.BigEndian.PutUint32(tr[8:], e.typ)
-			for _, l := range n.labels {
+			for _, l := range narrow {
 				binary.BigEndian.PutUint32(tr[12:], l)
 				if err := b.tri.add(tr[:]); err != nil {
 					return err

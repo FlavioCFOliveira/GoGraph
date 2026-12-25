@@ -20,7 +20,7 @@ func TestChunkReclaimerHonoursPinnedReader(t *testing.T) {
 				t.Fatalf("idle reclaimer did not advance: epoch %d", r.epoch.Load())
 			}
 		}
-		held := new(chunk)
+		held := newChunk()
 		held.n.Store(chunkEntries)
 		p := r.pinAt(2) // a reader on another slot than the writer's
 		r.retireAt(0, []*chunk{held})
@@ -52,7 +52,7 @@ func TestChunkReclaimerPoolBound(t *testing.T) {
 	r := newChunkReclaimer(1, &tokens)
 	chunks := make([]*chunk, poolChunks+10)
 	for i := range chunks {
-		chunks[i] = new(chunk)
+		chunks[i] = newChunk()
 	}
 	r.retireAt(0, chunks)
 	if n := r.pools[0].n; n != poolChunks {

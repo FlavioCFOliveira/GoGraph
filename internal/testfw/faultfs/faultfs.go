@@ -816,6 +816,16 @@ func (c *Controller) quotaLocked(r *req) (fit int, full bool) {
 	return int(min(max(limit-r.off, 0), int64(r.n))), true
 }
 
+// roomFor returns ENOSPC when the quota does not let the file at path grow to end.
+func (c *Controller) roomFor(path string, end int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if q := c.cfg.DiskQuota; q > 0 && end-c.sizes[path] > q-c.used {
+		return &os.PathError{Op: "fallocate", Path: path, Err: syscall.ENOSPC}
+	}
+	return nil
+}
+
 // growLocked raises the size of path to end when it is larger.
 func (c *Controller) growLocked(path string, end int64) {
 	if size := c.sizes[path]; end > size {

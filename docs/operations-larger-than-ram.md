@@ -57,19 +57,22 @@ cache is too small for the pinned and dirty working set.
 |---|---|---|
 | `WALBufferBytes` | 16 MiB (`wal.DefaultBufferBytes`) | 4 MiB (`wal.MinBufferBytes`) to 1 GiB (`wal.MaxBufferBytes`) |
 
-A commit whose COMMIT record exceeds half of the WAL buffer is refused with
-`paged.ErrTxTooLarge` (wraps `wal.ErrCreditsTooLarge`; decision D654). The
-record holds one 32-byte count delta per distinct counter the transaction
-changed. The limit is about (`WALBufferBytes`/2 − 49 468)/32 deltas: 260 598
-at 16 MiB. The transaction is rolled back and the store stays usable. Raise
-`WALBufferBytes` or split the work. Detail:
+A COMMIT record holds one 32-byte count delta per distinct counter the
+transaction changed. One above half of the WAL buffer (262 144 counters at 16 MiB)
+is written by the committing goroutine itself, and other commits wait for the end
+of that write. A larger `WALBufferBytes` lets such records go through the buffer.
+
+A transaction changes at most 524 288 distinct counters (`count.MaxTxDeltas`),
+whatever the size of the buffer. The write that would cross the limit fails with
+`paged.ErrTxTooLarge`; the transaction is rolled back and the store stays usable.
+Split the work: delete relationships before their nodes, and in parts. Detail:
 [storage format §15.4](storage-format-v1.md#154-commit).
 
 ## Per-transaction limits
 
 | Limit | Option | Default | Error |
 |---|---|---|---|
-| COMMIT record size | `WALBufferBytes` | half of 16 MiB | `paged.ErrTxTooLarge` |
+| Distinct counters changed | none (`count.MaxTxDeltas`) | 524 288 | `paged.ErrTxTooLarge` |
 | Undo bytes of one transaction | `MaxTxUndoBytes` | 2 GiB (`undo.DefaultMaxTxUndoBytes`), or a quarter of a smaller `UndoSpaceLimit` | `undo.ErrTxUndoLimit`; the transaction must roll back |
 | Ops of one `txn.Store` transaction | `store.Options.MaxTxnOps` | 16 000 000 (`txn.DefaultMaxTxnOps`); `txn.MaxTxnOpsUnlimited` (−1) disables | `txn.ErrTransactionTooLarge` |
 
@@ -184,4 +187,5 @@ A store that has stopped, and a reader that hides it, are covered in
 2. Set `MemoryBudgetBytes` = `PageCacheBytes` + `WALBufferBytes` + the memory
    for statements and RAM metadata.
 3. Set `GOMEMLIMIT` to the host or container limit minus `PageCacheBytes`.
-4. Raise `WALBufferBytes` only for transactions refused with `ErrTxTooLarge`.
+4. Raise `WALBufferBytes` only when commits of many distinct counters hold up
+   the others.

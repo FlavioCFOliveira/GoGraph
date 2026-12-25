@@ -544,6 +544,11 @@ deprecated before.
 
 - Adding many new property keys, labels or relationship types takes time in proportion to their number. Each new name
   copied the table of the names known so far. Earlier versions are affected (rmp #4066).
+- A relationship between nodes with many labels cost time and memory for every pair of their labels: in v0.19.0,
+  `CREATE (n:L0:…:L499)-[:T]->(n)` allocated 20 GB and took 50 s, and the `DELETE` as much. A node with more than 32
+  labels now has no part in the counters of labels with types, so the cost follows the number of labels. The planner has
+  no exact count for the labels of such a node ([docs/cypher.md](docs/cypher.md#nodes-with-more-than-32-labels))
+  (rmp #4060).
 - A panic in the clauses before or after a `CALL { … } IN TRANSACTIONS`, in a procedure or function of the host for
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the

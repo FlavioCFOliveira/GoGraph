@@ -1147,6 +1147,15 @@ func (w *Writer) takeSpare(no uint64) (WALFile, error) {
 	return f, err
 }
 
+// spareReady reports whether [Writer.takeSpare] will find a prepared segment, after a
+// preparation that runs has ended. The caller holds the write lock of the log.
+func (w *Writer) spareReady() bool {
+	w.prepWG.Wait()
+	w.spareMu.Lock()
+	defer w.spareMu.Unlock()
+	return w.spare != nil && !w.spareFound
+}
+
 // OpenWith builds a single-file test [Writer] over an already-open file handle.
 // The caller transfers ownership: [Writer.Close] will call f.Close().
 //

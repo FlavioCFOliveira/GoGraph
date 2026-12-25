@@ -237,7 +237,8 @@ The protocol is format §15.4: commit timestamp allocated, COMMIT record (with c
 
 | Case | Outcome |
 |---|---|
-| COMMIT record larger than half the WAL buffer (more than about 260 598 distinct count deltas at 16 MiB) | refused before anything is logged with `paged.ErrTxTooLarge` (wraps `wal.ErrCreditsTooLarge`); rolled back; the store stays usable; a larger `WALBufferBytes` raises the limit (D654) |
+| transaction that changes more than 524 288 distinct counters (`count.MaxTxDeltas`) | the write that crosses the limit fails with `paged.ErrTxTooLarge` before it takes memory; the transaction can only roll back; the store stays usable |
+| COMMIT record larger than half the WAL buffer and no disk space for it | `store.ErrDiskFull`, nothing logged, rolled back; the store stays usable. Where the file system cannot allocate space ahead of the write, the store fail-stops instead |
 | `txn.Store` transaction with more ops than `MaxTxnOps` | `txn.ErrTransactionTooLarge`; nothing written |
 | WAL fsync fails | the store fail-stops: the commit and every later write return an error wrapping `store.ErrStoreUnavailable`; for reads see §12 |
 | page write-back fails (eviction or checkpoint) | the page cache fail-stops; every later operation, the commit of an open transaction included, returns an error wrapping `store.ErrStoreUnavailable` |
@@ -298,7 +299,7 @@ On Windows, and in a build with `-race`, the memory goes with the address space.
 |---|---|
 | `store.ErrCorruption` | a page or record failed its checksum, a structural check or a decoder bound; fail-stop |
 | `store.ErrIOFailure` | a data-file read, write, fsync or extension failed (not a full device) |
-| `store.ErrDiskFull` | a data file could not grow, or no page could leave the page cache; transient, nothing acknowledged was lost. The store goes on by itself once there is space, and so does a rollback. Meanwhile a read of a page outside the page cache can fail with it too, when no frame is free. When the log itself cannot grow, the store stops (`store.ErrStoreUnavailable`) |
+| `store.ErrDiskFull` | a data file could not grow, or no page could leave the page cache; transient, nothing acknowledged was lost. The store goes on by itself once there is space, and so does a rollback. Meanwhile a read of a page outside the page cache can fail with it too, when no frame is free. When the log itself cannot grow, the store stops (`store.ErrStoreUnavailable`), except for a COMMIT record above half of the WAL buffer, which is refused with this error (§5.4) |
 | `store.ErrCacheExhausted` | no page-cache frame after bounded eviction laps; transient. With `store.ErrDiskFull` when a full disk is the reason |
 | `store.ErrStoreUnavailable` | the store fail-stopped; every write returns it until the store is closed and opened again (§12) |
 | `lpg.ErrClosed` | the graph's store was closed, or is closing; every later read, write and Cypher statement matches it, with the error of the storage layer wrapped. After a fail-stop it matches both errors. The errors of the cursors of `Kernel()` match it too |

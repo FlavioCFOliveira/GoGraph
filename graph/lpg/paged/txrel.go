@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -100,7 +101,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 			return 0, err
 		}
 	}
-	for k := range relCountKeys(srcL, tok, dstL, true) {
+	for k := range count.RelKeys(srcL, tok, dstL, true) {
 		t.deltas.Add(k, 1)
 	}
 	return id, nil
@@ -202,7 +203,7 @@ func (t *Tx[N, W]) deleteRel(ctx context.Context, id uint64) error {
 	if err != nil {
 		return err
 	}
-	for k := range relCountKeys(srcL, rt, dstL, true) {
+	for k := range count.RelKeys(srcL, rt, dstL, true) {
 		t.deltas.Add(k, -1)
 	}
 	return nil

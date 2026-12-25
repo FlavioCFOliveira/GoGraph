@@ -48,7 +48,9 @@ var (
 	// because the device is full, or reached its largest page number. It is
 	// transient (Neo.TransientError.Request.ResourceExhaustion): nothing
 	// acknowledged was lost. A full device under the WAL is not this class:
-	// the WAL fails stop on it. It is [pagefile.ErrDiskFull].
+	// the WAL fails stop on it. The exception is a commit that changes very many
+	// counters, more than half of the WAL buffer: it is refused with this error
+	// before it is logged. It is [pagefile.ErrDiskFull].
 	ErrDiskFull = pagefile.ErrDiskFull
 
 	// ErrStoreUnavailable reports a store stopped by a fail-stop; every later

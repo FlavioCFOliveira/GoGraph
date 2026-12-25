@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -123,6 +124,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.readErr.Store(nil)
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
+	t.g.c.Counts.Bind(&t.deltas)
 	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
@@ -192,7 +194,7 @@ func (t *Tx[N, W]) statementSnapshot() mvcc.Snapshot {
 // CountDeltas returns the transaction's uncommitted count deltas, or nil when
 // it has none.
 func (t *Tx[N, W]) CountDeltas() *count.TxDeltas {
-	if t.deltas.Len() == 0 {
+	if t.deltas.Empty() {
 		return nil
 	}
 	return &t.deltas
@@ -240,6 +242,9 @@ func (t *Tx[N, W]) endWrite(errp *error) { //nolint:gocritic // ptrToRefParam: a
 	if r != nil {
 		err = fmt.Errorf("panic in a write: %v", r)
 	}
+	if err == nil {
+		err = t.deltasErr()
+	}
 	if t.utx != nil {
 		switch n := t.utx.Writes(); {
 		case err == nil:
@@ -252,6 +257,16 @@ func (t *Tx[N, W]) endWrite(errp *error) { //nolint:gocritic // ptrToRefParam: a
 		panic(r)
 	}
 	*errp = t.g.stopIfFatal(err)
+}
+
+// deltasErr returns why the transaction's count deltas refused one, or nil. The
+// counters are then short of a change, so the transaction cannot commit.
+func (t *Tx[N, W]) deltasErr() error {
+	err := t.deltas.Err()
+	if errors.Is(err, count.ErrTooManyDeltas) {
+		return fmt.Errorf("%w: %w", ErrTxTooLarge, err)
+	}
+	return err
 }
 
 // failWrite records err as the write failure of the transaction, unless it has
@@ -365,6 +380,7 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 	if err := t.checkUsable(ctx); err != nil {
 		return err
 	}
+	t.deltas.BindStatement(memtrack.FromContext(ctx))
 	if t.utx != nil {
 		t.setCID()
 		return nil
@@ -494,9 +510,9 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // [ErrWriteFailed]. A durability
 // failure fail-stops the store: the commit is neither published nor rolled
 // back, and every later operation is refused with an error wrapping
-// pagefile.ErrStoreUnavailable. A transaction
-// whose COMMIT record does not fit half of the WAL buffer is refused with
-// [ErrTxTooLarge] and rolled back; the store stays usable (D654).
+// pagefile.ErrStoreUnavailable. The context is not observed once the COMMIT
+// record is being written, which for a record of many count deltas is a write of
+// up to 16 MiB.
 //
 // The transaction ends whatever Commit returns. [Tx.CommitTS] is Commit
 // reporting the commit timestamp.
@@ -586,6 +602,9 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	g := t.g
 	txid := t.txid.Load()
+	if err := t.deltasErr(); err != nil {
+		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
 	if err := g.c.Counts.Prepare(&t.deltas); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
@@ -598,13 +617,12 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
 	var err error
 	lsn, err = t.utx.LogCommit(ctx, ts, t.walDeltas)
+	if cap(t.walDeltas)*32 > maxRetainedScratch { // 32 B each
+		t.walDeltas = nil // it must not stay with the pooled transaction
+	}
 	if err != nil {
 		stage = commitPublished // settled here; a later panic has nothing to settle
 		g.c.Clock.AbandonCommit(t.info, ts)
-		if errors.Is(err, wal.ErrCreditsTooLarge) {
-			// Refused before the TXHDR was touched: nothing was logged (D654).
-			err = fmt.Errorf("%w: %w", ErrTxTooLarge, err)
-		}
 		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
 	}
 	stage = commitSyncing
@@ -831,6 +849,7 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	t.deltas.Reset()
 	t.denseSeen.Reset()
 	t.spill = record.ChainTx{}
 	t.g.txPool.Put(t)

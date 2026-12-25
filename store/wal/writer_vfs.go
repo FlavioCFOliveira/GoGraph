@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +34,31 @@ type WALFile interface {
 	Truncate(size int64) error
 	// Close releases underlying OS resources.
 	Close() error
+}
+
+// Preallocator is implemented by a [WALFile] that can allocate disk space ahead of a
+// write. Preallocate allocates the n bytes from offset off on without changing the size
+// or the content of the file, and fails with an error that wraps syscall.ENOSPC when the
+// disk is full. An *os.File needs no implementation; a wrapper of one has to pass the
+// call on with [PreallocateFile].
+type Preallocator interface {
+	Preallocate(off, n int64) error
+}
+
+// PreallocateFile allocates disk space in f as [Preallocator] states, where the system
+// can do it without changing the size of the file (Linux, macOS), and returns an error
+// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use.
+func PreallocateFile(f *os.File, off, n int64) error { return osPreallocate(f, off, n) }
+
+// preallocate allocates disk space in f when f can.
+func preallocate(f WALFile, off, n int64) error {
+	switch f := f.(type) {
+	case Preallocator:
+		return f.Preallocate(off, n)
+	case *os.File:
+		return PreallocateFile(f, off, n)
+	}
+	return errors.ErrUnsupported
 }
 
 // walFS is the path-based filesystem surface a segmented [Writer] works

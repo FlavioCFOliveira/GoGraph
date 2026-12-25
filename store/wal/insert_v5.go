@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
@@ -30,7 +31,8 @@ import (
 // CopyXLogRecordToWAL, WaitXLogInsertionsToFinish, XLogWrite):
 //
 //   - Reservation. Under resMu, held for a constant number of instructions
-//     with no syscall and no wait, a frame gets its log position, its
+//     with no syscall and no wait (but see the frames larger than half the
+//     ring, below), a frame gets its log position, its
 //     predecessor's position (so prevLen is fixed before the copy), its offset
 //     in the in-memory WAL buffer, and — when the active segment has reached
 //     its target size — the start of a new segment. The FPI horizon is
@@ -70,7 +72,9 @@ import (
 //     writeMu, reserves, writes the completed prefix and then its own frame
 //     directly. Such frames (very large COMMIT or CHECKPOINT records) are rare;
 //     their appender does I/O, and later appenders that run out of buffer
-//     space wait for it.
+//     space wait for it. Before it reserves its position it allocates the disk
+//     space of the frame ([pagedLog.makeRoom]), so a full disk refuses the
+//     append with [ErrNoRoom] and leaves the log as it was.
 //
 // No goroutine is started: the log is written by the goroutines that need it
 // written, exactly as before.
@@ -110,6 +114,12 @@ var ErrLSNBeyondLog = errors.New("wal: position beyond the end of the log")
 // held would exceed half of the WAL buffer, the share pre-acquired credits are
 // capped at.
 var ErrCreditsTooLarge = errors.New("wal: credit request exceeds the pre-acquirable share of the WAL buffer")
+
+// ErrNoRoom is returned by an append whose frame is larger than half of the WAL
+// buffer when the disk has no space for it. It wraps the error of the file
+// system (ENOSPC). Nothing is appended and the writer stays usable, whereas a
+// smaller frame that meets a full disk poisons it.
+var ErrNoRoom = errors.New("wal: no disk space for a frame larger than half of the WAL buffer")
 
 // Credits is WAL buffer space taken ahead of a page latch (storage format §15.1,
 // 3390 C8): [Writer.AcquireCredits] adds to it, the credited append methods
@@ -162,6 +172,7 @@ type pagedLog struct {
 	resLast      int64 // start of the last reserved frame, -1 for none
 	ringRes      int64 // ring cursor of the next buffered byte (monotonic)
 	planSegBytes int64 // size the planned active segment has at resPos
+	oneSegment   bool  // no new segment is planned meanwhile ([pagedLog.lockSegment])
 	bounds       []segBoundary
 	epoch        uint32
 	rr           uint32
@@ -423,7 +434,7 @@ type reservation struct {
 // its ring offset and is counted in the current epoch until its copy ends.
 func (p *pagedLog) reserveLocked(n int64, ringed bool) reservation {
 	w := p.w
-	if p.planSegBytes >= w.segSize {
+	if p.planSegBytes >= w.segSize && !p.oneSegment {
 		// The active segment is at its target size: the next segment starts at
 		// this frame (docs/design-wal-v2.md §2.3). The log writer performs the
 		// switch when the written prefix reaches it.
@@ -565,21 +576,81 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 	return r.start + n, true, nil
 }
 
-// appendDirect appends a frame too large for the ring: under writeMu it
-// reserves the frame, writes the completed prefix before it, then the frame
-// itself.
+// lockSegment locks resMu when no new segment is planned: a frame that is reserved
+// under this hold, while oneSegment is set, goes to the active segment. It first writes
+// the log up to the segment start that was planned last, if there is one. The caller
+// holds writeMu, so nobody else switches segments; it clears oneSegment before it
+// unlocks. On an error resMu is not held.
+//
+// An active segment that has reached its target size is left only when the next one is
+// ready. The creation of a segment stops the writer when the disk is full, and the
+// direct frame can as well make the active one larger; the next small frame then plans
+// the switch.
+func (p *pagedLog) lockSegment() error {
+	p.resMu.Lock()
+	if full := func() bool { return len(p.bounds) == 0 && p.planSegBytes >= p.w.segSize }; full() {
+		p.resMu.Unlock()
+		ready := p.w.spareReady()
+		p.resMu.Lock()
+		if ready && full() {
+			p.bounds = append(p.bounds, segBoundary{pos: p.resPos, prevFramePos: p.resLast})
+			p.planSegBytes = segHeaderSize
+		}
+	}
+	p.oneSegment = true // also for the reservations of others during the write below
+	if len(p.bounds) == 0 {
+		return nil
+	}
+	upto, old := p.resPos, p.flipLocked()
+	p.resMu.Unlock()
+	p.waitDrained(old)
+	err := p.writeLocked(upto)
+	p.resMu.Lock()
+	if err != nil {
+		p.oneSegment = false
+		p.resMu.Unlock()
+	}
+	return err
+}
+
+// makeRoom allocates disk space for a direct frame of n bytes and for the frames that are
+// reserved and not written yet. It fails with [ErrNoRoom] when the disk is full; a file
+// system that cannot allocate ahead gives no promise and no error. The caller holds
+// writeMu and resMu, the latter from [pagedLog.lockSegment]: the file and the number of
+// bytes are then exact, so no space stays allocated beyond the frame. It is the one
+// system call under resMu, for a frame whose write takes far longer.
+func (p *pagedLog) makeRoom(n int64) error {
+	err := preallocate(p.w.f, p.w.activeOffset(p.written), p.resPos-p.written+n)
+	if errors.Is(err, syscall.ENOSPC) {
+		return fmt.Errorf("%w (%d bytes): %w", ErrNoRoom, n, err)
+	}
+	return nil // any other error: not supported here, or the write will meet it again
+}
+
+// appendDirect appends a frame too large for the ring: under writeMu it allocates the
+// disk space, reserves the frame, writes the completed prefix before it, then the frame
+// itself. The frame goes to the active segment, above its target size if need be.
 func (p *pagedLog) appendDirect(payload []byte, crc uint32, mask uint16, n int64, check bool, horizon int64) (int64, bool, error) {
 	p.writeMu.Lock()
 	defer p.unlockWrite()
 	if p.shut {
 		return 0, false, ErrWriterClosed
 	}
-	p.resMu.Lock()
-	if err := p.admitLocked(); err != nil || (check && p.w.fpiHorizon.Load() != horizon) {
+	if err := p.lockSegment(); err != nil {
+		return 0, false, err
+	}
+	err := p.admitLocked()
+	stale := check && p.w.fpiHorizon.Load() != horizon
+	if err == nil && !stale {
+		err = p.makeRoom(n)
+	}
+	if err != nil || stale {
+		p.oneSegment = false
 		p.resMu.Unlock()
 		return 0, false, err
 	}
 	r := p.reserveLocked(n, false)
+	p.oneSegment = false
 	old := p.flipLocked()
 	p.resMu.Unlock()
 	p.waitDrained(old)

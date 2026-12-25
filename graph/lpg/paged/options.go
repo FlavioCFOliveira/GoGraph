@@ -162,9 +162,8 @@ type Options struct {
 	// WALBufferBytes is the size of the in-memory WAL buffer, allocated once
 	// at open and charged to the memory budget (task 3448); zero selects
 	// wal.DefaultBufferBytes (16 MiB); otherwise in
-	// [wal.MinBufferBytes, wal.MaxBufferBytes]. It also bounds the size of
-	// one transaction: a COMMIT record must fit half of it, else the commit
-	// is refused with [ErrTxTooLarge] (D654).
+	// [wal.MinBufferBytes, wal.MaxBufferBytes]. A COMMIT record above half of
+	// it is written by the committer while the other commits wait.
 	WALBufferBytes int64
 	// SyncLatency, when non-nil, delays every WAL fsync by a seeded random
 	// duration (wal.SyncLatency, rmp #3022). It is a TESTING instrument that

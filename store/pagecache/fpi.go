@@ -235,6 +235,9 @@ func (l *PageLogger) LogWith(c *wal.Credits, buf *LogBuffer, r *PageRecord) (int
 func (buf *LogBuffer) dropBlocks() {
 	clear(buf.blocks)
 	buf.blocks = buf.blocks[:0]
+	if cap(buf.rec) > wal.MaxSMORecordBytes {
+		buf.rec = nil // a COMMIT with very many count deltas; it must not stay in a pool
+	}
 }
 
 // StopPagerOnPanic makes a panic inside [PageLogger.LogWith] fail-stop p

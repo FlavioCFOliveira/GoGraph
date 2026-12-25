@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -55,20 +53,16 @@ var (
 	ErrWriteFailed = errors.New("paged: a write of the transaction failed half-way; it cannot commit")
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
-	// ErrTxTooLarge reports a commit refused because the transaction's
-	// COMMIT record does not fit the WAL buffer (sprint 382 D654). The record
-	// carries one 32-byte count delta per distinct counter the transaction
-	// changed — node counts per label, relationship counts per type and per
-	// (label, type, label) triple, degree sums, and the degree of every dense
-	// node it connected — and its WAL space is taken before the commit
-	// latches its TXHDR, from at most half of [Options.WALBufferBytes]. With
-	// one record credit ([wal.MaxWriteRecordBytes] plus a frame header)
-	// reserved besides, the limit is about (WALBufferBytes/2 − 49 468)/32
-	// count deltas: 260 598 with the 16 MiB default. The transaction is
-	// rolled back and the store stays usable; a larger WALBufferBytes, up to
-	// [wal.MaxBufferBytes], raises the limit, as does splitting the work into
-	// smaller transactions. The error also wraps [wal.ErrCreditsTooLarge].
-	ErrTxTooLarge = errors.New("paged: transaction too large to commit: its COMMIT record exceeds half of the WAL buffer")
+	// ErrTxTooLarge reports a write or a commit refused because the transaction
+	// changes more than [github.com/FlavioCFOliveira/GoGraph/graph/index/count.MaxTxDeltas] (524,288) distinct counters: the
+	// node count of each label, the relationship count of each type, the
+	// relationship counts of each label and pair of labels with each type, and
+	// the degrees of each dense node. A COMMIT record carries 32 bytes for each. The
+	// write that crosses the limit fails before memory is taken for it, the
+	// transaction can only roll back, and the store stays usable. Smaller
+	// transactions do the same work: delete relationships before their nodes, and
+	// in parts. The error wraps [github.com/FlavioCFOliveira/GoGraph/graph/index/count.ErrTooManyDeltas].
+	ErrTxTooLarge = errors.New("paged: transaction too large")
 )
 
 // DefaultRelType is the relationship type of the edges graph.GraphV2's
@@ -894,37 +888,4 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 // Safe for concurrent use.
 func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
 	return g.c.Clock.AwaitVisible(ctx, ts)
-}
-
-// relCountKeys returns the counters a relationship of type t from a node
-// with labels src to a node with labels dst contributes to (§12.7): E(t),
-// E(any), D(a, t|any, OUT) for a in src, D(b, t|any, IN) for b in dst, and
-// T(a, t|any, b). withEdges selects the E counters, which a label change
-// leaves unchanged.
-func relCountKeys(src []uint32, t uint32, dst []uint32, withEdges bool) iter.Seq[count.Key] {
-	return func(yield func(count.Key) bool) {
-		types := [2]uint32{t, count.AnyType}
-		for _, rt := range types {
-			if withEdges && !yield(count.EdgesKey(rt)) {
-				return
-			}
-			for _, a := range src {
-				if !yield(count.DegreeSumKey(a, rt, count.DirOut)) {
-					return
-				}
-			}
-			for _, b := range dst {
-				if !yield(count.DegreeSumKey(b, rt, count.DirIn)) {
-					return
-				}
-			}
-			for _, a := range src {
-				for _, b := range dst {
-					if !yield(count.TripleKey(a, rt, b)) {
-						return
-					}
-				}
-			}
-		}
-	}
 }
