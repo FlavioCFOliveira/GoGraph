@@ -103,6 +103,7 @@ func TestRecoverLoserReleasesOnce(t *testing.T) {
 
 	t.Run("queue full", func(t *testing.T) {
 		testfw.Begin(t)
+		c.Purger.Close() // its worker finds the store stopped, and would put back the failure that is cleared below
 		p := newPool()
 		undo.FillQueue(p)
 		var other *undo.HeldTx

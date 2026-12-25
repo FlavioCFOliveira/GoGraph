@@ -74,8 +74,11 @@ var (
 	// latch (3390 C8).
 	ErrNotReserved = errors.New("undo: undo record exceeds the reserved space")
 	// ErrTxUndoLimit reports a transaction whose undo would exceed
-	// [Config.MaxTxUndoBytes] (undo design §7): the transaction is doomed and
-	// must roll back, which no undo limit stops.
+	// [Config.MaxTxUndoBytes] (undo design §7). In a write of lpg.WriteView,
+	// a refusal before any change leaves the transaction able to commit. A
+	// write that stopped half-way dooms it: the commit fails with
+	// paged.ErrWriteFailed and stores nothing. No undo limit stops a
+	// rollback.
 	ErrTxUndoLimit = errors.New("undo: transaction undo size limit exceeded")
 	// ErrTxState reports a [Tx] method called out of order: a Prepare while
 	// another record is prepared, LogWrite without a prepared record, a

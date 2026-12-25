@@ -20,10 +20,10 @@ import (
 // holds: live undo pages × PageSize ([Store.LiveUndoBytes]), maintained exactly
 // by the undo append path and by purge, without the one page each idle stream
 // keeps, which holds no history and which no revocation could reclaim (D652,
-// space.go). The revocation policy is the current
-// engine's, unchanged: when the live bytes exceed the budget after a purge
-// pass — so everything the horizon allows is already purged — the OLDEST
-// reader that opted in to revocation is revoked through
+// space.go). When the live bytes exceed the budget after a purge pass, which has
+// purged everything that the horizon it read allows, the OLDEST reader is revoked
+// if it opted in to revocation and that pass reached it (its start is not after
+// that horizon: [Retention.enforce]). It is revoked through
 // mvcc.Horizon.RevokeOldest; it stops holding the horizon, the next pass purges
 // the history it alone needed, and its next validation fails with
 // mvcc.ErrSnapshotTooOld. A reader that did not opt in (mvcc.Horizon
@@ -155,13 +155,22 @@ func (r *Retention) Stats() RetentionStats {
 // enforce revokes the oldest revocable reader when the live undo bytes exceed
 // the budget or ringsFull reports that the commit-status rings are nearly full, and
 // reports whether purge should pass again at once (a reader
-// was revoked or left, so the horizon may have moved). Purge calls it after a
-// pass, so everything the current horizon allows is already purged.
-func (r *Retention) enforce(ringsFull bool) bool {
+// was revoked or left, so the horizon may have moved).
+//
+// Purge calls it at the end of a pass that purged all that horizon, the one the
+// pass read, allows. Only a reader that began at or before that horizon is
+// revoked: all history left was committed after it began, or is the undo of
+// transactions that have not ended, which counts for the budget too. Before a younger reader
+// there may be history that no reader needs and that the pass did not reach,
+// because an older reader has left since, or was about to publish its start (the
+// horizon is then 0), or because the reader began during the pass (rmp #4122). The
+// next pass reads the horizon again and reaches that reader if it is still the
+// oldest: no reader that holds history is spared for longer.
+func (r *Retention) enforce(horizon uint64, ringsFull bool) bool {
 	if r.Bytes() < 0 || !ringsFull && !r.Over() {
 		return false
 	}
-	res, _ := r.horizon.RevokeOldest(r.clock.ReadTS())
+	res, _ := r.horizon.RevokeOldest(min(r.clock.ReadTS(), horizon+1))
 	switch res {
 	case mvcc.RevokeDone:
 		r.revoked.Add(1)
@@ -177,8 +186,8 @@ func (r *Retention) enforce(ringsFull bool) bool {
 		r.suspended.Add(1)
 		metrics.IncCounter("undo.retention.suspended_passes", 1)
 	case mvcc.RevokeNone:
-		// Nothing older than the clock holds history back: the excess is
-		// in-flight writers' undo, freed when they end.
+		// No reader that the pass reached holds history back: the excess is
+		// in-flight writers' undo, freed when they end, or for the next pass.
 	}
 	return false
 }

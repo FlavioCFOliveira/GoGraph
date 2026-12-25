@@ -73,8 +73,15 @@ Split the work: delete relationships before their nodes, and in parts. Detail:
 | Limit | Option | Default | Error |
 |---|---|---|---|
 | Distinct counters changed | none (`count.MaxTxDeltas`) | 524 288 | `paged.ErrTxTooLarge` |
-| Undo bytes of one transaction | `MaxTxUndoBytes` | 2 GiB (`undo.DefaultMaxTxUndoBytes`), or a quarter of a smaller `UndoSpaceLimit` | `undo.ErrTxUndoLimit`; the transaction must roll back |
+| Undo bytes of one transaction | `MaxTxUndoBytes` | 2 GiB (`undo.DefaultMaxTxUndoBytes`), or a quarter of a smaller `UndoSpaceLimit` | `undo.ErrTxUndoLimit`; see below |
 | Ops of one `txn.Store` transaction | `store.Options.MaxTxnOps` | 16 000 000 (`txn.DefaultMaxTxnOps`); `txn.MaxTxnOpsUnlimited` (−1) disables | `txn.ErrTransactionTooLarge` |
+
+After `undo.ErrTxUndoLimit` from a write of `lpg.WriteView`:
+
+* if the write was refused before any change, the transaction can still commit, and the
+  commit stores the earlier writes;
+* if the write stopped half-way, the commit fails with `paged.ErrWriteFailed` and stores
+  nothing.
 
 A large delete reaches the undo bound first. Deleting one relationship of a node with
 many takes about 330 bytes of undo, so by calculation the default holds some 6 million

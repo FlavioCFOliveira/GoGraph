@@ -335,7 +335,7 @@ func (p *Purger) reach(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, e
 		by, reached, err = p.paths.Find(ctx, tx, rec, h.UndoPtr, h.Stamp, stepsUnderStripe, &p.rb)
 		p.walked.Add(p.paths.Reads - reads)
 		if errors.Is(err, versionpath.ErrCycle) {
-			return false, corrupt(chainCycle)
+			return false, fmt.Errorf("%w: %w", corrupt("index purge"), err)
 		}
 		if err != nil {
 			return false, err

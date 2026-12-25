@@ -414,10 +414,24 @@ under the page's exclusive latch.
 and a reader stops at that version (§5 step 1) without dereferencing the
 pointer.
 
+**Purge does not repeat over an open.** The walk of T follows links through
+the undo of later transactions, whose pages are freed after T is purged. That
+T is purged is therefore durable before purge takes the next transaction: the
+`PURGE ADVANCE` record moves the stream's head past T, or, when T ends at the
+end of a full page and the head cannot move, clears `HAS_PURGE_WORK` in T's
+TXHDR (`Purger.logPurged`, format §15.6). A T that an older build purged
+without that record is recognised by the first link that leads to no live undo
+record (`Store.ReadLive`).
+
 **Revocable readers** (`graph/mvcc/horizon_revoke.go`,
 `store/undo/retention.go`). When live undo exceeds the retention budget,
 purge revokes the oldest revocable reader (`Horizon.RevokeOldest`);
-`Horizon.Oldest` then skips its slot. Theorem 9.1 no longer covers that
+`Horizon.Oldest` then skips its slot. The choice is made at the end of a pass
+that purged all that its `horizon` allows, and only a reader with
+`StartTS ≤ horizon` is chosen: every version left was committed after that
+reader began, or belongs to a transaction that has not ended. A younger oldest reader (an older one left during the pass, or
+`horizon` was 0 for a reader about to publish its start) waits for the next
+pass, which reads the horizon again (rmp #4122). Theorem 9.1 no longer covers that
 reader: it may observe newer versions (absent stamps resolve visible). Its
 results are discarded by its next revocation check
 (`ReadView.checkRevoked`, which runs before each read operation and after an

@@ -47,6 +47,7 @@ package versionpath
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -69,11 +70,13 @@ const (
 var ErrMore = errors.New("versionpath: the walk goes on")
 
 // ErrCycle reports a version chain with more versions than there are undo records.
-var ErrCycle = errors.New("version chain longer than the undo history: a cycle")
+// It is a dead link too: undo pages used again can lead back to each other (rmp #4111).
+var ErrCycle = fmt.Errorf("version chain longer than the undo history: a cycle: %w", undo.ErrDeadLink)
 
 // Undo is what a Paths reads: the undo store.
 type Undo interface {
 	Read(ctx context.Context, ptr undo.Ptr, want undo.Expect, buf *undo.ReadBuffer) (undo.Record, error)
+	ReadLive(ctx context.Context, ptr undo.Ptr, want undo.Expect, buf *undo.ReadBuffer) (undo.Record, error)
 	RecordBound() int64
 }
 
@@ -166,6 +169,10 @@ func (p *Paths) newer(s Step, tx undo.PurgeTx, rec *undo.Record) bool {
 // read into buf. ptr and stamp are the undo pointer and the stamp of the head of the chain, which
 // is not the version of rec itself.
 //
+// When an earlier process may have purged tx (undo.PurgeTx.Earlier), the undo above rec may be
+// purged as well: every link is then checked before it is used, and one that leads to no
+// live record gives an error that wraps [undo.ErrDeadLink].
+//
 // Find returns [ErrMore] after steps records of committed transactions (0: no limit). The chain
 // below them does not change, so the caller may let writers of the entity go on in between.
 func (p *Paths) Find(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, ptr undo.Ptr, stamp uint64, steps int, buf *undo.ReadBuffer) (undo.Record, bool, error) {
@@ -174,7 +181,7 @@ func (p *Paths) Find(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, ptr
 		w.on = false
 		c := p.kept[k]
 		if by, ok := c.superseder(rec, &p.n); ok {
-			r, err := p.read(ctx, k, by.Ptr, by.Tx, buf)
+			r, err := p.read(ctx, k, by.Ptr, by.Tx, tx.Earlier, buf)
 			if err != nil {
 				return undo.Record{}, false, err
 			}
@@ -191,7 +198,7 @@ func (p *Paths) Find(ctx context.Context, tx undo.PurgeTx, rec *undo.Record, ptr
 		}
 		p.begin(k, c, tx, rec, ptr, stamp)
 	}
-	return p.walk(ctx, rec, steps, buf)
+	return p.walk(ctx, rec, tx.Earlier, steps, buf)
 }
 
 // superseder returns the step above rec in the window, and forgets what is older than rec.
@@ -249,13 +256,17 @@ func (p *Paths) begin(k target, c *path, tx undo.PurgeTx, rec *undo.Record, ptr 
 	}
 }
 
-func (p *Paths) read(ctx context.Context, k target, at undo.Ptr, by uint64, buf *undo.ReadBuffer) (undo.Record, error) {
+func (p *Paths) read(ctx context.Context, k target, at undo.Ptr, by uint64, check bool, buf *undo.ReadBuffer) (undo.Record, error) {
 	p.Reads++
-	return p.undo.Read(ctx, at, undo.Expect{Kind: undo.KindUpdate, TargetKind: k.kind, TargetID: k.id, TxID: by}, buf)
+	want := undo.Expect{Kind: undo.KindUpdate, TargetKind: k.kind, TargetID: k.id, TxID: by}
+	if check {
+		return p.undo.ReadLive(ctx, at, want, buf)
+	}
+	return p.undo.Read(ctx, at, want, buf)
 }
 
 // walk goes on with the walk of p.w.
-func (p *Paths) walk(ctx context.Context, rec *undo.Record, steps int, buf *undo.ReadBuffer) (undo.Record, bool, error) {
+func (p *Paths) walk(ctx context.Context, rec *undo.Record, check bool, steps int, buf *undo.ReadBuffer) (undo.Record, bool, error) {
 	w := &p.w
 	for left := steps; ; {
 		if err := ctx.Err(); err != nil {
@@ -269,7 +280,7 @@ func (p *Paths) walk(ctx context.Context, rec *undo.Record, steps int, buf *undo
 			w.on = false
 			return undo.Record{}, false, ErrCycle
 		}
-		r, err := p.read(ctx, w.of, w.next, w.by, buf)
+		r, err := p.read(ctx, w.of, w.next, w.by, check, buf)
 		if err != nil {
 			w.on = w.on && w.safe // the next call reads the same record
 			return undo.Record{}, false, err
@@ -286,6 +297,9 @@ func (p *Paths) walk(ctx context.Context, rec *undo.Record, steps int, buf *undo
 			return r, true, nil
 		}
 		w.next, w.by = r.BackLink(), 0
+		if s := r.PrevHeader[0]; s >= mvcc.TxIDBase {
+			w.by = s // the stamp of a version names the transaction that wrote it
+		}
 		if p.inserted(r.PrevHeader) {
 			w.next = 0 // the first version
 		}

@@ -787,7 +787,7 @@ func (p *SlotPurger) purgeSuperseded(ctx context.Context, t PurgeTarget, tx undo
 	p.walked.Add(p.paths.Reads - reads)
 	switch {
 	case errors.Is(err, versionpath.ErrCycle):
-		return corrupt(err.Error())
+		return fmt.Errorf("%w: %w", corrupt("record purge"), err)
 	case err != nil:
 		return err
 	case !found:

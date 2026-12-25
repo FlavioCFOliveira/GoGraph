@@ -41,6 +41,18 @@ func SetPurgeHoldFrees(p *Purger, f func(stream int) bool) {
 	p.holdFrees.Store(&f)
 }
 
+// SetPurgeDeferStep installs f, which the purge worker calls when the advance of a purged
+// transaction is deferred, before and after the record that makes it durable that the
+// transaction is purged. When f(false) returns false the record is not logged, as before
+// rmp #4111. A nil f removes it. Test-only seam.
+func SetPurgeDeferStep(p *Purger, f func(marked bool) bool) {
+	if f == nil {
+		p.deferStep.Store(nil)
+		return
+	}
+	p.deferStep.Store(&f)
+}
+
 // SetTxHdrLogFault installs f as the store's TXHDR logging fault: every COMMIT
 // or END record first calls f with its type while the TXHDR page latch and the
 // active-transaction shard lock are held, before the record is logged. A nil f

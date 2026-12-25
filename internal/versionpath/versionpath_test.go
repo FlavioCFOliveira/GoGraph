@@ -57,6 +57,10 @@ func (w *world) Read(_ context.Context, ptr undo.Ptr, want undo.Expect, _ *undo.
 	return *r, nil
 }
 
+func (w *world) ReadLive(ctx context.Context, ptr undo.Ptr, want undo.Expect, buf *undo.ReadBuffer) (undo.Record, error) {
+	return w.Read(ctx, ptr, want, buf)
+}
+
 func (w *world) Resolve(stamp uint64) (mvcc.TxStatus, uint64) {
 	switch ts := w.ts[stamp]; {
 	case ts == 0:
