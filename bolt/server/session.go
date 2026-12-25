@@ -150,6 +150,8 @@ type Session struct {
 
 	// log is the session-scoped structured logger.
 	log *slog.Logger
+	// events writes to log what a client can cause any number of times.
+	events *clientLog
 
 	// id is a random hex string used in log messages to identify the connection.
 	id string
@@ -337,6 +339,7 @@ func newSession(eng *cypher.Engine, auth AuthHandler, localAddr string) *Session
 		state:              StateNegotiation,
 		localAddr:          localAddr,
 		log:                slog.Default(),
+		events:             newClientLog(slog.Default()),
 		maxInFlight:        DefaultMaxInFlightPerConnection,
 		defaultTxTimeout:   DefaultTxTimeout,
 		defaultStmtTimeout: DefaultStatementTimeout,
@@ -416,18 +419,14 @@ func (s *Session) failUnsupportedImpersonation() []any {
 			"the request was refused rather than executed with the connection's own identity")
 }
 
-// setLogger routes this session's events through log instead of the process
+// setLog routes this session's events through the logger of c instead of the process
 // default. The server bootstrap threads [Options.Logger] here: without it every
 // session-level event — a refused credential, a failed query, a failed commit,
 // a quota refusal — bypassed the configured logger and went to slog.Default(),
 // so an embedder that configured a logger still had the majority of the server's
-// own events written somewhere it did not choose (rmp #2481). A nil log is
-// ignored, leaving slog.Default() in place.
-func (s *Session) setLogger(log *slog.Logger) {
-	if log != nil {
-		s.log = log
-	}
-}
+// own events written somewhere it did not choose (rmp #2481). The sessions of a
+// Server share c, and with it the limits of what their clients can write.
+func (s *Session) setLog(c *clientLog) { s.log, s.events = c.log, c }
 
 // setClock overrides the session's wall-clock source for the
 // explicit-transaction deadline computation. A nil clock is ignored, leaving
@@ -1081,7 +1080,7 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 		// any BEGIN, so no transaction or cursor can be open here; a raw state
 		// set is correct (no enterFailed reclaim is needed). (task #1345)
 		s.state = StateDefunct
-		s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordAuth, slog.LevelError, "bolt: authentication failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
 	}
 	s.identity = id
@@ -1133,7 +1132,7 @@ func (s *Session) handleLogon(m *proto.Logon) ([]any, error) {
 		s.identity = Identity{}
 		s.authenticated = false
 		s.state = StateDefunct
-		s.log.Error("bolt: authentication failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordAuth, slog.LevelError, "bolt: authentication failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{Code: authErrorCode(err), Message: s.sanitiseErr(err)}}, nil
 	}
 	s.identity = id
@@ -1434,7 +1433,7 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		if cancel != nil {
 			cancel() // statement failed; no PULL will follow, release the deadline
 		}
-		s.log.Error("bolt: query execution failed", slog.String("session", s.id), slog.String("err", runErr.Error()))
+		s.events.write(recordStatement, slog.LevelError, "bolt: query execution failed", runErr, slog.String("session", s.id))
 		return []any{s.errFailure(runErr)}, nil
 	}
 
@@ -1597,7 +1596,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// enterFailed drains the cursor and rolls back any open explicit
 		// transaction (TX_STREAMING), releasing the writer serialisation (#1312).
 		s.enterFailed()
-		s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
 		return []any{s.errFailure(err)}, nil
 	}
 
@@ -1623,7 +1622,7 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// stream with FAILURE, not with a SUCCESS that says nothing remains.
 		if err := s.result.Err(); err != nil {
 			s.enterFailed()
-			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+			s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
 			return []any{s.errFailure(err)}, nil
 		}
 	}
@@ -1752,7 +1751,7 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	}
 	if err := s.result.Err(); err != nil {
 		s.enterFailed()
-		s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
 		return []any{s.errFailure(err)}, nil
 	}
 
@@ -1774,7 +1773,7 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 		// As in handlePull: an error met by the peek ends the stream with FAILURE.
 		if err := s.result.Err(); err != nil {
 			s.enterFailed()
-			s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+			s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
 			return []any{s.errFailure(err)}, nil
 		}
 	}
@@ -1940,7 +1939,7 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		// enterFailed has no transaction to reclaim here; it is used for the single
 		// FAILED-entry invariant (#1312).
 		s.enterFailed()
-		s.log.Error("bolt: begin transaction failed", slog.String("session", s.id), slog.String("err", err.Error()))
+		s.events.write(recordBegin, slog.LevelError, "bolt: begin transaction failed", err, slog.String("session", s.id))
 		return []any{&proto.Failure{
 			Code:    FailureCode(err),
 			Message: s.sanitiseErr(err),
@@ -1959,8 +1958,8 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 		_ = tx.Rollback() // best-effort cleanup; error not actionable
 		s.tx = nil
 		incCounter(metricTxQuotaRejected)
-		s.log.Warn("bolt: BEGIN refused; principal is at its open-transaction cap",
-			slog.String("session", s.id), slog.String("err", qerr.Error()))
+		s.events.write(recordTxQuota, slog.LevelWarn, "bolt: BEGIN refused; principal is at its open-transaction cap", qerr,
+			slog.String("session", s.id))
 		// The refusal ENTERS FAILED, like every other BEGIN refusal (rmp #3187,
 		// superseding rmp #2561's READY). A driver pipelines BEGIN, RUN and PULL; a
 		// refusal that left the session in READY let the RUN execute and commit in
@@ -2045,7 +2044,7 @@ func (s *Session) handleCommit() ([]any, error) {
 			// (ErrTxFinished, or nil after a poisoned Commit), never a double
 			// rollback (#1312).
 			s.enterFailed()
-			s.log.Error("bolt: commit failed", slog.String("session", s.id), slog.String("err", err.Error()))
+			s.events.write(recordCommit, slog.LevelError, "bolt: commit failed", err, slog.String("session", s.id))
 			return []any{s.errFailure(err)}, nil
 		}
 		s.tx = nil
@@ -2177,7 +2176,7 @@ func (s *Session) failRecord(err error) ([]any, error) {
 // the error of the encoder. The request failed, so the session enters FAILED, unless
 // the message was the last one of a session that is over.
 func (s *Session) unencodable(err error) *proto.Failure {
-	s.log.Error("bolt: response not encodable", slog.String("session", s.id), slog.String("err", err.Error()))
+	s.events.write(recordEncode, slog.LevelError, "bolt: response not encodable", err, slog.String("session", s.id))
 	if s.state != StateDefunct {
 		s.enterFailed()
 	}
@@ -2415,7 +2414,8 @@ func (s *Session) failWith(code, message string) []any {
 // that the requests the driver sent behind it, a PULL behind a RUN, are IGNORED
 // until RESET and an open transaction can only be rolled back (rmp #4051). In
 // FAILED, and ahead of a RESET that jumped the queue, it is IGNORED like any other.
-// Before a login f changes no state: there is nothing to ignore.
+// Before a login the answer is f, and the serve loop ends the connection when the
+// message was at fault (rmp #4129).
 func (s *Session) refuse(f *proto.Failure) any {
 	if !s.authenticated {
 		return f
@@ -2608,7 +2608,7 @@ func fillPackRow(dst []packstream.Value, r *cypher.Result, boltMajor uint8) erro
 // client-visible message filtered by [Session.sanitiseErr].
 func (s *Session) streamFailure(err error) []any {
 	s.enterFailed()
-	s.log.Error("bolt: result stream error", slog.String("session", s.id), slog.String("err", err.Error()))
+	s.events.write(recordStream, slog.LevelError, "bolt: result stream error", err, slog.String("session", s.id))
 	return []any{s.errFailure(err)}
 }
 

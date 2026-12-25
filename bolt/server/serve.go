@@ -460,9 +460,19 @@ type Options struct {
 	// event (authentication outcomes, query, BEGIN and COMMIT failures, and the
 	// transaction-quota refusal). When nil, the default slog handler is used.
 	//
+	// The log holds data. A failed statement is logged at Error with the text of
+	// its error, which can carry values of parameters and literals: that of a
+	// UNIQUE violation, the text given to date(), duration() or datetime(), the
+	// pattern of =~. It can also quote parts of the statement, literals
+	// included. Protect the log as you protect the data.
+	//
 	// The session half was added in rmp #2481: until then newSession hard-coded
 	// slog.Default(), so an embedder that configured a logger still had the
 	// majority of the server's events written to the process default.
+	//
+	// Of each kind of record above DEBUG that a client can cause, up to 64 are
+	// written at once and then one each second, which says how many were left out;
+	// the text of an error is cut at 1 KiB.
 	Logger *slog.Logger
 
 	// DatabaseName is the name this server reports as the database serving a
@@ -553,6 +563,9 @@ type Options struct {
 	//     [DefaultMaxInboundDecodeBytes] (1 GiB). It is never unlimited.
 	//   - [MaxInboundDecodeBytesUnlimited] (-1) → unlimited (explicit opt-out).
 	//   - a positive value → used verbatim.
+	//
+	// A connection that holds more than 64 KiB leaves one eighth of the ceiling to
+	// the others, so that large messages nobody finishes do not refuse small ones.
 	//
 	// GOMEMLIMIT alone cannot mitigate the DoS: in-flight decoded values are live,
 	// non-collectable memory during decode, so the ceiling must gate before the
@@ -917,6 +930,8 @@ type Server struct {
 	eng      *cypher.Engine
 	sem      chan struct{} // capacity == MaxConnections
 	log      *slog.Logger
+	// events writes to log what a client can cause any number of times.
+	events *clientLog
 	// rejectLog bounds how often the accept loop's reject branch writes its
 	// WARN, so a connection flood cannot become an unbounded log stream on the
 	// goroutine the flood already contends for. Per-Server state, never package
@@ -1146,6 +1161,7 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 		opts:    opts,
 		sem:     make(chan struct{}, opts.MaxConnections),
 		log:     log,
+		events:  newClientLog(log),
 		clk:     clock.Real(),
 		closer:  opts.Closer,
 		conns:   make(map[*peerConn]struct{}),
@@ -1563,9 +1579,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 		} else {
 			peer.note(closeHandshake)
 		}
-		s.log.Warn("bolt: handshake failed",
-			slog.String("remote", remote),
-			slog.String("err", err.Error()))
+		s.events.write(recordHandshake, slog.LevelWarn, "bolt: handshake failed", err, slog.String("remote", remote))
 		return
 	}
 
@@ -1590,8 +1604,10 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// reassembly memory across ALL connections is centrally bounded
 	// (not only implicitly by MaxConnections × MaxMessageBytes). A disabled
 	// budget (MaxInboundDecodeBytesUnlimited) detaches the accounting.
-	unauthenticated.SetInboundBudget(s.inbound)
-	loggedIn.SetInboundBudget(s.inbound)
+	// The connection's share is what large messages of others cannot take.
+	inbound := s.inbound.ForConnection()
+	unauthenticated.SetInboundBudget(inbound)
+	loggedIn.SetInboundBudget(inbound)
 	cw := proto.NewChunkedWriter(conn)
 	// The connection's own response encoder; see respBuf for why it is not
 	// drawn from a shared pool (#3171).
@@ -1608,7 +1624,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	}
 	s.mu.Unlock()
 	sess := newSession(s.eng, s.opts.Auth, localAddr)
-	sess.setLogger(s.log)
+	sess.setLog(s.events)
 	sess.setBoltVersion(ver)
 	sess.setMaxInFlight(s.opts.MaxInFlightPerConnection)
 	sess.setMaxStmtTimeout(s.opts.MaxStatementTimeout)
@@ -1620,7 +1636,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	sess.setTxQuota(s.txQuota)
 	sess.setTxRegistry(s.txReg, remote)
 	sess.setBookmarkSeq(s.bookmarks)
-	sess.setInboundBudget(s.inbound)
+	sess.setInboundBudget(inbound)
 
 	// Stream RECORD messages incrementally: handlePull hands each record to
 	// this sink, which encodes and writes it to the connection immediately
@@ -1691,7 +1707,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 		<-readerDone
 		select {
 		case res := <-msgCh: // read, and never handled
-			s.inbound.Release(res.charged)
+			inbound.Release(res.charged)
 		default:
 		}
 		sess.Close()
@@ -1807,7 +1823,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			jumped := sess.interrupt.observe(raw)
 			res := readResultT{refused: refused}
 			if refused == nil {
-				res = s.chargeWaiting(raw)
+				res = chargeWaiting(inbound, raw)
 			}
 			res.jumpedReset = jumped
 			// While the client is not logged in, whether the next message may be
@@ -1818,7 +1834,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			res.awaited = !authenticated
 			loggedOff = isLogoff(raw)
 			if !sendRead(connCtx, msgCh, res) {
-				s.inbound.Release(res.charged)
+				inbound.Release(res.charged)
 				return // connection torn down; stop reading
 			}
 			if res.awaited {
@@ -1965,7 +1981,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// An autocommit result stream left open and silent (design decision
 				// D4): closing it releases its read snapshot. The client's next
 				// message receives the TransactionTimedOut FAILURE.
-				s.log.Warn("bolt: autocommit result stream idle too long; closed",
+				s.events.write(recordStreamIdle, slog.LevelWarn, "bolt: autocommit result stream idle too long; closed", nil,
 					slog.String("remote", remote),
 					slog.Duration("max_idle", s.opts.MaxTxIdleTime))
 				incCounter(metricTxIdleReaped)
@@ -1991,12 +2007,12 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// records at length what an abandoned transaction actually costs
 				// now — version memory, not other clients' progress.
 				if idle {
-					s.log.Warn("bolt: explicit transaction idle too long; rolled back",
+					s.events.write(recordTxIdle, slog.LevelWarn, "bolt: explicit transaction idle too long; rolled back", nil,
 						slog.String("remote", remote),
 						slog.Duration("max_idle", s.opts.MaxTxIdleTime))
 					incCounter(metricTxIdleReaped)
 				} else {
-					s.log.Warn("bolt: explicit transaction timed out; rolled back",
+					s.events.write(recordTxTimeout, slog.LevelWarn, "bolt: explicit transaction timed out; rolled back", nil,
 						slog.String("remote", remote))
 					incCounter(metricTxTimedOut)
 				}
@@ -2017,9 +2033,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				if errors.Is(res.err, io.EOF) {
 					s.log.Debug("bolt: connection closed by client", slog.String("remote", remote))
 				} else if !isConnClosed(res.err) && !isTimeout(res.err) {
-					s.log.Warn("bolt: read error",
-						slog.String("remote", remote),
-						slog.String("err", res.err.Error()))
+					s.events.write(recordRead, slog.LevelWarn, "bolt: read error", res.err, slog.String("remote", remote))
 				}
 				return
 			}
@@ -2035,7 +2049,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// (packstream/decoder.go), never aliasing the Decoder's bufio buffer —
 			// so the decoder is free for the next message the moment it returns,
 			// even on a decode error.
-			msg, decErr := s.decodeWaiting(reqDec, res)
+			msg, decErr := decodeWaiting(inbound, reqDec, res)
 			if _, isTelemetry := msg.(*proto.Telemetry); isTelemetry && !telemetrySupported(ver) {
 				// TELEMETRY exists from Bolt 5.4. proto.DecodeRequest accepts its
 				// tag at every version, so an earlier connection refuses it here,
@@ -2045,8 +2059,16 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			if decErr != nil {
 				// The request was refused before the session saw it. The client
 				// learns a fixed text: the decode error names framing internals
-				// (task #1435). The connection stays open.
+				// (task #1435).
 				if !s.writeResponse(cw, rb, peer, sess.refuse(s.refusal(decErr, remote)), remote) {
+					return
+				}
+				// Before the login the state allows HELLO or LOGON alone, and any
+				// other message is a protocol error, which ends the connection
+				// (bolt/message.adoc, "Protocol errors"). A message the server had
+				// no memory for may be one of the two, so the client can repeat it.
+				if !sess.authenticated && !errors.Is(decErr, packstream.ErrInboundBudgetExceeded) {
+					peer.note(closeProtocol)
 					return
 				}
 				// The refusal may have ended a transaction.
@@ -2183,16 +2205,16 @@ func (s *Server) refusal(err error, remote string) *proto.Failure {
 	case errors.Is(err, packstream.ErrInboundBudgetExceeded):
 		// Aggregate memory pressure, not a malformed message: a driver retries
 		// (#1845, CWE-770).
-		s.log.Warn("bolt: inbound decode memory budget exceeded", slog.String("remote", remote))
+		s.events.write(recordInboundMemory, slog.LevelWarn, "bolt: inbound decode memory budget exceeded", nil, slog.String("remote", remote))
 		return &proto.Failure{Code: codeInboundMemory, Message: inboundMemoryMessage}
 	case errors.Is(err, proto.ErrMessageTooLarge):
-		s.log.Warn("bolt: message exceeds Options.MaxMessageBytes", slog.String("remote", remote))
+		s.events.write(recordTooLarge, slog.LevelWarn, "bolt: message exceeds Options.MaxMessageBytes", nil, slog.String("remote", remote))
 		return &proto.Failure{
 			Code:    "Neo.ClientError.Request.Invalid",
 			Message: fmt.Sprintf("message exceeds the limit of %d bytes", s.opts.MaxMessageBytes),
 		}
 	default:
-		s.log.Warn("bolt: decode error", slog.String("remote", remote), slog.String("err", err.Error()))
+		s.events.write(recordMalformed, slog.LevelWarn, "bolt: decode error", err, slog.String("remote", remote))
 		return &proto.Failure{Code: "Neo.ClientError.Request.Invalid", Message: "malformed Bolt message"}
 	}
 }
@@ -2207,15 +2229,15 @@ var errUnauthenticatedTooLarge = errors.New("bolt: message exceeds Options.MaxUn
 // the memory is of the order of what a connection holds anyway.
 const minInboundCharge = 4 << 10
 
-// chargeWaiting returns raw as a read result, charged to the inbound budget until
+// chargeWaiting returns raw as a read result, charged to the budget inbound until
 // decodeWaiting takes it. The framing reader gave its own charge back when it
 // returned raw.
-func (s *Server) chargeWaiting(raw []byte) readResultT {
+func chargeWaiting(inbound *packstream.InboundBudget, raw []byte) readResultT {
 	n := int64(cap(raw))
 	switch {
 	case n < minInboundCharge:
 		return readResultT{raw: raw}
-	case !s.inbound.TryReserve(n):
+	case !inbound.TryReserve(n):
 		return readResultT{refused: packstream.ErrInboundBudgetExceeded}
 	default:
 		return readResultT{raw: raw, charged: n}
@@ -2224,12 +2246,12 @@ func (s *Server) chargeWaiting(raw []byte) readResultT {
 
 // decodeWaiting decodes a message the reader delivered and gives its charge back,
 // whatever the outcome.
-func (s *Server) decodeWaiting(dec *reqDecoder, res readResultT) (any, error) {
-	defer s.inbound.Release(res.charged)
+func decodeWaiting(inbound *packstream.InboundBudget, dec *reqDecoder, res readResultT) (any, error) {
+	defer inbound.Release(res.charged)
 	if res.refused != nil {
 		return nil, res.refused
 	}
-	return dec.decodeRequestBudgeted(res.raw, s.inbound)
+	return dec.decodeRequestBudgeted(res.raw, inbound)
 }
 
 // isLogoff reports whether raw is a LOGOFF request: a TINY_STRUCT marker with no
@@ -2291,9 +2313,7 @@ func (s *Server) flushUnlessRequestPending(cw *proto.ChunkedWriter, peer *peerCo
 	}
 	if err := cw.Flush(); err != nil {
 		peer.noteWriteError(err)
-		s.log.Warn("bolt: write error",
-			slog.String("remote", remote),
-			slog.String("err", err.Error()))
+		s.events.write(recordWrite, slog.LevelWarn, "bolt: write error", err, slog.String("remote", remote))
 		return false
 	}
 	return true
@@ -2325,7 +2345,7 @@ func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, peer *peerC
 	err := s.respond(cw, rb, peer, msg, remote)
 	var enc *encodeError
 	if errors.As(err, &enc) {
-		s.log.Error("bolt: response not encodable", slog.String("remote", remote), slog.String("err", err.Error()))
+		s.events.write(recordEncode, slog.LevelError, "bolt: response not encodable", err, slog.String("remote", remote))
 	}
 	return err == nil
 }
@@ -2354,9 +2374,7 @@ func (s *Server) respond(cw *proto.ChunkedWriter, rb *respBuf, peer *peerConn, m
 		return err
 	}
 	peer.noteWriteError(err)
-	s.log.Warn("bolt: write error",
-		slog.String("remote", remote),
-		slog.String("err", err.Error()))
+	s.events.write(recordWrite, slog.LevelWarn, "bolt: write error", err, slog.String("remote", remote))
 	return err
 }
 

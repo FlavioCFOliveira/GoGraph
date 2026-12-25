@@ -17,7 +17,7 @@ func (s *Server) panicked(r any, in, remote string) {
 	stack := debug.Stack()
 	discardPanic(func() { incCounter(metricConnPanics) })
 	discardPanic(func() {
-		s.log.Error("bolt: recovered panic in "+in+"; closing connection",
+		s.events.write(recordPanic, slog.LevelError, "bolt: recovered panic in "+in+"; closing connection", nil,
 			slog.String("remote", remote),
 			slog.Any("panic", r),
 			slog.String("stack", string(stack)))

@@ -151,7 +151,7 @@ func flood(t *testing.T, nc net.Conn, b []byte) {
 	}
 }
 
-// malformedFlood is many messages that each draw a FAILURE.
+// malformedFlood is many messages that each draw an answer after the login.
 func malformedFlood(t *testing.T) []byte { return bytes.Repeat(frame(t, malformedMsg), 1<<14) }
 
 // serverTLS returns the configurations of a TLS server and of its client.
@@ -181,15 +181,11 @@ func TestAuthTimeoutFreesEverySlot(t *testing.T) {
 
 	type peer struct {
 		name string
-		// unread marks a peer whose data the server leaves unread. The kernel then
-		// ends the connection with a reset, which macOS can deliver 15 s late, so
-		// only the server's own count tells when it was closed.
-		unread bool
-		open   func(t *testing.T, addr string, tc *tls.Config) net.Conn
+		open func(t *testing.T, addr string, tc *tls.Config) net.Conn
 	}
 	peers := []peer{
-		{"sends nothing", false, func(t *testing.T, addr string, _ *tls.Config) net.Conn { return rawDial(t, addr) }},
-		{"stops inside the first bytes", false, func(t *testing.T, addr string, tc *tls.Config) net.Conn {
+		{"sends nothing", func(t *testing.T, addr string, _ *tls.Config) net.Conn { return rawDial(t, addr) }},
+		{"stops inside the first bytes", func(t *testing.T, addr string, tc *tls.Config) net.Conn {
 			nc := rawDial(t, addr)
 			first := []byte{0x60, 0x60, 0xB0}
 			if tc != nil {
@@ -200,13 +196,13 @@ func TestAuthTimeoutFreesEverySlot(t *testing.T) {
 			}
 			return nc
 		}},
-		{"negotiates and stops", false, func(t *testing.T, addr string, tc *tls.Config) net.Conn { return dial(t, addr, ver, tc).nc }},
-		{"sends HELLO and stops", false, func(t *testing.T, addr string, tc *tls.Config) net.Conn {
+		{"negotiates and stops", func(t *testing.T, addr string, tc *tls.Config) net.Conn { return dial(t, addr, ver, tc).nc }},
+		{"sends HELLO and stops", func(t *testing.T, addr string, tc *tls.Config) net.Conn {
 			c := dial(t, addr, ver, tc)
 			c.expect("HELLO", hello, kSuccess)
 			return c.nc
 		}},
-		{"sends HELLO one byte at a time", false, func(t *testing.T, addr string, tc *tls.Config) net.Conn {
+		{"sends HELLO one byte at a time", func(t *testing.T, addr string, tc *tls.Config) net.Conn {
 			c := dial(t, addr, ver, tc)
 			b := frame(t, hello)
 			if drip(c.nc, b, 3*authWait/2/time.Duration(len(b))) {
@@ -215,12 +211,14 @@ func TestAuthTimeoutFreesEverySlot(t *testing.T) {
 			}
 			return c.nc
 		}},
-		{"sends malformed messages and does not read", true, func(t *testing.T, addr string, tc *tls.Config) net.Conn {
+		{"sends NOOP chunks and nothing else", func(t *testing.T, addr string, tc *tls.Config) net.Conn {
 			c := dial(t, addr, ver, tc)
-			flood(t, c.nc, malformedFlood(t))
+			if _, err := c.nc.Write(make([]byte, 1<<16)); err != nil {
+				t.Fatal(err)
+			}
 			return c.nc
 		}},
-		{"logs off and stops", false, func(t *testing.T, addr string, tc *tls.Config) net.Conn {
+		{"logs off and stops", func(t *testing.T, addr string, tc *tls.Config) net.Conn {
 			c := dial(t, addr, ver, tc)
 			c.mustAuth(principal, credentials)
 			c.expect("LOGOFF", &proto.Logoff{}, kSuccess)
@@ -242,9 +240,7 @@ func TestAuthTimeoutFreesEverySlot(t *testing.T) {
 			}
 			counted.mustReach(t, map[string]uint64{"authtimeout": uint64(len(peers))})
 			for i, p := range peers {
-				if !p.unread {
-					mustEnd(t, p.name, conns[i])
-				}
+				mustEnd(t, p.name, conns[i])
 			}
 			c := dial(t, srv.addr, ver, tc)
 			c.mustAuth(principal, credentials)
@@ -472,8 +468,9 @@ func TestShutdownClosesStuckClients(t *testing.T) {
 				opts.TLSConfig, tc = srvTLS, cliTLS
 			}
 			srv := startServer(t, f.eng, opts)
-			stranger := dial(t, srv.addr, ver, tc)
-			flood(t, stranger.nc, malformedFlood(t))
+			deaf := dial(t, srv.addr, ver, tc)
+			deaf.mustAuth(principal, credentials)
+			flood(t, deaf.nc, malformedFlood(t))
 			c := dial(t, srv.addr, ver, tc)
 			c.mustAuth(principal, credentials)
 			c.expect("BEGIN", beginMsg(nil), kSuccess)

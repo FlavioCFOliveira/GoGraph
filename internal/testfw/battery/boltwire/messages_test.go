@@ -115,6 +115,9 @@ func messageEqual(a, b any) bool {
 	case *proto.Route:
 		y, ok := b.(*proto.Route)
 		return ok && valueEqual(x.Routing, y.Routing) && valueEqual(x.Bookmarks, y.Bookmarks) && valueEqual(x.DB, y.DB)
+	case *proto.Telemetry:
+		y, ok := b.(*proto.Telemetry)
+		return ok && *x == *y
 	case *proto.Success:
 		y, ok := b.(*proto.Success)
 		return ok && valueEqual(x.Metadata, y.Metadata)

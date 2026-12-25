@@ -111,6 +111,7 @@ func FuzzPackStreamDecode(f *testing.F) {
 	f.Add(uint64(3), chunked(failure, run))
 	f.Add(uint64(4), []byte{0x00, 0x00, 0x10, 0xD6, 0x00, 0x00, 0x10, 0x00, 0xA0, 0xA0})
 	f.Add(uint64(5), append([]byte{0x00, 0x01, 0x00}, failure...))
+	f.Add(uint64(6), chunked([]byte{0xB1, tagTelemetry, 0x01}))
 	for range 8 {
 		f.Add(env.Rand().Uint64(), []byte{byte(env.Rand().IntN(3)), byte(env.Rand().IntN(256)), byte(env.Rand().IntN(256))})
 	}

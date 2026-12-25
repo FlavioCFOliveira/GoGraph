@@ -429,8 +429,9 @@ func (ru *runner) expectClosed(what string) error {
 }
 
 // malformed sends a structure with an unknown tag: docs/bolt.md, a message
-// refused before it is a request answers FAILURE and, after the login, enters
-// FAILED, where a further one is IGNORED (rmp #4051).
+// refused before it is a request answers FAILURE. After the login it enters
+// FAILED, where a further one is IGNORED (rmp #4051); before, it ends the
+// connection (rmp #4129).
 func (ru *runner) malformed() error {
 	rep, err := ru.c.roundTrip(malformedMsg)
 	if err != nil {
@@ -446,9 +447,10 @@ func (ru *runner) malformed() error {
 	if rep.kind != kFailure || rep.code != codeInvalid {
 		return fmt.Errorf("malformed message in %s: %s, want FAILURE %s", ru.m.state, rep, codeInvalid)
 	}
-	if ru.m.state != stNegotiation && ru.m.state != stAuthentication { // no login, no change
-		ru.m.fail()
+	if ru.m.state == stNegotiation || ru.m.state == stAuthentication {
+		return ru.expectClosed("malformed message before the login")
 	}
+	ru.m.fail()
 	return nil
 }
 

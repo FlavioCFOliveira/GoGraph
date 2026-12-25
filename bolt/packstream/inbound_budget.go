@@ -40,11 +40,35 @@ var ErrInboundBudgetExceeded = errors.New("packstream: inbound decode memory bud
 // (cypher.EngineOptions.GlobalMaxResultBytes) on the inbound-decode side. A nil
 // *InboundBudget, or one with limit <= 0, disables the ceiling (unlimited).
 //
-// InboundBudget is safe for concurrent use: limit is immutable after
-// construction and remaining is atomic.
+// Each connection draws on it through the view that [InboundBudget.ForConnection]
+// returns, which keeps a part of the pool for connections that hold little.
+//
+// InboundBudget is safe for concurrent use: limit and pool are immutable after
+// construction, remaining and held are atomic.
 type InboundBudget struct {
-	limit     int64        // total pool bytes; <= 0 disables the ceiling
-	remaining atomic.Int64 // bytes currently available in the shared pool
+	limit     int64          // total pool bytes; <= 0 disables the ceiling
+	remaining atomic.Int64   // bytes currently available in the shared pool; unused in a view
+	pool      *InboundBudget // the budget a view draws on; nil in the budget itself
+	held      atomic.Int64   // bytes the connection of a view holds
+}
+
+// Without a share of its own a connection that sends small messages is refused for as
+// long as others hold large ones they do not finish, and 40 can hold the default pool
+// (rmp #4130). So a connection that would hold more than connectionShare leaves
+// 1/reservedFraction of the pool alone, and one that holds no more may take all of it.
+// In a pool of 1 GiB that is room for the share of 2048 connections.
+const (
+	connectionShare  = 64 << 10 // 64 KiB
+	reservedFraction = 8
+)
+
+// ForConnection returns the view of b for one connection, to be used in place of b
+// for everything the connection holds. A disabled budget is its own view.
+func (b *InboundBudget) ForConnection() *InboundBudget {
+	if !b.enabled() {
+		return b
+	}
+	return &InboundBudget{limit: b.limit, pool: b}
 }
 
 // Utilisation gauges of an enabled budget (rmp #2201), in bytes: in_use is
@@ -83,12 +107,31 @@ func (b *InboundBudget) enabled() bool { return b != nil && b.limit > 0 }
 // success. It never blocks: an insufficient pool returns false (fail-fast
 // backpressure). A disabled budget always succeeds without touching state.
 func (b *InboundBudget) tryReserve(n int64) bool {
-	if !b.enabled() || n <= 0 {
+	switch {
+	case !b.enabled() || n <= 0:
 		return true
+	case b.pool == nil:
+		return b.take(n, 0)
 	}
+	taken := false
+	defer func() {
+		if !taken { // refused, or the metrics backend of the host panicked
+			b.held.Add(-n)
+		}
+	}()
+	var leave int64
+	if b.held.Add(n) > connectionShare {
+		leave = b.limit / reservedFraction
+	}
+	taken = b.pool.take(n, leave)
+	return taken
+}
+
+// take removes n bytes from the pool unless fewer than leave would remain.
+func (b *InboundBudget) take(n, leave int64) bool {
 	for {
 		cur := b.remaining.Load()
-		if cur < n {
+		if cur-n < leave {
 			return false
 		}
 		if b.remaining.CompareAndSwap(cur, cur-n) {
@@ -116,6 +159,10 @@ func (b *InboundBudget) publishReserved(n, remaining int64) {
 func (b *InboundBudget) release(n int64) {
 	if !b.enabled() || n <= 0 {
 		return
+	}
+	if b.pool != nil {
+		b.held.Add(-n)
+		b = b.pool
 	}
 	b.publish(b.remaining.Add(n))
 }

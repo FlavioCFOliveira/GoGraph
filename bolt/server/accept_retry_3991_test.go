@@ -141,12 +141,9 @@ func TestServeCancel_ClosesStuckClient(t *testing.T) {
 	testfw.Begin(t)
 	ln := listen(t)
 	stop, done := serveListener(t, ln, func(s *server.Server) { s.SetDrainTimeoutForTest(200 * time.Millisecond) })
-	nc, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	nc := openReady(t, ln.Addr().String(), 5, 0).conn
 	defer func() { _ = nc.Close() }() // the server has closed it
-	boltHandshake(t, nc)
+	var err error
 	malformed := bytes.Repeat([]byte{0, 2, 0xB0, 0x55, 0, 0}, 1<<14)
 	for err == nil {
 		if err = nc.SetWriteDeadline(time.Now().Add(150 * time.Millisecond)); err == nil {
