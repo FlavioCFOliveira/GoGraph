@@ -183,10 +183,15 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 	return written, nil
 }
 
-// WriteWithProps streams the full contents of an [lpg.Graph] to w as
+// WriteWithProps streams the nodes of g with their labels and properties, and its
+// relationships with their types, weights and properties, to w as
 // JSON Lines. Output order is: all node records, then all edge
-// records, then all property records. This ordering ensures that
-// [ReadWithProps] can reconstruct the graph in a single pass.
+// records, each followed by its properties, then all node property records. [ReadWithProps]
+// reads the same graph back, except what the format does not hold:
+//
+//   - indexes and constraints: create them again;
+//   - the ids of nodes and relationships: the new graph gives its own;
+//   - the time zone of a PropTime value, which the store does not keep either.
 //
 // The export is [WriteStoreWithProps] over the paged store behind g: every
 // record is read at one snapshot, pinned for the whole export, so the output

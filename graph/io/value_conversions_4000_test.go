@@ -195,7 +195,7 @@ func TestGraphMLWeightForAll_4000(t *testing.T) {
 				t.Errorf("%q: %s gives node a the properties %v", decl, name, g.NodeProperties("a"))
 			}
 			var out bytes.Buffer
-			if _, err := csv.WriteStore(&out, pagedOf4000(t, g), csv.DefaultOptions()); err != nil || out.String() != "a,b,7\n" {
+			if _, err := csv.WriteStore(&out, pagedOf4000(t, g), csv.Options{AllowLoss: true}); err != nil || out.String() != "a,b,7\n" {
 				t.Errorf("%q: %s gives the edges %q, %v", decl, name, out.String(), err)
 			}
 		}
@@ -265,7 +265,7 @@ func TestDOTRefusesInvalidUTF8_4000(t *testing.T) {
 		if err := dot.Write(io.Discard, mem); !errors.Is(err, dot.ErrInvalidUTF8) {
 			t.Errorf("Write of %q: %v", edge, err)
 		}
-		if err := dot.WriteStoreCtx(context.Background(), io.Discard, pagedOf4000(t, g)); !errors.Is(err, dot.ErrInvalidUTF8) {
+		if err := dot.WriteStoreCtx(context.Background(), io.Discard, pagedOf4000(t, g), dot.Options{}); !errors.Is(err, dot.ErrInvalidUTF8) {
 			t.Errorf("WriteStoreCtx of %q: %v", edge, err)
 		}
 	}

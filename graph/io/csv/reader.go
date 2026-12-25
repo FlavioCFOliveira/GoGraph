@@ -97,6 +97,12 @@ type Options struct {
 	// HasHeader skips the first line when true.
 	HasHeader bool
 
+	// AllowLoss lets [WriteStore] leave out what a row cannot hold: labels, properties of
+	// nodes and relationships, relationship types, and nodes without a relationship.
+	// Without it an export of a store that has any of them fails with [ErrLossy], which
+	// names them (rmp #4069). The other functions ignore it.
+	AllowLoss bool
+
 	// SanitizeFormulae, when true, neutralises spreadsheet formula
 	// injection (OWASP CSV injection, CWE-1236) on the write path. A cell
 	// whose first character is one of '=', '+', '-', '@', TAB (0x09), or

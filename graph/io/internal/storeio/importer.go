@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 )
@@ -36,8 +38,9 @@ const (
 // is never called concurrently, and implementations are not safe for
 // concurrent use.
 type Sink interface {
-	// AddNode creates the node keyed key when none exists. A key that Cypher generated is
-	// refused with [ErrGeneratedKey] when the input has the node already.
+	// AddNode creates the node keyed key when none exists. It stands for a node record of
+	// the input: the second one of a key that Cypher generated is refused with
+	// [ErrGeneratedKey]. The other methods may name the node before.
 	AddNode(ctx context.Context, key string) error
 	// AddLabel adds label to the node keyed key, creating the node when
 	// none exists.
@@ -46,13 +49,16 @@ type Sink interface {
 	// the node when none exists.
 	SetProperty(ctx context.Context, key, name string, v lpg.PropertyValue) error
 	// AddEdge creates both endpoints when missing and one relationship of
-	// type paged.DefaultRelType from src to dst with weight w.
-	AddEdge(ctx context.Context, src, dst string, w int64) error
+	// type relType, paged.DefaultRelType for none, from src to dst with weight w.
+	AddEdge(ctx context.Context, src, dst, relType string, w int64) error
+	// SetEdgeProperty sets property name of the relationship of the last AddEdge to v.
+	// Nothing but another SetEdgeProperty may be between the two calls.
+	SetEdgeProperty(ctx context.Context, name string, v lpg.PropertyValue) error
 }
 
 // Importer imports elements into an open paged store in one write
-// transaction. Nodes and relationships are written as they arrive; labels and
-// properties are held, up to importBufferBytes, and written together, each node
+// transaction. Nodes are written as they arrive, and a relationship once its properties
+// have come; labels and properties of nodes are held, up to importBufferBytes, and written together, each node
 // once. So its RAM is independent of the input's size, and what it writes is in
 // proportion to the input when the properties of a node follow one another, as in
 // every export. The transaction's size is bounded by the store's undo limits on disk
@@ -73,8 +79,8 @@ type Sink interface {
 // input; the transaction then rolls back, and nobody has seen any of it.
 //
 // An Importer is owned by one goroutine and is not safe for concurrent use.
-// Its memory is the transaction's own state, the buffer above and a key → node-id
-// cache of at most importKeyCache entries.
+// Its memory is the transaction's own state, the buffer above, a key → node-id
+// cache of at most importKeyCache entries, and a bitmap of the generated keys declared.
 type Importer struct {
 	g   *Graph
 	tx  *paged.Tx[string, int64]
@@ -90,9 +96,29 @@ type Importer struct {
 	// before shows the store without the import's own writes, which are not committed. It
 	// is nil in a batch import, whose graph is its own.
 	before *paged.ReadView[string, int64]
+	// declared has the ids of the nodes with a generated key that a node record named. Ids
+	// are dense, so it takes a few bits for each, at most some bytes.
+	declared roaring64.Bitmap
+
+	// rel is the relationship of the last AddEdge, open until the next other element.
+	rel openRel
 
 	batch bool // commit every importBatchOps operations
 	since int  // operations since the last commit of a batch import
+}
+
+// openRel is a relationship that can still get properties. It is created with those it has
+// when it ends, or when they fill the buffer, and later ones are added then.
+type openRel struct {
+	open     bool
+	created  bool
+	id       uint64 // when created
+	src, dst uint64
+	from, to string // the keys, for an error
+	relType  string
+	weight   int64
+	props    []paged.Property
+	bytes    int
 }
 
 // heldNode is what an [Importer] has yet to write to one node.
@@ -128,8 +154,11 @@ func (im *Importer) Ops() int { return im.ops }
 
 // AddNode implements [Sink].
 func (im *Importer) AddNode(ctx context.Context, key string) error {
-	_, created, err := im.node(ctx, key)
-	if err == nil && !created && IsGeneratedKey(key) {
+	if err := im.endRel(ctx); err != nil {
+		return err
+	}
+	id, err := im.node(ctx, key)
+	if err == nil && IsGeneratedKey(key) && !im.declared.CheckedAdd(id) {
 		err = RepeatedKeyError(key)
 	}
 	return im.count(ctx, err)
@@ -138,6 +167,9 @@ func (im *Importer) AddNode(ctx context.Context, key string) error {
 // AddLabel implements [Sink].
 func (im *Importer) AddLabel(ctx context.Context, key, label string) error {
 	if err := lpg.CheckToken("node label", label); err != nil {
+		return err
+	}
+	if err := im.endRel(ctx); err != nil {
 		return err
 	}
 	n, err := im.hold(ctx, key, len(label))
@@ -152,6 +184,9 @@ func (im *Importer) SetProperty(ctx context.Context, key, name string, v lpg.Pro
 	if err := lpg.CheckToken("property key", name); err != nil {
 		return err
 	}
+	if err := im.endRel(ctx); err != nil {
+		return err
+	}
 	n, err := im.hold(ctx, key, len(name)+valueBytes(v))
 	if err == nil {
 		n.props = append(n.props, paged.Property{Key: name, Value: v})
@@ -160,16 +195,76 @@ func (im *Importer) SetProperty(ctx context.Context, key, name string, v lpg.Pro
 }
 
 // AddEdge implements [Sink].
-func (im *Importer) AddEdge(ctx context.Context, src, dst string, w int64) error {
-	s, _, err := im.node(ctx, src)
+func (im *Importer) AddEdge(ctx context.Context, src, dst, relType string, w int64) error {
+	if err := lpg.CheckToken("relationship type", relType); err != nil {
+		return err
+	}
+	if err := im.endRel(ctx); err != nil {
+		return err
+	}
+	s, err := im.node(ctx, src)
 	if err != nil {
 		return err
 	}
-	d, _, err := im.node(ctx, dst)
+	d, err := im.node(ctx, dst)
 	if err == nil {
-		_, err = im.tx.CreateRel(ctx, s, d, paged.DefaultRelType, w, nil)
+		im.rel = openRel{open: true, src: s, dst: d, from: src, to: dst, relType: relType, weight: w, props: im.rel.props[:0]}
 	}
 	return im.count(ctx, err)
+}
+
+// SetEdgeProperty implements [Sink].
+func (im *Importer) SetEdgeProperty(ctx context.Context, name string, v lpg.PropertyValue) error {
+	if !im.rel.open {
+		return errNoOpenRel
+	}
+	if err := lpg.CheckToken("property key", name); err != nil {
+		return err
+	}
+	im.rel.props = append(im.rel.props, paged.Property{Key: name, Value: v})
+	im.rel.bytes += importEntryBytes + len(name) + valueBytes(v)
+	if im.rel.bytes >= importBufferBytes {
+		if err := im.writeRel(ctx); err != nil {
+			return err
+		}
+	}
+	return im.count(ctx, nil)
+}
+
+// errNoOpenRel reports a reader that set a relationship property without a relationship.
+var errNoOpenRel = errors.New("graph/io: a relationship property without its relationship")
+
+// endRel writes the open relationship and closes it.
+func (im *Importer) endRel(ctx context.Context) error {
+	if !im.rel.open {
+		return nil
+	}
+	err := im.writeRel(ctx)
+	im.rel.open = false
+	return err
+}
+
+// writeRel creates the open relationship with the properties it has, or adds them to it.
+func (im *Importer) writeRel(ctx context.Context) error {
+	r := &im.rel
+	if r.created && len(r.props) == 0 {
+		return nil
+	}
+	err := im.begin(ctx)
+	switch {
+	case err != nil:
+	case r.created:
+		err = im.tx.SetRelProperties(ctx, r.id, r.props)
+	default:
+		r.id, err = im.tx.CreateRel(ctx, r.src, r.dst, r.relType, r.weight, r.props)
+		r.created = err == nil
+	}
+	clear(r.props)
+	r.props, r.bytes = r.props[:0], 0
+	if err != nil {
+		return fmt.Errorf("relationship from %s to %s: %w", Brief(r.from), Brief(r.to), err)
+	}
+	return nil
 }
 
 // count records one operation when err is nil, writes the buffer once it is full and
@@ -197,7 +292,7 @@ func (im *Importer) count(ctx context.Context, err error) error {
 // hold returns the buffered writes of the node keyed key, creating the node when missing,
 // and charges one entry with size bytes of text.
 func (im *Importer) hold(ctx context.Context, key string, size int) (*heldNode, error) {
-	id, _, err := im.node(ctx, key)
+	id, err := im.node(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -270,10 +365,13 @@ func Brief(s string) string {
 // once, durably. An import with no element commits nothing. The Importer is
 // finished whatever Commit returns; on an error nothing is committed.
 func (im *Importer) Commit(ctx context.Context) error {
+	err := im.endRel(ctx)
 	if im.tx == nil {
-		return nil
+		return err
 	}
-	err := im.flush(ctx)
+	if err == nil {
+		err = im.flush(ctx)
+	}
 	if err != nil {
 		return errors.Join(err, im.Rollback(ctx))
 	}
@@ -289,41 +387,42 @@ func (im *Importer) Rollback(ctx context.Context) error {
 		return nil
 	}
 	im.drop()
+	im.rel = openRel{}
 	im.ops = 0
 	return im.end().Rollback(context.WithoutCancel(ctx))
 }
 
-// node returns the id of the node keyed key in the import's transaction, and whether it
-// created it now, starting the transaction on first use and creating the node when missing.
-// It refuses a generated key that the store held before.
-func (im *Importer) node(ctx context.Context, key string) (id uint64, created bool, err error) {
+// node returns the id of the node keyed key in the import's transaction, starting the
+// transaction on first use and creating the node when missing. It refuses a generated key
+// that the store held before.
+func (im *Importer) node(ctx context.Context, key string) (uint64, error) {
 	if err := im.begin(ctx); err != nil {
-		return 0, false, err
+		return 0, err
 	}
 	if id, ok := im.ids[key]; ok {
-		return id, false, nil
+		return id, nil
 	}
-	id, created, err = im.tx.MergeNode(ctx, key)
+	id, created, err := im.tx.MergeNode(ctx, key)
 	if err != nil {
-		return 0, false, err
+		return 0, err
 	}
 	if !created && im.before != nil && IsGeneratedKey(key) {
 		_, held, err := im.before.NodeIDOf(ctx, key)
 		if err != nil {
-			return 0, false, err
+			return 0, err
 		}
 		if held {
-			return 0, false, HeldKeyError(key)
+			return 0, HeldKeyError(key)
 		}
 	}
 	if len(key) > importKeyCacheBytes {
-		return id, created, nil
+		return id, nil
 	}
 	if len(im.ids) >= importKeyCache {
 		clear(im.ids)
 	}
 	im.ids[key] = id
-	return id, created, nil
+	return id, nil
 }
 
 // begin starts the transaction when there is none.
@@ -339,18 +438,19 @@ func (im *Importer) begin(ctx context.Context) error {
 	if im.batch {
 		return nil
 	}
-	// After Begin, so that it shows every node that the transaction can see.
+	// After Begin, so that it shows every node that the transaction can see. Without it
+	// the import could not tell the nodes of others, so it does not go on.
 	v, err := im.g.View(ctx)
-	if err != nil {
-		return err
-	}
-	view, ok := v.(*paged.ReadView[string, int64])
-	if !ok {
+	if err == nil {
+		view, ok := v.(*paged.ReadView[string, int64])
+		if ok {
+			im.before = view
+			return nil
+		}
 		v.Close()
-		return fmt.Errorf("graph/io: unexpected view type %T", v)
+		err = fmt.Errorf("graph/io: unexpected view type %T", v)
 	}
-	im.before = view
-	return nil
+	return errors.Join(err, im.end().Rollback(context.WithoutCancel(ctx)))
 }
 
 // end forgets the transaction and closes the view.

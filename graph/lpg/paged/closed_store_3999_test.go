@@ -219,14 +219,16 @@ func TestExportWhenStoreCloses_3999(t *testing.T) {
 	testfw.Begin(t)
 	for name, export := range map[string]func(io.Writer, *paged.Graph[string, int64]) error{
 		"csv": func(w io.Writer, g *paged.Graph[string, int64]) error {
-			_, err := csv.WriteStore(w, g, csv.DefaultOptions())
+			_, err := csv.WriteStore(w, g, csv.Options{AllowLoss: true})
 			return err
 		},
 		"jsonl": func(w io.Writer, g *paged.Graph[string, int64]) error {
 			_, err := jsonl.WriteStoreWithProps(w, g)
 			return err
 		},
-		"dot":     dot.WriteStore,
+		"dot": func(w io.Writer, g *paged.Graph[string, int64]) error {
+			return dot.WriteStore(w, g, dot.Options{AllowLoss: true})
+		},
 		"graphml": graphml.WriteStoreWithProps,
 	} {
 		_, pg := store3999(t, 5000) // more text than an export buffers

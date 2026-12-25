@@ -24,7 +24,7 @@ func TestElementBound_4062(t *testing.T) {
 			onGraph: func([]keyDecl) error { return nil },
 			onNode:  func(string) error { return nil },
 			onData:  func(string, *dataElement) error { data++; return nil },
-			onEdge:  func(string, string, int64) error { return nil },
+			onEdge:  func(string, string, string, int64) error { return nil },
 		})
 		return data, err
 	}

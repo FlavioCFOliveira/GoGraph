@@ -306,12 +306,17 @@ func surrogateErr(err error) error {
 	return err
 }
 
-// WriteWithProps writes a GraphML document to w for the LPG g.
+// WriteWithProps writes a GraphML document to w: the nodes of g with their labels and
+// properties, and its relationships with their types, weights and properties.
+// [ReadWithProps] reads the same graph back, except what the format does not hold:
+// indexes and constraints, the ids of nodes and relationships, and the time zone of a
+// PropTime value, which the store does not keep either.
+//
 // A <key> declaration is emitted for every (property name, kind) pair
-// encountered across all nodes, with attr.type set to the GraphML
+// encountered across all nodes, and for every one across all relationships, with attr.type set to the GraphML
 // equivalent of the kind. Properties are serialised as <data> child
-// elements of their respective <node> elements. Edge weights are written
-// with the standard id="w" key.
+// elements of their respective <node> and <edge> elements. Edge weights are written
+// with the standard id="w" key, relationship types with id="reltype".
 //
 // The export is [WriteStoreWithProps] over the paged store behind g: it reads
 // one snapshot, pinned for the whole export, so the document is a
@@ -363,6 +368,10 @@ func encodeDataElem(enc *xml.Encoder, key, value string) error {
 // property key (which assignKeyIDs always prefixes with "p_").
 const labelsKeyID = "labels"
 
+// relTypeKeyID is the reserved <key id> of a relationship's type (rmp #4069). Property keys
+// of relationships begin with "e_", so it never collides with one.
+const relTypeKeyID = "reltype"
+
 // keyRef names one <key> declaration of the writer: a property name with a kind.
 type keyRef struct {
 	name string
@@ -370,7 +379,7 @@ type keyRef struct {
 }
 
 // assignKeyIDs returns the <key id="..."> of every (property name, kind) pair. The
-// "p_" prefix keeps them apart from the reserved "w" and "labels" keys. A name with a
+// prefix, "p_" for nodes and "e_" for relationships, keeps them apart from the reserved "w" and "labels" keys. A name with a
 // single kind keeps the legacy id "p_<name>", so homogeneous exports are
 // byte-identical; a name with several kinds gets one id per kind,
 // "p_<name>_<attrType>", so each value round-trips with its own type (#1791).
@@ -379,15 +388,15 @@ type keyRef struct {
 // long and string, and a property "a_long". A "_" is then appended until the id is
 // free; with one id for both, a reader took the values of one property for the other
 // (rmp #4000).
-func assignKeyIDs(names []string, kinds map[string]map[lpg.PropertyKind]struct{}) map[keyRef]string {
+func assignKeyIDs(prefix string, names []string, kinds map[string]map[lpg.PropertyKind]struct{}) map[keyRef]string {
 	ids := make(map[keyRef]string, len(names))
 	used := make(map[string]struct{}, len(names))
 	for _, name := range names {
 		if len(kinds[name]) == 1 {
 			for kind := range kinds[name] {
-				ids[keyRef{name, kind}] = "p_" + name
+				ids[keyRef{name, kind}] = prefix + name
 			}
-			used["p_"+name] = struct{}{}
+			used[prefix+name] = struct{}{}
 		}
 	}
 	for _, name := range names {
@@ -395,7 +404,7 @@ func assignKeyIDs(names []string, kinds map[string]map[lpg.PropertyKind]struct{}
 			continue
 		}
 		for _, kind := range sortedKinds(kinds[name]) {
-			id := "p_" + name + "_" + graphMLAttrType(kind)
+			id := prefix + name + "_" + graphMLAttrType(kind)
 			for _, taken := used[id]; taken; _, taken = used[id] {
 				id += "_"
 			}
@@ -436,9 +445,9 @@ func sortedKinds(set map[lpg.PropertyKind]struct{}) []lpg.PropertyKind {
 }
 
 // ReadWithProps parses a GraphML document from r and returns an
-// [lpg.Graph] with typed node properties derived from <key>
+// [lpg.Graph] with typed properties of nodes and relationships derived from <key>
 // declarations and <data> elements. Edge weights are read via the
-// standard "weight" key. The second return value is the number of
+// standard "weight" key, relationship types via the key with id "reltype". The second return value is the number of
 // edges added.
 func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r)

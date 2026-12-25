@@ -17,18 +17,23 @@
 //     isolated node) and the same edge multiset;
 //   - props (Format.WriteProps set): WriteProps then ReadProps over an
 //     lpg graph gives the same keys, labels and property values (kind and
-//     value; floats bit for bit, NaN as one class; times by instant);
+//     value; floats bit for bit, NaN as one class; times by instant), and the same
+//     relationships with their types, weights and properties, parallel ones and loops
+//     each for itself. The graph read back is compared through the engine ([CanonStore]),
+//     not through another export;
 //   - store (Format.WriteStore set): a storetest store loaded with the
 //     graph exports it identically (the generated graph is the model, F21);
 //     ImportStore of that export into a second store and BuildStore into a
-//     new directory both export it identically again;
+//     new directory both hold it, read through the engine, and export it identically
+//     again;
 //   - known-defects/<name> (Format.Defects): a defect the format is known to
 //     have is reproduced in a row gated by testfw.AwaitsFix, while the other
 //     rows draw no string or value it alters;
 //   - rejected-strings (Format.StringOK set): a string the format declares it
 //     cannot carry, as a key through the edge writer and the store writer
-//     and, with a property writer, as a label (when valid UTF-8, which the
-//     store requires of a label) and a string value, makes the
+//     and, with a property writer, as a label or a relationship type (when valid UTF-8,
+//     which the store requires of a name) and a string value of a node and of a
+//     relationship, makes the
 //     writer fail with Format.InvalidErr, or, when the writer accepts it,
 //     round-trips exactly;
 //   - rejected-values (Format.ValueOK set): a property value the format
@@ -80,6 +85,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
@@ -196,6 +202,16 @@ func (d Defect) hits(data *Data) bool {
 			}
 		}
 		for k, v := range n.Props {
+			if !one.str(k) || !one.val(v) {
+				return true
+			}
+		}
+	}
+	for _, e := range data.Edges {
+		if !one.str(e.Type) {
+			return true
+		}
+		for k, v := range e.Props {
 			if !one.str(k) || !one.val(v) {
 				return true
 			}
@@ -352,6 +368,8 @@ type Node struct {
 type Edge struct {
 	Src, Dst string
 	W        int64
+	Type     string // empty for none
+	Props    map[string]value.PropertyValue
 }
 
 // Data is a generated graph: the model every row compares with.
@@ -368,7 +386,7 @@ var adversarialKeys = []string{
 }
 
 // newData draws a random graph of the strings and values flt accepts; with
-// props, nodes carry labels and properties of every kind.
+// props, nodes carry labels and properties of every kind, and edges types and properties.
 func newData(r *rand.Rand, flt filter, props bool) *Data {
 	accept := flt.str
 	d := &Data{}
@@ -391,9 +409,29 @@ func newData(r *rand.Rand, flt filter, props bool) *Data {
 			d.Nodes = append(d.Nodes, Node{Key: k})
 		}
 	}
+	var types, relKeys []string
+	drawProps := func(keys []string) map[string]value.PropertyValue {
+		ps := map[string]value.PropertyValue{}
+		for _, k := range keys {
+			if r.IntN(2) == 0 {
+				continue
+			}
+			for {
+				v := randgen.PropertyValue(r, nil, maxBytes)
+				if flt.val(v) {
+					ps[k] = v
+					break
+				}
+			}
+		}
+		return ps
+	}
 	if props {
 		labels := tokens(r, 3, accept)
 		keys := tokens(r, 4, accept)
+		types = append(tokens(r, 2, accept), "")
+		// Names of node properties too, and those the formats use themselves.
+		relKeys = slices.Compact(slices.Sorted(slices.Values(append(tokens(r, 2, accept), keys[0], "weight", "reltype"))))
 		for i := range d.Nodes {
 			nd := &d.Nodes[i]
 			for _, l := range labels {
@@ -401,19 +439,7 @@ func newData(r *rand.Rand, flt filter, props bool) *Data {
 					nd.Labels = append(nd.Labels, l)
 				}
 			}
-			nd.Props = map[string]value.PropertyValue{}
-			for _, k := range keys {
-				if r.IntN(2) == 0 {
-					continue
-				}
-				for {
-					v := randgen.PropertyValue(r, nil, maxBytes)
-					if flt.val(v) {
-						nd.Props[k] = v
-						break
-					}
-				}
-			}
+			nd.Props = drawProps(keys)
 		}
 	}
 	m := testfw.AtLeast(r, baseEdges)
@@ -427,6 +453,10 @@ func newData(r *rand.Rand, flt filter, props bool) *Data {
 				p := d.Edges[len(d.Edges)-1] // parallel edge
 				e.Src, e.Dst = p.Src, p.Dst
 			}
+		}
+		if props {
+			e.Type = testfw.Pick(r, types)
+			e.Props = drawProps(relKeys)
 		}
 		d.Edges = append(d.Edges, e)
 	}
@@ -477,27 +507,48 @@ func (d *Data) LPG(t *testing.T) *lpg.Graph[string, int64] {
 			}
 		}
 	}
-	for _, e := range d.Edges {
-		if err := g.AddEdge(e.Src, e.Dst, e.W); err != nil {
-			t.Fatalf("ioconf: AddEdge(%q, %q): %v", e.Src, e.Dst, err)
+	c := ctx(t)
+	err := storeOf(t, g).Update(c, func(tx *paged.Tx[string, int64]) error {
+		for i := range d.Edges {
+			e := &d.Edges[i]
+			tx.NextStatement()
+			src, _, err := tx.MergeNode(c, e.Src)
+			if err != nil {
+				return err
+			}
+			dst, _, err := tx.MergeNode(c, e.Dst)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.CreateRel(c, src, dst, e.Type, e.W, pagedProps(e.Props)); err != nil {
+				return fmt.Errorf("edge %q -> %q: %w", e.Src, e.Dst, err)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ioconf: edges: %v", err)
 	}
 	return g
 }
 
+// pagedProps returns props in the order of their keys.
+func pagedProps(props map[string]value.PropertyValue) []paged.Property {
+	out := make([]paged.Property, 0, len(props))
+	for _, k := range slices.Sorted(maps.Keys(props)) {
+		out = append(out, paged.Property{Key: k, Value: props[k]})
+	}
+	return out
+}
+
 // Load writes the graph into the open store g in one transaction: keyed
-// nodes with their labels and properties, then one relationship of type
-// paged.DefaultRelType per edge.
+// nodes with their labels and properties, then one relationship per edge.
 func (d *Data) Load(ctx context.Context, g *Store) error {
 	return g.Update(ctx, func(tx *paged.Tx[string, int64]) error {
 		ids := map[string]uint64{}
 		for _, n := range d.Nodes {
 			tx.NextStatement()
-			props := make([]paged.Property, 0, len(n.Props))
-			for _, k := range slices.Sorted(maps.Keys(n.Props)) {
-				props = append(props, paged.Property{Key: k, Value: n.Props[k]})
-			}
-			id, _, err := tx.CreateKeyedNode(ctx, n.Key, n.Labels, props)
+			id, _, err := tx.CreateKeyedNode(ctx, n.Key, n.Labels, pagedProps(n.Props))
 			if err != nil {
 				return fmt.Errorf("node %q: %w", n.Key, err)
 			}
@@ -505,7 +556,7 @@ func (d *Data) Load(ctx context.Context, g *Store) error {
 		}
 		for _, e := range d.Edges {
 			tx.NextStatement()
-			if _, err := tx.CreateRel(ctx, ids[e.Src], ids[e.Dst], paged.DefaultRelType, e.W, nil); err != nil {
+			if _, err := tx.CreateRel(ctx, ids[e.Src], ids[e.Dst], e.Type, e.W, pagedProps(e.Props)); err != nil {
 				return fmt.Errorf("edge %q -> %q: %w", e.Src, e.Dst, err)
 			}
 		}
@@ -514,13 +565,17 @@ func (d *Data) Load(ctx context.Context, g *Store) error {
 }
 
 // Canon returns the canonical form of the graph as a format carries it:
-// isolated nodes when isolated, labels and properties when props.
+// isolated nodes when isolated, labels, types and properties when props.
 func (d *Data) Canon(isolated, props bool) []string {
 	var out []string
 	linked := map[string]bool{}
 	for _, e := range d.Edges {
 		linked[e.Src], linked[e.Dst] = true, true
-		out = append(out, edgeLine(e.Src, e.Dst, e.W))
+		if props {
+			out = append(out, edgeLine(e.Src, e.Dst, e.W, e.Type, e.Props))
+		} else {
+			out = append(out, edgeLine(e.Src, e.Dst, e.W, "", nil))
+		}
 	}
 	for _, n := range d.Nodes {
 		if !isolated && !linked[n.Key] {
@@ -536,8 +591,17 @@ func (d *Data) Canon(isolated, props bool) []string {
 	return out
 }
 
-func edgeLine(src, dst string, w int64) string {
-	return "edge " + strconv.Quote(src) + " -> " + strconv.Quote(dst) + " w=" + strconv.FormatInt(w, 10)
+func edgeLine(src, dst string, w int64, relType string, props map[string]value.PropertyValue) string {
+	return "edge " + strconv.Quote(src) + " -> " + strconv.Quote(dst) + " type=" + strconv.Quote(relType) +
+		" w=" + strconv.FormatInt(w, 10) + propsText(props)
+}
+
+func propsText(props map[string]value.PropertyValue) string {
+	var b strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(props)) {
+		b.WriteString(" " + strconv.Quote(k) + "=" + CanonValue(props[k]))
+	}
+	return b.String()
 }
 
 func nodeLine(key string, labels []string, props map[string]value.PropertyValue) string {
@@ -550,10 +614,7 @@ func nodeLine(key string, labels []string, props map[string]value.PropertyValue)
 			b.WriteString(strconv.Quote(l))
 		}
 	}
-	for _, k := range slices.Sorted(maps.Keys(props)) {
-		b.WriteString(" " + strconv.Quote(k) + "=" + CanonValue(props[k]))
-	}
-	return b.String()
+	return b.String() + propsText(props)
 }
 
 // CanonValue renders v exactly: kind and value, floats by bit pattern with NaN
@@ -609,7 +670,7 @@ func CanonAdjList(a *adjlist.AdjList[string, int64]) []string {
 	a.Mapper().Walk(func(_ graph.NodeID, k string) bool {
 		out = append(out, nodeLine(k, nil, nil))
 		for dst, w := range a.Neighbours(k) {
-			out = append(out, edgeLine(k, dst, w))
+			out = append(out, edgeLine(k, dst, w, "", nil))
 		}
 		return true
 	})
@@ -617,25 +678,95 @@ func CanonAdjList(a *adjlist.AdjList[string, int64]) []string {
 	return out
 }
 
-// CanonLPG returns the canonical form of an lpg graph with labels and
-// properties.
+// CanonLPG returns the canonical form of an lpg graph over the paged engine: [CanonStore]
+// of its store.
 func CanonLPG(t *testing.T, g *lpg.Graph[string, int64]) []string {
 	t.Helper()
+	return CanonStore(t, storeOf(t, g))
+}
+
+// storeOf returns the paged store behind g.
+func storeOf(t *testing.T, g *lpg.Graph[string, int64]) *Store {
+	t.Helper()
+	s, ok := g.Backend().(*Store)
+	if !ok {
+		t.Fatalf("ioconf: the graph has a %T backend, want the paged engine", g.Backend())
+	}
+	return s
+}
+
+// CanonStore returns the canonical form of all that g holds, nodes with labels and
+// properties and relationships with type, weight and properties, read with the engine's
+// cursors at one snapshot. It shares no code with the exports.
+func CanonStore(t *testing.T, g *Store) []string {
+	t.Helper()
 	c := ctx(t)
-	v, err := g.View(c)
+	view, err := g.View(c)
 	if err != nil {
 		t.Fatalf("ioconf: View: %v", err)
 	}
-	defer v.Close()
-	var out []string
-	for _, k := range v.Nodes(c) {
-		out = append(out, nodeLine(k, g.NodeLabels(k), g.NodeProperties(k)))
-		for dst, w := range v.Neighbours(c, k) {
-			out = append(out, edgeLine(k, dst, w))
-		}
+	defer view.Close()
+	rv, ok := view.(*paged.ReadView[string, int64])
+	if !ok {
+		t.Fatalf("ioconf: unexpected view %T", view)
 	}
-	if err := v.Err(); err != nil {
-		t.Fatalf("ioconf: view read: %v", err)
+	snap := rv.Snapshot()
+	name := func(kind record.TokenKind, tok uint32) string {
+		s, ok, err := g.Tokens().Resolve(c, kind, tok)
+		if err != nil || !ok {
+			t.Fatalf("ioconf: name of token %d: %t, %v", tok, ok, err)
+		}
+		return s
+	}
+	key := func(id uint64) string {
+		k, ok, err := g.UserKeys().KeyOf(c, id)
+		if err != nil || !ok {
+			t.Fatalf("ioconf: key of node %d: %t, %v", id, ok, err)
+		}
+		return k
+	}
+	pc := g.Kernel().PropertyCursor()
+	defer pc.Close()
+	props := func(err error) map[string]value.PropertyValue {
+		out := map[string]value.PropertyValue{}
+		for err == nil && pc.Next() {
+			var v value.PropertyValue
+			if v, err = pc.Value(); err == nil {
+				out[name(record.TokenPropKey, pc.Key())] = v
+			}
+		}
+		if err = errors.Join(err, pc.Err()); err != nil {
+			t.Fatalf("ioconf: read properties: %v", err)
+		}
+		return out
+	}
+	var out []string
+	nodes := g.Kernel().NodeCursor()
+	defer nodes.Close()
+	for nodes.Scan(c, snap, 0, 0); nodes.Next(); {
+		ids, err := nodes.Labels(nil)
+		if err != nil {
+			t.Fatalf("ioconf: read labels: %v", err)
+		}
+		labels := make([]string, len(ids))
+		for i, id := range ids {
+			labels[i] = name(record.TokenLabel, id)
+		}
+		out = append(out, nodeLine(key(nodes.ID()), labels, props(nodes.Properties(pc))))
+	}
+	rels := g.Kernel().RelCursor()
+	defer rels.Close()
+	for rels.Scan(c, snap, 0, 0); rels.Next(); {
+		var w int64
+		if codec := g.WeightCodec(); codec != nil {
+			if w, _, err = codec.Decode(rels.Weight()); err != nil {
+				t.Fatalf("ioconf: weight of relationship %d: %v", rels.ID(), err)
+			}
+		}
+		out = append(out, edgeLine(key(rels.Source()), key(rels.Target()), w, name(record.TokenRelType, rels.Type()), props(rels.Properties(pc))))
+	}
+	if err := errors.Join(nodes.Err(), rels.Err()); err != nil {
+		t.Fatalf("ioconf: read the store: %v", err)
 	}
 	slices.Sort(out)
 	return out
@@ -721,6 +852,7 @@ func runStore(t *testing.T, env *testfw.Env, f *Format) {
 	if err := f.ImportStore(c, bytes.NewReader(out), dst.Graph()); err != nil {
 		t.Fatalf("ioconf %s: ImportStore: %v", f.Name, err)
 	}
+	Compare(t, f.Name+" ImportStore, read through the engine", CanonStore(t, dst.Graph()), want, out)
 	again := export("imported store", dst.Graph())
 	Compare(t, f.Name+" ImportStore", readBack("imported store", again), want, again)
 
@@ -733,10 +865,12 @@ func runStore(t *testing.T, env *testfw.Env, f *Format) {
 	if err != nil {
 		t.Fatalf("ioconf %s: open the built store: %v", f.Name, err)
 	}
+	held := CanonStore(t, o.Paged())
 	built := export("built store", o.Paged())
 	if err := o.CloseCtx(c); err != nil {
 		t.Fatalf("ioconf %s: close the built store: %v", f.Name, err)
 	}
+	Compare(t, f.Name+" BuildStore, read through the engine", held, want, out)
 	Compare(t, f.Name+" BuildStore", readBack("built store", built), want, built)
 }
 
@@ -796,9 +930,13 @@ func runRejected(t *testing.T, env *testfw.Env, f *Format) {
 			if utf8.ValidString(s) {
 				label := &Data{Nodes: []Node{{Key: "a", Labels: []string{s}}}}
 				checkRejectedProps(t, f, fmt.Sprintf("label %q", s), label, f.InvalidErr)
+				typed := &Data{Nodes: []Node{{Key: "a"}}, Edges: []Edge{{Src: "a", Dst: "a", Type: s}}}
+				checkRejectedProps(t, f, fmt.Sprintf("relationship type %q", s), typed, f.InvalidErr)
 			}
 			str := &Data{Nodes: []Node{{Key: "a", Props: map[string]value.PropertyValue{"p": value.StringValue(s)}}}}
 			checkRejectedProps(t, f, fmt.Sprintf("string value %q", s), str, f.InvalidErr)
+			onEdge := &Data{Nodes: []Node{{Key: "a"}}, Edges: []Edge{{Src: "a", Dst: "a", Props: map[string]value.PropertyValue{"p": value.StringValue(s)}}}}
+			checkRejectedProps(t, f, fmt.Sprintf("string value %q of a relationship", s), onEdge, f.InvalidErr)
 		}
 	}
 	if f.WriteStore != nil {
@@ -850,6 +988,8 @@ func runRejectedValues(t *testing.T, env *testfw.Env, f *Format) {
 	}
 	for _, v := range rejected {
 		checkRejectedProps(t, f, "value "+CanonValue(v), one(v), f.InvalidValueErr)
+		onEdge := &Data{Nodes: []Node{{Key: "a"}}, Edges: []Edge{{Src: "a", Dst: "a", Props: map[string]value.PropertyValue{"p": v}}}}
+		checkRejectedProps(t, f, "value "+CanonValue(v)+" of a relationship", onEdge, f.InvalidValueErr)
 	}
 	if f.WriteStore != nil && len(rejected) > 0 {
 		checkRejectedStore(t, env, f, "value "+CanonValue(rejected[0]), one(rejected[0]), f.InvalidValueErr, false)
@@ -995,5 +1135,5 @@ func TemporalInRange(v value.PropertyValue) bool {
 
 // NewData draws a random graph as Run draws it for f: strings f.StringOK
 // accepts, no string or value of f.Defects; with props, nodes carry labels and
-// properties of every kind.
+// properties of every kind, and edges types and properties.
 func NewData(r *rand.Rand, f *Format, props bool) *Data { return newData(r, f.filter(), props) }

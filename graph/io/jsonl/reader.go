@@ -1,14 +1,17 @@
 // Package jsonl reads and writes graphs in newline-delimited JSON
 // (NDJSON / JSON Lines) format.
 //
-// Records have one of three shapes:
+// Records have one of four shapes:
 //
-//	{"type": "node", "id": "alice"}
-//	{"type": "edge", "src": "alice", "dst": "bob", "weight": 7}
+//	{"type": "node", "id": "alice", "labels": ["Person"]}
+//	{"type": "edge", "src": "alice", "dst": "bob", "weight": 7, "reltype": "KNOWS"}
+//	{"type": "edgeproperty", "key": "since", "value": "2020", "kind": "int64"}
 //	{"type": "property", "id": "alice", "key": "age", "value": "30", "kind": "int64"}
 //
-// The 'weight' field is optional and defaults to 0.
-// Property records are produced and consumed by [WriteWithProps] / [ReadWithProps].
+// The 'weight' field is optional and defaults to 0; without 'reltype' the relationship has
+// no type. An edgeproperty record belongs to the edge record before it, with only other
+// edgeproperty records between them. Labels, types and
+// property records are produced and consumed by [WriteWithProps] / [ReadWithProps].
 package jsonl
 
 import (
@@ -43,6 +46,11 @@ var ErrUnknownType = errors.New("jsonl: unknown record type")
 // reader holds one line and its decoded values, a small multiple of this; a lower
 // byte cap lowers it.
 const MaxLineBytes = 128 << 20
+
+// ErrStrayEdgeProperty is returned by [ReadWithProps] and the store importers for an
+// "edgeproperty" record that does not follow its "edge" record, or that names a node.
+// Nothing tells which edge it belongs to, so it is never given to one (rmp #4069).
+var ErrStrayEdgeProperty = errors.New("jsonl: edgeproperty record does not follow its edge")
 
 // DefaultMaxBytes is the default ceiling, in bytes, on the amount of
 // input that [ReadInto] and [ReadIntoCtx] consume before failing with
@@ -118,6 +126,10 @@ type Record struct {
 	Value  string  `json:"value,omitempty"`  // property value serialised as a string
 	Kind   string  `json:"kind,omitempty"`   // property kind: "string","int64","float64","bool","time","bytes"
 
+	// RelType is the relationship type on "edge" records (rmp #4069). It is omitted for a
+	// relationship without a type, as in files written before.
+	RelType string `json:"reltype,omitempty"`
+
 	// Labels carries the node's labels on "node" records (#1793). Omitted
 	// when empty so label-less files stay byte-identical and older files
 	// (which never wrote the field) decode to a nil slice — back-compatible.
@@ -189,7 +201,9 @@ func surrogateErr(err error) error {
 
 // ReadInto consumes a JSON Lines stream from r and builds an
 // adjacency list. Node records pre-intern endpoints; edge records
-// add the edge with optional weight.
+// add the edge with optional weight. An adjacency list holds nothing else:
+// labels and relationship types are left out, and a property record is refused
+// with [ErrUnknownType]. [ReadWithProps] reads them.
 func ReadInto(r io.Reader, cfg adjlist.Config) (*adjlist.AdjList[string, int64], int, error) {
 	a, n, err := ReadIntoCtx(context.Background(), r, cfg)
 	if err != nil {
@@ -225,6 +239,7 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 		r = newLimitReader(r, maxBytes)
 	}
 	a := adjlist.New[string, int64](cfg)
+	var declared storeio.Declared
 	sc := newLineScanner(r)
 	rows := 0
 	for sc.Scan() {
@@ -256,11 +271,9 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
 				return nil, rows, fmt.Errorf("jsonl row %d: node missing id", rows)
 			}
-			if storeio.IsGeneratedKey(*rec.ID) {
-				if _, repeated := a.Mapper().Lookup(*rec.ID); repeated {
-					metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
-					return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, storeio.RepeatedKeyError(*rec.ID))
-				}
+			if err := declared.Add(*rec.ID); err != nil {
+				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
+				return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, err)
 			}
 			if err := a.AddNode(*rec.ID); err != nil {
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
@@ -288,9 +301,8 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 }
 
 // ReadWithProps consumes a JSON Lines stream from r and builds a
-// labelled property graph. It handles "node", "edge", and "property"
-// record types. Property records must appear after the "node" record
-// for the referenced ID.
+// labelled property graph. It handles all record types. An "edgeproperty" record must
+// follow its "edge" record ([ErrStrayEdgeProperty]).
 func ReadWithProps(r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r, cfg)
 	if err != nil {

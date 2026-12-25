@@ -633,13 +633,15 @@ func encode(ctx context.Context, w io.Writer, c codec, g *paged.Graph[string, in
 	var err error
 	switch c {
 	case codecCSV:
-		_, err = csv.WriteStoreCtx(ctx, w, g, csv.DefaultOptions())
+		opts := csv.DefaultOptions()
+		opts.AllowLoss = true // the measure is the rows
+		_, err = csv.WriteStoreCtx(ctx, w, g, opts)
 	case codecGraphML:
 		err = graphml.WriteStoreWithPropsCtx(ctx, w, g)
 	case codecJSONL:
 		_, err = jsonl.WriteStoreWithPropsCtx(ctx, w, g)
 	default:
-		err = dot.WriteStoreCtx(ctx, w, g)
+		err = dot.WriteStoreCtx(ctx, w, g, dot.Options{AllowLoss: true})
 	}
 	return err
 }
@@ -1008,7 +1010,7 @@ func (f *family) newDOTWrite(perf.Params) (perf.Task, error) {
 		},
 		do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 			buf.Reset()
-			if err := dot.WriteStoreCtx(ctx, &buf, s.pg()); err != nil {
+			if err := dot.WriteStoreCtx(ctx, &buf, s.pg(), dot.Options{AllowLoss: true}); err != nil {
 				return perf.Result{}, err
 			}
 			return perf.Result{Count: s.edges}, nil

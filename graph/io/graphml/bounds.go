@@ -78,7 +78,10 @@ func checkText(what, name string, text ...string) error {
 		n += escapedBytes(s)
 	}
 	if n > MaxElementBytes {
-		return fmt.Errorf("%w: %s %s takes %d bytes, at most %d", ErrElementTooLarge, what, storeio.Brief(name), n, MaxElementBytes)
+		if name != "" {
+			what += " " + storeio.Brief(name)
+		}
+		return fmt.Errorf("%w: %s takes %d bytes, at most %d", ErrElementTooLarge, what, n, MaxElementBytes)
 	}
 	return nil
 }

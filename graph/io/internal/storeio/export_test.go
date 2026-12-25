@@ -44,13 +44,13 @@ func csvExporter(name string, opts csv.Options) exporter {
 }
 
 var exporters = []exporter{
-	csvExporter("csv", csv.DefaultOptions()),
-	csvExporter("csv-header-sanitised", csv.Options{HasHeader: true, SanitizeFormulae: true}),
-	csvExporter("csv-semicolon", csv.Options{Delimiter: ';', Comment: '='}),
+	csvExporter("csv", lossyCSV()),
+	csvExporter("csv-header-sanitised", csv.Options{HasHeader: true, SanitizeFormulae: true, AllowLoss: true}),
+	csvExporter("csv-semicolon", csv.Options{Delimiter: ';', Comment: '=', AllowLoss: true}),
 	{
 		name:  "dot",
 		mem:   dot.Write,
-		store: dot.WriteStoreCtx,
+		store: writeDOT,
 	},
 	{
 		name:  "graphml",
@@ -68,6 +68,11 @@ var exporters = []exporter{
 			return err
 		},
 	},
+}
+
+// writeDOT is dot.WriteStoreCtx with the leave to drop labels, types and properties.
+func writeDOT(ctx context.Context, w io.Writer, g *storeio.Graph) error {
+	return dot.WriteStoreCtx(ctx, w, g, dot.Options{AllowLoss: true})
 }
 
 // compareExports runs every exporter on the store and on the adjacency list
@@ -104,7 +109,7 @@ func TestWriteStore_MatchesInMemoryWriters(t *testing.T) {
 		t.Run(m.name, func(t *testing.T) {
 			t.Parallel()
 			g := openMem(t, m, nil)
-			f := sameShard(t, standardFixture())
+			f := sameShard(t, plain(standardFixture()))
 			l := load(t, g, m, f)
 			compareExports(t, g, l.memAdj(t, f))
 		})
@@ -128,7 +133,7 @@ func TestWriteStore_RandomGraphsMatchInMemoryWriters(t *testing.T) {
 			// conversions are not one transaction's layout.
 			parts := make([]fixture, 0, 3)
 			for range 3 {
-				f := randomFixture(rng, 14, 40)
+				f := plain(randomFixture(rng, 14, 40))
 				parts = append(parts, f)
 				all.nodes = append(all.nodes, f.nodes...)
 				all.edges = append(all.edges, f.edges...)

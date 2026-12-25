@@ -8,22 +8,23 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-// spoolRecordBytes is the size of one spooled relationship: source id,
-// target id and weight, three little-endian 64-bit words.
-const spoolRecordBytes = 24
+// spoolFixedBytes is the length of the fixed part of a spooled relationship: source id,
+// target id and weight, three little-endian 64-bit words. Its type and its properties
+// follow, and the length of it all comes first.
+const spoolFixedBytes = 24
 
 // spoolBufferBytes is the buffer of the relationship spool's writer and
 // reader.
@@ -31,9 +32,10 @@ const spoolBufferBytes = 64 << 10
 
 // builderNode is one node of a [Builder]: its key, labels and properties.
 type builderNode struct {
-	key    string
-	labels []string
-	props  []bulk.Property
+	key      string
+	declared bool // a node record named it
+	labels   []string
+	props    []bulk.Property
 }
 
 // Builder imports elements into a new paged store through the bulk builder
@@ -60,7 +62,14 @@ type Builder struct {
 	spool *os.File
 	bw    *bufio.Writer
 	rels  uint64
-	rec   [spoolRecordBytes]byte
+	rec   []byte
+
+	// rel is the relationship of the last AddEdge, spooled when the next begins or
+	// Finish runs, with its properties.
+	rel      bulk.Rel
+	weight   int64
+	relOpen  bool
+	relTypes map[string]string // one copy of each type name while the spool is read
 }
 
 // NewBuilder returns a Builder for a new store at dir, which must be absent
@@ -105,12 +114,11 @@ func (b *Builder) node(key string) uint64 {
 
 // AddNode implements [Sink].
 func (b *Builder) AddNode(_ context.Context, key string) error {
-	if IsGeneratedKey(key) {
-		if _, repeated := b.ids[key]; repeated {
-			return RepeatedKeyError(key)
-		}
+	n := &b.nodes[b.node(key)-pagefile.FirstID]
+	if n.declared && IsGeneratedKey(key) {
+		return RepeatedKeyError(key)
 	}
-	b.node(key)
+	n.declared = true
 	return nil
 }
 
@@ -135,21 +143,81 @@ func (b *Builder) SetProperty(_ context.Context, key, name string, v lpg.Propert
 	return nil
 }
 
-// AddEdge implements [Sink]: it spools the relationship.
-func (b *Builder) AddEdge(_ context.Context, src, dst string, w int64) error {
+// AddEdge implements [Sink].
+func (b *Builder) AddEdge(_ context.Context, src, dst, relType string, w int64) error {
 	if b.spool == nil {
 		return os.ErrClosed
 	}
-	s, d := b.node(src), b.node(dst)
-	binary.LittleEndian.PutUint64(b.rec[0:8], s)
-	binary.LittleEndian.PutUint64(b.rec[8:16], d)
-	binary.LittleEndian.PutUint64(b.rec[16:24], uint64(w))
-	if _, err := b.bw.Write(b.rec[:]); err != nil {
+	if err := lpg.CheckToken("relationship type", relType); err != nil {
+		return err
+	}
+	if err := b.spoolRel(); err != nil {
+		return err
+	}
+	b.rel = bulk.Rel{Src: b.node(src), Dst: b.node(dst), Type: relType, Props: b.rel.Props[:0]}
+	b.weight, b.relOpen = w, true
+	return nil
+}
+
+// SetEdgeProperty implements [Sink].
+func (b *Builder) SetEdgeProperty(_ context.Context, name string, v lpg.PropertyValue) error {
+	if !b.relOpen {
+		return errNoOpenRel
+	}
+	if err := lpg.CheckToken("property key", name); err != nil {
+		return err
+	}
+	b.rel.Props = append(b.rel.Props, bulk.Property{Key: name, Value: v})
+	return nil
+}
+
+// spoolRel writes the open relationship to the spool.
+func (b *Builder) spoolRel() error {
+	if !b.relOpen {
+		return nil
+	}
+	b.relOpen = false
+	p := binary.LittleEndian.AppendUint64(b.rec[:0], b.rel.Src)
+	p = binary.LittleEndian.AppendUint64(p, b.rel.Dst)
+	p = binary.LittleEndian.AppendUint64(p, uint64(b.weight))
+	p = appendText(p, b.rel.Type)
+	for _, pr := range lastProps(b.rel.Props) {
+		var err error
+		if p, err = record.AppendValue(appendText(p, pr.Key), pr.Value); err != nil {
+			return fmt.Errorf("graph/io: property %s of a relationship: %w", Brief(pr.Key), err)
+		}
+	}
+	clear(b.rel.Props)
+	b.rec = p
+	var head [binary.MaxVarintLen64]byte
+	_, err := b.bw.Write(head[:binary.PutUvarint(head[:], uint64(len(p)))])
+	if err == nil {
+		_, err = b.bw.Write(p)
+	}
+	if err != nil {
 		return fmt.Errorf("graph/io: relationship spool: %w", err)
 	}
 	b.rels++
 	return nil
 }
+
+// appendText appends s after its length.
+func appendText(b []byte, s string) []byte {
+	return append(binary.AppendUvarint(b, uint64(len(s))), s...)
+}
+
+// cutText returns the text at the head of b, which it aliases, and the rest.
+func cutText(b []byte) (text, rest []byte, err error) {
+	n, k := binary.Uvarint(b)
+	if k <= 0 || n > uint64(len(b)-k) {
+		return nil, nil, errSpoolCorrupt
+	}
+	end := k + int(n)
+	return b[k:end], b[end:], nil
+}
+
+// errSpoolCorrupt reports a spool that does not read back as it was written.
+var errSpoolCorrupt = errors.New("graph/io: relationship spool is corrupt")
 
 // Finish builds the store from the elements received and removes the spool.
 // It returns bulk.Build's statistics; on error nothing remains at dir.
@@ -158,6 +226,9 @@ func (b *Builder) Finish(ctx context.Context) (*bulk.BuildStats, error) {
 		return nil, os.ErrClosed
 	}
 	defer func() { _ = b.Close() }() // best effort: a spool removal failure leaves only a temporary file
+	if err := b.spoolRel(); err != nil {
+		return nil, err
+	}
 	if err := b.bw.Flush(); err != nil {
 		return nil, fmt.Errorf("graph/io: relationship spool: %w", err)
 	}
@@ -241,31 +312,66 @@ func lastProps(props []bulk.Property) []bulk.Property {
 func (b *Builder) relSeq(weights txn.WeightCodec[int64]) iter.Seq2[*bulk.Rel, error] {
 	return func(yield func(*bulk.Rel, error) bool) {
 		br := bufio.NewReaderSize(b.spool, spoolBufferBytes)
+		b.relTypes = make(map[string]string)
 		var (
-			rec    [spoolRecordBytes]byte
 			r      bulk.Rel
 			weight []byte
 		)
 		for range b.rels {
-			if _, err := io.ReadFull(br, rec[:]); err != nil {
-				yield(nil, fmt.Errorf("graph/io: relationship spool: %w", err))
-				return
+			w, err := b.readRel(br, &r)
+			if err == nil {
+				weight, err = weights.Encode(weight[:0], w)
 			}
-			var err error
-			weight, err = weights.Encode(weight[:0], int64(binary.LittleEndian.Uint64(rec[16:24])))
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-			r = bulk.Rel{
-				Type:   paged.DefaultRelType,
-				Weight: weight,
-				Src:    binary.LittleEndian.Uint64(rec[0:8]),
-				Dst:    binary.LittleEndian.Uint64(rec[8:16]),
-			}
+			r.Weight = weight
 			if !yield(&r, nil) {
 				return
 			}
 		}
 	}
+}
+
+// readRel reads the next spooled relationship into r and returns its weight.
+func (b *Builder) readRel(br *bufio.Reader, r *bulk.Rel) (weight int64, err error) {
+	n, err := binary.ReadUvarint(br)
+	if err != nil {
+		return 0, fmt.Errorf("graph/io: relationship spool: %w", err)
+	}
+	if n < spoolFixedBytes || n > math.MaxInt {
+		return 0, errSpoolCorrupt
+	}
+	b.rec = slices.Grow(b.rec[:0], int(n))[:n]
+	if _, err := io.ReadFull(br, b.rec); err != nil {
+		return 0, fmt.Errorf("graph/io: relationship spool: %w", err)
+	}
+	p := b.rec
+	clear(r.Props)
+	*r = bulk.Rel{Src: binary.LittleEndian.Uint64(p), Dst: binary.LittleEndian.Uint64(p[8:]), Props: r.Props[:0]}
+	weight = int64(binary.LittleEndian.Uint64(p[16:]))
+	name, p, err := cutText(p[spoolFixedBytes:])
+	if err != nil {
+		return 0, err
+	}
+	t, ok := b.relTypes[string(name)]
+	if !ok {
+		t = string(name)
+		b.relTypes[t] = t
+	}
+	r.Type = t
+	for len(p) > 0 {
+		var key []byte
+		if key, p, err = cutText(p); err != nil {
+			return 0, err
+		}
+		v, used, err := record.DecodeValuePrefix(p)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", errSpoolCorrupt, err)
+		}
+		p = p[used:]
+		r.Props = append(r.Props, bulk.Property{Key: string(key), Value: v})
+	}
+	return weight, nil
 }

@@ -35,12 +35,20 @@ var (
 	// ErrGeneratedKey reports a node key that Cypher generated and that already names another
 	// node, of the store or, except in CSV, of the same input. Nothing was imported.
 	ErrGeneratedKey = storeio.ErrGeneratedKey
+	// ErrLossy reports an export that would leave out a part of the graph; its text names
+	// the part. Nothing was written.
+	ErrLossy = storeio.ErrLossy
 )
 
 // WriteStore streams every relationship of the paged store g to w as
 // src,dst,weight rows, in the same cell encoding as [Write] (delimiter,
 // comment-rune quoting, formula sanitisation). It returns the number of rows
 // written.
+//
+// A row holds two keys and a weight. When g has anything else, a label, a property, a
+// relationship type or a node without a relationship, WriteStore writes nothing and fails
+// with [ErrLossy], which names what would be lost, unless [Options.AllowLoss] is set. To
+// know, it reads the whole graph first.
 //
 // The rows are read at one snapshot, pinned for the whole export, so the
 // output is a transactionally consistent image of the store whatever writers
@@ -89,6 +97,11 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 		return 0, err
 	}
 	defer src.Close()
+	if !opts.AllowLoss {
+		if err := src.CheckLoss(ctx, false); err != nil {
+			return 0, fmt.Errorf("csv: %w (Options.AllowLoss leaves them out)", err)
+		}
+	}
 	rw := newRowWriter(w, opts)
 	if opts.HasHeader {
 		if err := rw.cw.Write([]string{"src", "dst", "weight"}); err != nil {
@@ -99,8 +112,8 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		srcKey := nodes.Key()
-		err := src.OutRels(ctx, nodes.ID(), func(dst string, weight int64) error {
-			return rw.write(srcKey, dst, weight)
+		err := src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+			return rw.write(srcKey, r.Dst, r.Weight)
 		})
 		if err != nil {
 			return rw.written, rw.abort(err)
@@ -325,7 +338,7 @@ func readEdges(ctx context.Context, r io.Reader, opts Options, sink storeio.Sink
 		}
 		// ReuseRecord reuses the slice only: each record's fields are fresh
 		// strings, so the sink may retain them.
-		if err := sink.AddEdge(ctx, rec[0], rec[1], w); err != nil {
+		if err := sink.AddEdge(ctx, rec[0], rec[1], paged.DefaultRelType, w); err != nil {
 			return rows, fmt.Errorf("csv row %d: %w", rows+1, err)
 		}
 		rows++

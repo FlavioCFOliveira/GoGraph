@@ -48,7 +48,7 @@ type format struct {
 func csvRows(t testing.TB, g *storeio.Graph) []string {
 	t.Helper()
 	var b bytes.Buffer
-	if _, err := csv.WriteStore(&b, g, csv.DefaultOptions()); err != nil {
+	if _, err := csv.WriteStore(&b, g, lossyCSV()); err != nil {
 		t.Fatalf("csv export: %v", err)
 	}
 	rows := strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n")
@@ -60,7 +60,7 @@ var formats = []format{
 	{
 		name: "csv",
 		export: func(ctx context.Context, w io.Writer, g *storeio.Graph) error {
-			_, err := csv.WriteStoreCtx(ctx, w, g, csv.DefaultOptions())
+			_, err := csv.WriteStoreCtx(ctx, w, g, lossyCSV())
 			return err
 		},
 		imp: func(ctx context.Context, r io.Reader, g *storeio.Graph) (int, error) {
@@ -549,7 +549,7 @@ func TestImportStore_UndoSpaceRollsBack(t *testing.T) {
 					t.Fatalf("NewImporter: %v", err)
 				}
 				for i := range c.hold {
-					if err := holder.AddEdge(ctx, fmt.Sprintf("h%d", i), fmt.Sprintf("h%d", i+1), int64(i)); err != nil {
+					if err := holder.AddEdge(ctx, fmt.Sprintf("h%d", i), fmt.Sprintf("h%d", i+1), "", int64(i)); err != nil {
 						t.Fatalf("holder row %d: %v", i, err)
 					}
 				}

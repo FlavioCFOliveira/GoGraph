@@ -571,6 +571,15 @@ deprecated before.
   affected (rmp #4026).
 - `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
   `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
+- **The exports lost relationship types and relationship properties without an error.** GraphML and JSON Lines carry both
+  now, and an import brings them back: a field `reltype` and records `edgeproperty` in JSON Lines, keys and `<data>` of
+  the edges in GraphML. `csv.WriteStore`, `dot.WriteStore`, and `WriteStore` of the other two fail with `ErrLossy`,
+  which names what they cannot carry; `Options.AllowLoss` of CSV and DOT allows it. **v0.19.0 reads a new file and
+  drops the relationship types without an error**, and from GraphML the relationship properties too; it refuses JSON
+  Lines with relationship properties. Files of v0.19.0 are read as before. What each format holds is in
+  [docs/io.md](docs/io.md#what-a-format-carries). Earlier versions are affected (rmp #4069).
+- A GraphML file of another tool: the declared data of an edge were ignored and are now properties of the relationship.
+  A value that does not fit its declared type stops the import, as it does on a node (rmp #4069).
 - Two exports joined into one file were read as one graph, and nodes that have nothing in common became one, with the
   labels of both and the properties of the last. Cypher numbers its nodes from one in every graph (`__cx_1`, ...), so
   both files hold the same keys. A second node record with such a key is refused with `ErrGeneratedKey`; other keys are

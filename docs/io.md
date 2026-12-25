@@ -87,6 +87,23 @@ so this is transparent and back-compatible with single-key files. When
 such an id is already the id of another property (`a` of two kinds beside a
 property `a_long`), a `_` is appended until it is free (rmp #4000).
 
+Relationships carry their type and properties (rmp #4069), after the weight. The
+ids of their keys begin with `e_`:
+
+```xml
+<key id="reltype" for="edge" attr.name="reltype" attr.type="string"/>
+<key id="e_since" for="edge" attr.name="since" attr.type="long"/>
+...
+<edge source="alice" target="bob">
+  <data key="w">7</data><data key="reltype">KNOWS</data><data key="e_since">2020</data>
+</edge>
+```
+
+An edge without `reltype` is a relationship without a type, which the Go API can
+create and Cypher does not. In a file of another tool every declared `<data>` of an
+edge is a property of the relationship. A document that declares the id `reltype` for
+something else is read as it says.
+
 The key named `weight` holds the edge weights when it is declared
 `for="edge"`, `for="all"` or without `for`. In the last two cases a node's
 `<data>` of that key is a property of the node.
@@ -99,6 +116,9 @@ label omitted when zero. Identifiers containing non-alphanumeric
 characters are double-quoted with proper escaping. A key that is not valid
 UTF-8 is refused with `dot.ErrInvalidUTF8` (rmp #4000).
 
+`dot.WriteStore` exports a store. It fails with `dot.ErrLossy` when the store has labels,
+properties or relationship types, which it does not write, unless `dot.Options.AllowLoss` is set.
+
 ```go gate:given=adj
 err := dot.Write(os.Stdout, adj)
 ```
@@ -110,8 +130,16 @@ One JSON object per line:
 ```
 {"type":"node","id":"alice"}
 {"type":"node","id":"bob"}
-{"type":"edge","src":"alice","dst":"bob","weight":7}
+{"type":"edge","src":"alice","dst":"bob","weight":7,"reltype":"KNOWS"}
+{"type":"edgeproperty","key":"since","value":"2020","kind":"int64"}
+{"type":"property","id":"alice","key":"age","value":"30","kind":"int64"}
 ```
+
+`reltype` is the relationship type; without it the relationship has none. An
+`edgeproperty` record is a property of the `edge` record before it, and only other
+`edgeproperty` records may stand between the two: parallel relationships have nothing
+else to tell them apart. Anywhere else it stops the import with
+`jsonl.ErrStrayEdgeProperty`. **Do not sort or filter the lines of such a file.**
 
 The reader/writer accept the `Record` shape and the writer
 suppresses HTML escaping so the output matches conventional JSON
@@ -121,25 +149,246 @@ JSON text is UTF-8. A node key or string property value (a list element included
 
 Readers refuse an input line that is not valid UTF-8 with an error wrapping `jsonl.ErrInvalidUTF8` that names the row (rmp #3766), and stop there as for any malformed line. A lone surrogate written as a JSON escape (`\ud800`) names no character and is refused with the same error, in the text of a list value too; `encoding/json` alone reads it as U+FFFD (rmp #4000). The JSON text of lists and labels inside GraphML follows the same rule, with an error wrapping `graphml.ErrInvalidXMLChar`.
 
-## What a format does not carry
+## What a format carries
 
-The formats exchange node keys, edges with an `int64` weight and, in the
-property-aware GraphML and JSON Lines functions, node labels and node
-properties. The rest is left out without an error:
+| | GraphML, JSON Lines (`WriteWithProps`, `WriteStoreWithProps`) | CSV | DOT |
+|---|---|---|---|
+| Node keys, relationships, `int64` weights | yes | yes | yes |
+| Nodes without a relationship | yes | **no** | yes |
+| Labels, node properties | yes | **no** | **no** |
+| Relationship types, relationship properties | yes | **no** | **no** |
+| Indexes and constraints | **no** | **no** | **no** |
+| Ids of nodes and relationships | **no** | **no** | **no** |
 
-- **Exports** leave out relationship types and relationship properties; `Write`
-  and `WriteStore`, CSV and DOT leave out labels and node properties too.
+**An export never leaves out nodes, labels, types or properties in silence** (rmp #4069). `csv.WriteStore`,
+`dot.WriteStore`, and `WriteStore` of GraphML and JSON Lines, which write keys, relationships and weights, fail with
+`ErrLossy` of their package before they write anything, and the error names what would be lost. `Options.AllowLoss` of CSV
+and DOT allows it; for the other two use `WriteStoreWithProps`. A store with a node that has no key is refused with
+`ErrUnkeyedNode`. Indexes and constraints are not data: create them again after an import.
+
+`Write` takes an adjacency list, which has keys, edges and weights only, and `ReadInto` gives one: it leaves out the
+labels, types and properties of the file, or refuses JSON Lines with property records. Use `ReadWithProps`.
+
+**Files and versions.** Files of v0.19.0 are read as before; their relationships have no type, because v0.19.0 did not
+write it. **v0.19.0 reads a new file and drops the relationship types without an error**, and from GraphML the
+relationship properties too. It refuses JSON Lines with relationship properties (`unknown record type`).
+
+What an import leaves out:
+
 - **CSV import** reads the first three columns of a row and ignores the others.
 - **CSV line ends** are LF or CR LF. A file with a CR outside quotes that no LF follows is refused with
   `csv.ErrBareCR`; `gograph-import` refuses it too.
-- **GraphML import** ignores the `<data>` of an edge other than its weight, a
+- **GraphML import** ignores a
   `<data>` whose key has no `<key>` before the `<graph>`, the `<default>` of a
   key, and every `<graph>` after the first. An unknown `attr.type` is read as a
   string.
 - **JSON Lines import** ignores fields it does not know.
 
-None of these formats is a backup: they leave out what is listed here. For a copy of a store use
+None of these formats is a backup: they leave out what is listed above. For a copy of a store use
 [`Opened.BackupDir`](persistence.md#11-backup-and-restore).
+
+## Weights that are not int64
+
+The functions take `Graph[string, int64]` only. Another weight type does not compile, a store that was created with
+`float64` weights does not open as one with `int64` weights (`*store.CodecMismatchError`), and an import stops at a
+weight such as `1.5` or `1e3` in every format. **So no weight is ever cut or rounded in silence.**
+
+The Cypher engine needs `Graph[string, float64]`, and it gives every relationship the weight 0. What its owner can do:
+
+* **A store without weights**, created with a nil `WeightCodec`: close it, open it with
+  `store.Options[string, int64]{Codec: txn.NewStringCodec()}`, and export it with `WriteStoreWithProps`. For the way
+  back, import into an empty store opened in the same way, and open that for Cypher with
+  `store.Options[string, float64]{Codec: txn.NewStringCodec()}`.
+* **A store with `float64` weights**, as the Cypher examples create it: copy it with the program below, then export the
+  copy. It stops at a weight that is not a whole number, and `weight` is the place to decide otherwise. It keeps an entry
+  in memory for each node.
+* A backup or a move of the store needs no export: [`Opened.BackupDir`](persistence.md#11-backup-and-restore).
+
+```go
+// Command copyint64 copies a store with float64 weights into a new store that
+// can be exported: copyint64 FROM TO
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+)
+
+func main() {
+	if len(os.Args) != 3 {
+		log.Fatal("usage: copyint64 FROM TO")
+	}
+	if err := run(context.Background(), os.Args[1], os.Args[2]); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, fromDir, toDir string) (err error) {
+	if _, err := os.Stat(fromDir); err != nil {
+		return err // OpenCtx would create an empty store
+	}
+	from, err := store.OpenCtx(ctx, fromDir, store.Options[string, float64]{
+		Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec(),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, from.Close()) }()
+	to, err := store.OpenCtx(ctx, toDir, store.Options[string, int64]{
+		Codec: txn.NewStringCodec(), WeightCodec: txn.NewInt64WeightCodec(),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, to.Close()) }()
+	return copyGraph(ctx, from.Paged(), to.Paged())
+}
+
+// weight decides what a float64 weight becomes. This one accepts whole numbers
+// only. To keep others, scale them, or store them as a property.
+func weight(w float64) (int64, error) {
+	if w != math.Trunc(w) || math.Abs(w) > 1<<53 {
+		return 0, fmt.Errorf("weight %v is no whole number", w)
+	}
+	return int64(w), nil
+}
+
+// copyGraph copies every node and relationship of from into to, which must be
+// empty, 10,000 in each transaction.
+func copyGraph(ctx context.Context, from *paged.Graph[string, float64], to *paged.Graph[string, int64]) (err error) {
+	if n, err := to.Order(ctx); err != nil || n != 0 {
+		return errors.Join(err, fmt.Errorf("the target has %d nodes, want none", n))
+	}
+	v, err := from.View(ctx)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	snap := v.(*paged.ReadView[string, float64]).Snapshot()
+
+	tx, err := to.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback(context.WithoutCancel(ctx)))
+		}
+	}()
+	written := 0
+	next := func() error { // after each element
+		if written++; written%10_000 != 0 {
+			return nil
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		var err error
+		tx, err = to.Begin(ctx)
+		return err
+	}
+	name := func(kind record.TokenKind, id uint32) (string, error) {
+		s, ok, err := from.Tokens().Resolve(ctx, kind, id)
+		if err == nil && !ok {
+			err = fmt.Errorf("name %d is missing", id)
+		}
+		return s, err
+	}
+	pc := from.Kernel().PropertyCursor()
+	defer pc.Close()
+	props := func(c interface {
+		Properties(*kernel.PropertyCursor) error
+	}) ([]paged.Property, error) {
+		if err := c.Properties(pc); err != nil {
+			return nil, err
+		}
+		var out []paged.Property
+		for pc.Next() {
+			key, err := name(record.TokenPropKey, pc.Key())
+			if err != nil {
+				return nil, err
+			}
+			var value lpg.PropertyValue
+			if value, err = pc.Value(); err != nil {
+				return nil, err
+			}
+			out = append(out, paged.Property{Key: key, Value: value})
+		}
+		return out, pc.Err()
+	}
+
+	ids := map[uint64]uint64{} // of the source: of the target
+	nodes := from.Kernel().NodeCursor()
+	defer nodes.Close()
+	for nodes.Scan(ctx, snap, 0, 0); nodes.Next(); {
+		key, ok, err := from.UserKeys().KeyOf(ctx, nodes.ID())
+		if err != nil || !ok {
+			return errors.Join(err, fmt.Errorf("node %d: has a key: %t", nodes.ID(), ok))
+		}
+		tokens, err := nodes.Labels(nil)
+		if err != nil {
+			return err
+		}
+		labels := make([]string, len(tokens))
+		for i, t := range tokens {
+			if labels[i], err = name(record.TokenLabel, t); err != nil {
+				return err
+			}
+		}
+		ps, err := props(nodes)
+		if err != nil {
+			return err
+		}
+		if ids[nodes.ID()], _, err = tx.CreateKeyedNode(ctx, key, labels, ps); err != nil {
+			return err
+		}
+		if err := next(); err != nil {
+			return err
+		}
+	}
+	rels := from.Kernel().RelCursor()
+	defer rels.Close()
+	for rels.Scan(ctx, snap, 0, 0); rels.Next(); {
+		f, _, err := from.WeightCodec().Decode(rels.Weight())
+		if err != nil {
+			return err
+		}
+		w, err := weight(f)
+		if err != nil {
+			return fmt.Errorf("relationship %d: %w", rels.ID(), err)
+		}
+		relType, err := name(record.TokenRelType, rels.Type())
+		if err != nil {
+			return err
+		}
+		ps, err := props(rels)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.CreateRel(ctx, ids[rels.Source()], ids[rels.Target()], relType, w, ps); err != nil {
+			return err
+		}
+		if err := next(); err != nil {
+			return err
+		}
+	}
+	if err := errors.Join(nodes.Err(), rels.Err()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+```
 
 ## Merging with the nodes of a store
 
@@ -153,6 +402,8 @@ import that meets such a key in a store that has it fails with `ErrGeneratedKey`
 declares such a node twice, as two exports joined into one file do; `ReadInto`, `ReadWithProps`, `BuildStore` and the
 nodes file of `gograph-import` refuse that too (rmp #4070). A key of that form that a program chose itself is treated in the same way.
 
+* The record of a node may come after the relationships and properties that name it. Only a second record of a generated
+  key is refused.
 * The import is one transaction. The refusal can come late in a large file; everything is then rolled back, and no other
   reader has seen any of it. A process that ends during an import leaves nothing behind either: begin again.
 * **CSV has no records of nodes**, so two CSV exports joined into one file cannot be told from one. Do not join files with
@@ -216,9 +467,8 @@ labels so a labelled graph round-trips faithfully (#1793):
   The reserved id never collides with a property key (those are `p_`-prefixed).
 
 The reader restores labels via `SetNodeLabel`. **CSV** (an edge list) and
-**DOT** (a write-only visualisation format) cannot carry node labels; a graph
-exported through them preserves topology but not labels. Edge labels are not
-carried by any format yet.
+**DOT** (a write-only visualisation format) cannot carry node labels: see
+[What a format carries](#what-a-format-carries).
 
 ## Non-finite float properties
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
@@ -31,14 +32,22 @@ var (
 	// ErrGeneratedKey reports a node key that Cypher generated and that already names another
 	// node, of the store or, except in CSV, of the same input. Nothing was imported.
 	ErrGeneratedKey = storeio.ErrGeneratedKey
+	// ErrLossy reports an export that would leave out a part of the graph; its text names
+	// the part. Nothing was written.
+	ErrLossy = storeio.ErrLossy
 )
 
 // graphMLHeader is the XML declaration every writer emits first.
 const graphMLHeader = `<?xml version="1.0" encoding="UTF-8"?>` + "\n"
 
-// WriteStore streams a GraphML document of the paged store g to w, in the
+// WriteStore streams a GraphML document of the node keys, relationships and weights of the
+// paged store g to w, in the
 // element encoding of [Write]: the weight <key>, then one <node> per node,
 // then one <edge> with its weight <data> per relationship.
+//
+// It is for graphs that hold nothing else. When g has a label, a property or a
+// relationship type, it writes nothing and fails with [ErrLossy], which names them;
+// [WriteStoreWithProps] carries them.
 //
 // The document is read at one snapshot, pinned for the whole export, so it is
 // a transactionally consistent image of the store whatever writers run
@@ -79,12 +88,15 @@ func WriteStoreCtx(ctx context.Context, w io.Writer, g *paged.Graph[string, int6
 
 // WriteStoreWithProps streams a GraphML document of the paged store g to w,
 // in the element encoding of [WriteWithProps]: the weight <key>, the labels
-// <key> when some node is labelled, one <key> per (property name, kind)
-// observed, then one <node> per node with its property and label <data>,
-// then the <edge> elements.
+// <key> when some node is labelled, the relationship-type <key> when some relationship has
+// one, one <key> per (property name, kind)
+// observed on nodes and one per pair observed on relationships, then one <node> per node
+// with its property and label <data>,
+// then the <edge> elements with their weight, type and property <data>. See
+// [WriteWithProps] for what the format does not hold.
 //
-// It reads the store at one snapshot in two node scans — the first collects
-// the property kinds the <key> declarations need, the second emits the nodes
+// It reads the store at one snapshot twice — first to collect
+// the property kinds the <key> declarations need, then to emit
 // — so its memory is the set of distinct (property name, kind) pairs, not
 // the graph. Ordering, consistency and the [ErrUnkeyedNode] rule are those of
 // [WriteStore].
@@ -125,14 +137,47 @@ func encodeKeyElem(enc *xml.Encoder, k *keyElem) error {
 
 // storeSchema is what the first scan of [WriteStoreWithProps] collects.
 type storeSchema struct {
-	keyKinds  map[string]map[lpg.PropertyKind]struct{}
-	names     []string
-	ids       map[keyRef]string // the <key> id of every (name, kind) pair
-	anyLabels bool
+	nodes, rels propSchema
+	anyLabels   bool
+	anyTypes    bool
+}
+
+// propSchema is the <key> declarations of the properties of nodes, or of relationships.
+type propSchema struct {
+	keyKinds map[string]map[lpg.PropertyKind]struct{}
+	names    []string
+	ids      map[keyRef]string // the <key> id of every (name, kind) pair
+}
+
+// see notes the names and kinds of props.
+func (s *propSchema) see(props []storeio.Prop) {
+	for _, p := range props {
+		set, ok := s.keyKinds[p.Key]
+		if !ok {
+			if s.keyKinds == nil {
+				s.keyKinds = make(map[string]map[lpg.PropertyKind]struct{})
+			}
+			set = make(map[lpg.PropertyKind]struct{})
+			s.keyKinds[p.Key] = set
+		}
+		set[p.Value.Kind()] = struct{}{}
+	}
+}
+
+// assign gives every pair its id, which begins with prefix, and charges it to budget.
+func (s *propSchema) assign(prefix, forElem string, budget *keyBudget) error {
+	s.names = sortedNames(s.keyKinds)
+	s.ids = assignKeyIDs(prefix, s.names, s.keyKinds)
+	for ref, id := range s.ids {
+		if err := budget.add(id, forElem, ref.name, graphMLAttrType(ref.kind)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, error) {
-	sc := &storeSchema{keyKinds: make(map[string]map[lpg.PropertyKind]struct{})}
+	sc := &storeSchema{}
 	var (
 		props  []storeio.Prop
 		labels []string
@@ -144,37 +189,35 @@ func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, er
 		if props, err = nodes.Props(ctx, props); err != nil {
 			return nil, err
 		}
-		for _, p := range props {
-			set, ok := sc.keyKinds[p.Key]
-			if !ok {
-				set = make(map[lpg.PropertyKind]struct{})
-				sc.keyKinds[p.Key] = set
-			}
-			set[p.Value.Kind()] = struct{}{}
-		}
+		sc.nodes.see(props)
 		if !sc.anyLabels {
 			if labels, err = nodes.Labels(ctx, labels); err != nil {
 				return nil, err
 			}
 			sc.anyLabels = len(labels) > 0
 		}
+		err = src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+			sc.anyTypes = sc.anyTypes || r.Type != ""
+			var err error
+			if props, err = r.Props(ctx, props); err == nil {
+				sc.rels.see(props)
+			}
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := nodes.Err(); err != nil {
 		return nil, err
 	}
-	sc.names = sortedNames(sc.keyKinds)
-	sc.ids = assignKeyIDs(sc.names, sc.keyKinds)
 	var budget keyBudget
-	// The keys of the weight and the labels count too.
-	if err := errors.Join(budget.add("w", "edge", "weight", "long"), budget.add(labelsKeyID, "node", "labels", "string")); err != nil {
+	// The reserved keys count too.
+	if err := errors.Join(budget.add("w", "edge", "weight", "long"), budget.add(labelsKeyID, "node", "labels", "string"),
+		budget.add(relTypeKeyID, "edge", relTypeKeyID, "string")); err != nil {
 		return nil, err
 	}
-	for ref, id := range sc.ids {
-		if err := budget.add(id, "node", ref.name, graphMLAttrType(ref.kind)); err != nil {
-			return nil, err
-		}
-	}
-	return sc, nil
+	return sc, errors.Join(sc.nodes.assign("p_", "node", &budget), sc.rels.assign("e_", "edge", &budget))
 }
 
 func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64], withProps bool) error {
@@ -191,6 +234,8 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 		if schema, err = scanStoreSchema(ctx, src); err != nil {
 			return err
 		}
+	} else if err := src.CheckLoss(ctx, true); err != nil {
+		return fmt.Errorf("graphml: %w (WriteStoreWithProps carries them)", err)
 	}
 	if _, err := io.WriteString(w, graphMLHeader); err != nil {
 		return err
@@ -225,7 +270,7 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	if err := encodeStoreNodes(ctx, enc, src, schema); err != nil {
 		return err
 	}
-	if err := encodeStoreEdges(ctx, enc, src); err != nil {
+	if err := encodeStoreEdges(ctx, enc, src, schema); err != nil {
 		return err
 	}
 	if err := enc.EncodeToken(graphStart.End()); err != nil {
@@ -237,22 +282,52 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	return enc.Flush()
 }
 
-// encodeSchemaKeys emits the labels <key> and the property <key>s exactly as
-// [WriteWithPropsCtx] does.
+// encodeSchemaKeys emits the labels <key>, the relationship-type <key> and the property
+// <key>s.
 func encodeSchemaKeys(enc *xml.Encoder, schema *storeSchema) error {
 	if schema.anyLabels {
 		if err := encodeKeyElem(enc, &keyElem{ID: labelsKeyID, For: "node", AttrName: "labels", AttrType: "string"}); err != nil {
 			return err
 		}
 	}
-	for _, kn := range schema.names {
-		if err := validateXMLText(kn); err != nil {
-			return fmt.Errorf("graphml: property key %q: %w", kn, err)
+	if schema.anyTypes {
+		if err := encodeKeyElem(enc, &keyElem{ID: relTypeKeyID, For: "edge", AttrName: relTypeKeyID, AttrType: "string"}); err != nil {
+			return err
 		}
-		for _, kind := range sortedKinds(schema.keyKinds[kn]) {
-			if err := encodeKeyElem(enc, &keyElem{ID: schema.ids[keyRef{kn, kind}], For: "node", AttrName: kn, AttrType: graphMLAttrType(kind)}); err != nil {
-				return err
+	}
+	for _, s := range []struct {
+		forElem string
+		props   *propSchema
+	}{{"node", &schema.nodes}, {"edge", &schema.rels}} {
+		for _, kn := range s.props.names {
+			if err := validateXMLText(kn); err != nil {
+				return fmt.Errorf("graphml: property key %q: %w", kn, err)
 			}
+			for _, kind := range sortedKinds(s.props.keyKinds[kn]) {
+				if err := encodeKeyElem(enc, &keyElem{ID: s.props.ids[keyRef{kn, kind}], For: s.forElem, AttrName: kn, AttrType: graphMLAttrType(kind)}); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// encodeProps emits one <data> for each of props; what names their owner in an error.
+func (s *propSchema) encodeProps(enc *xml.Encoder, props []storeio.Prop, what func() string) error {
+	for _, p := range props {
+		text, err := serialisePropertyValue(p.Value)
+		if err == nil {
+			err = validateXMLText(text)
+		}
+		if err == nil {
+			err = checkText("the value", "", text)
+		}
+		if err != nil {
+			return fmt.Errorf("graphml: property %s of %s: %w", storeio.Brief(p.Key), what(), err)
+		}
+		if err := encodeDataElem(enc, s.ids[keyRef{p.Key, p.Value.Kind()}], text); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -291,20 +366,8 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 		if props, err = nodes.Props(ctx, props); err != nil {
 			return err
 		}
-		for _, p := range props {
-			sv, sErr := serialisePropertyValue(p.Value)
-			if sErr != nil {
-				return fmt.Errorf("graphml: node %q property %q: %w", name, p.Key, sErr)
-			}
-			if err := validateXMLText(sv); err != nil {
-				return fmt.Errorf("graphml: node %q property %q: %w", name, p.Key, err)
-			}
-			if err := checkText("property "+storeio.Brief(p.Key)+" of node", name, sv); err != nil {
-				return err
-			}
-			if err := encodeDataElem(enc, schema.ids[keyRef{p.Key, p.Value.Kind()}], sv); err != nil {
-				return err
-			}
+		if err := schema.nodes.encodeProps(enc, props, func() string { return "node " + storeio.Brief(name) }); err != nil {
+			return err
 		}
 		if labels, err = nodes.Labels(ctx, labels); err != nil {
 			return err
@@ -331,14 +394,25 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 	return nodes.Err()
 }
 
-// encodeStoreEdges emits one <edge> per relationship.
-func encodeStoreEdges(ctx context.Context, enc *xml.Encoder, src *storeio.Source) error {
+// encodeStoreEdges emits one <edge> per relationship; with a schema, also its type and its
+// properties, after the weight.
+func encodeStoreEdges(ctx context.Context, enc *xml.Encoder, src *storeio.Source, schema *storeSchema) error {
+	var props []storeio.Prop
 	nodes := src.Nodes(ctx)
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		from := nodes.Key()
-		err := src.OutRels(ctx, nodes.ID(), func(dst string, weight int64) error {
-			return encodeEdge(enc, from, dst, weight)
+		err := src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+			if schema != nil {
+				var err error
+				if props, err = r.Props(ctx, props); err != nil {
+					return err
+				}
+			}
+			if r.Type == "" && len(props) == 0 {
+				return encodeEdge(enc, from, r.Dst, r.Weight)
+			}
+			return encodeFullEdge(enc, from, r, props, &schema.rels)
 		})
 		if err != nil {
 			return err
@@ -347,12 +421,40 @@ func encodeStoreEdges(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 	return nodes.Err()
 }
 
+// encodeFullEdge emits an <edge> with a type or properties.
+func encodeFullEdge(enc *xml.Encoder, from string, r *storeio.Rel, props []storeio.Prop, schema *propSchema) error {
+	if err := checkText("pair of keys of an edge from", from, from, r.Dst); err != nil {
+		return err
+	}
+	what := func() string { return "the edge from " + storeio.Brief(from) + " to " + storeio.Brief(r.Dst) }
+	start := xml.StartElement{Name: xml.Name{Local: "edge"},
+		Attr: []xml.Attr{{Name: xml.Name{Local: "source"}, Value: from}, {Name: xml.Name{Local: "target"}, Value: r.Dst}}}
+	if err := enc.EncodeToken(start); err != nil {
+		return err
+	}
+	if err := encodeDataElem(enc, "w", strconv.FormatInt(r.Weight, 10)); err != nil {
+		return err
+	}
+	if r.Type != "" {
+		if err := validateXMLText(r.Type); err != nil {
+			return fmt.Errorf("graphml: type of %s: %w", what(), err)
+		}
+		if err := encodeDataElem(enc, relTypeKeyID, r.Type); err != nil {
+			return err
+		}
+	}
+	if err := schema.encodeProps(enc, props, what); err != nil {
+		return err
+	}
+	return enc.EncodeToken(start.End())
+}
+
 // ImportStore parses a GraphML document from r — the streaming decoder and
 // every guard of [ReadWithPropsCappedCtx]: the maxBytes cap (zero or less
 // disables it), the [MaxElementBytes] cap, the <key> and <data> caps and the ctx check every 4096
 // edges — and imports it into the open paged store g: each <node> with its
-// labels and typed properties, each <edge> as one relationship of type
-// paged.DefaultRelType with its weight, creating missing endpoints.
+// labels and typed properties, each <edge> as one relationship with its weight, its type,
+// or none when it names none, and its typed properties, creating missing endpoints.
 //
 // A node of the input whose key the store has is merged with it: the labels are added, and
 // a property replaces the one of its name. A key that Cypher generated (`__cx_...`) is not
@@ -476,11 +578,25 @@ func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio
 			}
 			return nil
 		},
-		onEdge: func(src, dst string, weight int64) error {
-			if err := sink.AddEdge(ctx, src, dst, weight); err != nil {
+		onEdge: func(src, dst, relType string, weight int64) error {
+			if err := sink.AddEdge(ctx, src, dst, relType, weight); err != nil {
 				return fmt.Errorf("graphml: AddEdge(%s, %s): %w", storeio.Brief(src), storeio.Brief(dst), err)
 			}
 			added++
+			return nil
+		},
+		onEdgeData: func(d *dataElement) error {
+			decl, ok := keyIndex[d.Key]
+			if !ok {
+				return nil
+			}
+			pv, err := deserialisePropertyValue(decl.AttrType, d.Value)
+			if err != nil {
+				return fmt.Errorf("graphml: edge %d key %s: %w", added, storeio.Brief(decl.AttrName), err)
+			}
+			if err := sink.SetEdgeProperty(ctx, decl.AttrName, pv); err != nil {
+				return fmt.Errorf("graphml: edge %d SetEdgeProperty(%s): %w", added, storeio.Brief(decl.AttrName), err)
+			}
 			return nil
 		},
 	})

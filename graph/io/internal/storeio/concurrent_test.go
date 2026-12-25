@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
-	"github.com/FlavioCFOliveira/GoGraph/graph/io/dot"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
@@ -57,7 +56,7 @@ var snapshotExporters = []snapshotExporter{
 	{
 		name: "csv",
 		write: func(ctx context.Context, w io.Writer, g *storeio.Graph) error {
-			_, err := csv.WriteStoreCtx(ctx, w, g, csv.DefaultOptions())
+			_, err := csv.WriteStoreCtx(ctx, w, g, lossyCSV())
 			return err
 		},
 		parse: func(b []byte) (parsed, error) {
@@ -78,7 +77,7 @@ var snapshotExporters = []snapshotExporter{
 	},
 	{
 		name:  "dot",
-		write: dot.WriteStoreCtx,
+		write: writeDOT,
 		parse: func(b []byte) (parsed, error) {
 			p := parsed{nodes: map[string]bool{}}
 			sc := bufio.NewScanner(bytes.NewReader(b))

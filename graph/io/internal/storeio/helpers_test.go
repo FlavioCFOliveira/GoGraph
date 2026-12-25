@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -295,6 +296,22 @@ func standardFixture() fixture {
 			{"a", "b", 2},
 		},
 	}
+}
+
+// plain returns f without labels and properties, as the writers that carry neither need it.
+func plain(f fixture) fixture {
+	out := fixture{edges: f.edges, nodes: make([]node, len(f.nodes))}
+	for i, n := range f.nodes {
+		out.nodes[i].key = n.key
+	}
+	return out
+}
+
+// lossyCSV is the default options of CSV with the leave to drop what a row cannot hold.
+func lossyCSV() csv.Options {
+	o := csv.DefaultOptions()
+	o.AllowLoss = true
+	return o
 }
 
 // sameShard renames the keys of f so that every key falls in the in-memory

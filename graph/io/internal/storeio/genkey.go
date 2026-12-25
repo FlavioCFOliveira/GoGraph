@@ -30,3 +30,28 @@ func HeldKeyError(key string) error {
 func RepeatedKeyError(key string) error {
 	return fmt.Errorf("%w: the input declares the node %q again; it seems to hold the exports of two graphs, which cannot be joined", ErrGeneratedKey, key)
 }
+
+// Declared remembers the generated keys that an input has declared, each by a node record,
+// for the readers that build an adjacency list. A relationship or a property may name a
+// node before its record, so that a node exists says nothing. It keeps some 40 bytes for
+// each such key beside the key, which the graph holds too.
+//
+// The zero value is ready. It is not safe for concurrent use.
+type Declared struct {
+	keys map[string]struct{}
+}
+
+// Add notes the node record of key and refuses the second one of a generated key.
+func (d *Declared) Add(key string) error {
+	if !IsGeneratedKey(key) {
+		return nil
+	}
+	if _, repeated := d.keys[key]; repeated {
+		return RepeatedKeyError(key)
+	}
+	if d.keys == nil {
+		d.keys = make(map[string]struct{})
+	}
+	d.keys[key] = struct{}{}
+	return nil
+}

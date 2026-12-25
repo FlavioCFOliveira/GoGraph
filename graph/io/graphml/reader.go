@@ -79,10 +79,13 @@ type dataElement struct {
 
 // handler receives the parts of a document's first <graph> in document order.
 type handler struct {
-	onGraph func(keys []keyDecl) error                // before every other, once
-	onNode  func(id string) error                     // for the start of a <node>
-	onData  func(node string, d *dataElement) error   // for each <data> of that <node>; may be nil
-	onEdge  func(src, dst string, weight int64) error // for a whole <edge>
+	onGraph func(keys []keyDecl) error              // before every other, once
+	onNode  func(id string) error                   // for the start of a <node>
+	onData  func(node string, d *dataElement) error // for each <data> of that <node>; may be nil
+	// onEdge is called for an <edge>, onEdgeData then for each <data> of it other than the
+	// weight and the type; onEdgeData may be nil.
+	onEdge     func(src, dst, relType string, weight int64) error
+	onEdgeData func(d *dataElement) error
 }
 
 // streamGraphMLFirstGraph reads r, of which it accepts at most maxBytes bytes when
@@ -191,7 +194,7 @@ func streamTokens(
 				}
 				// Stream this graph's children (only the first graph is
 				// processed, matching the prior reader's doc.Graphs[0])...
-				if err := streamGraphChildren(ctx, dec, h, findWeightKey(keys), max(minDataPerElement, len(keys)+1)); err != nil {
+				if err := streamGraphChildren(ctx, dec, h, findWeightKey(keys), findTypeKey(keys), max(minDataPerElement, len(keys)+1)); err != nil {
 					return err
 				}
 				// ...then consume the remaining <graphml> children up to
@@ -273,9 +276,9 @@ func expectGraphMLRoot(dec *tokenReader) error {
 
 // streamGraphChildren consumes the children of the current <graph> element and
 // hands them to h, until the matching </graph> end tag. weightKey is the id of the key of
-// the edge weights, "" for none, and maxData the most <data> of one element. See
+// the edge weights and typeKey that of the relationship types, "" for none, and maxData the most <data> of one element. See
 // [streamTokens].
-func streamGraphChildren(ctx context.Context, dec *tokenReader, h *handler, weightKey string, maxData int) error {
+func streamGraphChildren(ctx context.Context, dec *tokenReader, h *handler, weightKey, typeKey string, maxData int) error {
 	edgeCount := 0
 	for {
 		tok, err := dec.Token()
@@ -308,7 +311,7 @@ func streamGraphChildren(ctx context.Context, dec *tokenReader, h *handler, weig
 					}
 				}
 				edgeCount++
-				if err := streamEdge(dec, &t, h, weightKey, maxData); err != nil {
+				if err := streamEdge(dec, &t, h, weightKey, typeKey, maxData); err != nil {
 					return err
 				}
 			default:
@@ -324,25 +327,76 @@ func streamGraphChildren(ctx context.Context, dec *tokenReader, h *handler, weig
 	}
 }
 
+// edgeHoldBytes is the text of the <data> of one <edge> that a reader holds while the weight
+// and the type may still follow.
+const edgeHoldBytes = 16 << 20
+
+// ErrLateEdgeData is returned for an <edge> whose weight or relationship type comes after
+// more than 16 MiB of other <data>. The writers put both first.
+var ErrLateEdgeData = errors.New("graphml: weight or type of an edge after its properties")
+
 // streamEdge reads the rest of the <edge> that start opens and hands it to h.
-func streamEdge(dec *tokenReader, start *xml.StartElement, h *handler, weightKey string, maxData int) error {
+func streamEdge(dec *tokenReader, start *xml.StartElement, h *handler, weightKey, typeKey string, maxData int) error {
 	src, dst := attr(start, "source"), attr(start, "target")
-	var weight int64
+	var (
+		weight  int64
+		relType string
+		held    []dataElement
+		bytes   int
+		opened  bool
+	)
+	open := func() error {
+		opened = true
+		if err := h.onEdge(src, dst, relType, weight); err != nil {
+			return err
+		}
+		for i := range held {
+			if err := h.onEdgeData(&held[i]); err != nil {
+				return err
+			}
+		}
+		held = nil
+		return nil
+	}
 	err := streamData(dec, maxData, func(d *dataElement) error {
-		if weightKey == "" || d.Key != weightKey {
-			return nil
+		isWeight, isType := weightKey != "" && d.Key == weightKey, typeKey != "" && d.Key == typeKey
+		switch {
+		case (isWeight || isType) && opened:
+			return fmt.Errorf("%w: from %s to %s", ErrLateEdgeData, storeio.Brief(src), storeio.Brief(dst))
+		case isWeight:
+			v, err := strconv.ParseInt(d.Value, 10, 64)
+			if err != nil {
+				return fmt.Errorf("graphml: edge (%s,%s) weight %s: %w", storeio.Brief(src), storeio.Brief(dst), storeio.Brief(d.Value), err)
+			}
+			weight = v
+		case isType:
+			relType = d.Value
+		case h.onEdgeData == nil:
+		case opened:
+			return h.onEdgeData(d)
+		default:
+			held = append(held, *d)
+			if bytes += len(d.Key) + len(d.Value) + 32; bytes > edgeHoldBytes {
+				return open()
+			}
 		}
-		v, err := strconv.ParseInt(d.Value, 10, 64)
-		if err != nil {
-			return fmt.Errorf("graphml: edge (%s,%s) weight %s: %w", storeio.Brief(src), storeio.Brief(dst), storeio.Brief(d.Value), err)
-		}
-		weight = v
 		return nil
 	})
-	if err != nil {
+	if err != nil || opened {
 		return err
 	}
-	return h.onEdge(src, dst, weight)
+	return open()
+}
+
+// findTypeKey returns the id of the key of the relationship types: [relTypeKeyID], unless
+// the document declares that id for something of its own.
+func findTypeKey(keys []keyDecl) string {
+	for _, k := range keys {
+		if k.ID == relTypeKeyID && (k.AttrName != relTypeKeyID || k.For == "node") {
+			return ""
+		}
+	}
+	return relTypeKeyID
 }
 
 // streamData reads the children of the open element to its end tag and calls fn with each
@@ -393,7 +447,9 @@ func attr(start *xml.StartElement, name string) string {
 // Returns the loaded list, the number of edges added, and an error
 // on parse failure. Each <edge> becomes one directed relationship from
 // source to target, including in a document whose <graph> declares
-// edgedefault="undirected".
+// edgedefault="undirected". An adjacency list holds nodes, edges and weights:
+// labels, properties and relationship types are left out. [ReadWithProps] reads
+// them.
 func ReadInto(r io.Reader) (*adjlist.AdjList[string, int64], int, error) {
 	a, n, err := ReadIntoCtx(context.Background(), r)
 	if err != nil {
@@ -427,8 +483,9 @@ func ReadIntoCtx(ctx context.Context, r io.Reader) (*adjlist.AdjList[string, int
 func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjlist.AdjList[string, int64], int, error) {
 	defer metrics.Time("graph.io.graphml.ReadInto").Stop()
 	var (
-		a     *adjlist.AdjList[string, int64]
-		added int
+		a        *adjlist.AdjList[string, int64]
+		added    int
+		declared storeio.Declared
 	)
 	err := streamGraphMLFirstGraph(ctx, r, maxBytes, &handler{
 		onGraph: func([]keyDecl) error {
@@ -436,17 +493,15 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjli
 			return nil
 		},
 		onNode: func(id string) error {
-			if storeio.IsGeneratedKey(id) {
-				if _, repeated := a.Mapper().Lookup(id); repeated {
-					return fmt.Errorf("graphml: %w", storeio.RepeatedKeyError(id))
-				}
+			if err := declared.Add(id); err != nil {
+				return fmt.Errorf("graphml: %w", err)
 			}
 			if err := a.AddNode(id); err != nil {
 				return fmt.Errorf("graphml: AddNode(%s): %w", storeio.Brief(id), err)
 			}
 			return nil
 		},
-		onEdge: func(src, dst string, weight int64) error {
+		onEdge: func(src, dst, _ string, weight int64) error {
 			if err := a.AddEdge(src, dst, weight); err != nil {
 				return fmt.Errorf("graphml: AddEdge(%s, %s): %w", storeio.Brief(src), storeio.Brief(dst), err)
 			}
