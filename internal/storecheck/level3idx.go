@@ -2,6 +2,7 @@ package storecheck
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -428,8 +429,8 @@ func (c *checker) tokenBitJustified(tree, tok uint32, id uint64) bool {
 			if inserted || !v.slot.Header.InUse() {
 				return !inserted
 			}
-			_, labels, _, reason := c.nodeData(id, v, false)
-			found = reason == "" && slices.Contains(labels, tok)
+			labels, _, _ := c.nodeKeyPart(id, v, record.NoPropKey)
+			found = slices.Contains(labels, tok)
 			return !found
 		})
 		return found
@@ -521,6 +522,10 @@ func (c *checker) checkPropertyIndexes() error {
 				c.addPage(KindPropertyIndex, k, pg, int64(off), "index %q (tree %d) misses the entry of entity %d", d.Name, d.TreeID, id)
 			}
 		})
+		justified, err := c.justifiedEntries(d, ents, want)
+		if err != nil {
+			return err
+		}
 		for i := range ents {
 			if err := c.tick(); err != nil {
 				return err
@@ -532,12 +537,11 @@ func (c *checker) checkPropertyIndexes() error {
 				}
 				continue
 			}
-			if len(e.key) < 9 {
+			if len(e.key) < minEntryKey {
 				c.addEntry(KindPropertyIndex, e, "index %q entry key of %d bytes", d.Name, len(e.key))
 				continue
 			}
-			id := binary.BigEndian.Uint64(e.key[len(e.key)-8:])
-			if !c.indexEntryJustified(d, id, e.key) && !c.recheckPending(d.TreeID, string(e.key)) {
+			if id := entryID(e.key); !justified[i] && !c.recheckPending(d.TreeID, string(e.key)) {
 				c.addEntry(KindPropertyIndex, e, "index %q entry of entity %d is stale: no version of the entity holds its value", d.Name, id)
 			}
 		}
@@ -545,46 +549,81 @@ func (c *checker) checkPropertyIndexes() error {
 	return nil
 }
 
-// indexEntryJustified reports whether a version of entity id carries d's
-// token and a value of d's property key whose entry key is key.
-func (c *checker) indexEntryJustified(d *record.SchemaDef, id uint64, key []byte) bool {
-	match := func(props []record.Prop) bool {
-		v, has := propOf(props, d.PropKeyID)
-		if !has {
-			return false
+const (
+	// entryIDBytes is the entity id at the end of an index entry key (§12.6), and
+	// minEntryKey the shortest key: a class byte and the id.
+	entryIDBytes = 8
+	minEntryKey  = 1 + entryIDBytes
+)
+
+func entryID(key []byte) uint64 { return binary.BigEndian.Uint64(key[len(key)-entryIDBytes:]) }
+
+// justifiedEntries tells for each of ents, the entries of d's tree, whether a version of its
+// entity carries d's token and a value of d's property key with the key of the entry. It
+// leaves out those in want, which a live value justifies. The entries of one entity are
+// looked up together, so that its versions are walked once (rmp #4064).
+func (c *checker) justifiedEntries(d *record.SchemaDef, ents []entry, want map[string]btree.EntryFlags) ([]bool, error) {
+	var rest []int
+	for i := range ents {
+		if _, ok := want[string(ents[i].key)]; !ok && len(ents[i].key) >= minEntryKey {
+			rest = append(rest, i)
 		}
-		k, _, err := index.AppendEntryKey(nil, v, id)
-		return err == nil && bytes.Equal(k, key)
 	}
-	found := false
+	slices.SortFunc(rest, func(a, b int) int { return cmp.Compare(entryID(ents[a].key), entryID(ents[b].key)) })
+	out := make([]bool, len(ents))
+	for len(rest) > 0 {
+		id := entryID(ents[rest[0]].key)
+		open := map[string][]int{} // the entries no version has justified yet, by value
+		n := 0
+		for ; n < len(rest) && entryID(ents[rest[n]].key) == id; n++ {
+			if err := c.tick(); err != nil {
+				return nil, err
+			}
+			key := ents[rest[n]].key
+			part := string(key[:len(key)-entryIDBytes])
+			open[part] = append(open[part], rest[n])
+		}
+		rest = rest[n:]
+		c.versionKeyParts(d, id, func(part string) bool {
+			for _, i := range open[part] {
+				out[i] = true
+			}
+			delete(open, part)
+			return len(open) > 0
+		})
+	}
+	return out, nil
+}
+
+// versionKeyParts calls yield with the index key, without the entity id, of every version
+// of entity id that carries d's token and a value of d's property key, until yield returns
+// false.
+func (c *checker) versionKeyParts(d *record.SchemaDef, id uint64, yield func(part string) bool) {
 	if d.Entity == record.SchemaNodes {
 		i, ok := c.s2.nodeIdx[id]
 		if !ok {
-			return false
+			return
 		}
 		c.nodeVersions(&c.s2.nodes[i], func(v nodeVersion, inserted bool) bool {
 			if inserted || !v.slot.Header.InUse() {
 				return !inserted
 			}
-			_, labels, props, reason := c.nodeData(id, v, false)
-			found = reason == "" && slices.Contains(labels, d.TokenID) && match(props)
-			return !found
+			labels, part, ok := c.nodeKeyPart(id, v, d.PropKeyID)
+			return !ok || !slices.Contains(labels, d.TokenID) || yield(part)
 		})
-		return found
+		return
 	}
 	i, ok := c.s2.relIdx[id]
 	if !ok {
-		return false
+		return
 	}
 	c.relVersions(&c.s2.rels[i], func(v relVersion, inserted bool) bool {
 		if inserted || !v.slot.Header.InUse() {
 			return !inserted
 		}
-		_, props, reason := c.relData(id, &v, false)
-		found = reason == "" && v.slot.Type == d.TokenID && match(props)
-		return !found
+		part, ok := c.relKeyPart(id, &v, d.PropKeyID)
+		return !ok || v.slot.Type != d.TokenID || yield(part)
 	})
-	return found
 }
 
 // checkConstraints checks every ONLINE constraint against the live data:

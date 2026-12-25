@@ -105,7 +105,7 @@ func (c *checker) accountNode(r *nodeRec) {
 		if !decoded && v.body != nil {
 			// A version whose storage purge already freed does not decode:
 			// its references end where the read failed.
-			_, _, _, _ = c.nodeData(r.id, v, false)
+			_, _, _ = c.nodeKeyPart(r.id, v, record.NoPropKey)
 		}
 		decoded = false
 		u, live, _ := c.undoUpdate(v.slot.Header, undo.TargetNode, r.id)
@@ -135,7 +135,7 @@ func (c *checker) accountRel(r *relRec) {
 			c.s3.refRuns[v.slot.DynRef] = struct{}{}
 		}
 		if !decoded {
-			_, _, _ = c.relData(r.id, &v, false) // see accountNode; an inline block can hold chain references too
+			_, _ = c.relKeyPart(r.id, &v, record.NoPropKey) // see accountNode; an inline block can hold chain references too
 		}
 		decoded = false
 		u, live, _ := c.undoUpdate(v.slot.Header, undo.TargetRel, r.id)

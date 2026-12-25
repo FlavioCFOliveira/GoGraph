@@ -69,6 +69,8 @@ type crossref struct {
 	txCommit map[uint64]uint64
 	// rechecks are the index entries purge has still to check again (recheck.go).
 	rechecks map[recheck]struct{}
+	// values remembers the out-of-line values read last (valuememo.go).
+	values valueMemo
 	// denseLive holds each node's live dense entries.
 	denseLive map[uint64][]record.DenseEntry
 }
@@ -620,45 +622,12 @@ func (c *checker) committedRel(r *relRec) (relVersion, bool) {
 	return v, false
 }
 
-// nodeData decodes the labels and properties of a node version. claim
-// records chain ownership (the latest committed version only). Purge may have
-// marked the chains of a version that another committed one has replaced, and
-// of a deleted record, RETIRED before it drops the version (§15.6).
-func (c *checker) nodeData(id uint64, v nodeVersion, claim bool) (record.NodeBody, []uint32, []record.Prop, string) {
-	if v.body == nil {
-		return record.NodeBody{}, nil, nil, "body unreadable"
-	}
-	nb, err := record.ParseNodeBody(v.slot.Desc, v.body, c.s2.entryBytes, id)
-	if err != nil {
-		return nb, nil, nil, err.Error()
-	}
-	cr := chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(v.slot.Header)}
-	var labels []uint32
-	if ref, chained := nb.LabelChain(); chained {
-		b, err := cr.ReadChain(c.ctx, ref, id, nil)
-		if err != nil {
-			return nb, nil, nil, fmt.Sprintf("label chain: %v", err)
-		}
-		if len(b) != 4*nb.LabelCount() {
-			return nb, nil, nil, fmt.Sprintf("label chain of %d bytes for %d labels", len(b), nb.LabelCount())
-		}
-		for i := 0; i < len(b); i += 4 {
-			l := binary.LittleEndian.Uint32(b[i:])
-			if len(labels) > 0 && labels[len(labels)-1] >= l {
-				return nb, nil, nil, "chained labels not strictly ascending"
-			}
-			labels = append(labels, l)
-		}
-	} else {
-		labels = nb.AppendLabels(nil)
-	}
-	block := nb.PropBlock()
-	if ref, chained := nb.PropsChain(); chained {
-		b, err := cr.ReadChain(c.ctx, ref, id, nil)
-		if err != nil {
-			return nb, nil, nil, fmt.Sprintf("property chain: %v", err)
-		}
-		block = b
+// nodeData decodes the labels and properties of the latest committed version of a node,
+// and records the ownership of its chains.
+func (c *checker) nodeData(id uint64, v nodeVersion) (record.NodeBody, []uint32, []record.Prop, string) {
+	nb, labels, block, cr, reason := c.nodeBlock(id, v, true)
+	if reason != "" {
+		return nb, nil, nil, reason
 	}
 	props, err := record.DecodeProps(c.ctx, block, id, cr, nil)
 	if err != nil {
@@ -667,12 +636,93 @@ func (c *checker) nodeData(id uint64, v nodeVersion, claim bool) (record.NodeBod
 	return nb, labels, props, ""
 }
 
-// relData decodes the weight and properties of a relationship version
-// (§9.1).
-func (c *checker) relData(id uint64, v *relVersion, claim bool) ([]byte, []record.Prop, string) {
+// nodeKeyPart decodes any version of a node, as nodeData does but without a claim, and
+// returns its labels, none when it cannot be read, and what [checker.propKeyPart] returns
+// for property key.
+func (c *checker) nodeKeyPart(id uint64, v nodeVersion, key uint32) (labels []uint32, part string, ok bool) {
+	_, labels, block, cr, reason := c.nodeBlock(id, v, false)
+	if reason != "" {
+		return nil, "", false
+	}
+	part, ok, err := c.propKeyPart(block, id, cr, key)
+	if err != nil {
+		return nil, "", false
+	}
+	return labels, part, ok
+}
+
+// nodeBlock returns the labels and the property block of a node version, and the reader
+// of its chains. claim records chain ownership (the latest committed version only). Purge
+// may have marked the chains of a version that another committed one has replaced, and of
+// a deleted record, RETIRED before it drops the version (§15.6).
+func (c *checker) nodeBlock(id uint64, v nodeVersion, claim bool) (nb record.NodeBody, labels []uint32, block []byte, cr chainReader, reason string) {
+	if v.body == nil {
+		return nb, nil, nil, cr, "body unreadable"
+	}
+	nb, err := record.ParseNodeBody(v.slot.Desc, v.body, c.s2.entryBytes, id)
+	if err != nil {
+		return nb, nil, nil, cr, err.Error()
+	}
+	cr = chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(v.slot.Header)}
+	if ref, chained := nb.LabelChain(); chained {
+		b, err := cr.ReadChain(c.ctx, ref, id, nil)
+		if err != nil {
+			return nb, nil, nil, cr, fmt.Sprintf("label chain: %v", err)
+		}
+		if len(b) != 4*nb.LabelCount() {
+			return nb, nil, nil, cr, fmt.Sprintf("label chain of %d bytes for %d labels", len(b), nb.LabelCount())
+		}
+		for i := 0; i < len(b); i += 4 {
+			l := binary.LittleEndian.Uint32(b[i:])
+			if len(labels) > 0 && labels[len(labels)-1] >= l {
+				return nb, nil, nil, cr, "chained labels not strictly ascending"
+			}
+			labels = append(labels, l)
+		}
+	} else {
+		labels = nb.AppendLabels(nil)
+	}
+	block = nb.PropBlock()
+	if ref, chained := nb.PropsChain(); chained {
+		b, err := cr.ReadChain(c.ctx, ref, id, nil)
+		if err != nil {
+			return nb, nil, nil, cr, fmt.Sprintf("property chain: %v", err)
+		}
+		block = b
+	}
+	return nb, labels, block, cr, ""
+}
+
+// relData decodes the weight and properties of the latest committed version of a
+// relationship (§9.1), and records the ownership of its chains.
+func (c *checker) relData(id uint64, v *relVersion) ([]byte, []record.Prop, string) {
+	weight, block, cr, reason := c.relBlock(id, v, true)
+	if reason != "" {
+		return nil, nil, reason
+	}
+	props, err := record.DecodeProps(c.ctx, block, id, cr, nil)
+	if err != nil {
+		return nil, nil, fmt.Sprintf("properties: %v", err)
+	}
+	return weight, props, ""
+}
+
+// relKeyPart decodes any version of a relationship, as relData does but without a claim,
+// and returns what [checker.propKeyPart] returns for property key.
+func (c *checker) relKeyPart(id uint64, v *relVersion, key uint32) (part string, ok bool) {
+	_, block, cr, reason := c.relBlock(id, v, false)
+	if reason != "" {
+		return "", false
+	}
+	part, ok, err := c.propKeyPart(block, id, cr, key)
+	return part, ok && err == nil
+}
+
+// relBlock returns the weight and the property block of a relationship version, and the
+// reader of its chains. claim is that of [checker.nodeBlock].
+func (c *checker) relBlock(id uint64, v *relVersion, claim bool) (weight, block []byte, cr chainReader, reason string) {
 	s := &v.slot
 	we := c.hdr.Weight
-	var weight, block []byte
 	if !s.Header.Has(record.FlagHasDyn) {
 		tail := s.Tail[:]
 		off := 0
@@ -682,17 +732,17 @@ func (c *checker) relData(id uint64, v *relVersion, claim bool) ([]byte, []recor
 		case pagefile.WeightCodec:
 			l, k := binary.Uvarint(tail)
 			if k <= 0 || l > record.RelTailBytes || int(l) > len(tail)-k {
-				return nil, nil, "inline codec weight beyond the slot"
+				return nil, nil, cr, "inline codec weight beyond the slot"
 			}
 			weight, off = tail[k:k+int(l)], k+int(l)
 		}
 		if int(s.PropBytes) > len(tail)-off {
-			return nil, nil, "inline property block beyond the slot"
+			return nil, nil, cr, "inline property block beyond the slot"
 		}
 		block = tail[off : off+int(s.PropBytes)]
 	} else {
 		if v.body == nil {
-			return nil, nil, "body unreadable"
+			return nil, nil, cr, "body unreadable"
 		}
 		body := v.body
 		if we.Kind == pagefile.WeightFixed && we.Width <= 8 {
@@ -701,27 +751,23 @@ func (c *checker) relData(id uint64, v *relVersion, claim bool) ([]byte, []recor
 		if s.Flags&record.RelWeightInBody != 0 {
 			l, k := binary.Uvarint(body)
 			if k <= 0 || l > record.MaxRelBodyBytes || int(l) > len(body)-k {
-				return nil, nil, "body weight beyond the body"
+				return nil, nil, cr, "body weight beyond the body"
 			}
 			weight, body = body[k:k+int(l)], body[k+int(l):]
 		}
 		block = body
 	}
-	cr := chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(s.Header)}
+	cr = chainReader{c: c, claim: claim, retiredOK: !claim && !c.isLoser(s.Header)}
 	if s.Flags&record.RelPropsChain != 0 {
 		ref, err := record.DecodeChainRef(block)
 		if err != nil || len(block) != record.ChainRefBytes {
-			return nil, nil, "chained property area is not a chain reference"
+			return nil, nil, cr, "chained property area is not a chain reference"
 		}
 		if block, err = cr.ReadChain(c.ctx, ref, id, nil); err != nil {
-			return nil, nil, fmt.Sprintf("property chain: %v", err)
+			return nil, nil, cr, fmt.Sprintf("property chain: %v", err)
 		}
 	}
-	props, err := record.DecodeProps(c.ctx, block, id, cr, nil)
-	if err != nil {
-		return nil, nil, fmt.Sprintf("properties: %v", err)
-	}
-	return weight, props, ""
+	return weight, block, cr, ""
 }
 
 // loadNodes resolves every in-use node to its latest committed version and
@@ -743,7 +789,7 @@ func (c *checker) loadNodes() error {
 		if v.slot.Header.Has(record.FlagHasDyn) {
 			c.claimRun(v.slot.DynRef, r.id)
 		}
-		nb, labels, props, reason := c.nodeData(r.id, v, true)
+		nb, labels, props, reason := c.nodeData(r.id, v)
 		if reason != "" {
 			c.addPage(KindProperty, pagefile.FileKindNodes, r.page, int64(r.off), "node %d: %s", r.id, reason)
 			continue
@@ -788,7 +834,7 @@ func (c *checker) loadRels() error {
 		if v.slot.Header.Has(record.FlagHasDyn) {
 			c.claimRun(v.slot.DynRef, r.id)
 		}
-		weight, props, reason := c.relData(r.id, &v, true)
+		weight, props, reason := c.relData(r.id, &v)
 		if reason != "" {
 			c.addPage(KindProperty, pagefile.FileKindRels, r.page, int64(r.off), "relationship %d: %s", r.id, reason)
 			continue
