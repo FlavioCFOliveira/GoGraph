@@ -4,7 +4,9 @@ package paged_test
 // to the log itself. It commits as a whole or not at all, whatever cuts it, and it holds up
 // other commits only while it is written.
 //
-// Layer: short (a sample of the crash points); soak (every point, more disks).
+// Layer: short (a sample of the crash points); soak (every point, more disks). Under the race
+// detector the redo of the counters of one large commit takes about a minute, so the tests that
+// recover a store do less there; what they check does not depend on a schedule.
 
 import (
 	"context"
@@ -95,6 +97,9 @@ func TestLargeCommit_Crash(t *testing.T) {
 	r := env.Rand()
 	kinds := []string{"kill", "power failure", "power failure, sectors in any order"}
 	sizes := []int{0, big4060, 0, 0, big4060, 0} // commit 0 is there before the first cut
+	if raceEnabled {
+		sizes = []int{0, big4060, 0}
+	}
 	run := func(cut int64, kind string) (ops int64) {
 		what := fmt.Sprintf("%s at change %d", kind, cut)
 		d, dir := disk4044(t, env)
@@ -179,6 +184,10 @@ func TestLargeCommit_Crash(t *testing.T) {
 		}
 		return ops
 	}
+	if raceEnabled {
+		run(1+r.Int64N(6), testfw.Pick(r, kinds))
+		return
+	}
 	all := run(0, kinds[1])
 	if all < 10 {
 		t.Fatalf("only %d changes: too few to cut", all)
@@ -213,7 +222,10 @@ func TestLargeCommit_FullDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := o.Paged()
-	const commits = 8
+	commits := 8
+	if raceEnabled {
+		commits = 4
+	}
 	want := map[int]int{} // commit: counters
 	check := func() {
 		t.Helper()
@@ -246,9 +258,12 @@ func TestLargeCommit_FullDisk(t *testing.T) {
 			continue
 		}
 		n := big4060 * env.Rand().IntN(2)
-		if k%4 == 2 {
+		switch {
+		case k%4 == 2:
 			n = big4060
 			leave(recordBytes + 1<<20)
+		case raceEnabled:
+			n = 0
 		}
 		if err := commit4060(ctx, g, k, n); err != nil {
 			t.Fatalf("commit %d of %d counters: %v", k, n, err)
@@ -259,6 +274,9 @@ func TestLargeCommit_FullDisk(t *testing.T) {
 	check()
 	if err := o.CloseCtx(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if raceEnabled {
+		return
 	}
 	if o, err = open4060(ctx, newLife3992(env.Fork(), 0, nil), d, dir); err != nil {
 		t.Fatal(err)
@@ -412,7 +430,10 @@ func TestLargeCommit_ManyTypes(t *testing.T) {
 		o.WALBufferBytes, o.MemoryBudgetBytes, o.UndoSpaceLimit, o.MaxTxUndoBytes = wal.MinBufferBytes, 0, 0, 0
 	}), storetest.WithSuppress(engcfg.ChoiceTinyCache))
 	g := s.Graph()
-	const types = 14_000 // each changes 5 counters: E, D twice, T and the dense degree
+	types := 14_000 // each changes 5 counters: E, D twice, T and the dense degree
+	if raceEnabled {
+		types = 1400
+	}
 	var hub uint64
 	if err := g.Update(ctx, func(tx *paged.Tx[int, int64]) (err error) {
 		hub, err = tx.CreateNode(ctx, []string{"H"}, nil)
@@ -440,7 +461,7 @@ func TestLargeCommit_ManyTypes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("delete of a node with %d types: %v", types, err)
 	}
-	if deltas < big4060 {
+	if deltas < big4060 && !raceEnabled {
 		t.Errorf("only %d counters changed: the record fits the buffer", deltas)
 	}
 	tx, err := g.Begin(ctx)
