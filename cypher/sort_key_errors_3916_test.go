@@ -185,7 +185,7 @@ func TestPercentileArgumentError_3916(t *testing.T) {
 			{"(x, null)", "InvalidArgumentType"},
 			{"(x, 'a')", "InvalidArgumentType"},
 			{"(x, true)", "InvalidArgumentType"},
-			{"(x)", "InvalidArgumentType"},
+			{"(x)", "InvalidNumberOfArguments"},
 			{"(x, 2)", "NumberOutOfRange"},
 		} {
 			stmt := "UNWIND [1, 2] AS x RETURN " + fn + c[0] + " AS p"
