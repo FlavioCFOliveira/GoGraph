@@ -17,6 +17,14 @@ func ReplayOps[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], c
 		return err
 	}
 	r := newReplayer(b, 0, cons)
+	for _, ops := range txns {
+		for i := range ops {
+			switch ops[i].Kind {
+			case txn.OpSetEdgeLabel, txn.OpSetEdgeProperty, txn.OpDelEdgeProperty, txn.OpRemoveEdge:
+				r.byPair = true
+			}
+		}
+	}
 	if window > 0 {
 		r.window = window
 	}

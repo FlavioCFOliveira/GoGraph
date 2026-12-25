@@ -23,8 +23,8 @@ import (
 //   - none passes the deletion of its node. A relationship needs no such rule: its handle
 //     names nothing before it is created, and [replayer.collect] leaves out what comes after
 //     its deletion;
-//   - an operation without a handle names a relationship by its endpoints, so no property
-//     operation passes it;
+//   - the operations that name relationships by their endpoints are not among them: the
+//     replayer has made operations by handle of them (pairs.go);
 //   - a constraint makes the order between entities matter, as when one node gives up a
 //     unique value and another one takes it. So an operation on a constrained property key
 //     keeps its place, and none passes it.

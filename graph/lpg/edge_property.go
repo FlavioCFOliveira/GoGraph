@@ -29,6 +29,10 @@ func (g *Graph[N, W]) SetEdgeProperty(src, dst N, key string, value PropertyValu
 // relationship in traversal order winning a key. A transaction reads its own
 // writes through [Graph.WriterViewOf].
 //
+// Which of them is the later one is fixed within a snapshot, and is not the order of their
+// creation: v0.19.0 gave the value of the newest one. Where the values can differ, read one
+// relationship with [Graph.EdgePropertyByHandle].
+//
 // It is lossy: a storage failure reads as not set (see the package
 // documentation). [Graph.EdgePropertyCtx] returns the failure.
 func (g *Graph[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue, bool) {
@@ -90,7 +94,8 @@ func (g *Graph[N, W]) DelEdgeProperty(src, dst N, key string) error {
 // EdgeProperties returns the properties of the directed edge (src, dst) at the
 // newest committed state; nil when it has none or does not exist. When several
 // relationships connect the pair, the result is the union of their properties,
-// a later relationship in traversal order winning a key. A transaction reads
+// a later relationship in traversal order winning a key: see
+// [Graph.GetEdgeProperty] for that order. A transaction reads
 // its own writes through [Graph.WriterViewOf].
 //
 // It is lossy: a storage failure reads as nil (see the package documentation).

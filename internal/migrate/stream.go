@@ -77,6 +77,10 @@ type pipeline[N comparable, W any] struct {
 	// compat reports a history written before rmp #3138, whose folding also
 	// compares the two directions' pair properties.
 	compat bool
+	// pairTyped reports a relationship whose type comes from an operation on its pair.
+	pairTyped bool
+	// overflow reports a second type of a pair.
+	overflow bool
 }
 
 // streamBatch is the number of records one reader call returns.

@@ -298,7 +298,7 @@ func (v *ReadView[N, W]) EdgeProperties(src, dst N) map[string]PropertyValue {
 }
 
 // ForEachEdgeProperty streams the pair's coalesced properties at this view's
-// instant.
+// instant, as [Graph.GetEdgeProperty] takes them from several relationships.
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
@@ -309,7 +309,7 @@ func (v *ReadView[N, W]) ForEachEdgeProperty(src, dst N, visit func(name string,
 }
 
 // GetEdgeProperty returns the pair's coalesced value under key at this view's
-// instant.
+// instant, as [Graph.GetEdgeProperty] takes it from several relationships.
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).

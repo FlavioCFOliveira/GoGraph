@@ -69,6 +69,13 @@ no second type on a relationship. Address a relationship by its handle.
 - An error that wraps `lpg.ErrBackendUnsupported` or `lpg.ErrRelTypeImmutable`: `Graph.SetEdgeLabelAt`,
   `SetEdgePropertyAt`, `RemoveEdgeInstance`, `SetEdgeRelTypeAtSlotByID`, `AddEdgeRelTypeOverflowByID`, and
   `AddEdgeHIfAbsent` with a handle other than 0 that the pair does not have.
+- Several relationships between two nodes have no order of creation. `Graph.RemoveEdge`, `WriteView.RemoveEdge` and
+  `txn.Tx.RemoveEdge` deleted the oldest one; they delete one that is fixed within a snapshot. `GetEdgeProperty`,
+  `EdgeProperties` and the other readers of a pair gave the value of the newest one that has the key; where the values
+  differ they give that of one of them. Use the methods by handle, or find the relationship by a property of your own.
+  The migration applies the old log in the old order.
+- `SetEdgeLabel` of a pair types the relationships that the same `txn.Tx` created without a type. It fails where it would
+  change the type of a relationship that exists, or give a second one.
 - Always an empty result: `Graph.EdgeLabelsAt`, `EdgeLabelsAtAsOf`, `EdgePropertiesAt`, `EdgePropertiesAtAsOf`;
   `ReadView.EdgeLabelsAt`, `EdgePropertiesAt`, `EdgeWeight`, `OutDegreeByTypeBoundedByID`.
 

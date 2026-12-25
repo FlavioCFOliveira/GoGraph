@@ -276,9 +276,15 @@ func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
 }
 
 // RemoveEdge deletes one relationship from src to dst, the first in traversal
-// order; it is a no-op when there is none. It runs as one
-// implicit storage transaction (see the package documentation) and returns the
-// store's error.
+// order; it is a no-op when there is none.
+//
+// That order is fixed within a snapshot, and is not the order of creation: v0.19.0 deleted the
+// oldest of several relationships. The one it deletes is not the one whose value
+// [Graph.GetEdgeProperty] prefers, which is the last. To delete a certain one use
+// [Graph.RemoveEdgeByHandle].
+//
+// It runs as one implicit storage transaction (see the package documentation)
+// and returns the store's error.
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 
 	return g.backend.RemoveEdge(src, dst)
@@ -440,10 +446,11 @@ func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 
 }
 
-// SetEdgeLabel re-asserts type name on every relationship from src to dst. A
-// relationship's type is fixed at creation, so the call refuses with an error
-// wrapping [ErrRelTypeImmutable] when one of them has another type, and is a
-// no-op when there is none or every one already has type name.
+// SetEdgeLabel re-asserts type name on the relationships from src to dst. It
+// is a no-op when there is none, or when one has type name and none is without a
+// type. A relationship's type is fixed at creation, so the call refuses with an
+// error wrapping [ErrRelTypeImmutable] in every other case, where v0.19.0 typed the
+// relationships without a type, or gave the pair a second one.
 //
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error.

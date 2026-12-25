@@ -680,6 +680,7 @@ func build[N comparable, W any](ctx context.Context, cfg *Config[N, W], g *gate[
 	if err != nil {
 		return fmt.Errorf("migrate: bulk build: %w", violation(g.tail.Constraints, cfg.Codec, err))
 	}
+	g.tail.PairTyped, g.tail.Split, g.tail.SecondType = p.pairTyped || p.overflow, rep.SplitRels > 0, p.overflow
 	if err := checkManifestCounts(g.tcfg.Manifest, p.read, rep.Nodes); err != nil {
 		return err
 	}

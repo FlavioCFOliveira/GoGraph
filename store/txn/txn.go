@@ -820,6 +820,12 @@ func (t *Tx[N, W]) SetNodeLabel(node N, label string) error {
 // The underlying edge must exist at apply time; otherwise the
 // underlying SetEdgeLabel call is a documented no-op.
 //
+// It gives the type to every relationship from src to dst that this transaction created
+// and that has no type. When none of the pair is without a type, it does nothing if one has
+// this type. In every other case the type of a relationship that exists would have to change,
+// and the commit fails with [ErrNotSupportedByPagedStore]: nothing is typed in part. v0.19.0
+// typed such a relationship, or gave the pair a second type.
+//
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when label
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
@@ -1003,7 +1009,14 @@ func (t *Tx[N, W]) DelNodeProperty(node N, propKey string) error {
 	return nil
 }
 
-// RemoveEdge buffers a RemoveEdge(src, dst) operation.
+// RemoveEdge buffers a RemoveEdge(src, dst) operation: it deletes one relationship from
+// src to dst, and nothing when there is none.
+//
+// Of several relationships, do not rely on which one it deletes. v0.19.0 deleted the oldest;
+// this store does not record their order. It takes the first in traversal order, as
+// lpg.Graph.RemoveEdge does and always the same one within a snapshot, and one that this
+// transaction created only when there is no other. It is not the one whose value the readers of
+// the pair prefer, which is the last. To delete a certain one use [Tx.RemoveEdgeByHandle].
 func (t *Tx[N, W]) RemoveEdge(src, dst N) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1012,7 +1025,9 @@ func (t *Tx[N, W]) RemoveEdge(src, dst N) error {
 	return nil
 }
 
-// SetEdgeProperty buffers a SetEdgeProperty(src, dst, propKey, value) operation.
+// SetEdgeProperty buffers a SetEdgeProperty(src, dst, propKey, value) operation: it sets the
+// property on every relationship from src to dst, those that this transaction created
+// included, and does nothing when there is none. [Tx.SetEdgePropertyByHandle] sets it on one.
 //
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
@@ -1031,7 +1046,9 @@ func (t *Tx[N, W]) SetEdgeProperty(src, dst N, propKey string, value lpg.Propert
 	return nil
 }
 
-// DelEdgeProperty buffers a DelEdgeProperty(src, dst, propKey) operation.
+// DelEdgeProperty buffers a DelEdgeProperty(src, dst, propKey) operation: it removes the
+// property from every relationship from src to dst. [Tx.DelEdgePropertyByHandle] removes it
+// from one.
 //
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at

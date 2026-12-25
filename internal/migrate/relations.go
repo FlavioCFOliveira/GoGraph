@@ -283,6 +283,7 @@ func (p *pipeline[N, W]) scanRecord(st *scanState, body []byte) error {
 		switch kind {
 		case kindOverflow:
 			sd.overflow[r.str()] = struct{}{}
+			p.overflow = true
 		case kindUnion:
 			sd.union[r.str()] = struct{}{}
 		case kindPairProp:
@@ -302,6 +303,7 @@ func (p *pipeline[N, W]) scanRecord(st *scanState, body []byte) error {
 				sd.union[name] = struct{}{}
 			case name != sd.first:
 				sd.overflow[name] = struct{}{}
+				p.overflow = true
 			}
 		default:
 			return fmt.Errorf("%w: pair fact kind %d", ErrScratchCorrupt, kind)
@@ -427,11 +429,15 @@ func (st *scanState) cellType(dir byte, hasCell bool, cell string) (string, bool
 
 // sideTypes appends to dst the types the previous engine reported for one
 // slot of direction dir of the current handle group, unfolded.
-func (p *pipeline[N, W]) sideTypes(st *scanState, dir byte, hasCell bool, cell string, dst []string) []string {
+func (p *pipeline[N, W]) sideTypes(st *scanState, dir byte, hasCell bool, cell string, dst []string) (types []string) {
 	sd := &st.sides[dir]
 	if hr := &st.hr[dir]; hr.valid && len(hr.labels) > 0 {
+		if t, ok := st.cellType(dir, hasCell, cell); ok && t != "" {
+			p.pairTyped = true // both an operation by its handle and one on its pair gave it a type
+		}
 		return append(dst, hr.labels...)
 	}
+	defer func(n int) { p.pairTyped = p.pairTyped || len(types) > n }(len(dst))
 	if st.handle != 0 {
 		if t, ok := st.cellType(dir, hasCell, cell); ok {
 			dst = append(dst, t)
@@ -514,6 +520,7 @@ func (p *pipeline[N, W]) foldGroup(st *scanState) error {
 		for t := range overflow {
 			types = append(types, t)
 		}
+		p.pairTyped = p.pairTyped || len(types) > 0
 	}
 	st.types = types
 	merged := st.props[:0]

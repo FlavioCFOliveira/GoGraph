@@ -29,6 +29,7 @@ with `migrate.ErrNotFound`.
 | Node and relationship ids change | The paged store assigns dense ids. `id(n)` and `id(r)` differ from the source; every relationship keeps its endpoints, type, weight and properties. Applications that persisted ids outside the store must re-resolve them by key or property. | — |
 | Ids and relationship handles are used again | v0.19.0 never gave the id of a deleted node or relationship, or the handle of a deleted relationship, to a new one. The paged store does. A program that keeps ids or handles beyond the transaction that read them can read, change or delete another element without an error. Find elements by a property with a UNIQUE constraint instead. | — |
 | Multi-typed relationships are split | A relationship the previous engine reported with several types becomes one relationship per type, each with the same endpoints, weight and properties. | `split_rels`, `split_added_rels` |
+| Parallel relationships have no order | v0.19.0 kept the relationships between two nodes in the order of their creation, and its Go methods that name a relationship by its two nodes used it: `RemoveEdge(a, b)` deleted the oldest one, and `GetEdgeProperty(a, b, k)` gave the value of the newest one that has `k`. The paged store does not record the order: both take a relationship that is the same within a snapshot and need not be the oldest or the newest. A program that has several relationships between two nodes should name one by its handle, or find it by a property of its own. The migration itself applies the records of the old log in the old order. Cypher is not affected. | — |
 | Relationships without a live endpoint are dropped | A snapshot relationship whose endpoint is no live node is not carried over; the previous engine resolved no such relationship. | `dropped_rels` |
 | Legacy undirected stores become directed | Each undirected edge becomes one directed relationship. If its two directions hold different values, the migration is refused (`migrate.ErrLegacyMirrorConflict`). | — |
 
@@ -127,8 +128,11 @@ These records are still replayed one at a time, each with a new version of the w
 relationship:
 
 * labels added and removed;
-* values of a property key that has a constraint;
-* values of a relationship that the log names by its endpoints and not by a handle.
+* values of a property key that has a constraint.
+
+A record that names relationships by their two nodes, which only the Go API wrote, applies to
+the relationships that v0.19.0 applied it to: a value to all of them, a removal to the oldest,
+a type to those without one.
 
 For a node that has very many values and very many of these records in the tail, make a checkpoint
 with GoGraph v0.19.0 before the migration
@@ -294,7 +298,14 @@ least one committed transaction and one of these holds:
 * the store is a legacy simple-graph store;
 * the history was written before rmp #3138;
 * the snapshot records no WAL redo position;
-* the tail creates or drops a constraint.
+* the tail creates or drops a constraint;
+* a record of the tail gives a relationship a second type, or a type to one that has another. Only the
+  Go API could write it: `SetEdgeLabel` on a pair of nodes whose relationships all have
+  other types, `SetEdgeLabelByHandle` with another type, or the removal of one of several
+  relationships whose type `SetEdgeLabel` had set, after which v0.19.0 gave this type to another
+  one of the pair. The same holds for the removals, types and new relationships of such pairs when the
+  snapshot does not say how their types were set. The replay finds this, so the refusal comes
+  after the build of the new store, which is discarded; the old store stays as it was.
 
 An empty tail migrates in every one of these cases. The remedy is therefore to
 fold the tail into the snapshot with the previous engine, then migrate:

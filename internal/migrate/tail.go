@@ -152,6 +152,12 @@ type TailReport struct {
 	MaxCommitTS      uint64
 	SnapshotCommitTS uint64
 	Compat           bool
+	// ByPair is filled by [ScanTail]: the tail names relationships by their endpoints.
+	ByPair bool
+	// PairTyped, Split and SecondType are filled by the build: the snapshot holds a relationship type
+	// that was set on a pair, a relationship with several types, or a second type of a pair
+	// (pairs.go).
+	PairTyped, Split, SecondType bool
 }
 
 // Floor returns the commit-timestamp floor the paged store needs before the
@@ -179,7 +185,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 	}
 	refs := make(map[uint64][]RelRef)
 	created := make(map[uint64]struct{})
-	ddl := 0
+	ddl, byPair := 0, false
 	rep, err := scan(ctx, &cfg, func(_ context.Context, t *legacylog.TailTxn[N, W]) error {
 		for i := range t.Ops {
 			op := &t.Ops[i]
@@ -188,6 +194,8 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 				ddl++
 			case txn.OpAddEdgeH:
 				created[op.Handle] = struct{}{}
+			case txn.OpSetEdgeLabel, txn.OpSetEdgeProperty, txn.OpDelEdgeProperty, txn.OpRemoveEdge:
+				byPair = true
 			case txn.OpSetEdgeLabelByHandle, txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle,
 				txn.OpRemoveEdgeInstanceByHandle, txn.OpRemoveEdgeByHandle:
 				if _, ok := created[op.Handle]; !ok {
@@ -197,7 +205,7 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 		}
 		return nil
 	})
-	rep.Refs, rep.ConstraintDDL = refs, ddl
+	rep.Refs, rep.ConstraintDDL, rep.ByPair = refs, ddl, byPair
 	return rep, err
 }
 
@@ -230,7 +238,8 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // replay of a handle naming no slot changed nothing; it is counted under
 // internal.migrate.ReplayTail.absentHandle. Schema-DDL ops are skipped: the
 // bulk build created the schema after the tail ([TailReport.Constraints],
-// [TailReport.Indexes]).
+// [TailReport.Indexes]). An op that names relationships by their endpoints applies to those
+// that the previous engine's applied to (pairs.go).
 //
 // An op the paged record model cannot express (a relationship-type change, a
 // metadata-only relationship removal) fails the replay with an error wrapping
@@ -258,6 +267,8 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 		g.Components().Clock.RatchetTo(f)
 	}
 	r := newReplayer(backend, len(gate.Refs), cfg.Constraints, gate.Constraints)
+	r.pairTyped, r.split, r.secondType = gate.PairTyped, gate.Split, gate.SecondType
+	r.byPair = gate.ByPair || gate.PairTyped
 	for h, refs := range gate.Refs {
 		if len(refs) == 0 {
 			continue
@@ -267,6 +278,15 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 		r.remap[h] = refs[0].ID
 		if len(refs) > 1 {
 			r.splits[h] = refs
+		}
+		if r.byPair {
+			for _, ref := range refs {
+				k := oldRel{handle: h, age: ref.ID}
+				if ref.Type != "" {
+					k.state = r.snapshotState()
+				}
+				r.known[ref.ID] = k
+			}
 		}
 	}
 	rep, err := scan(ctx, &cfg, r.collect)
@@ -378,11 +398,9 @@ type replayer[N comparable, W any] struct {
 	// first).
 	splits map[uint64][]RelRef
 	// inBatch maps the old handle of each relationship the window creates to its local
-	// handle; localOld is the inverse, indexed by the local sequence minus one.
-	inBatch  map[uint64]uint64
-	localOld []uint64
-	// pairs holds the ends of the relationships of localOld.
-	pairs [][2]N
+	// handle, and local holds these relationships, by the local sequence minus one.
+	inBatch map[uint64]uint64
+	local   []*localRel[N]
 	// cons are the constraints of the store.
 	cons []legacylog.ConstraintRecord
 	// ops is the window: the operations of old transactions first to last that are not
@@ -392,6 +410,22 @@ type replayer[N comparable, W any] struct {
 	size, txns  int
 	window      int // the size from which the window is committed
 	first, last oldTxn
+	old         oldTxn // the transaction that is read
+	committing  bool   // an error is that of a commit, which names its transactions
+
+	// What the operations on pairs need (pairs.go). byPair reports that there are any, or that
+	// a removal can have the effect of one; without them the rest stays empty.
+	byPair, pairTyped, split, secondType bool
+	// creations counts the relationships the tail created.
+	creations uint64
+	// known holds, by their ids, the relationships of the store that the tail created or
+	// names by handle; one that is not there is an unnamed one of the snapshot.
+	known map[uint64]oldRel
+	// gone holds the relationships of the store that the window removes, localOf the places
+	// in local of those of a pair, and models the pairs the window asked for.
+	gone    map[uint64]struct{}
+	localOf map[[2]N][]int
+	models  map[[2]N][]*pairRel
 }
 
 // newReplayer returns a replayer that knows no relationship yet, with room for refs, of a
@@ -404,6 +438,10 @@ func newReplayer[N comparable, W any](b *pagedcommit.Backend[N, W], refs int, se
 		inBatch: make(map[uint64]uint64),
 		order:   newOrderer[N, W](sets...),
 		cons:    slices.Concat(sets...),
+		known:   make(map[uint64]oldRel),
+		gone:    make(map[uint64]struct{}),
+		localOf: make(map[[2]N][]int),
+		models:  make(map[[2]N][]*pairRel),
 	}
 }
 
@@ -418,80 +456,15 @@ func (r *replayer[N, W]) collect(ctx context.Context, t *legacylog.TailTxn[N, W]
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ops, before := r.ops, len(r.ops)
-	for i := range t.Ops {
-		op := t.Ops[i]
-		switch op.Kind {
-		case txn.OpCreateConstraint, txn.OpDropConstraint, txn.OpCreateIndex, txn.OpDropIndex:
-			continue
-		case txn.OpAddEdgeH:
-			r.localOld = append(r.localOld, op.Handle)
-			r.pairs = append(r.pairs, [2]N{op.Src, op.Dst})
-			local := localHandleBit | uint64(len(r.localOld))
-			r.inBatch[op.Handle] = local
-			op.Handle = local
-		case txn.OpSetEdgeLabelByHandle, txn.OpRemoveEdgeInstanceByHandle:
-			h, ok := r.resolve(op.Handle)
-			if !ok {
-				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
-				continue
-			}
-			if refs, split := r.splits[op.Handle]; split && op.Kind == txn.OpSetEdgeLabelByHandle {
-				for _, ref := range refs {
-					if ref.Type == op.Label {
-						h = ref.ID
-						break
-					}
-				}
-			}
-			op.Handle = h
-		case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle, txn.OpRemoveEdgeByHandle:
-			h, ok := r.resolve(op.Handle)
-			if !ok {
-				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
-				continue
-			}
-			refs, split := r.splits[op.Handle]
-			if op.Kind == txn.OpRemoveEdgeByHandle {
-				// The previous engine logged a removal with a pair that the handle is not
-				// of, and removed nothing. It refused the other operations by handle then,
-				// so the log holds none of them (rmp #4077).
-				ok, err := r.joins(ctx, &op, h)
-				if err != nil {
-					return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
-				}
-				if !ok {
-					metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
-					continue
-				}
-				// An operation after it names no relationship.
-				delete(r.inBatch, op.Handle)
-				delete(r.remap, op.Handle)
-				delete(r.splits, op.Handle)
-			}
-			if split {
-				for _, ref := range refs {
-					op.Handle = ref.ID
-					ops = append(ops, op)
-				}
-				continue
-			}
-			op.Handle = h
-		}
-		ops = append(ops, op)
-	}
-	r.ops = ops
 	metrics.IncCounter("internal.migrate.ReplayTail.txns", 1)
-	if len(ops) == before {
-		return nil
-	}
-	r.last = oldTxn{t.TxnSeq, t.Frame}
-	r.txns++
-	if r.txns == 1 {
-		r.first = r.last
-	}
-	for i := before; i < len(ops); i++ {
-		r.size += opSize(&ops[i])
+	r.old = oldTxn{t.TxnSeq, t.Frame}
+	for i := range t.Ops {
+		if err := r.add(ctx, t.Ops[i]); err != nil {
+			if r.committing {
+				return err // it names its transactions
+			}
+			return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
+		}
 	}
 	if r.size < r.window {
 		return nil
@@ -499,11 +472,122 @@ func (r *replayer[N, W]) collect(ctx context.Context, t *legacylog.TailTxn[N, W]
 	return r.commit(ctx)
 }
 
+// push adds op to the window.
+func (r *replayer[N, W]) push(op *txn.Op[N, W]) {
+	if len(r.ops) == 0 {
+		r.first, r.txns = r.old, 0
+	}
+	if r.txns == 0 || r.last != r.old {
+		r.txns++
+	}
+	r.last = r.old
+	r.ops = append(r.ops, *op)
+	r.size += opSize(op)
+}
+
+// add adds what one operation of an old transaction does to the window.
+func (r *replayer[N, W]) add(ctx context.Context, op txn.Op[N, W]) error {
+	pair := [2]N{op.Src, op.Dst}
+	switch op.Kind {
+	case txn.OpCreateConstraint, txn.OpDropConstraint, txn.OpCreateIndex, txn.OpDropIndex:
+		return nil
+	case txn.OpAddEdge:
+		var zero W
+		op.Weight = zero
+		if err := r.createdRel(ctx, &op, 0); err != nil {
+			return err
+		}
+	case txn.OpAddEdgeWeighted:
+		if err := r.createdRel(ctx, &op, 0); err != nil {
+			return err
+		}
+	case txn.OpAddEdgeH:
+		if err := r.createdRel(ctx, &op, op.Handle); err != nil {
+			return err
+		}
+	case txn.OpSetEdgeProperty, txn.OpDelEdgeProperty:
+		return r.pairProps(ctx, op)
+	case txn.OpSetEdgeLabel:
+		return r.typePair(ctx, pair, op.Label)
+	case txn.OpRemoveEdge:
+		return r.removeFirst(ctx, op)
+	case txn.OpSetEdgeLabelByHandle, txn.OpRemoveEdgeInstanceByHandle:
+		h, ok := r.resolve(op.Handle)
+		if !ok {
+			metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+			return nil
+		}
+		refs, split := r.splits[op.Handle]
+		if split && op.Kind == txn.OpSetEdgeLabelByHandle {
+			if r.pairTyped {
+				// It took the types that the pair had given to the relationship from it.
+				return fmt.Errorf("%w: a type for one of the relationships of several types", ErrTailNeedsOldRecovery)
+			}
+			for _, ref := range refs {
+				if ref.Type == op.Label {
+					h = ref.ID
+					break
+				}
+			}
+		}
+		old := op.Handle
+		op.Handle = h
+		if op.Kind == txn.OpSetEdgeLabelByHandle && !split {
+			if done, err := r.typeByHandle(ctx, &op, old); done || err != nil {
+				return err
+			}
+		}
+	case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle, txn.OpRemoveEdgeByHandle:
+		h, ok := r.resolve(op.Handle)
+		if !ok {
+			metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+			return nil
+		}
+		refs, split := r.splits[op.Handle]
+		if op.Kind == txn.OpRemoveEdgeByHandle {
+			// The previous engine logged a removal with a pair that the handle is not
+			// of, and removed nothing. It refused the other operations by handle then,
+			// so the log holds none of them (rmp #4077).
+			ok, err := r.joins(ctx, &op, h)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
+				return nil
+			}
+			// An operation after it names no relationship.
+			delete(r.inBatch, op.Handle)
+			delete(r.remap, op.Handle)
+			delete(r.splits, op.Handle)
+		}
+		if !split {
+			refs = []RelRef{{ID: h}}
+		}
+		for _, ref := range refs {
+			op.Handle = ref.ID
+			r.push(&op)
+			if op.Kind != txn.OpRemoveEdgeByHandle {
+				continue
+			}
+			if !r.byPair {
+				r.removedRel(pair, ref.ID)
+			} else if err := r.giveBack(ctx, pair, ref.ID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	r.push(&op)
+	return nil
+}
+
 // commit replays the window as one paged transaction and empties it.
 func (r *replayer[N, W]) commit(ctx context.Context) error {
 	if len(r.ops) == 0 {
 		return nil
 	}
+	r.committing = true
 	r.sorted = r.order.order(r.sorted[:0], r.ops)
 	err := r.backend.CommitOpsCreated(ctx, r.sorted, r.created)
 	if cap(r.ops) > maxKeptOps {
@@ -525,10 +609,17 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 		}
 		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", r.last.seq, r.last.frame, err)
 	}
+	for id := range r.gone {
+		delete(r.known, id)
+	}
+	clear(r.gone)
+	clear(r.localOf)
+	clear(r.models)
 	clear(r.inBatch)
-	clear(r.pairs)
-	r.localOld, r.pairs = r.localOld[:0], r.pairs[:0]
+	clear(r.local)
+	r.local = r.local[:0]
 	r.size, r.txns = 0, 0
+	r.committing = false
 	return nil
 }
 
@@ -536,7 +627,7 @@ func (r *replayer[N, W]) commit(ctx context.Context) error {
 // returned.
 func (r *replayer[N, W]) joins(ctx context.Context, op *txn.Op[N, W], h uint64) (bool, error) {
 	if h&localHandleBit != 0 {
-		return r.pairs[h&^localHandleBit-1] == [2]N{op.Src, op.Dst}, nil
+		return r.localAt(h).pair == [2]N{op.Src, op.Dst}, nil
 	}
 	// It is in the store since an earlier window, and so are its ends.
 	return r.backend.Joins(ctx, op.Src, op.Dst, h)
@@ -558,8 +649,14 @@ func (r *replayer[N, W]) resolve(h uint64) (uint64, bool) {
 // created under local handle local.
 func (r *replayer[N, W]) created(local, id uint64) {
 	seq := local &^ localHandleBit
-	if local&localHandleBit == 0 || seq == 0 || seq > uint64(len(r.localOld)) {
+	if local&localHandleBit == 0 || seq == 0 || seq > uint64(len(r.local)) {
 		return
 	}
-	r.remap[r.localOld[seq-1]] = id
+	l := r.localAt(local)
+	if l.old != 0 {
+		r.remap[l.old] = id
+	}
+	if r.byPair {
+		r.known[id] = oldRel{handle: l.old, age: l.age, state: l.state}
+	}
 }

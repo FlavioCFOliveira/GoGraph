@@ -82,7 +82,8 @@ func (g *Graph[N, W]) NodePropertyCtx(ctx context.Context, n N, key string) (Pro
 
 // EdgePropertiesCtx returns the properties of the directed edge (src, dst),
 // nil when it has none or does not exist; for parallel edges the union of
-// their properties, a later relationship in traversal order winning a key.
+// their properties, a later relationship in traversal order winning a key: see
+// [Graph.GetEdgeProperty] for that order.
 // Read failures as [Graph.NodeLabelsCtx].
 //
 // Safe for concurrent use.
@@ -602,18 +603,25 @@ func bwDelEdgeProperty[N comparable, W any](ctx context.Context, w BackendWriter
 	return nil
 }
 
-// bwSetEdgeLabel re-asserts type name on every relationship from src to dst:
-// [ErrRelTypeImmutable] when one has another type; a no-op when there is none
-// or every one already has it.
+// bwSetEdgeLabel re-asserts type name on the relationships from src to dst: a
+// no-op when there is none, or when one has type name and none is without a
+// type; [ErrRelTypeImmutable] otherwise, where the type would have to change.
 func bwSetEdgeLabel[N comparable, W any](ctx context.Context, w BackendWriter[N, W], src, dst N, name string) error {
 	rels, err := bwPairRels(ctx, w, src, dst)
 	if err != nil {
 		return err
 	}
+	has := len(rels) == 0
 	for _, rel := range rels {
-		if rel.Type != name {
-			return fmt.Errorf("%w: relationship %d has type %q, not %q", ErrRelTypeImmutable, rel.Handle, rel.Type, name)
+		switch rel.Type {
+		case name:
+			has = true
+		case "":
+			return fmt.Errorf("%w: relationship %d has no type, not %q", ErrRelTypeImmutable, rel.Handle, name)
 		}
+	}
+	if !has {
+		return fmt.Errorf("%w: none of the %d relationships of the pair has type %q", ErrRelTypeImmutable, len(rels), name)
 	}
 	return nil
 }

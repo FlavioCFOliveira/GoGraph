@@ -485,8 +485,8 @@ func TestHandles_MapAsDocumented(t *testing.T) {
 
 // TestStore_LocalHandles: on a paged store Tx.AddEdge mints a local handle
 // per edge, so two AddEdge of one pair in one transaction create two
-// relationships, and a pair op after them addresses the first relationship
-// from src to dst the transaction sees (or the pending creation).
+// relationships, and a property op on the pair after them reaches both, while
+// the type before the second one stays that of the first.
 func TestStore_LocalHandles(t *testing.T) {
 	t.Parallel()
 	e := openEnv(t)
@@ -508,7 +508,7 @@ func TestStore_LocalHandles(t *testing.T) {
 	sameLines(t, "local handles", []string{
 		"N a [] {}",
 		"N b [] {}",
-		"R a-[T]->b w=1 {}",
+		"R a-[T]->b w=1 {k=i1}",
 		"R a-[]->b w=2 {k=i1}",
 	}, st.lines)
 	checkCounts(t, e.g, st)

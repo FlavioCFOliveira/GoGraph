@@ -1,0 +1,36 @@
+A A ^ A' A N | RH:3' R
+   a->b [2::{} 4::{}] pair {} types []
+A' ^ | SH:1:k' H S:l H L:M N R* D:k S:l
+   a->b [2:M:{l=3} 3:M:{l=3}] pair {} types []; b->a [1::{k=1}] pair {} types []
+R ^ A L:K H | S:k A H L:K S:k' S:k A* L:K* R N
+   a->b [2:K:{k=3} 3:K:{k=3} 4:K:{k=3}] pair {} types []; a->a [5:K:{}] pair {} types []
+H* ^ LH:1:M* R A L:M H R D:k S:k S:k' RH:2 A' S:l* R A L:K A L:K
+   a->b [5:K:{} 6:K:{}] pair {} types []; b->a [4::{}] pair {} types []; a->a [1:M:{l=3}] pair {} types []
+R | A S:k | H S:k SH:1:k SH:1:l H* SH:1:k ^ R' N R* D:k*
+   a->b [1::{k=5,l=4} 2::{k=2}] pair {} types []
+S:l D:k ^ S:k H R* S:k H S:k A R H A* L:M*
+   a->b [2::{k=4} 3::{} 4::{}] pair {} types []; a->a [5:M:{}] pair {} types []
+A R* ^ S:k* | D:l* | S:l* S:k H L:M R
+   a->b [2:M:{}] pair {} types []
+A ^ A L:M H S:k R N N | R H H D:l N H' L:M'
+   a->b [3:M:{k=1} 4::{} 5::{}] pair {} types []; b->a [6:M:{}] pair {} types []
+A | R S:l S:l* ^ D:l R A L:K S:l'
+   a->b [2:K:{}] pair {} types []
+S:k* ^ A L:M R RH:1 L:K D:l N H S:k
+   a->b [2::{k=2}] pair {} types []
+H A S:l D:l' ^ H' L:K' R R N N R' | H L:K
+   a->b [4:K:{}] pair {} types []
+S:k S:l ^ H L:M R' LH:1:M H SH:2:k R H L:K
+   a->b [2:M:{k=3} 3:K:{}] pair {} types []
+D:k S:k S:l R H LH:1:K H' A R ^ L:K* | R D:k'
+   b->a [2::{}] pair {} types []
+S:k ^ N D:k R D:k H R S:l H L:M A L:M H S:k D:k
+   a->b [2:M:{} 3:M:{} 4::{}] pair {} types []
+N ^ S:l H L:M A* S:k' D:k | H L:M H L:K SH:1:l S:l R'
+   a->b [1:M:{l=4} 3:M:{l=4} 4:K:{l=4}] pair {} types []; a->a [2::{}] pair {} types []
+A ^ A L:K D:l S:k' R N S:l S:k RH:2 S:l S:k RH:1 D:l S:k*
+   a->b [2:K:{k=5}] pair {} types []
+S:k H R D:l' S:l S:l ^ R A' A' L:M' D:l D:l | A A* L:K*
+   a->b [4::{}] pair {} types []; b->a [2:M:{} 3:M:{}] pair {} types []; a->a [5:K:{}] pair {} types []
+S:l ^ | A' L:K' S:k R S:l* D:k A* | N S:l* D:k H R
+   b->a [1:K:{}] pair {} types []; a->a [2::{l=4}] pair {} types []
