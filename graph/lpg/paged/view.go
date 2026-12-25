@@ -287,8 +287,9 @@ func (v *ReadView[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) 
 // Neighbours implements graph.View: the out-neighbours of n at the view's
 // snapshot and each connecting relationship's weight, in traversal order
 // (type, then neighbour, then relationship id). Neighbours without a user key
-// are skipped: graph.View addresses nodes by key. A failed read stops the
-// iteration and is reported by [ReadView.Err].
+// are skipped: graph.View addresses nodes by key. A failed read or a revoked
+// snapshot stops the iteration and is reported by [ReadView.Err]; every value
+// is checked before it is handed out, so the caller may stop at any of them.
 func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 	return func(yield func(N, W) bool) {
 		if err := v.check(ctx); err != nil {
@@ -301,6 +302,7 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 			return
 		}
 		if !ok {
+			_ = v.checkRevoked() // recorded for Err: a revoked reader may miss the key (rmp #4078)
 			return
 		}
 		s := v.Snapshot()
@@ -333,7 +335,7 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 				v.PagedReadFailed(err)
 				return
 			}
-			if !yield(key, w) {
+			if v.checkRevoked() != nil || !yield(key, w) {
 				return
 			}
 		}
@@ -348,7 +350,8 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 // user key, with its node id, in ascending id order (one node scan). Nodes
 // without a user key are skipped, as [ReadView.Neighbours] skips them. A
 // failed read, the cancellation of ctx or a revoked snapshot stops the
-// iteration and is reported by [ReadView.Err].
+// iteration and is reported by [ReadView.Err]; every value is checked before it
+// is handed out, so the caller may stop at any of them.
 func (v *ReadView[N, W]) Nodes(ctx context.Context) iter.Seq2[graph.NodeID, N] {
 	return func(yield func(graph.NodeID, N) bool) {
 		if err := v.check(ctx); err != nil {
@@ -374,7 +377,7 @@ func (v *ReadView[N, W]) Nodes(ctx context.Context) iter.Seq2[graph.NodeID, N] {
 			if !keyed {
 				continue
 			}
-			if !yield(graph.NodeID(id), key) {
+			if v.checkRevoked() != nil || !yield(graph.NodeID(id), key) {
 				return
 			}
 		}
