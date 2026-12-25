@@ -256,7 +256,8 @@ var errAbort = errors.New("test: abort")
 //   - the high-water of every stream covers every txid with a record below P0;
 //   - MaxCommitTS covers every COMMIT below P0;
 //   - per shard, the ATT lists exactly the transactions with a record below
-//     the shard's capture position and no COMMIT or END below it — ABORTING
+//     the shard's capture position, the UNDO_PAGE_INIT that may precede its
+//     TX_BEGIN excepted, and no COMMIT or END below it — ABORTING
 //     with an undo-next when a CLR precedes the capture — each with its
 //     TXHDR and undo chain head.
 func TestPagedRecordModel(t *testing.T) {
@@ -360,7 +361,7 @@ func TestPagedRecordModel(t *testing.T) {
 					}
 				}
 			}
-			if r.pos >= c.capture[stream%shards] {
+			if !begunBelow(r, c.capture[stream%shards]) {
 				continue
 			}
 			st := model[r.txid]
@@ -415,6 +416,14 @@ func TestPagedRecordModel(t *testing.T) {
 	if checked != checkpoints {
 		t.Fatalf("checked %d paged CHECKPOINT records, want %d", checked, checkpoints)
 	}
+}
+
+// begunBelow reports whether r is a record of a transaction that has begun below the capture
+// position. An UNDO_PAGE_INIT is none: it can come before the TX_BEGIN, with which the entry
+// comes (graph/lpg/paged TestCheckpointBeforeTxBegin), and in a transaction that has begun
+// other records come before it.
+func begunBelow(r logRecord, capture uint64) bool {
+	return r.pos < capture && r.typ != wal.RecUndoPageInit
 }
 
 // TestPagedTriggers proves each trigger of the checkpointer: the WAL-size

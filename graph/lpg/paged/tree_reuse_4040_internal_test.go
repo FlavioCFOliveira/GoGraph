@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -434,16 +437,13 @@ func (c *lateRollback) run(t *testing.T, w *reuse4040) {
 			}
 		}
 	}
-	more := 12_000 // so that the rollback is still running when the next index is built
-	if c.crash {
-		more = 4000 // recovery takes longer to read them, and is not faster in undoing them
-	}
-	for range more {
+	for range 100 { // undone first: the rollback is held among them
 		if _, err := tx.CreateNode(w.ctx, []string{"M"}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	txid := tx.TxID()
+	held := holdRollback(t)
 	if c.crash {
 		log := w.g.c.WAL
 		if err := log.SyncGroup(log.InsertPos()); err != nil {
@@ -476,13 +476,14 @@ func (c *lateRollback) run(t *testing.T, w *reuse4040) {
 		return st == mvcc.StatusAborting
 	}
 
+	held.wait(w.ctx, t)
 	if _, live, err := w.g.c.Schema.Committed(w.ctx, id); err != nil {
 		t.Fatal(err)
 	} else if live { // the open has dropped the definition of an unfinished build
 		w.drop(id)
 	}
 	w.g.c.Purger.Drain(w.ctx)
-	if n := w.g.c.schemaPurger.Stats().Waiting; aborting() && n != 1 {
+	if n := w.g.c.schemaPurger.Stats().Waiting; n != 1 {
 		t.Errorf("%d dropped trees wait for the rollback, want 1", n)
 	}
 	key, first := "q", int64(0)
@@ -490,27 +491,44 @@ func (c *lateRollback) run(t *testing.T, w *reuse4040) {
 		key, first = "p", 1_000_000
 	}
 	var next uint32
-	during := aborting()
+	// The rollback goes on beside the build, from the moment the next index has its tree.
+	named := make(chan struct{})
+	watch, stop := context.WithCancel(w.ctx)
+	go func() {
+		defer close(named)
+		defer held.release()
+		for watch.Err() == nil {
+			for def, err := range w.g.c.Schema.All(watch) {
+				if err == nil && def.TreeID != 0 && def.Name == "next" {
+					return
+				}
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	if !aborting() {
+		t.Error("the rollback has ended although it is held")
+	}
 	if c.unique {
 		next, err = w.g.CreateConstraint(w.ctx, ConstraintSpec{Name: "next", Token: "L", PropKey: key, Entity: c.ent, Kind: index.ConstraintUnique})
 	} else {
 		next, err = w.g.CreateIndex(w.ctx, IndexSpec{Name: "next", Token: "L", PropKey: key, Entity: c.ent, Kind: map[record.SchemaEntity]uint8{record.SchemaNodes: 2, record.SchemaRelationships: 4}[c.ent]})
 	}
+	stop()
+	<-named
 	if err != nil {
 		t.Fatal(err)
 	}
-	for aborting() {
-		if err := w.ctx.Err(); err != nil {
-			t.Fatal(err)
+	for deadline := time.Now().Add(30 * time.Second); aborting(); time.Sleep(100 * time.Microsecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the rollback does not end: %+v", w.g.c.Rollback.Stats())
 		}
 	}
 	nd, _, err := w.g.c.Schema.Committed(w.ctx, next)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !during {
-		t.Error("the rollback had ended before the next index was built: the case is not tested")
-	} else if nd.TreeID == tree {
+	if nd.TreeID == tree {
 		t.Errorf("tree id %d was used again during the rollback", tree)
 	}
 	p, ok := w.g.c.Indexes.Property(nd.TreeID)
@@ -567,15 +585,17 @@ func TestTreesWaitForARollback_4040(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for range 60_000 {
+			for range 100 {
 				if _, err := tx.CreateNode(ctx, []string{"M"}, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
 			txid := tx.TxID()
+			held := holdRollback(t)
 			ended, cancel := context.WithCancel(ctx)
 			cancel()
 			_ = tx.Rollback(ended) // reports the end of its context; the pool goes on
+			held.wait(ctx, t)
 			aborting := func() bool {
 				st, _ := w.g.c.Status.Resolve(txid)
 				return st == mvcc.StatusAborting
@@ -584,30 +604,28 @@ func TestTreesWaitForARollback_4040(t *testing.T) {
 			seen := map[uint32]bool{}
 			for range drops {
 				id, tree := w.define(w.p)
-				if seen[tree] && aborting() {
+				if seen[tree] {
 					t.Errorf("tree id %d was used again during the rollback", tree)
 				}
 				seen[tree] = true
 				w.drop(id)
 			}
 			last := g.c.Clock.ReadTS()
-			// Purge passes the drops although the rollback goes on.
-			for g.c.Purger.PurgedThrough() < last && aborting() {
+			// Purge passes the drops although the rollback goes on, and counts the trees that
+			// wait at the end of a pass.
+			for deadline := time.Now().Add(30 * time.Second); g.c.Purger.PurgedThrough() < last || g.c.schemaPurger.Stats().Waiting != drops; time.Sleep(100 * time.Microsecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("purge has come to %d of %d, and %d trees wait, want %d", g.c.Purger.PurgedThrough(), last, g.c.schemaPurger.Stats().Waiting, drops)
+				}
 				g.c.Purger.Notify()
-				time.Sleep(100 * time.Microsecond)
 			}
-			// The pass that reached the drops counts the trees at its end: two passes later
-			// the number is there.
-			for pass := g.c.Purger.Stats().Passes; g.c.Purger.Stats().Passes < pass+2 && aborting(); {
-				g.c.Purger.Notify()
-				time.Sleep(100 * time.Microsecond)
+			if !aborting() {
+				t.Error("the rollback has ended although it is held")
 			}
-			waiting := g.c.schemaPurger.Stats().Waiting
-			switch {
-			case !aborting(): // a slow host: the release is still checked below
-				t.Log("the rollback ended before purge had passed the drops")
-			case waiting == 0:
-				t.Error("no tree waits for the rollback")
+			if reopen {
+				go held.releaseAtClose()
+			} else {
+				held.release()
 			}
 			if reopen {
 				if err := g.Close(context.Background()); err != nil {
@@ -615,6 +633,9 @@ func TestTreesWaitForARollback_4040(t *testing.T) {
 				}
 				w.g = s.start(ctx, t, s.assemble(ctx, t))
 				g = w.g
+				if n := g.c.Rollback.Stats().Losers; n != 1 {
+					t.Errorf("the open had %d transactions to roll back, want the one the close cut", n)
+				}
 			}
 			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
 				left, err := g.c.Directory.AppendDropped(ctx, nil)
@@ -676,3 +697,64 @@ func (c countFailures) IncCounter(name string, delta uint64) {
 }
 func (countFailures) ObserveLatency(string, time.Duration) {}
 func (countFailures) SetGauge(string, float64)             {}
+
+// heldRollback stops the background rollbacks after their first step, in the counter of the
+// steps, until it is released.
+type heldRollback struct {
+	reached, let chan struct{}
+	first, once  sync.Once
+}
+
+// holdRollback installs a heldRollback as the metrics backend of the process.
+func holdRollback(t *testing.T) *heldRollback {
+	t.Helper()
+	h := &heldRollback{reached: make(chan struct{}), let: make(chan struct{})}
+	metrics.SetBackend(h)
+	t.Cleanup(func() {
+		h.release()
+		metrics.SetBackend(nil)
+	})
+	return h
+}
+
+func (h *heldRollback) IncCounter(name string, _ uint64) {
+	if name != "undo.rollback.steps" {
+		return
+	}
+	if buf := make([]byte, 16<<10); !strings.Contains(string(buf[:runtime.Stack(buf, false)]), "(*RollbackPool).drive(") {
+		return // the rollback of a caller
+	}
+	h.first.Do(func() { close(h.reached) })
+	<-h.let
+}
+
+func (*heldRollback) ObserveLatency(string, time.Duration) {}
+func (*heldRollback) SetGauge(string, float64)             {}
+
+// wait returns once a rollback is held.
+func (h *heldRollback) wait(ctx context.Context, t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.reached:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(30 * time.Second):
+		t.Fatal("no background rollback has taken a step")
+	}
+}
+
+func (h *heldRollback) release() { h.once.Do(func() { close(h.let) }) }
+
+// releaseAtClose releases the rollback once the close of the pool waits for it: its context has
+// ended then, so that it takes no other step.
+func (h *heldRollback) releaseAtClose() {
+	defer h.release()
+	buf := make([]byte, 4<<20)
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "(*RollbackPool).Close(") && strings.Contains(g, "(*WaitGroup).Wait(") {
+				return
+			}
+		}
+	}
+}

@@ -108,6 +108,7 @@ type life struct {
 	eng     *cypher.Engine
 	sampler *sampler
 	leaks   leaks
+	faulty  atomic.Bool     // the defect was injected
 	held    *paged.Snapshot // of faultSnapshot
 
 	stop   atomic.Bool
@@ -370,7 +371,7 @@ func (l *life) load(d time.Duration) {
 	end := time.Now().Add(d)
 	for next := time.Now(); !l.stop.Load(); {
 		wait := min(time.Until(next), 100*time.Millisecond)
-		if time.Until(end) <= 0 && l.sampler.taken >= l.cfg.Samples {
+		if time.Until(end) <= 0 && l.sampler.taken >= l.cfg.Samples && (!l.awaitsFault() || time.Since(end) > opTimeout) {
 			break
 		}
 		if time.Until(next) <= 0 {

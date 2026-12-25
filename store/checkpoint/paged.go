@@ -796,6 +796,9 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 	limited := paced && c.rate > 0
 	start := c.clk.Now()
 	for _, t := range targets {
+		if err := ctx.Err(); err != nil { // a write-back that need not wait does not look at it
+			return written, fmt.Errorf("checkpoint: flush cancelled: %w", err)
+		}
 		if err := c.pager.WriteBack(ctx, t.f); err != nil {
 			return written, fmt.Errorf("checkpoint: write back frame %d: %w", t.f, err)
 		}

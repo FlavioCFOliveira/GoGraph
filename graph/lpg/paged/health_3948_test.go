@@ -131,7 +131,8 @@ func TestPurgeSurvivesFailedReads(t *testing.T) {
 			gauges := &gauges3948{}
 			metrics.SetBackend(gauges)
 			t.Cleanup(func() { metrics.SetBackend(nil) })
-			o, b := open3948(t, env, 4<<20)
+			const limit = 4 << 20
+			o, b := open3948(t, env, limit)
 			g := o.Paged()
 			ids := fill3948(t, g, 300)
 			hold := g.BeginRead() // keeps the history, so that its pages leave the cache
@@ -166,15 +167,13 @@ func TestPurgeSurvivesFailedReads(t *testing.T) {
 			if err := errors.Join(o.Health(), p.Err()); err != nil {
 				t.Errorf("Health after the failure has passed: %v", err)
 			}
-			for v := range 30 { // more than the undo space holds
-				// On a loaded host the writer can be faster than purge, which it waits for
-				// a bounded time only.
-				var err error
-				await3948(t, "a write after the failure has passed", func() bool {
-					err = write3948(t, g, ids, v)
-					return !errors.Is(err, undo.ErrUndoSpace) || p.Retrying() != nil
-				})
-				if err != nil {
+			// Writes of more than the undo space holds: purge frees it. The writer waits until it
+			// has, as it may be the faster of the two and is refused then, which is no failure.
+			c := g.Components()
+			from := c.Undo.Stats().Bytes
+			for v := 0; c.Undo.Stats().Bytes-from < 2*limit; v++ {
+				await3948(t, "purge frees the undo space", func() bool { p.Notify(); return c.Undo.LiveUndoBytes() < limit/2 })
+				if err := write3948(t, g, ids, v); err != nil {
 					t.Fatalf("write %d after the failure has passed: %v", v, err)
 				}
 			}

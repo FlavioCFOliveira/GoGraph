@@ -558,6 +558,7 @@ func TestV5Writer_TruncateRunsCheckpointHook(t *testing.T) {
 	if err := w.SyncGroup(last); err != nil {
 		t.Fatal(err)
 	}
+	w.prepWG.Wait() // the next segment, made ready in the background, counts too
 	segs := len(segmentPaths(t, p))
 	if _, err := w.Truncate(); !errors.Is(err, ErrNoCheckpointHook) || len(segmentPaths(t, p)) != segs {
 		t.Fatalf("Truncate without a hook: %v, segments %d→%d", err, segs, len(segmentPaths(t, p)))

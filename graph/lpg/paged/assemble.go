@@ -1251,7 +1251,7 @@ const closeDrainTime = time.Second
 // stop the evictor and close the pager, the arena, the data files and the
 // WAL. A store that was never started (Assemble's caller failed before
 // [Components.Start], for example after a recovery error) runs no final
-// checkpoint and writes no page back. An in-memory store's directory is
+// checkpoint and writes no page back, and neither does an in-memory store, whose directory is
 // deleted last. Close is idempotent; a second call returns the first one's
 // result.
 func (c *Components) Close(ctx context.Context) error {
@@ -1300,7 +1300,12 @@ func (c *Components) doClose(ctx context.Context) error {
 		if err := c.Reclaimer.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("paged: stop page reclaimer: %w", err))
 		}
-		if err := c.Checkpoint.Close(ctx); err != nil {
+		if c.tempDir != "" { // as above: nothing reads what a checkpoint would write
+			c.Checkpoint.Stop()
+			if err := c.Pager.Err(); err != nil {
+				errs = append(errs, fmt.Errorf("paged: the store had stopped: %w", err))
+			}
+		} else if err := c.Checkpoint.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("paged: final checkpoint: %w", err))
 		}
 		c.stop()

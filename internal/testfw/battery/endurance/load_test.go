@@ -179,8 +179,15 @@ func (l *life) commitOrFail(ctx context.Context, w *writer, o *op, after *writer
 	return l.injected("operation %d (%+v)", after.seq, *o)
 }
 
+// awaitsFault reports that the load has not come to the operation whose write is to be lost: a
+// slow host needs longer than the life lasts.
+func (l *life) awaitsFault() bool {
+	return (l.cfg.Fault == faultLostWrite || l.cfg.Fault == faultTornWrite) && !l.faulty.Load()
+}
+
 // injected records that the defect of the configuration was injected.
 func (l *life) injected(format string, args ...any) error {
+	defer l.faulty.Store(true)
 	return os.WriteFile(l.cfg.injectedPath(), fmt.Appendf(nil, format, args...), 0o600)
 }
 
