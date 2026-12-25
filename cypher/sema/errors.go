@@ -363,6 +363,16 @@ func unknownFunctionError(name string, pos ast.Position) *ScopeError {
 	}
 }
 
+// distinctFunctionError constructs the ScopeError for DISTINCT in the call of a
+// function that is not an aggregate.
+func distinctFunctionError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidAggregation,
+		Pos:     pos,
+		Message: fmt.Sprintf("Invalid use of DISTINCT with function '%s'", name),
+	}
+}
+
 // relationshipUniquenessError constructs a KindRelationshipUniqueness
 // ScopeError for a relationship variable introduced twice within the
 // same CLAUSE — whether twice in one path pattern

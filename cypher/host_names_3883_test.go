@@ -99,7 +99,6 @@ var hostCallStatements = []string{
 	"MATCH (n) WITH n, #(n) AS x WHERE x > 300 RETURN n.k AS k ORDER BY k",
 	"MATCH (n) WHERE #(n) > 300 RETURN n.k AS k ORDER BY k",
 	"MATCH (n) RETURN n.k AS k ORDER BY #(n), k",
-	"MATCH (n) RETURN #(DISTINCT n) AS x ORDER BY x",
 	"MATCH (n) RETURN DISTINCT #(n.k) AS x ORDER BY x",
 	"MATCH (n) RETURN #(n) AS g, count(*) AS c ORDER BY g",
 	"MATCH (n) RETURN sum(#(n)) AS x",

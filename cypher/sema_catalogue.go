@@ -2,6 +2,7 @@ package cypher
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -33,7 +34,33 @@ func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.Pla
 // of q. q is private to the compilation.
 func (e *Engine) analyse(q ast.Query) []sema.ScopeError {
 	e.markHostCalls(q)
-	return sema.AnalyseWith(q, e.semaCatalogue())
+	return append(sema.AnalyseWith(q, e.semaCatalogue()), e.unknownYields(q)...)
+}
+
+// unknownYields refuses every YIELD column that its procedure does not declare,
+// read or not (rmp #4099). An unknown procedure is left to the refusal that names it.
+func (e *Engine) unknownYields(q ast.Query) []sema.ScopeError {
+	var errs []sema.ScopeError
+	for n := range ast.Walk(q) {
+		call, ok := n.(*ast.Call)
+		if !ok {
+			continue
+		}
+		if _, err := e.procReg.Lookup(call.Namespace, call.Procedure); err != nil {
+			continue
+		}
+		for _, item := range call.Yield {
+			if _, ok := e.procedureOutputKind(call.Namespace, call.Procedure, item.Name); !ok {
+				name := strings.Join(append(call.Namespace[:len(call.Namespace):len(call.Namespace)], call.Procedure), ".")
+				errs = append(errs, sema.ScopeError{
+					Kind:    sema.KindUndefinedVar,
+					Pos:     item.Pos,
+					Message: fmt.Sprintf("unknown output '%s' of procedure '%s'", item.Name, name),
+				})
+			}
+		}
+	}
+	return errs
 }
 
 // markHostCalls sets [ast.FunctionInvocation.Host] on every call of a function of the

@@ -535,6 +535,10 @@ Those ten names are the whole set: `cypher/ir/aggregation.go` recognises
 `percentileCont` and `percentileDisc`, case-insensitively, and any other
 function is planned as a scalar.
 
+`DISTINCT` in a call is accepted only for these aggregates. In the call of any other function,
+functions of the host included, the statement is refused at compile time with
+`SyntaxError.InvalidAggregation`: `Invalid use of DISTINCT with function 'size'`.
+
 Every aggregate skips null. `sum()` and `avg()` accept numbers or durations, not both
 in one group; `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()` accept
 numbers. Any other value ends the statement with `InvalidArgumentType`. `count()`,
@@ -1308,6 +1312,8 @@ SHOW CONSTRAINTS YIELD toUpper(name)
 ## Built-in procedures (CALL)
 
 Procedures are invoked with `CALL proc()` and yield one or more columns.
+`YIELD` may name only columns that the procedure declares, spelled as declared: any other name is refused at
+compile time with `SyntaxError.UndefinedVariable`, also when nothing reads it.
 
 A procedure resolves identically on every entry point — `Run`, `RunAny`,
 `RunInTx` and `RunInTxAny` — so a statement that mixes a write clause with a

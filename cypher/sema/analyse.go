@@ -105,6 +105,7 @@ type Catalogue struct {
 func AnalyseWith(q ast.Query, cat Catalogue) []ScopeError {
 	a := &analyser{catalogue: cat}
 	a.query(q)
+	a.checkDistinctCalls(q)
 	return a.errs
 }
 
@@ -164,6 +165,19 @@ func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
 		return true
 	}
 	return IsKnownFunction(qualifiedLower)
+}
+
+// checkDistinctCalls refuses DISTINCT in the call of a function that is not an
+// aggregate, wherever the call is (rmp #4099). A function of the host, whatever
+// its name, is no aggregate ([ast.FunctionInvocation.Builtin]).
+func (a *analyser) checkDistinctCalls(q ast.Query) {
+	for n := range ast.Walk(q) {
+		fn, ok := n.(*ast.FunctionInvocation)
+		if ok && fn.Distinct && !isAggregateFuncName(fn.Builtin()) {
+			name := strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), ".")
+			a.error(distinctFunctionError(name, fn.Pos))
+		}
+	}
 }
 
 // nested returns the analyser of a query inside the one a analyses, over scope.

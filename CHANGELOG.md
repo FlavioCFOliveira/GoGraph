@@ -117,6 +117,10 @@ no second type on a relationship. Address a relationship by its handle.
 - The branches of a UNION must return the same column names, also with `*` and without
   AS, as openCypher 9 requires. `RETURN 1 UNION RETURN 2` is refused with `DifferentColumnsInUnion`;
   write `RETURN 1 AS x UNION RETURN 2 AS x` (rmp #3847).
+- `DISTINCT` in the call of a function that is not an aggregate (`size(DISTINCT [1, 1])`, functions of the host
+  included) and a `YIELD` column that the procedure does not declare (`CALL db.labels() YIELD nolabel RETURN 1`)
+  are refused at compile time, with `SyntaxError.InvalidAggregation` and `SyntaxError.UndefinedVariable`.
+  v0.19.0 accepted both and ignored them (rmp #4099).
 - Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
   (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
   node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`
