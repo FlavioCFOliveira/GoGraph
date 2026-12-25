@@ -608,14 +608,16 @@ func writeFileDurably(fsys walFS, dirFsync func(string) error, path string, body
 	return nil
 }
 
-// readAllFS reads the whole file at path; os.ErrNotExist passes through.
-func readAllFS(fsys LogFS, path string) ([]byte, error) {
+// readControlFile reads the control file at path; os.ErrNotExist passes through. It reads one
+// byte more than a control file has and no more: a longer file, whatever its size, is seen
+// to be none, and is not taken into memory (rmp #4124).
+func readControlFile(fsys LogFS, path string) ([]byte, error) {
 	rc, err := fsys.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rc.Close() }()
-	return io.ReadAll(rc)
+	return io.ReadAll(io.LimitReader(rc, controlSizeV4+1))
 }
 
 // ReadControl reads and validates the control file of the write-ahead log at
@@ -640,7 +642,7 @@ func ReadControlFS(fsys LogFS, walPath string) (c Control, ok bool, err error) {
 // readControl reads and validates the control file of walPath. ok is false
 // when the file does not exist.
 func readControl(fsys LogFS, walPath string) (c Control, ok bool, err error) {
-	b, err := readAllFS(fsys, ControlPath(walPath))
+	b, err := readControlFile(fsys, ControlPath(walPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return Control{}, false, nil
 	}

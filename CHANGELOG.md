@@ -802,6 +802,9 @@ deprecated before.
 - `duration.inSeconds` and `duration.inDays` between values 200 years or more apart count the offsets, and lose no day
   before the year -4800. `duration.inSeconds(datetime('1800-01-01T00:00Z'), datetime('2200-01-01T00:00+05:00'))` was
   18,000 seconds too long. v0.19.0 is affected (rmp #4114).
+- A `wal.control` that is longer than a control file is refused without reading it into memory. A sparse file of 1 GiB took
+  2 GiB in an open and in `store.CheckFormat`, so a store made by somebody else could exhaust the process. v0.19.0 is
+  affected (rmp #4124).
 - `bolt/server`: the decode of a message takes of `Options.MaxInboundDecodeBytes` what it needs. It took at least 1 MiB
   for a moment, so with a small limit, or many messages at once, a message that fitted was refused with a transient
   error (rmp #4115).
