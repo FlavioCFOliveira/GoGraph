@@ -385,7 +385,7 @@ k  |v
 (1 row)
 step s2c: COMMIT
 step s1m: MERGE (n:K {k:'a'}) ON MATCH SET n.k = 'b' RETURN n.k AS k
-ERROR: exec: Merge: ON MATCH: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
+ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 step s3c: CREATE (n:K {k:'a', v:'s3'}) RETURN n.v AS v
@@ -405,7 +405,7 @@ k  |v
 (1 row)
 step s2c: COMMIT
 step s1m: MERGE (n:K {k:'a'}) ON MATCH SET n.k = 'b' RETURN n.k AS k
-ERROR: exec: Merge: ON MATCH: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
+ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
 step s3c: CREATE (n:K {k:'a', v:'s3'}) RETURN n.v AS v
 ERROR: serialization conflict
 step s1c: COMMIT
@@ -427,7 +427,7 @@ step s2c: COMMIT
 step s3c: CREATE (n:K {k:'a', v:'s3'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 step s1m: MERGE (n:K {k:'a'}) ON MATCH SET n.k = 'b' RETURN n.k AS k
-ERROR: exec: Merge: ON MATCH: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
+ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
@@ -487,7 +487,7 @@ step s3c: CREATE (n:K {k:'a', v:'s3'}) RETURN n.v AS v
 ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 step s2c: COMMIT
 step s1m: MERGE (n:K {k:'a'}) ON MATCH SET n.k = 'b' RETURN n.k AS k
-ERROR: exec: Merge: ON MATCH: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
+ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
@@ -604,7 +604,7 @@ k  |v
 (1 row)
 step s2c: COMMIT
 step s1m: MERGE (n:K {k:'a'}) ON MATCH SET n.k = 'b' RETURN n.k AS k
-ERROR: exec: Merge: ON MATCH: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
+ERROR: exec: constraint violation: UNIQUE constraint on (K).k: value "b" already exists
 step s1c: COMMIT
 ERROR: cypher: transaction poisoned by a prior failed Exec statement; it was rolled back
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v
