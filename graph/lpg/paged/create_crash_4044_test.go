@@ -44,6 +44,7 @@ func failing4044(env *testfw.Env, fault, cut int64, crash func()) *life3992 {
 		case cut > 0 && n == fault+cut:
 			l.at.Store(&op)
 			l.dead.Store(true)
+			l.begun(op)
 			crash()
 			return errDied3992
 		}

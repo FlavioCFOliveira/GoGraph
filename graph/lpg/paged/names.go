@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -21,9 +23,12 @@ import (
 // before the first commit is acknowledged (rmp #4053, #4054).
 //
 // An fsync of a file does not make its name durable; that takes an fsync of the directory. The
-// rule covers every name from the parent of the store down to the files. What proves it to an
-// open is the control file: the process that published it, at this place, had made all names
-// durable before. So a control file that has the identity it recorded costs nothing here.
+// rule covers every name from the parent of the store down to the files, and that of a symbolic
+// link through which the store is opened. The control file proves it to an open: the process that
+// published it had made all names durable before. It proves nothing of a name that was changed
+// since: a store that is moved keeps the identity of its files. So every open syncs the directories
+// that hold the name of the store and of its data files ([Components.syncMovedNames], rmp #4112);
+// the log syncs the directory of the store and that of the segments.
 //
 //   - A creation ([bulk.Build]) and a copy ([Components.Backup], check.Repair) sync the names
 //     before they publish the control file, and keep a mark in the directory until that is
@@ -172,6 +177,76 @@ func (c *Components) checkNames(fsys pagefile.FS) error {
 	return nil
 }
 
+// syncMovedNames makes the names of a store that is no copy durable, once all checks of the open have
+// passed: the store may have been moved, or a data file replaced by an equal one, and nobody
+// has synced that.
+func (c *Components) syncMovedNames(fsys pagefile.FS) error {
+	if err := fsys.SyncDir(c.Files.Dir()); err != nil {
+		return c.errName(c.Files.Dir(), err)
+	}
+	if err := c.syncAbove(fsys, filepath.Dir(claimdir.RealDir(c.Dir))); err != nil {
+		return err
+	}
+	return c.syncLink(fsys)
+}
+
+// syncLink syncs the directory that holds the name of the store when that is a symbolic link.
+func (c *Components) syncLink(fsys pagefile.FS) error {
+	if dir := linkDir(c.Dir); dir != "" {
+		return c.syncAbove(fsys, dir)
+	}
+	return nil
+}
+
+// fileSystemSyncer is a [pagefile.FS] that can sync all of a file system, which on Linux is
+// [pagefile.OSFS].
+type fileSystemSyncer interface{ SyncFileSystem(dir string) error }
+
+// syncAbove makes the name of the store in dir, a directory above it, durable. The rights on dir
+// and its kind are not the store's: they do not keep it from opening.
+//
+//   - dir may not be opened for reading, as with mode 0711. Then the whole file system of the store
+//     is synced where that is possible. A name in another file system is not that of the store:
+//     that one is the root of its own.
+//   - The file system of dir is read-only, or knows no fsync of a directory. Nobody changes names there.
+//
+// Any other failure refuses the open.
+func (c *Components) syncAbove(fsys pagefile.FS, dir string) error {
+	err := fsys.SyncDir(dir)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrPermission):
+		metrics.IncCounter("store.open.parent_denied", 1)
+		if s, ok := fsys.(fileSystemSyncer); ok {
+			if err := s.SyncFileSystem(claimdir.RealDir(c.Dir)); err != nil {
+				return c.errName(dir, err)
+			}
+		}
+		return nil
+	case errors.Is(err, syscall.EINVAL), errors.Is(err, errors.ErrUnsupported), errors.Is(err, syscall.EROFS):
+		metrics.IncCounter("store.open.parent_fixed", 1)
+		return nil
+	}
+	return c.errName(dir, err)
+}
+
+func (c *Components) errName(dir string, err error) error {
+	return fmt.Errorf("paged: open %s: sync the directory %s, which holds a name of the store: %w: %w", c.Dir, dir, pagefile.ErrIOFailure, err)
+}
+
+// linkDir returns the directory that holds the name dir when that is a symbolic link, or "".
+func linkDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Lstat(abs); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		return ""
+	}
+	return filepath.Dir(abs)
+}
+
 // secureCopy makes the data files of a copy and every name durable, once all checks of the open
 // have passed. The log, which ends at end, needs little here: the open writes the end of it
 // again (wal.Options.Copied), and the checkpoint at its end leaves the rest behind.
@@ -309,7 +384,12 @@ func (c *Components) syncNames(s *copyState, copied string) error {
 	}
 	dir := s.dir
 	for _, d := range [...]string{filepath.Join(dir, pagefile.PagesDir), filepath.Join(dir, filepath.Base(wal.SegmentDir(c.WALPath))), dir, filepath.Dir(dir)} {
-		err := s.fsys.SyncDir(d)
+		var err error
+		if d == filepath.Dir(dir) {
+			err = c.syncAbove(s.fsys, d)
+		} else {
+			err = s.fsys.SyncDir(d)
+		}
 		if err == nil {
 			continue
 		}

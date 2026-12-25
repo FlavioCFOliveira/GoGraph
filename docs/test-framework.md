@@ -179,6 +179,12 @@ if err := s.Close(ctx); err != nil {
   `faultfs.Controller.LieOnSync` for an fsync that reports success and does nothing.
 * **Crashes.** `storetest.Store.Crash` simulates a kill (`storetest.CrashProcess`) or a power loss
   (`storetest.CrashHost`, `storetest.CrashHostTorn`; memory disk only); `storetest.Store.Reopen` recovers.
+  What a power loss may leave beyond the loss of all unsynced data is a `simdisk.Outcome`: an unsynced name
+  that is there, changes of names in any order across directories, an older content of a sector, a part of an
+  fsync in flight, and more. The seed draws them; `simdisk.Disk.SetOutcome` switches one off or on. All are on
+  but `simdisk.OutcomeStaleBlocks`, which the storage format excludes (§14.8, A3). The package documentation
+  names the file systems that have each. A rig that stops a process in an fsync tells the disk with
+  `simdisk.Disk.SyncBegun`.
 * **Test points.** Under `gograph_testpoint`, `tpoint.Install` runs actions at the names listed in the
   documentation of `internal/testfw/tpoint`: `tpoint.Yield`, `tpoint.FailAt`, `tpoint.Barrier`,
   `tpoint.Record`.

@@ -49,9 +49,8 @@ func TestRenameInARenamedDirectory(t *testing.T) {
 		}
 		seen[at[0]+names[0]] = true
 	}
-	// s with m1 is possible too; the disk never gives it (Disk.pinDirentUndosLocked).
-	if !seen["sm2"] || !seen["rm2"] {
-		t.Errorf("seen %v, want m2 in both directories", seen)
+	if len(seen) != 4 {
+		t.Errorf("seen %v, want m1 and m2 in both directories", seen)
 	}
 }
 

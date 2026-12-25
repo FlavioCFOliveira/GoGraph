@@ -385,7 +385,8 @@ unsynced writes is a different fault, which SIGKILL cannot cause:
 
 `TestHostCrash` (`internal/crashinject/hostcrash_test.go`, no build tag) takes the power
 away. The store runs in the test process on `internal/testfw/simdisk`, which forgets
-every byte and every name that no completed fsync covers. Each scenario stops the store
+every byte and every name that no completed fsync covers, except for a part, drawn from the
+seed, of the names and of the file whose fsync was in flight. Each scenario stops the store
 before one operation takes effect, and fails when it does not reach it, or lets the
 step end and then takes the power away:
 

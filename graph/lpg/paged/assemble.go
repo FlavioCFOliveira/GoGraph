@@ -488,7 +488,7 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 		DurableHint:  int64(proved), DurableHintBy: "the checkpoint stamp of " + by.String(),
 		BeforeWrite: func(end int64) error {
 			if copied == "" {
-				return nil
+				return c.syncMovedNames(c.Files.FS())
 			}
 			metrics.IncCounter("store.open.copy_check", 1)
 			var err error
@@ -496,7 +496,10 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 			if err != nil {
 				return err
 			}
-			return c.secureCopy(ctx, c.Files.FS(), copied, end)
+			if err := c.secureCopy(ctx, c.Files.FS(), copied, end); err != nil {
+				return err
+			}
+			return c.syncLink(c.Files.FS())
 		},
 	}
 	switch {

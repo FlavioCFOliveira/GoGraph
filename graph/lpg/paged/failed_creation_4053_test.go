@@ -34,6 +34,7 @@ type proc4053 struct {
 	*life3992
 	hit   string
 	only  string // when set, only fsyncs of this path, of what is below it and of its parent count
+	quiet bool   // no fsync counts
 	onHit func()
 }
 
@@ -65,7 +66,7 @@ func begin4053(env *testfw.Env, d *simdisk.Disk, f fault4053) *proc4053 {
 			}
 			return nil
 		}
-		if op.Kind != faultfs.KindSync && op.Kind != faultfs.KindSyncDir ||
+		if p.quiet || op.Kind != faultfs.KindSync && op.Kind != faultfs.KindSyncDir ||
 			p.only != "" && !strings.HasPrefix(op.Path, p.only) && op.Path != filepath.Dir(p.only) {
 			return nil
 		}
@@ -305,10 +306,11 @@ func TestFailedBackupThenPowerFailure(t *testing.T) {
 				d.SetDirSyncFaultLoses(true)
 				f := fault4053{n, after}
 				p = begin4053(env, d, f)
-				p.only = dst
-				if o, err = p.open(ctx, d, src); err != nil {
+				p.only, p.quiet = dst, true
+				if o, err = p.open(ctx, d, src); err != nil { // it syncs the name of the source
 					t.Fatal(err)
 				}
+				p.quiet = false
 				_, err = o.Paged().Backup(ctx, dst, paged.BackupOptions{})
 				if more = p.hit != ""; !more {
 					d.CrashHost()

@@ -287,6 +287,7 @@ func TestAdapters_DirentRollbackOrder(t *testing.T) {
 			const runs = 64
 			for range runs {
 				d := NewDisk(env.Rand().Uint64(), 0)
+				d.SetOutcome(OutcomeNamesSurvive, false)
 				payload := randBytes(env.Rand(), 100)
 				adStage(t, d, a, "db/a", payload)
 				adStage(t, d, a, "db/b", []byte("b"))

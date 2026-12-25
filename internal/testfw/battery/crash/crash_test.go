@@ -109,6 +109,9 @@ func (k *killSwitch) check(op faultfs.Op) error {
 			}
 			return nil
 		}
+		if k.disk != nil && op.Kind == faultfs.KindSync {
+			k.disk.SyncBegun(op.Path)
+		}
 		k.dead.Store(true)
 		return errKilled
 	}

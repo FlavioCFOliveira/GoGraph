@@ -9,8 +9,8 @@
 // simdisk owns one thing: a deterministic model of what a filesystem holds
 // before and after a crash. [Disk] keeps every file in memory with a live image
 // (what the process reads back) and a durable image (what survives a power
-// loss), records every directory-entry mutation that is not yet durable in one
-// ordered undo log, and injects faults from a seed. Adapters expose it through
+// loss), keeps for every directory the names that are durable, records the
+// changes of names that are not, and injects faults from a seed. Adapters expose it through
 // the filesystem seams of the storage packages: [PageFS] (store/pagefile data
 // files), [WALFS] (the WAL writer and the paged store's WAL seam), [LogFS] (the
 // read-only WAL log seam) and [CSRFS] (store/csrfile).
@@ -34,13 +34,10 @@
 //     entries stay pending, so a later CrashHost can still lose them.
 //   - Directory entries. A created name, and a directory made by
 //     [Disk.MkdirAll], is durable only after an fsync of its parent
-//     ([Disk.DirSync], [Disk.ParentDirSync]); a host crash before that fsync
-//     always loses it. Pending renames and removes are kept in one ordered log;
-//     a host crash keeps a prefix of it (its length drawn from the seed unless
-//     an arm pins it) and rolls the rest back newest first, so the surviving
-//     mutations are always a prefix of the issue order: a rename is never split
-//     (one of its two names always survives), and no removal survives a
-//     rolled-back rename issued before it.
+//     ([Disk.DirSync], [Disk.ParentDirSync]). Until then a host crash keeps a
+//     creation, a rename or a removal, or loses it, as the seed draws unless an
+//     arm pins it. In one directory those that are kept are the first ones. A
+//     rename is never split, except by a failed fsync ([OutcomeHalfRename]).
 //   - Torn writes. [Disk.CrashHostTorn] persists chosen 512-byte sectors of
 //     unsynced in-place overwrites (a torn page); [Disk.ArmTornAppendAt] leaves
 //     only a prefix of a chosen growing write after the next host crash.
@@ -57,6 +54,9 @@
 //     only a new write makes them dirty again (fsyncgate). [Disk.EvictLost]
 //     takes them out of the cache. [Disk.SetDirSyncFaultLoses] applies the same
 //     rule to the names of a directory.
+//   - Outcomes. What a power failure may leave beyond the loss of all that was
+//     not synced is an [Outcome], drawn from the seed. [Disk.SetOutcome]
+//     switches one, [Disk.OutcomeCount] says how often it happened. See below.
 //   - Dead handles. A [FileHandle] or adapter opened before a crash of either
 //     kind fails with [ErrCrashedDisk], which wraps fs.ErrClosed.
 //
@@ -65,14 +65,53 @@
 // a fault or an outcome on a chosen operation, draw nothing from the seed, and
 // expose fire counts so a test can prove the arm was reached.
 //
+// # Outcomes and the file systems that have them
+//
+// Linux 6.12 is meant, and ALICE is Pillai et al., "All File Systems Are Not Created
+// Equal" (OSDI 2014), §2.2 and Table 1. The storage format names what it assumes of the
+// device in docs/storage-format-v1.md, §14.8, A1 to A4, and assumes nothing of the order in
+// which names become durable. So every outcome is on by default but the last, which
+// breaks A3. Apple documents no order of names for APFS.
+//
+//   - [OutcomeNamesSurvive]: every file system. ext4 commits its journal every 5 seconds,
+//     whether somebody calls fsync or not (Documentation/admin-guide/ext4.rst, commit=).
+//   - [OutcomeDirsUnordered]: btrfs and ext2, which "freely reorder directory operations
+//     (especially operations on different directories)" (ALICE, §2.2.2). ext4 without a
+//     journal writes only the buffers of the inode at an fsync (fs/ext4/fsync.c,
+//     ext4_fsync_nojournal). ext4 with its journal and XFS keep the order: one log for all.
+//   - [OutcomeInnerNames]: ext2 and ext4 without a journal, for the same reason: the name
+//     of the directory and the names in it are in the blocks of two inodes. An fsync of a
+//     directory in btrfs also writes the new names in its new directories
+//     (fs/btrfs/tree-log.c, log_new_dir_dentries).
+//   - [OutcomeOldNameReturns], [OutcomeHalfRename]: ext2 and ext4 without a journal. A rename
+//     changes the block of the new name and that of the old one, and a write that fails
+//     leaves its block clean, so no later fsync writes it (fs/ext2/namei.c, ext2_rename;
+//     fs/buffer.c, end_buffer_async_write). ext4 with its journal and XFS stop at a
+//     failed write of the log.
+//   - [OutcomeOlderSector], [OutcomePartialSync]: every file system that writes data in place, so
+//     ext4 and XFS: the kernel writes dirty pages when it likes, and only an fsync that has
+//     returned says that they are there (fsync(2)). A drive reorders what is in its cache
+//     (macOS, fsync(2)). A2 and A4 allow both.
+//   - [OutcomeStaleBlocks]: ext4 with data=writeback, which "can potentially leave stale data
+//     exposed in recently written files in case of an unclean shutdown"
+//     (Documentation/admin-guide/ext4.rst). Not ext4 as it is mounted by default.
+//
+// # Memory
+//
+// Beside the live and the durable image of each file, the disk keeps: for [OutcomeOlderSector] a
+// bit for each sector and at most three older contents of a sector, until the next fsync of the
+// file; for [OutcomeStaleBlocks] at most 256 blocks; for the names one record for each change,
+// until an fsync of its directory or a host crash. Only the last grows with the length of a run,
+// and only where nobody syncs a directory: the record of a file made there also holds its content.
+// The other outcomes keep nothing.
+//
 // # Determinism
 //
 // [NewDisk] takes a 64-bit seed. The fault stream (sector marks and Sync
-// failures) and the crash-outcome stream (the durable prefix of the undo log)
-// are two PCG generators derived from it, owned by the Disk and drawn under its
+// failures), the stream that draws which changes of names a crash keeps, and one for each
+// [Outcome] are PCG generators derived from it, owned by the Disk and drawn under its
 // mutex. The same seed and the same sequence of operations give the same
-// faults and the same crash outcomes; a Disk seeded with s draws exactly what
-// internal/sim's SimDisk built from NewSeed(s) drew at commit 76f7855d.
+// faults and the same crash outcomes.
 //
 // # Fidelity limits
 //
@@ -83,9 +122,11 @@
 //   - Root-level names (no parent directory, such as "wal") are durable on
 //     creation; a parent fsync omitted for them is invisible. Place files under
 //     a directory to have their names crash-checked.
-//   - DirSync durabilises only the entries whose parent is exactly that
-//     directory, whereas a real directory fsync commits the journal
-//     filesystem-wide: fewer things become durable than in reality.
+//   - A rename without a failed fsync is atomic. In ext2 it is not (ALICE, Table 1).
+//   - RemoveAll is one change of a name: a crash keeps all of it or nothing.
+//   - A file that grew has its old size or its new one after a crash, never one between.
+//   - [Disk.CrashHost] keeps no unsynced data but that of an fsync in flight. The write-back
+//     of the rest is [Disk.CrashHostSectors].
 //   - Writes are never short or failed except by ENOSPC; arbitrary partial
 //     writes and EIO on write come from the fault-injecting wrapper, not here.
 //   - No latency, no reordering of data writes other than the torn-sector and

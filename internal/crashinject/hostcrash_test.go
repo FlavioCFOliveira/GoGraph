@@ -124,6 +124,9 @@ func (h *hostStore) check(op faultfs.Op) error {
 	if !h.down && len(h.wait) > 0 && h.wait[0](h, op) {
 		h.wait = h.wait[1:]
 		h.down = len(h.wait) == 0
+		if h.down && op.Kind == faultfs.KindSync {
+			h.s.Disk().SyncBegun(op.Path)
+		}
 	}
 	if h.down {
 		return errHostDown

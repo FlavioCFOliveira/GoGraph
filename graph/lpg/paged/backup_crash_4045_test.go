@@ -64,6 +64,7 @@ func backup4045(ctx context.Context, t *testing.T, env *testfw.Env, fault, cut i
 		case cut > 0 && i == fault+cut:
 			l.at.Store(&op)
 			l.dead.Store(true)
+			l.begun(op)
 			crash()
 			return errDied3992
 		}

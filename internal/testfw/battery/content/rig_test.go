@@ -107,6 +107,9 @@ func newRig(env *testfw.Env, dir string, opts *paged.Options, sim bool, d defect
 			return nil
 		}
 		if g.off.Load() || g.left.Add(-1) <= 0 {
+			if g.disk != nil && op.Kind == faultfs.KindSync && !g.off.Load() {
+				g.disk.SyncBegun(op.Path)
+			}
 			g.off.Store(true)
 			return errCut
 		}

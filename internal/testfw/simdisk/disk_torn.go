@@ -112,8 +112,8 @@ func (d *Disk) LastCrashTornSectors() int64 {
 //
 // It is the state that assumptions A2 to A4 of the storage format allow: a sector is
 // written whole or not at all, in any order, and a sector never written since the file
-// was extended reads as zeros. A sector written twice since the last fsync has its first
-// or its last content here, never one in between.
+// was extended reads as zeros. A sector written several times since the last fsync has any of
+// these contents ([OutcomeOlderSector]).
 //
 // A page lost to a failed fsync takes part: a write that failed may have reached the disk in
 // part.
@@ -132,26 +132,7 @@ func (d *Disk) CrashHostSectors(keep func(path string, sector int64) bool, resiz
 	slices.Sort(paths) // keep may draw from a seed
 	var torn int64
 	for _, p := range paths {
-		f := d.files[p]
-		old := f.durableImage()
-		if bytes.Equal(old, f.data) {
-			continue
-		}
-		size := len(old)
-		if len(f.data) != len(old) && resized(p) {
-			size = len(f.data)
-		}
-		img := make([]byte, size)
-		copy(img, old)
-		for off := 0; off < size; off += sectorSize {
-			end := min(off+sectorSize, size, len(f.data))
-			if off < end && !bytes.Equal(img[off:end], f.data[off:end]) && keep(p, int64(off/sectorSize)) {
-				copy(img[off:end], f.data[off:end])
-				torn++
-			}
-		}
-		f.durableData, f.durableLen = img, 0
-		f.truncPending, f.tornTailSet = false, false
+		torn += d.tearLocked(p, d.files[p], keep, resized)
 	}
 	d.crashHostLocked()
 	d.lastCrashTornSectors = torn

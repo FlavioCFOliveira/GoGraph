@@ -113,8 +113,15 @@ func TestCopyByAnyPath(t *testing.T) {
 				if err := set3996(o.Paged(), 2+i); err != nil {
 					t.Error(err)
 				}
+				rec := o.PagedRecovery()
 				close3996(t, o)
 				if i > 0 {
+					if rec != nil && rec.CopyCheck != "" {
+						t.Errorf("the second open takes the store for a copy: %s", rec.CopyCheck)
+					}
+					if !linked && !fsys.dirs[filepath.Dir(real)] {
+						t.Errorf("the second open does not sync the name of the store; synced: %v", fsys.dirs)
+					}
 					break
 				}
 				for _, d := range []string{filepath.Join(real, "pages"), filepath.Join(real, "wal.d"), real, filepath.Dir(real)} {
@@ -132,9 +139,6 @@ func TestCopyByAnyPath(t *testing.T) {
 					}
 				}
 				clear(fsys.dirs)
-			}
-			if fsys.dirs[filepath.Dir(real)] {
-				t.Error("the second open takes the store for a copy, or for one that is not finished")
 			}
 		})
 	}

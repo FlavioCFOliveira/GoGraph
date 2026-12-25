@@ -42,6 +42,14 @@ type life3992 struct {
 	ops  atomic.Int64
 	dead atomic.Bool
 	at   atomic.Pointer[faultfs.Op]
+	disk atomic.Pointer[simdisk.Disk] // of the last open
+}
+
+// begun tells the disk that the process dies in op.
+func (l *life3992) begun(op faultfs.Op) {
+	if d := l.disk.Load(); d != nil && op.Kind == faultfs.KindSync {
+		d.SyncBegun(op.Path)
+	}
 }
 
 func newLife3992(r *rand.Rand, n int64, crash func()) *life3992 {
@@ -57,6 +65,7 @@ func newLife3992(r *rand.Rand, n int64, crash func()) *life3992 {
 		if l.ops.Add(1) == n {
 			l.at.Store(&op)
 			l.dead.Store(true)
+			l.begun(op)
 			crash()
 			return errDied3992
 		}
@@ -66,6 +75,7 @@ func newLife3992(r *rand.Rand, n int64, crash func()) *life3992 {
 }
 
 func (l *life3992) open(ctx context.Context, d *simdisk.Disk, dir string) (*store.Opened[int, int64], error) {
+	l.disk.Store(d)
 	return store.OpenPagedCtx(ctx, dir, store.Options[int, int64]{Codec: codec.Int(), WeightCodec: codec.Int64Weight()}, &paged.Options{
 		FS: l.c.PageFS(d.PageFS()), WALFS: l.c.WALFS(d.WALFS()), PageCacheBytes: paged.MinPageCacheBytes, Streams: 2,
 		CheckpointInterval: 1000 * time.Hour, CheckpointWALBytes: 1 << 40,

@@ -93,6 +93,7 @@ func TestUndoneRenameGivesTheOldDirectoryOnly(t *testing.T) {
 	for _, lost := range []bool{true, false} { // in a failed fsync, or never synced
 		t.Run(fmt.Sprintf("lost %t", lost), func(t *testing.T) {
 			d := NewDisk(1, 0)
+			d.SetOutcome(OutcomeNamesSurvive, false)
 			d.SetDirSyncFaultLoses(true)
 			must := func(errs ...error) {
 				t.Helper()

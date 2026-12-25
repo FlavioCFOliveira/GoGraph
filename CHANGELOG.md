@@ -638,6 +638,12 @@ deprecated before.
 
 ### Fixed
 
+- An open makes the name of the store durable before it returns, also when the directory was moved since the last one. On a
+  file system without one ordered journal for all names, such as ext2, a power failure could bring the old name back after
+  commits at the new path had been acknowledged; the next open of the new path then created an empty store without an
+  error. v0.19.0 has the fault. An open now fsyncs `pages/`, the parent of the store and that of a symbolic link to it,
+  and fails with `store.ErrIOFailure` when one of these fsyncs fails. A directory above the store that may not be read, or
+  whose file system is read-only, does not keep a store from opening (rmp #4112).
 - A `USING INDEX` or `USING JOIN` hint no longer changes a named path. `MATCH p = (:A)-->(b:B {v: 7}) USING INDEX b:B(v)`
   gave the nodes of `p` in the wrong order, and `MATCH p = (a)-->(b:B)-->(x) USING JOIN ON b` gave `b` in the place of
   `x`, without an error; `DELETE p` with such a hint could delete the wrong nodes. v0.19.0 has the fault. A hint that would

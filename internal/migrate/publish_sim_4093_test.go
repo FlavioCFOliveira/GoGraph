@@ -96,6 +96,9 @@ func start4093(r *rand.Rand, d *simdisk.Disk, f fault4093) *proc4093 {
 		}
 		if f.after >= 0 && n > f.n+f.after || !f.fsync {
 			p.dead.Store(true)
+			if op.Kind == faultfs.KindSync {
+				d.SyncBegun(op.Path)
+			}
 			d.CrashProcess()
 			return errDied4093
 		}

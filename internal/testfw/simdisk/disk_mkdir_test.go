@@ -25,6 +25,7 @@ func TestMkdirAll_CreatedDirectoryNeedsAParentFsync(t *testing.T) {
 	env := testfw.Begin(t)
 	t.Run("without the parent fsync the directory does not survive", func(t *testing.T) {
 		d := NewDisk(env.Rand().Uint64(), 0)
+		d.SetOutcome(OutcomeNamesSurvive, false)
 		if err := d.MkdirAll("db/snap", 0o750); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}
@@ -41,6 +42,7 @@ func TestMkdirAll_CreatedDirectoryNeedsAParentFsync(t *testing.T) {
 
 	t.Run("with the parent fsync the directory survives", func(t *testing.T) {
 		d := NewDisk(env.Rand().Uint64(), 0)
+		d.SetOutcome(OutcomeNamesSurvive, false)
 		if err := d.MkdirAll("db/snap", 0o750); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}

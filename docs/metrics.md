@@ -543,6 +543,8 @@ Paged recovery (`store/recovery/paged.go`), once per open:
 | `store.backup.pages_from_cache`       | Counter: pages a backup read from the page cache because a write of them was going on. |
 | `store.open.copy_check`               | Counter: opens that took the directory for a copy.               |
 | `store.open.copy_check.pages`         | Counter: pages those opens read before redo.                     |
+| `store.open.parent_denied`            | Counter: directories above a store that an open might not read, so that it synced the whole file system (Linux) or nothing (elsewhere). |
+| `store.open.parent_fixed`             | Counter: directories above a store that an open did not sync, because their file system is read-only or cannot. |
 
 The `store.recovery.Decode`, `store.recovery.OpenTail`,
 `store.recovery.ScanTail.*` and `store.recovery.openCodec.*` series are emitted

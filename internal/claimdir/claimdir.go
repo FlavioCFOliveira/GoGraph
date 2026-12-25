@@ -211,6 +211,10 @@ func (d *Dir) Discard() error {
 	// The control file first: without it nothing is left that looks like a store.
 	remove(wal.ControlPath(d.wal))
 	remove(wal.ControlPath(d.wal) + ".tmp")
+	// And durably: a power failure could bring it back beside files that are gone (rmp #4121).
+	if err := d.fsys.SyncDir(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, err)
+	}
 	segs := wal.SegmentDir(d.wal)
 	names, err := d.dirs.ReadDir(segs)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

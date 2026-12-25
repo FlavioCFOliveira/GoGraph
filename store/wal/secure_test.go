@@ -132,6 +132,9 @@ func TestLogEndAfterFailedFsync(t *testing.T) {
 					left--
 					if left == 0 {
 						dead = true
+						if op.Kind == faultfs.KindSync {
+							d.SyncBegun(op.Path)
+						}
 						d.CrashHost()
 					}
 					if dead {

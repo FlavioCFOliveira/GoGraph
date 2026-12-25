@@ -17,10 +17,10 @@ func (d *Disk) tickLocked() time.Time {
 	return time.Unix(int64(d.ticks), 0) //nolint:gosec // G115: a count of operations
 }
 
-// newFileLocked returns a new file for path. The caller holds d.mu.
-func (d *Disk) newFileLocked(path string) *simFile {
+// newFileLocked returns a new file. The caller holds d.mu.
+func (d *Disk) newFileLocked() *simFile {
 	t := d.tickLocked()
-	return &simFile{faulted: make(map[int]bool), direntDurable: isRootLevel(path), ino: d.ticks, birth: d.ticks, mod: t, durableMod: t}
+	return &simFile{faulted: make(map[int]bool), ino: d.ticks, birth: d.ticks, mod: t, durableMod: t}
 }
 
 func (d *Disk) identity(path string) (wal.FileIdentity, uint64, error) {
@@ -34,7 +34,7 @@ func (d *Disk) identity(path string) (wal.FileIdentity, uint64, error) {
 		Inode: f.ino, BirthSec: int64(f.birth), //nolint:gosec // G115: a count of operations
 		ModSec: f.mod.Unix(), ModNsec: uint32(f.mod.Nanosecond()), //nolint:gosec // G115: below 1e9
 		Valid: true,
-	}, 1, nil
+	}, d.linksLocked(f), nil
 }
 
 // SetModTime sets the modification time of the file at path; the next fsync of the file

@@ -35,6 +35,7 @@ func writeFile(t *testing.T, d *Disk, path string, data []byte) {
 func TestSimDisk_DirentDroppedWithoutDirSync(t *testing.T) {
 	env := testfw.Begin(t)
 	d := NewDisk(env.Rand().Uint64(), 0)
+	d.SetOutcome(OutcomeNamesSurvive, false)
 	writeFile(t, d, "dir/file", []byte("hello"))
 	if !d.Exists("dir/file") {
 		t.Fatal("file should exist before crash")
