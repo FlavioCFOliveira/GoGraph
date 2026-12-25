@@ -165,6 +165,11 @@ func (m *graph4070) store(t *testing.T) *storeio.Graph {
 	return g
 }
 
+// generatedKey4070 draws a key of the form that Cypher gives, out of a small number.
+func generatedKey4070(r *rand.Rand) string {
+	return fmt.Sprintf(testfw.Pick(r, []string{"__cx_%x", "__cx_merge_%x"}), 1+r.IntN(12))
+}
+
 // pick4070 draws n distinct keys of either kind out of a small number, so that two draws
 // often share some.
 func pick4070(r *rand.Rand, n int, generated bool) []string {
@@ -172,7 +177,7 @@ func pick4070(r *rand.Rand, n int, generated bool) []string {
 	for len(out) < n {
 		k := fmt.Sprintf("user%d", r.IntN(12))
 		if generated && r.IntN(2) == 0 {
-			k = fmt.Sprintf([]string{"__cx_%x", "__cx_merge_%x"}[r.IntN(2)], 1+r.IntN(12))
+			k = generatedKey4070(r)
 		}
 		if !slices.Contains(out, k) {
 			out = append(out, k)
@@ -183,16 +188,41 @@ func pick4070(r *rand.Rand, n int, generated bool) []string {
 
 // TestImportNeverMixesNodes_4070 imports random files into random stores, both with nodes
 // of a program and of Cypher: the result is the documented merge, or a refusal that leaves
-// the store as it was when both have the same generated key.
+// the store as it was when both have the same generated key. For each format, a quarter of
+// the pairs is made to have such a key in common and another quarter is made to have none.
 func TestImportNeverMixesNodes_4070(t *testing.T) {
 	r := testfw.Begin(t).Rand()
-	refused, merged := 0, 0
+	refused, merged := map[string]int{}, map[string]int{}
 	for i := range 36 {
 		f := formats[i%3]
 		onlyEdges := f.name == "csv"
 		have, file := newGraph4070(), newGraph4070()
-		have.random(r, pick4070(r, 1+r.IntN(5), true), "Have")
-		file.random(r, pick4070(r, 1+r.IntN(5), i%4 != 0), "File")
+		haveKeys := pick4070(r, 1+r.IntN(5), true)
+		fileKeys := pick4070(r, 1+r.IntN(5), i%4 != 0)
+		shared := "" // the generated key that both must have
+		switch i / 3 % 4 {
+		case 0:
+			shared = generatedKey4070(r)
+			if j := slices.IndexFunc(haveKeys, storeio.IsGeneratedKey); j >= 0 {
+				shared = haveKeys[j]
+			} else {
+				haveKeys = append(haveKeys, shared)
+			}
+			if !slices.Contains(fileKeys, shared) {
+				fileKeys = append(fileKeys, shared)
+			}
+		case 1:
+			for slices.ContainsFunc(fileKeys, func(k string) bool {
+				return storeio.IsGeneratedKey(k) && slices.Contains(haveKeys, k)
+			}) {
+				fileKeys = pick4070(r, len(fileKeys), true)
+			}
+		}
+		have.random(r, haveKeys, "Have")
+		file.random(r, fileKeys, "File")
+		if shared != "" { // a CSV file names the ends of relationships only
+			file.edges = append(file.edges, edge{src: shared, dst: testfw.Pick(r, fileKeys), w: r.Int64N(100)})
+		}
 		in := exportBytes(t, f, file.store(t))
 		g := have.store(t)
 		before := canonical(t, g)
@@ -204,21 +234,23 @@ func TestImportNeverMixesNodes_4070(t *testing.T) {
 		_, err := f.imp(t.Context(), bytes.NewReader(in), g)
 		got := canonical(t, g)
 		if clash {
-			refused++
+			refused[f.name]++
 			if !errors.Is(err, storeio.ErrGeneratedKey) || !slices.Equal(got, before) {
 				t.Errorf("%s: %v, the store changed: %t; want a refusal\nstore %q\nfile\n%s", f.name, err, !slices.Equal(got, before), before, in)
 			}
 			continue
 		}
-		merged++
+		merged[f.name]++
 		want := have.clone()
 		want.merge(file, onlyEdges)
 		if w := canonical(t, want.store(t)); err != nil || !slices.Equal(got, w) {
 			t.Errorf("%s: %v\ngot  %q\nwant %q", f.name, err, got, w)
 		}
 	}
-	if refused == 0 || merged == 0 {
-		t.Errorf("%d refused, %d merged: one of the two was not tested", refused, merged)
+	for _, f := range formats {
+		if refused[f.name] == 0 || merged[f.name] == 0 {
+			t.Errorf("%s: %d refused, %d merged: one of the two was not tested", f.name, refused[f.name], merged[f.name])
+		}
 	}
 }
 
