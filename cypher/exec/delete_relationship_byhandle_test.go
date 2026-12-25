@@ -22,7 +22,7 @@ import (
 // TestDeleteRelationship_ByHandle_RemovesBoundInstance binds edge position 7 to
 // the SECOND parallel instance (handle h2) via the stub's handleAt resolver and
 // asserts that DELETE removes exactly h2 — leaving the sibling h1 intact — and
-// that the deleted-row marker carries h2's OWN by-handle property snapshot.
+// that the deleted relationship keeps its type and no properties (rmp #4090).
 func TestDeleteRelationship_ByHandle_RemovesBoundInstance(t *testing.T) {
 	t.Parallel()
 	mut := newStubMutator()
@@ -67,7 +67,6 @@ func TestDeleteRelationship_ByHandle_RemovesBoundInstance(t *testing.T) {
 		t.Fatalf("sibling h1 corrupted: w=%d want 1 (props=%v)", w, h1props)
 	}
 
-	// The deleted-row marker carries the bound instance's (h2's) property view.
 	if len(out) != 1 {
 		t.Fatalf("Drain yielded %d rows, want 1", len(out))
 	}
@@ -75,12 +74,8 @@ func TestDeleteRelationship_ByHandle_RemovesBoundInstance(t *testing.T) {
 	if !ok || !drel.Deleted {
 		t.Fatalf("output row col 0 = %v (%T), want a Deleted RelationshipValue", out[0][0], out[0][0])
 	}
-	wv, ok := drel.Properties["w"]
-	if !ok {
-		t.Fatalf("deleted-row snapshot missing by-handle property w: %v", drel.Properties)
-	}
-	if iv, ok := wv.(expr.IntegerValue); !ok || int64(iv) != 2 {
-		t.Fatalf("deleted-row w = %v, want IntegerValue 2 (h2's own property)", wv)
+	if drel.Type != "T2" || len(drel.Properties) != 0 {
+		t.Fatalf("deleted relationship = %q %v, want type T2 without properties", drel.Type, drel.Properties)
 	}
 }
 

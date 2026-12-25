@@ -665,8 +665,8 @@ func evalLabelPredicate(n *ast.LabelPredicate, row RowContext, st *evalCallState
 	switch r := recv.(type) {
 	case NodeValue:
 		if r.Deleted {
-			// DELETE keeps the labels in the cell of its own variable, and no other cell of the
-			// node has them (rmp #4085).
+			// Its value holds no labels, so the walk below would find none either; with no label
+			// to look for it would answer true (rmp #4085).
 			return BoolValue(false), nil
 		}
 		for _, want := range n.Labels {

@@ -752,6 +752,7 @@ or a path.
 | `id(x)`, `x = y`, `x IS NULL` | answers | answers |
 | `x:A` | `false` for every label, as in Neo4j | tests its type |
 | `labels(x)` | error | |
+| `x` itself in a result | its id, no labels and no properties | its id, type and endpoints, no properties |
 | `type(x)`, `startNode(x)`, `endNode(x)` | | answers |
 | `x.p`, `x['p']`, `x {.p}`, `x {.*}`, `properties(x)`, `keys(x)` | error | error |
 | `x.p IS NULL`, `x.p IS NOT NULL`, `exists(x.p)` | error | error |

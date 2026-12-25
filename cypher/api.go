@@ -15978,8 +15978,7 @@ func newLazyNodeResolver(g *lpg.ReadView[string, float64]) expr.NodeResolver {
 // value-passthrough contract of [upgradeNodeIDToValue].
 //
 // A node deleted earlier in the same statement is never a bare NodeID in a row
-// (the DELETE operator stamps it as a Deleted [expr.NodeValue] carrying a frozen
-// property snapshot), so it never reaches the IntegerValue branch here and the
+// (the DELETE operator stamps it as a Deleted [expr.NodeValue]), so it never reaches the IntegerValue branch here and the
 // DeletedEntityAccess contract is preserved by construction.
 // When arena is non-nil it is the pooled-RowContext lifecycle (the non-escaping
 // path), and the lazy node is drawn from its reusable struct arena instead of a

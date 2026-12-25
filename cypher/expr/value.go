@@ -578,8 +578,7 @@ type NodeResolver interface {
 // path — never by whole-node consumers (properties()/keys()/labels()/id()/
 // identity equality), which force eager materialisation upstream. A node
 // deleted earlier in the same statement is never represented as a bare NodeID
-// in a row (the DELETE operator stamps it as a Deleted [NodeValue] carrying a
-// frozen property snapshot), so a LazyNodeValue is never constructed for a
+// in a row (the DELETE operator stamps it as a Deleted [NodeValue]), so a LazyNodeValue is never constructed for a
 // deleted entity and the DeletedEntityAccess contract is preserved by
 // construction.
 //
@@ -913,8 +912,8 @@ type RelationshipResolver interface {
 // (properties()/keys()/type()/id()/startNode()/endNode()/identity equality/bare
 // projection), which force eager materialisation upstream. A relationship
 // deleted earlier in the same statement is never represented as a bare edge id
-// in a row (the DELETE operator stamps it as a Deleted [RelationshipValue]
-// carrying a frozen property snapshot, which the engine forwards before the
+// in a row (the DELETE operator stamps it as a Deleted [RelationshipValue],
+// which the engine forwards before the
 // lazy path is reached), so a LazyRelationshipValue is never constructed for a
 // deleted entity and the DeletedEntityAccess contract is preserved by
 // construction.

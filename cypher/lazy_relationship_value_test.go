@@ -429,8 +429,7 @@ func TestForWorkerClearsTheRelResolver(t *testing.T) {
 
 // TestLazyRelationshipDeletedRelationshipTakesTheEagerPath pins the
 // DeletedEntityAccess contract the lazy value preserves BY CONSTRUCTION: DELETE
-// stamps the row column with a Deleted RelationshipValue carrying a frozen
-// property snapshot, and populateRowCtx forwards that value before the lazy path
+// stamps the row column with a Deleted RelationshipValue, and populateRowCtx forwards that value before the lazy path
 // is reached. Reading a property off it must still raise the openCypher error
 // rather than silently resolving from storage.
 func TestLazyRelationshipDeletedRelationshipTakesTheEagerPath(t *testing.T) {
