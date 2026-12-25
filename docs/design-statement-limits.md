@@ -159,47 +159,67 @@ Options rejected:
 
 ## Time of a parse
 
-One decision of the grammar, the alternatives of `atom`, reads ahead to the end of a bracket
-to tell a comprehension from a list, or a pattern from an expression. It does so at each
-level, so depth d costs d reads, and below a few levels nearly every token makes a new state
-of some 60 to 100 µs. A statement of 1,717 bytes took 6.5 s of processor time.
+Some decisions of the grammar read ahead: the alternatives of `atom` to the end of a bracket,
+to tell a comprehension from a list or a pattern from an expression, and the parts of a query
+to the end of a clause. Brackets inside one another are read again at each level, and below a
+few levels nearly every place is a new state of some 60 to 400 µs. A statement of 1,717 bytes
+took 6.5 s of processor time.
 
 * **The first stage predicts without the rules around the decision (SLL).** Full prediction
   keeps nothing of what it computes; 120 comprehensions around one another took 2,214 ms with
   it and take 75 ms without. A statement the first stage refuses is read again with full
   prediction. The trees and the errors are the same for the TCK, the documentation, generated
   statements, random nestings and damaged statements.
-* **A statement is refused when it reads more than 1,200 tokens ahead, and one more for each 8
-  tokens it has, more than 4 brackets below the start of their prediction**
-  (`maxDeepAhead`, `cypher/parser/prediction.go`). The share lets many nested expressions
-  stand side by side. Spaces, comments, `EXPLAIN` or `PROFILE` and the `$` of a parameter are
-  not counted, so every entry of the engine accepts the same statements. The count depends on
-  the text alone: a prediction reads the same tokens whether or not the tables know their
-  states. Tokens are counted, not states, for that reason.
+* **A statement is refused when it reads ahead more than 6,000 different places, and one more
+  for each 8 tokens it has, more than 4 brackets below the start of their prediction**
+  (`maxDeepAhead`, `cypher/parser/prediction.go`). A place is the decision, the brackets open
+  since it began, each with the tokens before it, and the tokens since the last comma, `AND`,
+  `OR`, `XOR` or `+`. At a place the parser has been to, it finds a state it knows, which costs
+  some 2 to 7 µs: so 300 documents in one list count as one. The count depends on the text
+  alone, never on what the tables hold. Spaces, comments, `EXPLAIN` or `PROFILE` and the `$` of
+  a parameter are not counted, so every entry of the engine accepts the same statements.
+* **An error at the end of a long statement is still reported.** Full prediction remembers
+  nothing, so all tokens it reads deep ahead count. A statement that reaches the limit there is
+  read once more with the prediction of the first stage, for its error.
+
+The share of the limit that statements need, in the first stage:
 
 | Statements | Number | None | 99.9 % | Most |
 |---|---|---|---|---|
-| TCK | 3,897 | 3,884 | 12 | 36 |
-| Documentation | 923 | 923 | 0 | 0 |
-| Benchmarks, examples and commands | 580 | 580 | 0 | 0 |
-| Generated, valid (`cyphergen`, Full) | 20,000 | 19,945 | 24 | 56 |
-| Generated, extreme (Adversarial) | 1,000 | 909 | 146 | 146 |
+| TCK | 3,880 | 3,867 | 0.1 % | 0.3 % |
+| Documentation, examples, benchmarks, commands | 368 | 368 | 0 | 0 |
+| Generated (`cyphergen`), Fragment | 25,000 | 25,000 | 0 | 0 |
+| Generated, Full | 66,666 | 66,433 | 0.3 % | 0.8 % |
+| Generated, Adversarial | 8,333 | 7,410 | 2.9 % | 3.8 % |
 
-The most a generated statement needed in later runs is 773 of 1,267, for 1,879 bytes of nested
-expressions.
+`builderShapes` (`cypher/parser/builder_shapes_test.go`) has statements of the forms that
+drivers, object mappers and query builders write. The most any of them needs is 63 %: 250
+conditions in `((((a) AND b) AND c) …`, near the 256 brackets a text may nest. That form needs
+16 places for each level, and `(a AND (b OR (…` 32 for each pair, so neither reaches the limit.
+Of 52 kinds of bracket, each repeated inside itself, 50 nest as deep as the 256 brackets
+allow, and 2 subqueries to 163 levels. What does reach the limit is a subquery with clauses of
+its own at each level: `EXISTS { MATCH … WHERE … AND EXISTS {` at 84 levels, and `CALL` around
+a `MATCH` with an `EXISTS` in its `WHERE`, the form of the GraphQL library, at 21.
 
-Among 1,141 accepted statements of up to 1 KB with random nestings, the slowest took 0.24 s of
-processor time with new tables, and 0.26 s among those refused. A longer text can take more,
-in proportion to its length: 100 KB of random expressions 4 constructs deep took 0.8 s, and a
-list of 500,000 numbers takes 3.3 s.
+The worst text found takes **2.5 s of processor time** with new tables: 1,550 bytes, a mixed
+nesting, refused. The search ran for 15 minutes over 1,262 texts of 52 kinds of brackets, valid
+and broken, and went on from the worst ones; it is no proof of a bound. Texts of 10 to 100 KB
+took at most 1.6 s. A list of 500,000 numbers takes 3.3 s, which is the time of its length.
 The parse looks at its context every 8 operations on tokens, and at each token read deep
-ahead.
+ahead, so a deadline ends it.
+
+Should the limit follow the time a text costs, and not be one number? The count already is an
+estimate of that time, and it depends on the text alone: known states cost next to nothing and
+do not count, and new ones cost about the same each. The part in proportion to the length is
+there as well. It stays at one place for 8 tokens, because a place costs some 50 times what
+reading a token does: with one place for each token, 1 MiB of hostile text could take minutes.
 
 Options rejected:
 
 * **A limit of time.** The same statement would be accepted on one host and refused on another.
-* **A limit of all tokens read ahead.** It would have to grow with the text, and a long list
-  would then pay for a deep nesting beside it.
+* **A limit of the tokens read ahead**, which this was, at 1,200. It refused ordinary
+  statements: a list of 12 documents nested 5 deep, or 86 conditions in nested brackets.
+* **Counting the states that are new in the tables.** It would depend on what was parsed before.
 * **Deciding `atom` from the tokens, without prediction.** It removes the cause, but it is a
   second reading of the grammar inside the generated parser.
 

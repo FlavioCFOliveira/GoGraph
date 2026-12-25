@@ -652,17 +652,8 @@ func parseDiagnostic(stream *antlr.CommonTokenStream) (gen.IScriptContext, error
 // parseDiagnosticContext is [parseDiagnostic] under ctx: a done context stops
 // the parse and returns ctx.Err().
 func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
-	stream.Seek(0)
-
 	parseErrListener := &errorListener{stop: true}
-	p, reads := newParser(ctx, stream, antlr.PredictionModeLL)
-	limitPrediction(p, stream)
-	p.RemoveErrorListeners()
-	p.AddErrorListener(parseErrListener)
-	p.BuildParseTrees = true
-
-	tree, panicErr := recoverParseScript(p)
-	reads.done()
+	tree, panicErr := diagnoseTokens(ctx, stream, parseErrListener)
 	if panicErr != nil {
 		return nil, panicErr
 	}
@@ -673,6 +664,30 @@ func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream
 		return nil, parseErrListener.errs[0]
 	}
 	return tree, nil
+}
+
+// diagnoseTokens reads the tokens of stream from the first one, with full prediction and
+// the error strategy that reports to listener.
+//
+// Full prediction remembers nothing, so all it reads ahead counts, and a long statement can
+// have too much of it for an error at its end. Such a statement is read once more with the
+// prediction of the first stage, which finds that error.
+func diagnoseTokens(ctx context.Context, stream *antlr.CommonTokenStream, listener *errorListener) (tree gen.IScriptContext, err error) {
+	for _, mode := range []int{antlr.PredictionModeLL, antlr.PredictionModeSLL} {
+		stream.Seek(0)
+		listener.errs = nil
+		p, reads := newParser(ctx, stream, mode)
+		limitPrediction(p, stream)
+		p.RemoveErrorListeners()
+		p.AddErrorListener(listener)
+		p.BuildParseTrees = true
+		tree, err = recoverParseScript(p)
+		reads.done()
+		if !errors.Is(err, ErrTooComplex) {
+			break
+		}
+	}
+	return tree, err
 }
 
 // Parse lexes and parses a Cypher query string and converts the resulting
@@ -909,14 +924,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 		tree, err = acceptTokens(context.Background(), stream)
 	}
 	if errors.Is(err, errParserBailed) {
-		stream.Seek(0)
-		p, reads := newParser(context.Background(), stream, antlr.PredictionModeLL)
-		limitPrediction(p, stream)
-		p.RemoveErrorListeners()
-		p.AddErrorListener(parseErrListener)
-		p.BuildParseTrees = true
-		tree, err = recoverParseScript(p)
-		reads.done()
+		tree, err = diagnoseTokens(context.Background(), stream, parseErrListener)
 	}
 	if err != nil {
 		return nil, []error{err}

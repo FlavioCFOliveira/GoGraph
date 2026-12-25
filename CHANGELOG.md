@@ -301,10 +301,11 @@ deprecated before.
   not end. A value built from itself (`WITH [a, a] AS a`, repeated) is refused when it holds more than
   20,000,000 values or 1,000 levels (rmp #3987).
 - The processor time of parsing one statement is bounded. Nested comprehensions and patterns took time with
-  the cube of their depth: 6.5 s for 1,717 bytes. A statement whose brackets make the parser read more than 1,200 tokens
-  ahead (and one more for each 8 of its own), such as 29 comprehensions around one another, is now refused with
-  `cypher.ErrStatementTooComplex`; the TCK needs at most 36. Spaces, comments, `EXPLAIN`, `PROFILE` and the `$` of a
-  parameter do not count, and `parser.ParseStrict` accepts what `parser.Parse` accepts (rmp #4043).
+  the cube of their depth: 6.5 s for 1,717 bytes. A statement that makes the parser read ahead at more than 6,000
+  different places (and one more for each 8 tokens of the text) is now refused with `cypher.ErrStatementTooComplex`:
+  brackets of many kinds mixed some hundred levels deep, or some 20 to 80 levels of subqueries with clauses of their own.
+  Equal parts count once, so long lists of nested documents and the conditions of query builders are not affected. The
+  worst text found takes 2.5 s. `parser.ParseStrict` accepts what `parser.Parse` accepts (rmp #4043).
 - A statement of some 500 bytes no longer keeps a processor busy without end. Subqueries around one another
   took twice as long for each level, in the parse and in the compilation, and the context of the statement did not stop
   it: 20 levels of `EXISTS { WITH … }`, which are valid, took 0.4 s and 30 took minutes; 20 levels around an error took

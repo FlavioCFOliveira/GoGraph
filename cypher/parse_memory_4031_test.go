@@ -36,13 +36,17 @@ func longShow(n int) string {
 }
 
 // liveHeapDuring returns the highest live heap a collection found while run ran, above
-// the one before it.
+// the one before it. A collection counts as live all that is allocated while it marks,
+// which in a process with a large heap is all the garbage of run: it is taken off, so the
+// result is never too high.
 func liveHeapDuring(run func()) int64 {
-	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	allocated := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
 	live := func() int64 {
+		metrics.Read(allocated)
 		runtime.GC()
 		metrics.Read(sample)
-		return int64(sample[0].Value.Uint64())
+		return int64(sample[0].Value.Uint64()) - int64(sample[1].Value.Uint64()-allocated[0].Value.Uint64())
 	}
 	before := live()
 	done := make(chan struct{})
@@ -359,5 +363,26 @@ func TestPlanCacheBoundsItsBytes(t *testing.T) {
 		if int(c.size.Load()) != entries {
 			t.Fatalf("the cache counts %d entries, and has %d", c.size.Load(), entries)
 		}
+	}
+}
+
+// TestLiveHeapDuringSeesWhatIsHeld pins the measurement of the tests of memory: it finds
+// what is held, and not the garbage made beside it.
+func TestLiveHeapDuringSeesWhatIsHeld(t *testing.T) {
+	testfw.Begin(t)
+	const held, garbage = 64 << 20, 400 << 20
+	got := liveHeapDuring(func() {
+		kept := make([][]byte, 0, held>>20)
+		for range held >> 20 {
+			kept = append(kept, make([]byte, 1<<20))
+		}
+		for range garbage >> 16 {
+			_ = append([]byte(nil), kept[0][:1<<16]...)
+		}
+		time.Sleep(50 * time.Millisecond)
+		runtime.KeepAlive(kept)
+	})
+	if got < held*3/4 || got > held*5/4 {
+		t.Errorf("%d MiB found for %d held and %d of garbage", got>>20, held>>20, garbage>>20)
 	}
 }

@@ -169,24 +169,26 @@ func (c *predictions) warm(t *predictionTables) {
 	}
 }
 
-// A prediction reads ahead to the end of a bracket when only what follows it tells two
-// rules apart, as in `[x IN …`, a comprehension or a list with one element. Brackets
-// inside one another are read again at each level, and nearly every token read below
-// several levels is a new state, of some 60 µs: a statement of 1.7 KB took 6 s (rmp
-// #4043). So the parser counts the tokens it reads ahead more than freeAheadLevels
-// brackets below where it began, and refuses a statement with too many of them.
+// A prediction reads ahead to the end of a bracket, or of a clause, when only what follows
+// it tells two rules apart, as in `[x IN …`, a comprehension or a list with one element.
+// Brackets inside one another are read again at each level, and below several levels nearly
+// every place is a new state, of some 60 to 400 µs: a statement of 1.7 KB took 6 s (rmp
+// #4043). So the parser counts the places it reads ahead more than freeAheadLevels brackets
+// below where it began, and refuses a statement with too many of them.
 //
-// The count depends on the text alone, never on the states the tables hold: a prediction
-// reads the same tokens whether or not its states are known. A long list or a long pattern
-// does not count, however long it is.
+// A place is the rule to be told apart, the brackets open since, each with the tokens before
+// it, and the tokens since the last comma or AND, OR, XOR or +. A state the parser has met
+// costs next to nothing, and it meets the same one again at the same place: so each place
+// counts once, and a list of a thousand equal documents counts as one of them. The count
+// depends on the text alone, never on the states the tables hold.
 const (
 	freeAheadLevels = 4
-	// maxDeepAhead is more than 30 times what the statements of the TCK, of the documentation
-	// and of the benchmarks need at most. A generated one of 1.9 KB needed 773
+	// maxDeepAhead lets pass what the drivers, mappers and query builders tried write, at
+	// the sizes in builderShapes. The worst text found takes 2.5 s with it
 	// (docs/design-statement-limits.md).
-	maxDeepAhead = 1200
-	// deepAheadShare gives a long statement one token more for each of these it has, so
-	// that many expressions side by side are not refused for their number.
+	maxDeepAhead = 6000
+	// deepAheadShare gives a long statement one place more for each of these tokens it
+	// has, so that many different expressions side by side are not refused for their number.
 	deepAheadShare = 8
 )
 
@@ -240,7 +242,8 @@ func bracketLevels(stream *antlr.CommonTokenStream) []uint16 {
 // predictStream is the token stream of a parser. Every token the parser consumes and every
 // rewind of a prediction passes through Consume or Seek, the only calls the generated
 // parser makes back, so they check the context (rmp #3205) and the prediction tables once
-// every predictionStep operations, and count what is read deep ahead. A done context unwinds the parse with a [parseAbort].
+// every predictionStep operations, and
+// count what is read deep ahead. A done context unwinds the parse with a [parseAbort].
 type predictStream struct {
 	*antlr.CommonTokenStream
 	ctx    context.Context //nolint:containedctx // the stream is the only object the generated parser calls back into on every token
@@ -252,8 +255,49 @@ type predictStream struct {
 
 	levels []uint16 // of brackets, by token; nil when no token counts
 	from   int      // the token the last rewind went to, where a prediction began
-	ahead  int      // tokens read deep ahead
-	most   int      // the limit of ahead
+	most   int      // the limit of the places read deep ahead
+	place  place
+	places map[uint64]struct{} // those read deep ahead; its length is their number
+	ahead  int                 // the tokens read deep ahead, for full prediction, which remembers nothing
+}
+
+// place identifies what a prediction has read: see maxDeepAhead.
+type place struct {
+	at     uint64      // of the tokens since the last separator, and of what is around them
+	begin  uint64      // at after the bracket that is open here, or where the prediction began
+	around [][2]uint64 // at and begin before each bracket open since then
+}
+
+func (p *place) start(state int) {
+	p.at = mixPlace(1, state)
+	p.begin, p.around = p.at, p.around[:0]
+}
+
+// read moves p past a token of kind.
+func (p *place) read(kind int) {
+	switch kind {
+	case gen.CypherLexerLPAREN, gen.CypherLexerLBRACK, gen.CypherLexerLBRACE, gen.CypherLexerCASE:
+		p.around = append(p.around, [2]uint64{p.at, p.begin})
+		p.at = mixPlace(p.at, kind)
+		p.begin = p.at
+	case gen.CypherLexerRPAREN, gen.CypherLexerRBRACK, gen.CypherLexerRBRACE, gen.CypherLexerEND:
+		if n := len(p.around); n > 0 {
+			p.at, p.begin = p.around[n-1][0], p.around[n-1][1]
+			p.around = p.around[:n-1]
+		}
+		p.at = mixPlace(p.at, kind)
+	case gen.CypherLexerCOMMA, gen.CypherLexerAND, gen.CypherLexerOR, gen.CypherLexerXOR, gen.CypherLexerPLUS:
+		p.at = mixPlace(p.begin, kind)
+	case gen.CypherLexerDOLLAR: // see countedTokens
+	default:
+		p.at = mixPlace(p.at, kind)
+	}
+}
+
+// mixPlace returns a hash of the place h with one token more.
+func mixPlace(h uint64, kind int) uint64 {
+	h = (h ^ uint64(kind+1)) * 0x9E3779B97F4A7C15
+	return h ^ h>>29
 }
 
 // newParser returns a parser over stream, already filled, with the prediction of mode. It
@@ -304,23 +348,47 @@ func (s *predictStream) done() {
 	}
 }
 
-// Consume checks the context and the tables, counts a token read deep ahead, then consumes
+// Consume checks the context and the tables, counts a place read deep ahead, then consumes
 // the current token.
 func (s *predictStream) Consume() {
 	s.check()
-	if len(s.levels) > 0 && int(s.levels[s.Index()]) > int(s.levels[s.from])+freeAheadLevels &&
-		s.LA(1) != gen.CypherLexerDOLLAR { // see countedTokens
-		s.ahead++
-		if s.ahead > s.most {
-			panic(parseAbort{err: tooComplex("nested brackets too complex: more than " + itoa(s.most) +
-				" tokens to read ahead below " + itoa(freeAheadLevels) + " levels of them")})
-		}
-		// Such a token can take most of a millisecond, too long to wait for the next check.
-		if err := s.ctx.Err(); err != nil {
-			panic(parseAbort{err: err})
-		}
+	if len(s.levels) > 0 {
+		s.count()
 	}
 	s.CommonTokenStream.Consume()
+}
+
+// deep returns what counts of what s has read deep ahead: the places, and for full
+// prediction the tokens.
+func (s *predictStream) deep() int { return max(s.ahead, len(s.places)) }
+
+func (s *predictStream) count() {
+	at := s.Index()
+	if at == s.from {
+		s.place.start(s.parser.GetState())
+	}
+	kind := s.LA(1)
+	s.place.read(kind)
+	if int(s.levels[at]) <= int(s.levels[s.from])+freeAheadLevels || kind == gen.CypherLexerDOLLAR {
+		return
+	}
+	switch {
+	case s.mode == antlr.PredictionModeLL:
+		s.ahead++
+	case s.places == nil:
+		s.places = map[uint64]struct{}{s.place.at: {}}
+	default:
+		s.places[s.place.at] = struct{}{}
+	}
+	if s.deep() > s.most {
+		panic(parseAbort{err: tooComplex("nested brackets too complex: more than " + itoa(s.most) +
+			" places to read ahead below " + itoa(freeAheadLevels) +
+			" levels of them; pass values as parameters instead of literals, or nest fewer brackets")})
+	}
+	// Such a token can take most of a millisecond, too long to wait for the next check.
+	if err := s.ctx.Err(); err != nil {
+		panic(parseAbort{err: err})
+	}
 }
 
 // Seek checks the context and the tables, then moves the cursor to index.

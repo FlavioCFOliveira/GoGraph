@@ -29,7 +29,7 @@ func readIn(c *predictions, text string, mode int) (tree string, ahead int) {
 	p.SetErrorHandler(&bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()})
 	script, err := recoverParseScript(p)
 	reads.done()
-	ahead = reads.ahead
+	ahead = reads.deep()
 	if err != nil {
 		stream.Seek(0)
 		p, reads = c.newParser(context.Background(), stream, antlr.PredictionModeLL)
@@ -40,7 +40,7 @@ func readIn(c *predictions, text string, mode int) (tree string, ahead int) {
 		p.AddErrorListener(errs)
 		script, err = recoverParseScript(p)
 		reads.done()
-		ahead = max(ahead, reads.ahead)
+		ahead = max(ahead, reads.deep())
 	}
 	if err != nil {
 		return fmt.Sprintf("%#v", err), ahead
@@ -121,28 +121,16 @@ func nestedIn(k [2]string, depth int) string {
 }
 
 // TestNestingTooComplexIsRefused pins the limit: its error, that it is the same with any
-// tables, and that length alone never reaches it.
+// tables, and that length alone, or one bracket repeated, never reaches it.
 func TestNestingTooComplexIsRefused(t *testing.T) {
-	testfw.Begin(t)
-	comprehension := [2]string{"[x IN ", "]"}
-	deepest := 0
-	for depth := 1; depth <= maxNestingDepth; depth++ {
-		_, err := Parse(nestedIn(comprehension, depth))
-		_, again := Parse(nestedIn(comprehension, depth))
-		if (err == nil) != (again == nil) {
-			t.Fatalf("depth %d: %v, then %v", depth, err, again)
+	env := testfw.Begin(t)
+	nest := mixedNesting(env.Rand())
+	hostile := "RETURN " + nest(maxNestingDepth-10, "a")
+	for range 2 {
+		_, err := Parse(hostile)
+		if !errors.Is(err, ErrTooComplex) || !strings.Contains(err.Error(), "nested brackets too complex") || !strings.Contains(err.Error(), "parameters") {
+			t.Fatalf("%v", err)
 		}
-		if err != nil {
-			if !errors.Is(err, ErrTooComplex) || !strings.Contains(err.Error(), "nested brackets too complex") {
-				t.Fatalf("depth %d: %v", depth, err)
-			}
-			break
-		}
-		deepest = depth
-	}
-	t.Logf("%d comprehensions around one another are accepted", deepest)
-	if deepest < 20 || deepest > 60 {
-		t.Errorf("%d comprehensions around one another are accepted", deepest)
 	}
 	for name, text := range map[string]string{
 		"list in a comprehension": "RETURN [x IN [0" + strings.Repeat(",1", 20_000) + "] WHERE x > 1 | x]",
@@ -150,6 +138,8 @@ func TestNestingTooComplexIsRefused(t *testing.T) {
 		"long pattern":            "MATCH (a)" + strings.Repeat("-[:R {k: [1, 2]}]->(:B {l: 1})", 1000) + " RETURN a",
 		"many comprehensions":     "RETURN [0" + strings.Repeat(",[x IN [y IN [1, 2] | y] | x]", 200) + "]",
 		"nested, side by side":    "RETURN [0" + strings.Repeat(", reduce(s = 0, x IN [f(g([1]))] | s)", 500) + "]",
+		"comprehensions":          nestedIn([2]string{"[x IN ", "]"}, 250),
+		"documents":               "UNWIND [" + repeatNumbered(2000, document(5), ", ") + "] AS d RETURN d",
 		"parentheses":             "RETURN " + strings.Repeat("(", 250) + "1" + strings.Repeat(")", 250),
 		"lists":                   "RETURN " + strings.Repeat("[", 250) + strings.Repeat("]", 250),
 	} {
@@ -157,7 +147,7 @@ func TestNestingTooComplexIsRefused(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, errs := ParseStrict(nestedIn(comprehension, 200)); len(errs) != 1 || !errors.Is(errs[0], ErrTooComplex) {
+	if _, errs := ParseStrict(hostile); len(errs) != 1 || !errors.Is(errs[0], ErrTooComplex) {
 		t.Errorf("ParseStrict: %v", errs)
 	}
 }
@@ -224,7 +214,7 @@ func TestDeepReadStopsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	p, reads := newParser(ctx, stream, antlr.PredictionModeSLL)
-	if _, err := recoverParseScript(p); !errors.Is(err, context.Canceled) || reads.ahead > 1 {
-		t.Errorf("%v after %d tokens", err, reads.ahead)
+	if _, err := recoverParseScript(p); !errors.Is(err, context.Canceled) || reads.deep() > 1 {
+		t.Errorf("%v after %d tokens", err, reads.deep())
 	}
 }

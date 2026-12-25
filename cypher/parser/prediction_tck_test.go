@@ -67,9 +67,9 @@ func TestStatementsStayFarFromTheReadAheadLimit(t *testing.T) {
 	}
 	for name, texts := range sets {
 		most := parser.CheckFirstStage(t, texts)
-		t.Logf("%s: %d statements, at most %d tokens read deep ahead", name, len(texts), most)
+		t.Logf("%s: %d statements, at most %d places read deep ahead", name, len(texts), most)
 		if most > parser.MaxDeepAhead/20 {
-			t.Errorf("%s: %d tokens read deep ahead, more than a twentieth of the limit of %d", name, most, parser.MaxDeepAhead)
+			t.Errorf("%s: %d places read deep ahead, more than a twentieth of the limit of %d", name, most, parser.MaxDeepAhead)
 		}
 	}
 }
