@@ -29,6 +29,11 @@ func nodeVarsOfDelete(plan ir.LogicalPlan) map[string]struct{} {
 	if !ir.ContainsDelete(plan) {
 		return nil
 	}
+	return nodeVarsOf(plan)
+}
+
+// nodeVarsOf returns the variables of plan that can bind a node.
+func nodeVarsOf(plan ir.LogicalPlan) map[string]struct{} {
 	w := nodeVarWalk{node: map[string]struct{}{}, alias: map[string][]string{}}
 	w.walk(plan)
 	// An alias can be a node when a variable it renames can.

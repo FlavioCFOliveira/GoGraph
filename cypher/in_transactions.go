@@ -129,6 +129,9 @@ type inTxBuild struct {
 	// rows is the current batch's outer rows during a batch build, and every
 	// row the batches produced during the final read build.
 	rows []exec.Row
+	// first is the outer query, for what a batch or the final build finds deleted;
+	// nil when the statement begins with the CALL.
+	first *firstPart
 	// dry marks the build-only batch run when the outer query produced no row:
 	// it is rolled back, never committed, and only records the output layout.
 	dry bool
@@ -238,6 +241,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			return nil, fmt.Errorf("cypher: build plan: %w", berr)
 		}
 		outer = op
+		st.first = &firstPart{life: &outerLife}
 	}
 	outerClosed := false
 	defer closeUnlessEnded(outer, &outerClosed)
@@ -337,7 +341,8 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	if cerr := outer.Close(); cerr != nil {
 		return nil, fail(0, cerr)
 	}
-	outerLife.release()
+	// Its snapshot stays open: the clauses after the CALL may ask it for a
+	// relationship that is gone since ([firstPart]).
 
 	if concludes {
 		hintNotes, herr := st.hints.outcome(e.hintsError)

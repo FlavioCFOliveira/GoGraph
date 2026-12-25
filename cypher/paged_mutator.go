@@ -221,6 +221,9 @@ type pagedStmtSource struct {
 	// ([pagedStmtSource.deletedRel]).
 	startCID uint32
 	ownRels  map[uint64]expr.RelationshipValue // guarded by mu
+	// first is the first part of a `CALL { … } IN TRANSACTIONS` statement, whose
+	// rows this batch reads; nil otherwise.
+	first *firstPart
 }
 
 // exec.PagedSource contract.
@@ -230,7 +233,7 @@ var _ exec.PagedSource = (*pagedStmtSource)(nil)
 func (s *pagedStmtSource) init(tx *paged.Tx[string, float64]) {
 	s.v, s.tx = tx.View(), tx
 	s.dirty.Store(false)
-	s.startCID, s.ownRels = tx.CID(), nil
+	s.startCID, s.ownRels, s.first = tx.CID(), nil, nil
 }
 
 // wrote records that the statement wrote since the last snapshot it handed

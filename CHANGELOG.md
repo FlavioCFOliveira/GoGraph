@@ -712,7 +712,9 @@ deprecated before.
 - `type()` of a relationship deleted earlier in the statement returns its type instead of an empty
   string or another type of the pattern, and `startNode()` and `endNode()` return its stored ends.
   Reading a property of a relationship removed by `DETACH DELETE` raises
-  `EntityNotFound: DeletedEntityAccess` instead of returning null (rmp #3793).
+  `EntityNotFound: DeletedEntityAccess` instead of returning null (rmp #3793). The same holds for a
+  relationship that an earlier batch of `CALL { … } IN TRANSACTIONS`, or another transaction, deleted
+  before it was read (rmp #4074).
 - Adding or subtracting a duration with months takes the last day of a shorter month instead of
   running into the next one: `date('2018-01-31') + duration('P1M')` is `2018-02-28`, not
   `2018-03-03`. The same holds for LocalDateTime and DateTime (rmp #3794).

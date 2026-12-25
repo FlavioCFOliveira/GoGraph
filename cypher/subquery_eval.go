@@ -560,7 +560,7 @@ func (cs *compiledSubquery) fits(row expr.RowContext) bool {
 func seedValue(v expr.Value, scalar bool) expr.Value {
 	switch t := v.(type) {
 	case expr.NodeValue:
-		if scalar {
+		if scalar || t.Deleted { // the id of a deleted node resolves to nothing
 			return t
 		}
 	case expr.RelationshipValue:

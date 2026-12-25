@@ -728,19 +728,32 @@ DETACH DELETE n
 ```
 
 Expressions evaluated before the clause see the graph as it was before any row was deleted.
-After it, `id()` of a deleted node still answers; reading its properties or labels raises
-`EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
-relationship.
-`properties()`, `keys()` and `labels()` of a deleted entity raise the same error.
+`DETACH DELETE r` on a relationship deletes only that relationship.
+
+openCypher 9 leaves the reads of a deleted entity undefined, except those the TCK fixes. GoGraph
+answers them as follows, `x` being the deleted entity, wherever it is held: in a variable, a list, a map
+or a path.
+
+| Read | Deleted node | Deleted relationship |
+|---|---|---|
+| `id(x)`, `x = y`, `x IS NULL` | answers | answers |
+| `x:A` | `false` for every label, as in Neo4j | tests its type |
+| `labels(x)` | error | |
+| `type(x)`, `startNode(x)`, `endNode(x)` | | answers |
+| `x.p`, `x['p']`, `x {.p}`, `x {.*}`, `properties(x)`, `keys(x)` | error | error |
+| `x.p IS NULL`, `x.p IS NOT NULL`, `exists(x.p)` | error | error |
+| `x` in a pattern with a label or a relationship, also in `EXISTS`, `COUNT` or `COLLECT` | finds nothing | finds nothing |
+
+The error is `EntityNotFound: DeletedEntityAccess`.
 
 A property or label write to an entity that the statement deleted does nothing. A copy of all
 properties from one (`SET a = b`, `SET a += b`) raises `EntityNotFound: DeletedEntityAccess`, and a
 relationship cannot be created at a deleted node.
 
-`type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
-by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties
-raises the same error. A relationship deleted by a committed batch of `CALL { … } IN TRANSACTIONS`
-is not covered: its `type()` is an empty string in the outer query.
+The same holds in `CALL { … } IN TRANSACTIONS` for an entity of the outer query that an earlier batch, or
+another transaction, deleted before the batch or the clause that reads it. Neo4j treats an entity that
+another transaction deleted otherwise: its properties are `null` and its labels an empty list, without an
+error.
 
 ### FOREACH
 

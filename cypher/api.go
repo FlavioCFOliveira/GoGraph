@@ -2825,6 +2825,9 @@ func (e *Engine) buildReadPhysicalNotes(
 	// value, which is what the rendering paths pass and what a writer needs.
 	var sc readBuildScaffold // see below
 	sc.view = *e.g.ReadAt(snap)
+	if inTx != nil && !inTx.outerPhase && inTx.first != nil {
+		sc.view = *e.g.ReadAtBackendView(snap, &afterBatchesSource{PagedSource: pagedOf(&sc.view), first: inTx.first})
+	}
 	rv := &sc.view
 	if life != nil {
 		life.pv = pagedOf(rv)
@@ -3012,6 +3015,11 @@ func (e *Engine) buildReadPhysicalNotes(
 		// Set for the outer and the final build of a `CALL { … } IN TRANSACTIONS`
 		// that deletes; nil for a statement that only reads.
 		bopts.deleteNodeVars = entry.deleteNodeVars
+		if inTx != nil && !inTx.outerPhase {
+			// Its rows come from earlier snapshots, so another transaction can have
+			// deleted their nodes too (rmp #4074).
+			bopts.deleteNodeVars = nodeVarsOf(entry.plan)
+		}
 	}
 	if inTx != nil && inTx.outerPhase {
 		op, err := buildInTxOuter(plan, walker, labelSrc, queryReg, params, e.idxMgr, e.procReg, bopts)
@@ -12594,6 +12602,8 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// read-only statement at a pinned snapshot reads that same snapshot, and a
 		// subquery of a writing statement inherits false.
 		pinnedRead: b.pinnedRead,
+		// An outer node reaches the body as its id, and may be deleted.
+		deleteNodeVars: b.deleteNodeVars,
 		// The lazy node list differential-test seam (rmp #3339): it holds for the
 		// whole statement, for the reason labelCountPushdownDisabled does.
 		lazyNodeListsDisabled: b.lazyNodeListsDisabled,

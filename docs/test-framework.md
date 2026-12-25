@@ -388,7 +388,7 @@ level 3.
 | `TestLargerThanCache` | a store many times larger than its page cache, long readers, a small undo space, reopens |
 | `TestContentDetectors` | an fsync of the log that lies, a refused page write that reports success and a dropped page write must each be reported |
 
-The short layer takes about 10 seconds. The soak layer takes about 25 minutes, with outages of up to three
+The short layer takes about 10 seconds. The soak layer took 42 minutes on a busy host, with outages of up to three
 minutes: pass `-timeout`. Its files need up to 400 MB in `TMPDIR`; the simulated disk is in memory.
 
 ```bash

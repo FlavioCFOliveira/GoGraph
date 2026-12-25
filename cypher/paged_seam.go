@@ -430,8 +430,8 @@ func relPropMode(use *nodeScalarUse) propMode {
 	return propsAll
 }
 
-// pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a value
-// carrying only the id when the node does not exist at the snapshot.
+// pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a deleted
+// node when it does not exist at the snapshot.
 func pagedNodeValue(ps exec.PagedSource, id graph.NodeID) expr.NodeValue {
 	r := pagedReader(ps)
 	nv, ok, err := r.node(uint64(id), true, propsAll, nil)
@@ -440,7 +440,7 @@ func pagedNodeValue(ps exec.PagedSource, id graph.NodeID) expr.NodeValue {
 		return expr.NodeValue{ID: uint64(id)}
 	}
 	if !ok {
-		return expr.NodeValue{ID: uint64(id)}
+		return expr.NodeValue{ID: uint64(id), Deleted: true}
 	}
 	return nv
 }
