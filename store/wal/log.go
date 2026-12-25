@@ -528,15 +528,29 @@ func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passe
 		return false
 	}
 	defer func() { _ = rc.Close() }()
-	br := bufio.NewReaderSize(rc, 64*1024)
+	dev := &deviceReader{r: rc}
+	br := bufio.NewReaderSize(dev, 64*1024)
+	// A read that the device refuses says nothing about the bytes: it is no damage.
+	refused := func() bool {
+		if dev.err == nil {
+			return false
+		}
+		l.tailErr = fmt.Errorf("wal: read segment %q: %w", s.path, dev.err)
+		return true
+	}
 	if _, err := br.Discard(segHeaderSize); err != nil {
-		l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+		if !refused() {
+			l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+		}
 		return false
 	}
 	off := int64(segHeaderSize)
 	// stop ends the scan at offset off with err. Of a paged log it first decides
 	// whether the rest is an unsynced tail or damage.
 	stop := func(err error) bool {
+		if refused() {
+			return false
+		}
 		if l.fam == familyPaged {
 			err = l.classifyTail(i, off, l.end, err)
 		}
@@ -605,6 +619,20 @@ func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passe
 			return false
 		}
 	}
+}
+
+// deviceReader keeps the first error of r that is not the end of the file.
+type deviceReader struct {
+	r   io.Reader
+	err error
+}
+
+func (d *deviceReader) Read(p []byte) (int, error) {
+	n, err := d.r.Read(p)
+	if err != nil && d.err == nil && !errors.Is(err, io.EOF) {
+		d.err = err
+	}
+	return n, err
 }
 
 // prevLinkMatches reports whether f's prev-link names prev ([NoFramePos]

@@ -600,6 +600,9 @@ func (sc *pagedScan) replayCounts(ctx context.Context, counts *count.Counts, ope
 		sc.stats.CountReplays++
 	}
 	if replayed != sc.deltaCommits {
+		if tail := log.TailError(); tail != nil && !errors.Is(tail, wal.ErrTornFrame) && !isUncleanTail(tail) && !isContainerCorruption(tail) {
+			return fmt.Errorf("recovery: read the log again: %w", tail) // an I/O error is no damage
+		}
 		return fmt.Errorf("recovery: read the log again: %d commits with count deltas, %d before: %w", replayed, sc.deltaCommits, errors.Join(log.TailError(), ErrPagedCorrupt))
 	}
 	return nil
