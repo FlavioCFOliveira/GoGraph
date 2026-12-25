@@ -61,6 +61,10 @@ type FunctionInvocation struct {
 	// "count(*)" and downstream aggregation detects it without needing
 	// a wildcard argument expression.
 	CountStar bool
+	// Quantifier is true for `all(x IN list WHERE …)`, or the same with any, none or
+	// single: a form of the language, not a call. Its one argument is a
+	// [ListComprehension] without a projection.
+	Quantifier bool
 	// Volatile is true for a call whose function may give another value, or have
 	// an effect, each time: a function of the host that its registry does not
 	// declare pure. The engine sets it before the statement is planned; no pass
@@ -104,6 +108,12 @@ func (f *FunctionInvocation) String() string {
 		argParts[i] = a.String()
 	}
 	argStr := strings.Join(argParts, ", ")
+	switch {
+	case f.Quantifier:
+		argStr = strings.TrimSuffix(strings.TrimPrefix(argStr, "["), "]")
+	case argStr == "*":
+		argStr = "`*`" // the variable of that name: count(`*`) is not count(*)
+	}
 
 	if f.Distinct {
 		return funcName + "(DISTINCT " + argStr + ")"

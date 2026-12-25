@@ -73,26 +73,13 @@ func (e *Engine) markHostCalls(q ast.Query) {
 	pure, declares := e.reg.(expr.PureFunctionRegistry)
 	for n := range ast.Walk(q) {
 		fn, ok := n.(*ast.FunctionInvocation)
-		if !ok || fn.CountStar || isQuantifier(fn) {
+		if !ok || fn.CountStar || fn.Quantifier {
 			continue
 		}
 		name := strings.ToLower(strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), "."))
 		fn.Host = e.isHostFunction(name)
 		fn.Volatile = fn.Host && (!declares || !pure.IsPure(name))
 	}
-}
-
-// isQuantifier reports whether fn is `all(x IN list WHERE …)`, or the same with any,
-// none or single: a form of the language, not a call.
-func isQuantifier(fn *ast.FunctionInvocation) bool {
-	switch fn.Builtin() {
-	case "all", "any", "none", "single":
-		if len(fn.Args) == 1 {
-			lc, ok := fn.Args[0].(*ast.ListComprehension)
-			return ok && lc.Projection == nil
-		}
-	}
-	return false
 }
 
 // isHostFunction reports whether the engine's registry resolves name to a function that

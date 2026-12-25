@@ -95,6 +95,7 @@ var scopeKindToTCKType = map[sema.ErrorKind]string{
 	sema.KindVariableAlreadyBound:           "VariableAlreadyBound",
 	sema.KindColumnNameConflict:             "ColumnNameConflict",
 	sema.KindUnknownFunction:                "UnknownFunction",
+	sema.KindInvalidNumberOfArguments:       "InvalidNumberOfArguments",
 	sema.KindRelationshipUniqueness:         "RelationshipUniquenessViolation",
 	sema.KindNegativeIntegerArgument:        "NegativeIntegerArgument",
 	sema.KindInvalidAggregation:             "InvalidAggregation",

@@ -126,6 +126,23 @@ no second type on a relationship. Address a relationship by its handle.
   included) and a `YIELD` column that the procedure does not declare (`CALL db.labels() YIELD nolabel RETURN 1`)
   are refused at compile time, with `SyntaxError.InvalidAggregation` and `SyntaxError.UndefinedVariable`.
   v0.19.0 accepted both and ignored them (rmp #4099).
+- `<`, `<=`, `>` and `>=` give null where the order is not known (rmp #4105). v0.19.0 gave a boolean, so a filter kept
+  rows it had to drop, and with `NOT` too:
+  - Over lists the first pair of elements that is not equal decides. After a null, or elements that do not compare, the
+    elements behind them decided: `[null, 1] < [1, 3]` was true and `[1, 5] < ['a', 3]` false.
+  - Two durations have no order, as in Neo4j: `duration('P1D') < duration('P2D')` is null, and
+    `WHERE n.d < duration('P2D')` keeps no row. They were compared by months, then days, then seconds, so `PT48H` was
+    less than `P1D`. `=`, and `<=` and `>=` over equal ones, are as before, and so are `ORDER BY`, `min` and `max`.
+    [docs/cypher.md](docs/cypher.md#order-of-lists-and-durations) shows how to compare lengths.
+- Forms of which v0.19.0 dropped a part, and gave the value of the rest, are refused at compile time (rmp #4106):
+  - A `WHERE` in `reduce()`: `reduce(s = 0, x IN [1, 2, 3] WHERE x > 1 | s + x)` gave 6. Write
+    `reduce(s = 0, x IN [x IN [1, 2, 3] WHERE x > 1] | s + x)`, which gives 5.
+  - `any`, `all`, `none` and `single` as a function of a list: `any([x IN [1, 2] | x > 5])` gave true, `none(…)` false.
+    Write `any(x IN [1, 2] WHERE x > 5)`. The error is `SyntaxError.UnknownFunction`; a function of the host with such a
+    name is called, also with a list comprehension.
+  - An aggregate with another number of arguments than it takes: `max(x, 0)` gave the maximum of `x`, `collect()` a list
+    of `true`, `percentileDisc(x)` the median. The error is `SyntaxError.InvalidNumberOfArguments`.
+  - ``count(`*`)`` counts the values of the variable `*` that are not null; it counted the rows, as `count(*)` does.
 - Two `DateTime`, or two `Time`, of one instant with different offsets or zones are one value in every place
   (rmp #4025). `=`, `MATCH` and `DISTINCT` held two such `DateTime` to be equal, while `MERGE` created a second
   node or relationship beside the stored one and a UNIQUE constraint accepted both: permanent duplicates. `Time`

@@ -547,6 +547,10 @@ function is planned as a scalar.
 functions of the host included, the statement is refused at compile time with
 `SyntaxError.InvalidAggregation`: `Invalid use of DISTINCT with function 'size'`.
 
+Each aggregate takes the arguments of the table, no fewer and no more: `max(x, 0)`, `count()` and
+`percentileDisc(x, 0.5, 9)` are refused at compile time with `SyntaxError.InvalidNumberOfArguments`.
+For the largest of two values write `CASE WHEN x > 0 THEN x ELSE 0 END`.
+
 Every aggregate skips null. `sum()` and `avg()` accept numbers or durations, not both
 in one group; `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()` accept
 numbers. Any other value ends the statement with `InvalidArgumentType`. `count()`,
@@ -587,6 +591,11 @@ rows before emitting any output. The number of distinct groups is bounded by
   `max()` do.
 - `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
   Maps equal up to Integer or Float representation share one position.
+- `all`, `any`, `none` and `single` are written `any(x IN list WHERE predicate)`. As a function of a
+  list, `any([x IN list | x > 5])`, they are refused with `SyntaxError.UnknownFunction`, unless the host
+  has a function of that name.
+- `reduce(s = 0, x IN list | s + x)` has no `WHERE`: filter the list,
+  `reduce(s = 0, x IN [x IN list WHERE x > 1] | s + x)`.
 - A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
   which is a syntax error.
 
@@ -2632,12 +2641,30 @@ The offset of a `Time` is subtracted without wrapping at midnight, so the last t
 MATCH (n:Person) WITH n.born AS v, collect(id(n)) AS ids WHERE size(ids) > 1 RETURN v, ids
 ```
 
-## Lists that hold NaN
+## Order of lists and durations
 
-`x < y` over lists is `x[0] < y[0] OR (x[0] = y[0] AND` the same over the rest`)`. A number and NaN are neither
-less nor equal, so the first element where one list has a number or NaN and the other NaN makes `<`, `<=`, `>` and
-`>=` all false: `[1] < [0.0/0.0]` and `[0.0/0.0] <= [0.0/0.0]` are false, `[1, 0.0/0.0] < [2, 0.0/0.0]` is true.
-`ORDER BY`, `DISTINCT`, `min` and `max` hold NaN to be the largest number and equal to itself, in lists too.
+`x < y` over lists is `x[0] < y[0] OR (x[0] = y[0] AND` the same over the rest`)`: the first pair of elements that is
+not equal decides, for `<`, `<=`, `>` and `>=`, and nothing after it is read. The shorter of two lists that are equal
+so far is less.
+
+* **A pair with null, or of values without an order** (`1` and `'a'`, two different maps) gives null:
+  `[null, 1] < [1, 3]` and `[1, 5] < ['a', 3]` are null, `[1, null] < [2, null]` is true.
+* **A number and NaN, or NaN and NaN,** are neither less nor equal, so all four are false: `[1] < [0.0/0.0]` and
+  `[0.0/0.0] <= [0.0/0.0]` are false, `[1, 0.0/0.0] < [2, 0.0/0.0]` is true.
+
+**Two durations have no order,** as in Neo4j, because a month and a day have no fixed length: the four operators over
+two that differ are null, so a filter keeps no row. Over two that are equal `<=` and `>=` are true and `<` and `>` are
+null. Durations are equal when their months, days, seconds and nanoseconds are, so `duration('P1D')` and
+`duration('PT24H')` differ. To order durations by length, compare what `duration.inSeconds(a, a + d)` gives from a date
+`a` of your choice:
+
+```cypher
+WITH datetime('2020-01-01T00:00Z') AS a, duration('P1D') AS x, duration('PT36H') AS y
+RETURN duration.inSeconds(a, a + x).seconds < duration.inSeconds(a, a + y).seconds AS less    // true
+```
+
+`ORDER BY`, `min` and `max` have a total order: a duration by its months, then days, then seconds; null the last; NaN
+the largest number. `DISTINCT` and grouping hold NaN to be equal to itself. All of it holds in lists too.
 
 ## Declared divergence: string ordering is by code point
 

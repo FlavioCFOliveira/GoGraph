@@ -578,6 +578,10 @@ func (p printer) functionInvocation(f *FunctionInvocation) string {
 		argParts[i] = p.expr(a)
 	}
 	argStr := strings.Join(argParts, ", ")
+	if f.Quantifier { // any(x IN list WHERE …), not `any`([x IN list WHERE …])
+		funcName = f.Name
+		argStr = strings.TrimSuffix(strings.TrimPrefix(argStr, "["), "]")
+	}
 
 	if f.Distinct {
 		return funcName + "(DISTINCT " + argStr + ")"

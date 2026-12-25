@@ -1341,6 +1341,10 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 		}
 		return Null, nil
 	}
+	switch left.Kind() {
+	case KindNode, KindRelationship, KindPath, KindMap, KindPoint:
+		return Null, nil // these have no order, not even with themselves
+	}
 	w := st.worker()
 	cmp, err := compareValues(w, left, right)
 	if werr := w.Err(); werr != nil {
@@ -1350,7 +1354,12 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 		return BoolValue(false), nil // <= is "< or =", and = is false too
 	}
 	if err != nil {
-		return Null, nil //nolint:nilerr // type mismatch → NULL per openCypher
+		return Null, nil //nolint:nilerr // errIncomparable → NULL per openCypher
+	}
+	if left.Kind() == KindDuration && (op == "<" || op == ">") {
+		// Of durations only the equality is known, so `<=` and `>=` over two equal ones
+		// are true and `<` and `>` are null, as in Neo4j (ValueBooleanLogic.lessThan).
+		return Null, nil
 	}
 	switch op {
 	case "<":
@@ -1369,9 +1378,14 @@ func evalOrdering(st *evalCallState, op string, left, right Value) (Value, error
 // number and NaN, or lists that such a pair decides.
 var errUnordered = errors.New("expr: values without an order")
 
-// compareValues compares two non-null values of compatible types.
-// Returns an error when the types are incompatible for ordering, and [errUnordered]
-// when each of <, <=, > and >= over the two is false.
+// errIncomparable reports two values whose order is not known: each of <, <=, > and >=
+// over the two is null.
+var errIncomparable = errors.New("expr: values that do not compare")
+
+// compareValues compares two non-null values of compatible types. It returns
+// [errIncomparable] when their order is not known, and [errUnordered] when each of <, <=,
+// > and >= over the two is false. Two equal values of a kind without an order (a duration,
+// a map, a point, a node) give 0: in a list they leave the decision to the next pair.
 func compareValues(w *Work, a, b Value) (int, error) {
 	switch av := a.(type) {
 	case IntegerValue:
@@ -1416,74 +1430,56 @@ func compareValues(w *Work, a, b Value) (int, error) {
 			return compareBool(bool(av), bool(bv)), nil
 		}
 	}
-	// Same-kind list comparison: openCypher 9 §3.5 defines a lexicographic
-	// order on lists. NULL elements propagate per 3-valued logic but the
-	// dedicated helper [compareListWith3VL] resolves the cases where a
-	// definitive non-equality wins over NULLs.
 	ka, kb := a.Kind(), b.Kind()
 	if ka == KindList && kb == KindList {
 		al, _ := a.(ListValue) // kind pre-checked
 		bl, _ := b.(ListValue) // kind pre-checked
 		return compareListWith3VL(w, al, bl)
 	}
-	// Same-kind temporal and duration values delegate to compareSameKind,
-	// which already implements the canonical openCypher ordering for
-	// dates, local/zoned times, local/zoned date-times and durations.
+	// Same-kind temporal instants delegate to compareSameKind, which already
+	// implements the canonical openCypher ordering for them.
 	if ka == kb {
 		switch ka {
-		case KindDate, KindLocalDateTime, KindDateTime, KindLocalTime, KindTime, KindDuration:
+		case KindDate, KindLocalDateTime, KindDateTime, KindLocalTime, KindTime:
 			return compareSameKind(ka, a, b), nil
+		default:
+			// A duration (a month and a day have no fixed length), a map, a point, a node,
+			// a relationship or a path. ORDER BY has an order for them, [Compare].
+			if IsTruthy(equalValues(w, a, b)) {
+				return 0, nil
+			}
 		}
 	}
-	return 0, &EvalError{Msg: fmt.Sprintf("incompatible types for comparison: %s vs %s", a.Kind(), b.Kind())}
+	return 0, errIncomparable
 }
 
 // compareListWith3VL compares two lists lexicographically with openCypher
-// three-valued semantics: a definitive non-equal element wins; otherwise
-// any NULL element collapses the result to NULL by returning an error so
-// the surrounding ordering helper propagates NULL.
+// three-valued semantics.
 //
-// x < y on lists is x1 < y1 OR (x1 = y1 AND rest < rest) (CIP2016-06-14). A number and NaN
-// are neither less nor equal, so the first such pair makes every operator false:
-// [errUnordered] (rmp #4028). ORDER BY has another order, [Compare], where NaN is the
-// largest number.
+// x < y on lists is x1 < y1 OR (x1 = y1 AND rest < rest) (CIP2016-06-14), so the first
+// pair of elements that is not known to be equal decides, and nothing after it is read:
+//
+//   - a pair with an order gives that order;
+//   - a number and NaN are neither less nor equal, so every operator is false:
+//     [errUnordered] (rmp #4028);
+//   - a pair with null, or that does not compare, gives null: [errIncomparable] (rmp
+//     #4105), as in Neo4j (SequenceValue.ternaryCompareUsingRandomAccess).
+//
+// Lists that are equal up to the end of the shorter one order by length. ORDER BY has
+// another order, [Compare], where NaN is the largest number.
 func compareListWith3VL(w *Work, al, bl ListValue) (int, error) {
-	n := len(al)
-	if len(bl) < n {
-		n = len(bl)
-	}
-	sawNull := false
-	for i := range n {
+	for i := range min(len(al), len(bl)) {
 		if w.Stopped(1) {
 			return 0, w.Err()
 		}
 		if IsNull(al[i]) || IsNull(bl[i]) {
-			sawNull = true
-			continue
+			return 0, errIncomparable
 		}
-		c, err := compareValues(w, al[i], bl[i])
-		if errors.Is(err, errUnordered) && !sawNull {
-			return 0, err
-		}
-		if err != nil {
-			// Element-wise type mismatch: collapse to NULL.
-			sawNull = true
-			continue
-		}
-		if c != 0 {
-			return c, nil
+		if c, err := compareValues(w, al[i], bl[i]); err != nil || c != 0 {
+			return c, err
 		}
 	}
-	if sawNull {
-		return 0, &EvalError{Msg: "list comparison contained null"}
-	}
-	if len(al) < len(bl) {
-		return -1, nil
-	}
-	if len(al) > len(bl) {
-		return 1, nil
-	}
-	return 0, nil
+	return cmpInt64(int64(len(al)), int64(len(bl))), nil
 }
 
 // promoteNumeric promotes Int/Float pairs so that arithmetic is consistent. It rounds an
@@ -2129,7 +2125,7 @@ func evalFunction(n *ast.FunctionInvocation, row RowContext, st *evalCallState, 
 
 	case "all", "any", "none", "single":
 		if len(n.Args) == 1 {
-			if lc, ok := n.Args[0].(*ast.ListComprehension); ok {
+			if lc, ok := n.Args[0].(*ast.ListComprehension); ok && lc.Projection == nil {
 				return evalQuantifier(name, lc, row, st, params, reg)
 			}
 		}

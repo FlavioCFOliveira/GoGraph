@@ -48,7 +48,7 @@ var invokingState2899Queries = []string{
 	"MATCH (a) WITH a MATCH (b) CREATE (c) WITH c RETURN c",
 	"RETURN reduce(acc = 0, x IN [(a)--(b)--(a) | 1] | acc + x) AS r",
 	"RETURN reduce(acc = [(a)--(b)--(a) | 1], x IN [1] | acc) AS r",
-	"RETURN reduce(acc = 0, x IN [1] WHERE x > 0 | acc + size([(a)--(b)--(a) | 1])) AS r",
+	"RETURN reduce(acc = 0, x IN [y IN [1] WHERE y > 0] | acc + size([(a)--(b)--(a) | 1])) AS r",
 	"WITH [1, 2] AS l RETURN reduce(s = 0, x IN l | s + x) AS r",
 }
 

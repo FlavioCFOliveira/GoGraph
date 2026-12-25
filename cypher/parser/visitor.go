@@ -2923,6 +2923,7 @@ func (v *visitor) VisitFilterWith(ctx *gen.FilterWithContext) interface{} {
 	// Reconstruct as: funcName(var IN src WHERE pred)
 	// We represent this as a FunctionInvocation whose sole arg is a
 	// ListComprehension with no projection (consistent with Cypher semantics).
+	// Quantifier tells it from a call that the text wrote with a comprehension.
 	lc := &ast.ListComprehension{
 		Pos:       positionOf(ctx),
 		EndPos:    endPositionOf(ctx),
@@ -2931,14 +2932,17 @@ func (v *visitor) VisitFilterWith(ctx *gen.FilterWithContext) interface{} {
 		Predicate: pred,
 	}
 	return &ast.FunctionInvocation{
-		Pos:    positionOf(ctx),
-		EndPos: endPositionOf(ctx),
-		Name:   funcName,
-		Args:   []ast.Expression{lc},
+		Pos:        positionOf(ctx),
+		EndPos:     endPositionOf(ctx),
+		Name:       funcName,
+		Args:       []ast.Expression{lc},
+		Quantifier: true,
 	}
 }
 
-// VisitReduceExpression handles reduce(acc = init, x IN list | expr).
+// VisitReduceExpression handles reduce(acc = init, x IN list | expr). The grammar rule it
+// shares with the quantifiers admits a WHERE, which openCypher does not have here: it is
+// refused, not dropped (rmp #4106).
 func (v *visitor) VisitReduceExpression(ctx *gen.ReduceExpressionContext) interface{} {
 	sym := ctx.Symbol()
 	if sym == nil {
@@ -2958,6 +2962,12 @@ func (v *visitor) VisitReduceExpression(ctx *gen.ReduceExpressionContext) interf
 	fe := ctx.FilterExpression()
 	if fe == nil {
 		return unsupported(ctx, "reduceExpression", "missing filterExpression")
+	}
+	if wh := fe.Where(); wh != nil {
+		return &SemaError{
+			Rule: "reduceExpression", Pos: positionOf(wh),
+			Message: "reduce() has no WHERE; filter the list first: reduce(s = 0, x IN [x IN list WHERE x > 1] | s + x)",
+		}
 	}
 	elemVar, src, _, ferr := v.visitFilterExpression(fe)
 	if ferr != nil {

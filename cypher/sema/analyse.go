@@ -26,21 +26,21 @@ import (
 // Hook for cross-package wiring; set once at init.
 var IsKnownFunction func(qualifiedLowerName string) bool
 
-// knownAggregates is the closed set of aggregate function names that
-// sema accepts even when [IsKnownFunction] returns false. The set
-// mirrors cypher/ir/aggregation.aggFunctions but is duplicated here to
-// avoid an import cycle (sema is upstream of ir).
-var knownAggregates = map[string]bool{
-	"count":          true,
-	"sum":            true,
-	"avg":            true,
-	"min":            true,
-	"max":            true,
-	"collect":        true,
-	"stdev":          true,
-	"stdevp":         true,
-	"percentilecont": true,
-	"percentiledisc": true,
+// aggregateArguments holds the aggregate functions, by lower-cased name, and the number
+// of arguments each takes. `count(*)` has none and is known by its node. The names
+// mirror cypher/ir/aggregation.aggFunctions; they are here too, to
+// keep the dependency direction sema → ast (sema must not import ir).
+var aggregateArguments = map[string]int{
+	"count":          1,
+	"sum":            1,
+	"avg":            1,
+	"min":            1,
+	"max":            1,
+	"collect":        1,
+	"stdev":          1,
+	"stdevp":         1,
+	"percentilecont": 2,
+	"percentiledisc": 2,
 }
 
 // knownQuantifiers is the set of names that look like function calls
@@ -105,7 +105,7 @@ type Catalogue struct {
 func AnalyseWith(q ast.Query, cat Catalogue) []ScopeError {
 	a := &analyser{catalogue: cat}
 	a.query(q)
-	a.checkDistinctCalls(q)
+	a.checkCalls(q)
 	return a.errs
 }
 
@@ -152,7 +152,7 @@ type analyser struct {
 // in that order; an unset hook short-circuits to "known" so sema does
 // not report false positives when the engine wiring is incomplete.
 func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
-	if knownAggregates[qualifiedLower] {
+	if _, ok := aggregateArguments[qualifiedLower]; ok {
 		return true
 	}
 	if knownQuantifiers[qualifiedLower] {
@@ -167,15 +167,32 @@ func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
 	return IsKnownFunction(qualifiedLower)
 }
 
-// checkDistinctCalls refuses DISTINCT in the call of a function that is not an
-// aggregate, wherever the call is (rmp #4099). A function of the host, whatever
-// its name, is no aggregate ([ast.FunctionInvocation.Builtin]).
-func (a *analyser) checkDistinctCalls(q ast.Query) {
+// checkCalls refuses what a call cannot mean, wherever the call is:
+//
+//   - DISTINCT in the call of a function that is not an aggregate (rmp #4099);
+//   - another number of arguments than the aggregate takes (rmp #4106): the engine read
+//     the first ones and dropped the rest;
+//   - any, all, none or single as a function, `any([x IN list | …])`, which was taken for
+//     `any(x IN list WHERE …)` without the part after `|` (rmp #4106).
+//
+// A function of the host, whatever its name, is none of these
+// ([ast.FunctionInvocation.Builtin]).
+func (a *analyser) checkCalls(q ast.Query) {
 	for n := range ast.Walk(q) {
 		fn, ok := n.(*ast.FunctionInvocation)
-		if ok && fn.Distinct && !isAggregateFuncName(fn.Builtin()) {
+		if !ok {
+			continue
+		}
+		name := fn.Builtin()
+		want, aggregate := aggregateArguments[name]
+		switch {
+		case fn.Distinct && !aggregate:
 			name := strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), ".")
 			a.error(distinctFunctionError(name, fn.Pos))
+		case aggregate && !fn.CountStar && len(fn.Args) != want:
+			a.error(argumentCountError(fn.Name, want, len(fn.Args), fn.Pos))
+		case knownQuantifiers[name] && !fn.Quantifier:
+			a.error(quantifierCallError(fn.Name, fn.Pos))
 		}
 	}
 }
@@ -2108,7 +2125,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		// in operations compatible with the inferred element type.
 		// Arithmetic on a String / Boolean / Null list element is the
 		// canonical openCypher TCK InvalidArgumentType (Quantifier1-4).
-		if knownQuantifiers[v.Builtin()] && len(v.Args) == 1 {
+		if v.Quantifier && len(v.Args) == 1 {
 			if lc, ok := v.Args[0].(*ast.ListComprehension); ok && lc != nil {
 				a.checkQuantifierPredicateTypes(lc, v.Pos)
 			}

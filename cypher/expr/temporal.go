@@ -19,8 +19,9 @@
 // Duration carries four independent components (months, days, seconds, nanos)
 // because months and days do not reduce to fixed seconds (calendar arithmetic
 // must apply them step by step). Comparison between two durations is only
-// defined for component-wise equality; ordering on Duration is undefined per
-// openCypher and we model it via hash to keep [Compare] total.
+// defined for component-wise equality: the operators <, <=, > and >= over two that
+// differ give null. [Compare], the order of ORDER BY, min and max, is total and goes
+// by component.
 //
 // # Concurrency
 //

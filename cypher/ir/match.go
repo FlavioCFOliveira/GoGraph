@@ -1894,8 +1894,9 @@ func (t *translator) matchApplyVarLengthRelFilter(rp *ast.RelationshipPattern, r
 		Predicate: conj,
 	}
 	allCall := &ast.FunctionInvocation{
-		Name: "all",
-		Args: []ast.Expression{listComp},
+		Name:       "all",
+		Args:       []ast.Expression{listComp},
+		Quantifier: true,
 	}
 	return NewSelectionExpr(allCall.String(), allCall, plan)
 }

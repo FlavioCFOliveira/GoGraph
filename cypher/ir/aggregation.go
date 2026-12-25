@@ -263,9 +263,7 @@ func newAggregateExpr(fn *ast.FunctionInvocation, name string) AggregateExpr {
 		return a
 	}
 	if len(fn.Args) >= 1 {
-		if arg := fn.Args[0].String(); arg != "*" {
-			a.Argument, a.ArgumentExpr = arg, fn.Args[0]
-		}
+		a.Argument, a.ArgumentExpr = fn.Args[0].String(), fn.Args[0]
 	}
 	if len(fn.Args) >= 2 {
 		a.SecondArgExpr = fn.Args[1]
