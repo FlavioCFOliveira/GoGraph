@@ -3,6 +3,7 @@ package cypher
 import (
 	"context"
 	"errors"
+	"os"
 	"runtime"
 	"runtime/metrics"
 	"strings"
@@ -38,14 +39,20 @@ func longShow(n int) string {
 // liveHeapDuring returns the highest live heap a collection found while run ran, above
 // the one before it. A collection counts as live all that is allocated while it marks,
 // which in a process with a large heap is all the garbage of run: it is taken off, so the
-// result is never too high.
+// result is never too high. On a loaded host it can be far too low: what is allocated
+// before the mark begins is taken off too. In a process with [ExactLiveHeap] nothing runs
+// while the collector marks, and the result is exact.
 func liveHeapDuring(run func()) int64 {
 	allocated := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
 	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
+	exact := "GODEBUG="+os.Getenv("GODEBUG") == ExactLiveHeap
 	live := func() int64 {
 		metrics.Read(allocated)
 		runtime.GC()
 		metrics.Read(sample)
+		if exact {
+			return int64(sample[0].Value.Uint64())
+		}
 		return int64(sample[0].Value.Uint64()) - int64(sample[1].Value.Uint64()-allocated[0].Value.Uint64())
 	}
 	before := live()
@@ -377,9 +384,14 @@ func TestPlanCacheBoundsItsBytes(t *testing.T) {
 // TestLiveHeapDuringSeesWhatIsHeld pins the measurement of the tests of memory: it finds
 // what is held, and not the garbage made beside it.
 func TestLiveHeapDuringSeesWhatIsHeld(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	if !InOwnProcess(t, ExactLiveHeap) {
 		return
+	}
+	collections := func() uint64 {
+		sample := []metrics.Sample{{Name: "/gc/cycles/forced:gc-cycles"}}
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
 	}
 	const held, garbage = 64 << 20, 400 << 20
 	got := liveHeapDuring(func() {
@@ -390,7 +402,9 @@ func TestLiveHeapDuringSeesWhatIsHeld(t *testing.T) {
 		for range garbage >> 16 {
 			_ = append([]byte(nil), kept[0][:1<<16]...)
 		}
-		time.Sleep(50 * time.Millisecond)
+		for from := collections(); collections() < from+2; { // one of the two begins after all was allocated
+			time.Sleep(time.Millisecond)
+		}
 		runtime.KeepAlive(kept)
 	})
 	if got < held*3/4 || got > held*5/4 {

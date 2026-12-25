@@ -88,6 +88,9 @@ func TestPlanTextIsLinear(t *testing.T) {
 // report, 24.6 KB of MATCH (),(),…, its compilation included: 742 MB before.
 func TestPlanTextMemory(t *testing.T) {
 	testfw.Begin(t)
+	if !cypher.InOwnProcess(t, cypher.ExactLiveHeap) {
+		return
+	}
 	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MemoryBudget: -1})
 	for _, surface := range planSurfaces[1:3] {
