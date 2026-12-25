@@ -451,7 +451,7 @@ func collectPlanVars(plan ir.LogicalPlan) map[string]struct{} {
 // children anyway must not call it at every level.
 func passesVarsOn(p ir.LogicalPlan) bool {
 	switch p.(type) {
-	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach,
+	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach, *ir.MergeActions,
 		*ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.Eager, *ir.EntityCheck, *ir.Union, *ir.UnionAll:
 		return true
 	}

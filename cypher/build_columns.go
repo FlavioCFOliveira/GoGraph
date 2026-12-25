@@ -597,7 +597,7 @@ func (x *planIndex) walk(p ir.LogicalPlan, pos int32) (next int32, lead ir.Logic
 	switch n := p.(type) {
 	case *ir.CreateNode, *ir.CreateRelationship, *ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels,
 		*ir.RemoveProperty, *ir.RemoveLabels, *ir.DeleteNode, *ir.DeleteRelationship, *ir.DetachDelete,
-		*ir.Merge, *ir.MergeRelationship, *ir.MergePattern, *ir.Foreach:
+		*ir.Merge, *ir.MergeRelationship, *ir.MergePattern, *ir.MergeActions, *ir.Foreach:
 		x.writes = append(x.writes, pos)
 	// The Vars of these two repeat those of the outer plan, which the walk visits.
 	case *ir.RollUpApply:

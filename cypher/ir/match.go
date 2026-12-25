@@ -1296,6 +1296,8 @@ func (t *translator) matchPathPattern(pp *ast.PathPattern, optional bool, shared
 			prevNodeVar = next
 			boundVars = boundVars.with(*el.Node.Variable).with(*el.Relationship.Variable)
 			hops = t.addHop(hops, plan, el.Relationship)
+		} else {
+			return nil, errHopIncomplete("MATCH")
 		}
 		el = el.Next
 	}
@@ -1423,6 +1425,8 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 			prevNodeVar = next
 			boundVars = boundVars.with(*el.Node.Variable).with(*el.Relationship.Variable)
 			hops = t.addHop(hops, plan, el.Relationship)
+		} else {
+			return nil, errHopIncomplete("MATCH")
 		}
 		el = el.Next
 	}

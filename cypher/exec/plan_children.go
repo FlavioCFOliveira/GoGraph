@@ -68,6 +68,17 @@ func (op *Limit) PlanChildren() []Operator { return []Operator{op.child} }
 // PlanChildren reports the input whose rows drive the merge.
 func (op *Merge) PlanChildren() []Operator { return []Operator{op.child} }
 
+// PlanChildren reports the MERGE, then the items of each branch that has some.
+func (op *MergeActions) PlanChildren() []Operator {
+	out := []Operator{op.child}
+	for _, b := range []*MergeBranch{&op.onCreate, &op.onMatch} {
+		if b.Plan != nil {
+			out = append(out, b.Plan)
+		}
+	}
+	return out
+}
+
 // PlanChildren reports the input whose rows drive the pattern merge.
 func (op *MergePattern) PlanChildren() []Operator { return []Operator{op.child} }
 

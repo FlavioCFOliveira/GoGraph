@@ -948,6 +948,8 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 	case *Foreach:
 		t.pendingWrites(n.Outer, spine, w)
 		t.pendingWrites(n.Inner, false, w)
+	case *MergeActions:
+		t.pendingWrites(n.Merge, spine, w) // the footprint of the MERGE holds its items
 	default:
 		for _, c := range p.Children() {
 			t.pendingWrites(c, spine, w)
@@ -1037,6 +1039,8 @@ func spineBelow(p LogicalPlan) LogicalPlan {
 		return n.Outer
 	case *RollUpApply:
 		return n.Outer
+	case *MergeActions:
+		return n.Merge
 	}
 	if ch := p.Children(); len(ch) > 0 {
 		return ch[0]
@@ -1188,6 +1192,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 	case *Foreach:
 		t.unstableReads(n.Outer, spine, acc)
 		t.unstableReads(n.Inner, false, acc)
+		return false
+	case *MergeActions:
+		t.unstableReads(n.Merge, spine, acc) // the footprint of the MERGE holds its items
 		return false
 	case *SubqueryExists:
 		t.unstableReads(n.Inner, false, acc)

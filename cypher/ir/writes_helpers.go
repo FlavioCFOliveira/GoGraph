@@ -39,6 +39,7 @@ func IsWrite(p LogicalPlan) bool {
 		*Merge,
 		*MergeRelationship,
 		*MergePattern,
+		*MergeActions,
 		*Foreach:
 		return true
 	}

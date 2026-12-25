@@ -195,15 +195,12 @@ func TestWriteListsEqualTheirItems(t *testing.T) {
 	forms := []struct {
 		begin, list string // list takes the items after ON MATCH SET; empty for clauses
 		names       []string
-		// replacesLess says that the form counts only the properties that go in `r = {…}`,
-		// where SET counts those that get a new value too.
-		replacesLess bool
 	}{
 		{begin: "MATCH (z:Z)-[r:R]->(o) WITH z, r, o, 4 AS v, z AS alias, {a: z} AS m, [z] AS l ", names: []string{"z"}},
 		{begin: "MATCH (z:Z)-[r:R]->(o) WITH z, r, o, 4 AS v, r AS alias, {a: r} AS m, [r] AS l ", names: []string{"r"}},
 		{begin: "MATCH (z:Z)-[r:R]->(o) WITH z, r, o, 4 AS v, z AS alias, {a: o} AS m, [r] AS l ", names: []string{"z", "r", "o", "alias"}},
 		{begin: "MATCH (z:Z)-[r:R]->(o) ", list: "MERGE (z:Z)", names: []string{"z"}},
-		{begin: "MATCH (z:Z)-[r:R]->(o) ", list: "MATCH (z:Z)-[:R]->(o) MERGE (z)-[r:R]->(o)", names: []string{"r"}, replacesLess: true},
+		{begin: "MATCH (z:Z)-[r:R]->(o) ", list: "MATCH (z:Z)-[:R]->(o) MERGE (z)-[r:R]->(o)", names: []string{"r"}},
 		{begin: "MATCH (z:Z)-[r:R]->(o) ", list: "MERGE (z:Z)-[r:R]->(o:Other)", names: []string{"z", "r", "o"}},
 	}
 	failed, done := 0, 0
@@ -250,9 +247,6 @@ func TestWriteListsEqualTheirItems(t *testing.T) {
 			continue
 		}
 		done++
-		if form.replacesLess && strings.Contains(list, "r = ") {
-			want.PropertiesRemoved = got.PropertiesRemoved
-		}
 		if got != want {
 			t.Fatalf("%s\nhas the effects %+v, want %+v", list, got, want)
 		}

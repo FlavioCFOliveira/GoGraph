@@ -173,8 +173,8 @@ var profileWriteCases = []struct {
 	{"DELETE relationship", "MATCH (:Person {age: 20})-[r:KNOWS]->() DELETE r", "DeleteNode"},
 	{"DELETE node", "MATCH (n:Person {age: 23})<-[r:KNOWS]-() DELETE r, n", "DeleteNode"},
 	{"DETACH DELETE", "MATCH (n:Person {age: 21}) DETACH DELETE n", "DetachDelete"},
-	{"MERGE creating", "MERGE (n:Person {age: 50}) ON CREATE SET n.created = true RETURN n.age AS age", "Merge"},
-	{"MERGE matching", "MERGE (n:Person {age: 20}) ON MATCH SET n.matched = true", "Merge"},
+	{"MERGE creating", "MERGE (n:Person {age: 50}) ON CREATE SET n.created = true RETURN n.age AS age", "MergeActions"},
+	{"MERGE matching", "MERGE (n:Person {age: 20}) ON MATCH SET n.matched = true", "MergeActions"},
 	{"MERGE relationship", "MATCH (a:Person {age: 20}), (b:Person {age: 22}) MERGE (a)-[r:KNOWS2]->(b) RETURN type(r) AS t", "MergeRelationship"},
 }
 

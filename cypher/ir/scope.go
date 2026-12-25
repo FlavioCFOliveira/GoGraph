@@ -317,6 +317,8 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.outerOnly(kids[0])
 	case *Foreach:
 		f.outerOnly(t.facts(n.Outer))
+	case *MergeActions:
+		f.outerOnly(t.facts(n.Merge))
 	case *RollUpApply:
 		f.outerOnly(t.facts(n.Outer))
 		f.vars, f.live = f.vars.with(n.CollectVar), f.live.with(n.CollectVar)
@@ -398,7 +400,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 // relationships ([planFacts.outerOnly]).
 func innerIsPrivate(p LogicalPlan) bool {
 	switch p.(type) {
-	case *SemiApply, *AntiSemiApply, *Foreach, *RollUpApply, *CallSubquery:
+	case *SemiApply, *AntiSemiApply, *Foreach, *RollUpApply, *CallSubquery, *MergeActions:
 		return true
 	}
 	return false
@@ -417,7 +419,7 @@ func oneRow(p LogicalPlan, kids []*planFacts) bool {
 		}
 	case *Selection, *Projection, *Sort, *Top, *Skip, *Distinct, *Eager, *EntityCheck, *NamedPath, *ProduceResults,
 		*CreateNode, *CreateRelationship, *SetProperty, *SetAllProperties, *SetLabels, *RemoveLabels, *RemoveProperty,
-		*DeleteNode, *DeleteRelationship, *DetachDelete, *Foreach, *SemiApply, *AntiSemiApply, *RollUpApply:
+		*DeleteNode, *DeleteRelationship, *DetachDelete, *Foreach, *SemiApply, *AntiSemiApply, *RollUpApply, *MergeActions:
 		// One row at most for each row of the first child.
 	default:
 		return false

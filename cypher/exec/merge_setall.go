@@ -34,6 +34,10 @@ import (
 // node variable the action writes to; IsReplace selects `=` (true, replace all)
 // vs `+=` (false, merge) semantics; Eval evaluates the right-hand side against
 // the merged/created row.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 type MergeSetAllAction struct {
 	Eval      ExprValueEvalFn
 	TargetVar string

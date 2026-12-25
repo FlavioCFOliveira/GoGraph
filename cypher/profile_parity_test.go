@@ -448,6 +448,7 @@ var profileCorpusExcluded = map[string]string{
 	"Foreach":            "write operator; outside the read corpus, gated by profile_write_test.go",
 	"Merge":              "write operator; outside the read corpus, gated by profile_write_test.go",
 	"MergePattern":       "write operator; outside the read corpus, gated by profile_write_test.go",
+	"MergeActions":       "write operator; outside the read corpus, gated by profile_write_test.go",
 	"MergeRelationship":  "write operator; outside the read corpus, gated by profile_write_test.go",
 	"RemoveLabels":       "write operator; outside the read corpus, gated by profile_write_test.go",
 	"RemoveProperty":     "write operator; outside the read corpus, gated by profile_write_test.go",

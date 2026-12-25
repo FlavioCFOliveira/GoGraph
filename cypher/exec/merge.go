@@ -11,9 +11,8 @@ package exec
 //  3. If no row is found → "ON CREATE" branch: create the node (using the
 //     graphMutator), then apply on-create property mutations.
 //
-// In the current IR, on-create and on-match actions are opaque SET-item
-// strings of the form `n.key = "value"`. They are parsed as single-property
-// SET operations.
+// The engine gives the operator no mutations: it runs the items of ON CREATE SET and ON
+// MATCH SET with [MergeActions], for each row this operator gives.
 //
 // # Concurrency
 //
@@ -92,7 +91,6 @@ type Merge struct {
 	props           []propLiteral
 	propScratch     []PropEntry // the buffer of addNodeWith
 	batch           writeBatch  // of the ON CREATE and ON MATCH items
-	independent     map[string]SetIndependence
 	onCreateActions []mergeAction
 	onMatchActions  []mergeAction
 	// onCreateSetAll / onMatchSetAll carry whole-entity ON CREATE / ON MATCH
@@ -101,7 +99,6 @@ type Merge struct {
 	// they are applied separately via [applyWholeEntityValueToNode] (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
-	checkTarget    MergeTargetCheck
 	// outerRelCols carries the endpoint/handle triplet an [Expand] leaves in the
 	// row for each relationship variable a PRECEDING clause bound. An action
 	// naming one is a legitimate target — `MATCH ()-[rr:U]->() MERGE (z:P)
@@ -116,6 +113,7 @@ type Merge struct {
 	matchedIdx int
 
 	created   bool
+	gaveNew   bool // the last row given is a created one
 	done      bool
 	firedOnce bool // tracks whether at least one merge cycle has run
 	// leadingClause records that this MERGE is the LEADING clause of its query —
@@ -150,52 +148,14 @@ type mergeAction struct {
 	ord int
 }
 
-// MergeItem is one ON CREATE / ON MATCH SET item in structured form: a property
-// item sets Key and Value, a label item sets Labels. The names are the query's
-// identifiers verbatim, whatever characters they hold (rmp #3780).
-type MergeItem struct {
-	// TargetVar is the variable the item writes.
-	TargetVar string
-	// Key is the property key, and Value the printed right-hand side: parsed when
-	// it is a literal, otherwise computed by the evaluator registered under
-	// [MergeActionEvalKey].
-	Key, Value string
-	// Labels are the labels to add.
-	Labels []string
-	// Ord is the item's position in its list.
-	Ord int
-}
-
-// mergeActionsOf converts items to the operators' internal form.
-func mergeActionsOf(items []MergeItem) []mergeAction {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]mergeAction, len(items))
-	for i := range items {
-		it := &items[i]
-		out[i] = mergeAction{nodeVar: it.TargetVar, key: it.Key, value: it.Value, setLabels: it.Labels, ord: it.Ord}
-	}
-	return out
-}
-
-// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
-// structured form, replacing any that [NewMerge] parsed from text. Returns op for
-// chaining.
-func (op *Merge) WithActionItems(onCreate, onMatch []MergeItem) *Merge {
-	op.onCreateActions = mergeActionsOf(onCreate)
-	op.onMatchActions = mergeActionsOf(onMatch)
-	return op
-}
-
 // NewMerge creates a Merge operator.
 //
 // nodeVar is the variable bound to the merged node. labels and properties are
 // the node-pattern components used when creating a new node; properties is the
 // parsed property map (a *ast.MapLiteral, nil when absent), whose keys are used
 // verbatim. onCreateStrs and
-// onMatchStrs are SET items as text (see [parseMergeActions] for its limits; the
-// engine passes none and uses [Merge.WithActionItems]). searchFn
+// onMatchStrs are SET items as text, of which every form but `var.key = value` and
+// `var:Label` is skipped; the engine passes none, and runs them with [MergeActions]. searchFn
 // executes the read side of the match. schema maps variable names to column
 // indices. mutator is the graph write surface.
 func NewMerge(
@@ -267,24 +227,13 @@ func (op *Merge) WithConstraints(reg *ConstraintRegistry, mgr *index.Manager) *M
 // (keyed by [MergeActionEvalKey]). Without these, a self-referential
 // assignment such as `ON MATCH SET n.num = n.num + 1` fails to parse as a
 // literal and is silently dropped (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *Merge {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
-	return op
-}
-
-// WithActionIndependence attaches what is known of the values of WithActionEvals, by the
-// same keys: an item whose value reads nothing earlier items write is written with them.
-// Returns op for chaining.
-func (op *Merge) WithActionIndependence(independent map[string]SetIndependence) *Merge {
-	op.independent = independent
-	return op
-}
-
-// WithTargetCheck attaches the check of the action targets a preceding clause
-// computed; see [MergeTargetCheck]. Returns op for chaining.
-func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
-	op.checkTarget = check
 	return op
 }
 
@@ -292,6 +241,10 @@ func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
 // (`SET n = <expr>` / `SET n += <expr>`), which the per-property action path
 // cannot represent. Each is evaluated per row and applied via
 // [applyWholeEntityValueToNode] (#2031). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *Merge {
 	op.onCreateSetAll = onCreate
 	op.onMatchSetAll = onMatch
@@ -302,6 +255,10 @@ func (op *Merge) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *Merge
 // clause, the (src, edge, dst) column triplet the [Expand] operator writes into
 // the row, so an action targeting one can be resolved (rmp #2511). May be nil.
 // Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithOuterRelCols(cols map[string]RelCols) *Merge {
 	op.outerRelCols = cols
 	return op
@@ -379,22 +336,16 @@ func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn,
 			if err := op.ctx.Err(); err != nil {
 				return err // the list can be as long as the statement
 			}
-			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
-				return err
-			}
 			return b.action(a, mergeActionOf{
 				bind:    func() (entityBinding, Row, bool) { return op.actionTarget(a.nodeVar, row) },
 				refresh: func(row Row, _ entityBinding) { refreshRowEntityValue(op.mutator, op.schema, a.nodeVar, row) },
 				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
 					return op.resolveActionValue(a, evals, evalRow)
 				},
-			}, op.independent[MergeActionEvalKey(a.ord, a.nodeVar, a.key)])
+			})
 		},
 		func(a MergeSetAllAction) error {
 			if err := b.flush(); err != nil {
-				return err
-			}
-			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
 				return err
 			}
 			if err := op.applySetAllAction(a, row); err != nil {
@@ -663,10 +614,12 @@ func (op *Merge) Next(out *Row) (bool, error) {
 		if op.matchedIdx < len(op.matched) {
 			*out = op.matched[op.matchedIdx]
 			op.matchedIdx++
+			op.gaveNew = false
 			return true, nil
 		}
 		if op.created {
 			op.created = false
+			op.gaveNew = true
 			*out = op.createdRow
 			return true, nil
 		}
@@ -706,6 +659,11 @@ func (op *Merge) Next(out *Row) (bool, error) {
 			return false, err
 		}
 	}
+}
+
+// branch implements mergeSource.
+func (op *Merge) branch() (created, more bool) {
+	return op.gaveNew, op.matchedIdx < len(op.matched)
 }
 
 // Close closes the child operator.
@@ -836,6 +794,10 @@ func (op *Merge) actionEvalRow(row Row, targetVar string, nodeID graph.NodeID) R
 // in a Cypher identifier, so the composed key is unambiguous. The physical
 // builder ([cypher] package) and the operators here must agree on this
 // encoding, so it is defined once and exported.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeActionEvalKey(ord int, targetVar, key string) string {
 	return strconv.Itoa(ord) + "\x00" + targetVar + "\x00" + key
 }
@@ -850,7 +812,7 @@ func MergeActionEvalKey(ord int, targetVar, key string) string {
 //
 // The text does not mark where a name ends, so a variable, key or label holding
 // `=`, `.`, `:` or edge whitespace is misread. The engine therefore never
-// parses query text here: it passes [MergeItem]s (rmp #3780).
+// parses query text here (rmp #3780).
 func parseMergeActions(strs []string) ([]mergeAction, error) {
 	out := make([]mergeAction, 0, len(strs))
 	for ord, s := range strs {

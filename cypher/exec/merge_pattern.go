@@ -173,8 +173,7 @@ func (h *mergePatternHop) directions() (checkForward, checkReverse bool) {
 // in which at least one node is not already bound. See the package doc
 // above for the full algorithm.
 type MergePattern struct {
-	batch       writeBatch // of the ON CREATE and ON MATCH items
-	independent map[string]SetIndependence
+	batch writeBatch // of the ON CREATE and ON MATCH items
 
 	child   Operator
 	mutator GraphMutator
@@ -214,7 +213,6 @@ type MergePattern struct {
 	// which the per-property [parseMergeActions] path drops (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
-	checkTarget    MergeTargetCheck
 	// iteration state, reset per child row
 	matched    []Row
 	createdRow Row
@@ -239,6 +237,7 @@ type MergePattern struct {
 	handleArr [4]uint64
 
 	matchedIdx int
+	gaveNew    bool // the last row given is a created one
 
 	created   bool
 	done      bool
@@ -449,10 +448,13 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 }
 
 // WithActions parses and attaches ON CREATE / ON MATCH SET items given as text
-// (see [parseMergeActions] for its limits; the engine uses
-// [MergePattern.WithActionItems]). Each item may target any
+// (see [parseMergeActions] for its limits). Each item may target any
 // variable in the chain (a fresh node, a bound node, or a hop's relationship
 // variable) — dispatched at apply time by the parsed action's target name.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergePattern, error) {
 	oc, err := parseMergeActions(onCreateStrs)
 	if err != nil {
@@ -467,26 +469,15 @@ func (op *MergePattern) WithActions(onCreateStrs, onMatchStrs []string) (*MergeP
 	return op, nil
 }
 
-// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
-// structured form, replacing any that [MergePattern.WithActions] parsed from
-// text. Returns op for chaining.
-func (op *MergePattern) WithActionItems(onCreate, onMatch []MergeItem) *MergePattern {
-	op.onCreateActions = mergeActionsOf(onCreate)
-	op.onMatchActions = mergeActionsOf(onMatch)
-	return op
-}
-
-// WithActionIndependence is [Merge.WithActionIndependence].
-func (op *MergePattern) WithActionIndependence(independent map[string]SetIndependence) *MergePattern {
-	op.independent = independent
-	return op
-}
-
 // WithActionEvals attaches per-row RHS evaluators for ON CREATE / ON MATCH
 // property-set items whose right-hand side is a non-literal expression
 // (keyed by [MergeActionEvalKey] on the target variable and property key).
 // Without these, an expression such as `ON MATCH SET n.num = n.num + 1`
 // fails to parse as a literal and is dropped (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *MergePattern {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
@@ -499,6 +490,10 @@ func (op *MergePattern) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn
 // (rmp #2511). The map must be the snapshot taken after every one of this
 // pattern's own columns was assigned, so it describes the emitted row exactly.
 // Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithSchema(schema map[string]int) *MergePattern {
 	op.rowScope = schema
 	return op
@@ -509,6 +504,10 @@ func (op *MergePattern) WithSchema(schema map[string]int) *MergePattern {
 // the row. Without it such a variable's column holds a bare handle this operator
 // cannot tell from a NodeID, so an action targeting it could not be resolved
 // (rmp #2511). May be nil. Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithOuterRelCols(cols map[string]RelCols) *MergePattern {
 	op.outerRelCols = cols
 	return op
@@ -526,17 +525,14 @@ func (op *MergePattern) resolveOuterEntity(varName string, row Row) (entityBindi
 	return resolveRowEntity(varName, op.rowScope, op.outerRelCols, row, op.mutator)
 }
 
-// WithTargetCheck attaches the check of the action targets a preceding clause
-// computed; see [MergeTargetCheck]. Returns op for chaining.
-func (op *MergePattern) WithTargetCheck(check MergeTargetCheck) *MergePattern {
-	op.checkTarget = check
-	return op
-}
-
 // WithSetAllActions attaches whole-entity ON CREATE / ON MATCH SET actions
 // (`SET n = <expr>` / `SET n += <expr>`) on a chain node variable, which the
 // per-property action path cannot represent. Each is evaluated per row and
 // applied via [applyWholeEntityValueToNode] (#2031). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergePattern) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *MergePattern {
 	op.onCreateSetAll = onCreate
 	op.onMatchSetAll = onMatch
@@ -682,10 +678,12 @@ func (op *MergePattern) Next(out *Row) (bool, error) {
 		if op.matchedIdx < len(op.matched) {
 			*out = op.matched[op.matchedIdx]
 			op.matchedIdx++
+			op.gaveNew = false
 			return true, nil
 		}
 		if op.created {
 			op.created = false
+			op.gaveNew = true
 			*out = op.createdRow
 			return true, nil
 		}
@@ -717,6 +715,11 @@ func (op *MergePattern) Next(out *Row) (bool, error) {
 			return false, err
 		}
 	}
+}
+
+// branch implements mergeSource.
+func (op *MergePattern) branch() (created, more bool) {
+	return op.gaveNew, op.matchedIdx < len(op.matched)
 }
 
 // runForRow executes one search-or-create cycle against childRow, buffering
@@ -1466,9 +1469,6 @@ func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, ev
 			if err := op.ctx.Err(); err != nil {
 				return err // the list can be as long as the statement
 			}
-			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
-				return err
-			}
 			return batch.action(a, mergeActionOf{
 				bind: func() (entityBinding, Row, bool) {
 					ent, ok := op.actionTarget(b, row, a.nodeVar)
@@ -1478,13 +1478,10 @@ func (op *MergePattern) applyItems(b binding, row Row, actions []mergeAction, ev
 				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
 					return op.actionValue(a, evalRow, evals)
 				},
-			}, op.independent[MergeActionEvalKey(a.ord, a.nodeVar, a.key)])
+			})
 		},
 		func(a MergeSetAllAction) error {
 			if err := batch.flush(); err != nil {
-				return err
-			}
-			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
 				return err
 			}
 			if err := op.applySetAllAction(b, row, a); err != nil {

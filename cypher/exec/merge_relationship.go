@@ -51,8 +51,7 @@ import (
 //
 // MergeRelationship is NOT safe for concurrent use.
 type MergeRelationship struct {
-	batch       writeBatch // of the ON CREATE and ON MATCH items
-	independent map[string]SetIndependence
+	batch writeBatch // of the ON CREATE and ON MATCH items
 
 	child   Operator
 	mutator GraphMutator
@@ -104,6 +103,7 @@ type MergeRelationship struct {
 	dstCol     int // input-row column index holding dst NodeID / NodeValue
 	relCol     int // output-row column index for the bound relationship; -1 when anonymous
 	pendingIdx int
+	gaveNew    bool // the last row given is a created one
 
 	relPropPredsParsed bool // tracks one-time resolution of relProps
 	// undirected reports whether the source pattern declared `(a)-[:T]-(b)`
@@ -129,6 +129,10 @@ type MergeRelationship struct {
 //     cleared. The sentinel is immediately followed by the per-key write actions
 //     for the map, so the clear precedes the writes. An empty (non-nil)
 //     retainKeys clears every property (`SET r = {}`).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 type MergeRelAction struct {
 	key        string
 	value      string // opaque literal string, parsed via parsePropValue
@@ -142,6 +146,10 @@ type MergeRelAction struct {
 // At returns a copy of a carrying ord, the position of its source SET item in
 // its ON CREATE / ON MATCH list, which keys the item's per-row evaluator
 // ([MergeActionEvalKey], rmp #2953).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (a MergeRelAction) At(ord int) MergeRelAction {
 	a.ord = ord
 	return a
@@ -237,6 +245,10 @@ func (op *MergeRelationship) WithParams(params map[string]expr.Value) (*MergeRel
 // is newly created. Each action is `<relVar>.<key> = <value>`; the
 // caller has already verified that every action targets the
 // relationship variable bound by this operator.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithOnCreate(relVar string, actions []MergeRelAction) *MergeRelationship {
 	op.relVar = relVar
 	op.onCreateActions = actions
@@ -245,15 +257,13 @@ func (op *MergeRelationship) WithOnCreate(relVar string, actions []MergeRelActio
 
 // WithOnMatch registers ON MATCH SET actions to apply when the edge
 // already exists.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithOnMatch(relVar string, actions []MergeRelAction) *MergeRelationship {
 	op.relVar = relVar
 	op.onMatchActions = actions
-	return op
-}
-
-// WithActionIndependence is [Merge.WithActionIndependence].
-func (op *MergeRelationship) WithActionIndependence(independent map[string]SetIndependence) *MergeRelationship {
-	op.independent = independent
 	return op
 }
 
@@ -263,6 +273,10 @@ func (op *MergeRelationship) WithActionIndependence(independent map[string]SetIn
 // key). Without these, `ON MATCH SET r.n = r.n + 1` fails to parse as a
 // literal and, on this fast path, surfaced a parse error instead of
 // incrementing the edge property (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *MergeRelationship) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *MergeRelationship {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
@@ -281,6 +295,10 @@ func (op *MergeRelationship) WithUndirected(u bool) *MergeRelationship {
 // MergeRelActionFromKV constructs a MergeRelationship ON CREATE / ON
 // MATCH action from a (key, value) pair. value is the opaque literal
 // string as it appears in the source query (e.g. `'foo'` or `42`).
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeRelActionFromKV(key, value string) MergeRelAction {
 	return MergeRelAction{key: key, value: value}
 }
@@ -292,6 +310,10 @@ func MergeRelActionFromKV(key, value string) MergeRelAction {
 // (key == "", value == "<sourceVar>", retainKeys nil → retain the source's
 // live keys). retainKeys is copied defensively so the caller may reuse its
 // slice. When replace is false this is equivalent to MergeRelActionFromKV.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeRelActionReplaceFromKV(key, value string, replace bool, retainKeys []string) MergeRelAction {
 	var rk []string
 	if retainKeys != nil {
@@ -324,6 +346,7 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
+	op.gaveNew = false
 	if op.pendingIdx < len(op.pending) {
 		*out = op.pending[op.pendingIdx]
 		op.pending[op.pendingIdx] = nil
@@ -463,8 +486,14 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 	if err := op.applyRelActions(row, srcKey, dstKey, handle, op.onCreateActions, op.onCreateEvals); err != nil {
 		return false, err
 	}
+	op.gaveNew = true
 	*out = op.emitRow(row, srcID, dstID, srcKey, dstKey, handle)
 	return true, nil
+}
+
+// branch implements mergeSource.
+func (op *MergeRelationship) branch() (created, more bool) {
+	return op.gaveNew, op.pendingIdx < len(op.pending)
 }
 
 // appendMatches appends to op.matches every relationship stored as
@@ -599,7 +628,7 @@ func (op *MergeRelationship) applyRelActions(row Row, srcKey, dstKey string, han
 				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
 					return op.actionValue(act, evalRow, evals)
 				},
-			}, op.independent[MergeActionEvalKey(act.ord, op.relVar, act.key)])
+			})
 			if err != nil {
 				return b.fail(err)
 			}

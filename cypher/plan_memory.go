@@ -138,7 +138,7 @@ func (c *planCost) visit(p ir.LogicalPlan, arg int) int {
 func keepsWidth(p ir.LogicalPlan) bool {
 	switch p.(type) {
 	case *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct, *ir.EntityCheck,
-		*ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach, *ir.ProduceResults,
+		*ir.SemiApply, *ir.AntiSemiApply, *ir.Foreach, *ir.MergeActions, *ir.ProduceResults,
 		*ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels, *ir.RemoveProperty, *ir.RemoveLabels,
 		*ir.DeleteNode, *ir.DeleteRelationship, *ir.DetachDelete:
 		return true

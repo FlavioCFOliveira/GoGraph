@@ -1013,9 +1013,11 @@ func (v *visitor) VisitSetSt(ctx *gen.SetStContext) interface{} {
 		if err := firstError(siResult); err != nil {
 			return err
 		}
-		if item, ok := siResult.(*ast.SetItem); ok {
-			set.Items = append(set.Items, item)
+		item, ok := siResult.(*ast.SetItem)
+		if !ok {
+			return unsupported(ctx, "setSt", "unrecognised item")
 		}
+		set.Items = append(set.Items, item)
 	}
 	return set
 }
@@ -1115,9 +1117,11 @@ func (v *visitor) VisitRemoveSt(ctx *gen.RemoveStContext) interface{} {
 		if err := firstError(riResult); err != nil {
 			return err
 		}
-		if item, ok := riResult.(*ast.RemoveItem); ok {
-			rem.Items = append(rem.Items, item)
+		item, ok := riResult.(*ast.RemoveItem)
+		if !ok {
+			return unsupported(ctx, "removeSt", "unrecognised item")
 		}
+		rem.Items = append(rem.Items, item)
 	}
 	return rem
 }

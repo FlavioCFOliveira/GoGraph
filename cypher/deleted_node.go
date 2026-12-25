@@ -144,7 +144,7 @@ func nodeVarsBoundBy(p ir.LogicalPlan) (names []string, known bool) { // one cas
 	// The variables of these are those of their children: the columns of a CALL are the
 	// columns of its body, which have the same names.
 	case *ir.Apply, *ir.CorrelatedApply, *ir.OptionalApply, *ir.SemiApply, *ir.AntiSemiApply,
-		*ir.CallSubquery, *ir.Foreach, *ir.SubqueryExists, *ir.SubqueryCount, *ir.Union, *ir.UnionAll,
+		*ir.CallSubquery, *ir.Foreach, *ir.MergeActions, *ir.SubqueryExists, *ir.SubqueryCount, *ir.Union, *ir.UnionAll,
 		*ir.Argument, *ir.ProduceResults, *ir.Selection, *ir.Sort, *ir.Top, *ir.Limit, *ir.Skip, *ir.Distinct,
 		*ir.Eager, *ir.EntityCheck,
 		*ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels, *ir.RemoveProperty, *ir.RemoveLabels,

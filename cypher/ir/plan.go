@@ -2133,17 +2133,12 @@ func (d *DetachDelete) Vars() []string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Merge implements the MERGE clause: it matches the given pattern or creates it
-// if absent. OnCreate and OnMatch hold the update expressions applied under each
-// branch (opaque strings; a dedicated expression IR is introduced later).
+// if absent.
 type Merge struct {
 	// Labels are the labels of the merged node, exactly as the parser read them.
 	// The physical builder uses them; Pattern is display text, in which a label
 	// holding punctuation is ambiguous (rmp #3780).
 	Labels []string
-	// OnCreateItems and OnMatchItems are the property and label items of the
-	// ON CREATE SET and ON MATCH SET sub-clauses, in structured form. OnCreate
-	// and OnMatch hold the same items as display text.
-	OnCreateItems, OnMatchItems []MergeSetItem
 	// NodePropsAST carries the property-map AST of the first node pattern in
 	// the MERGE pattern, when present. The physical builder consults it to
 	// decide whether the property map contains row-driven expressions (e.g.
@@ -2156,53 +2151,61 @@ type Merge struct {
 	Child LogicalPlan
 	// Pattern is the opaque string representation of the MERGE pattern.
 	Pattern string
-	// OnCreate is the list of update expression strings applied when the pattern
-	// is created (the ON CREATE SET sub-clause).
+	// OnCreate and OnMatch are the items of ON CREATE SET and ON MATCH SET as display
+	// text. The items themselves are plans of their own ([MergeActions]).
 	OnCreate []string
-	// OnMatch is the list of update expression strings applied when the pattern
-	// is matched (the ON MATCH SET sub-clause).
-	OnMatch []string
+	OnMatch  []string
 	// BoundVars lists the variable names that are bound by the MERGE pattern and
 	// made available downstream.
 	BoundVars []string
-	// OnCreateExprs / OnMatchExprs carry the parsed value-expression ASTs of
-	// the ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression (e.g. `ON MATCH SET n.num = n.num + 1`). The
-	// physical builder installs a per-row evaluator for each so the RHS is
-	// evaluated against the matched/created row instead of being dropped as a
-	// literal-parse failure. Literal RHS items are omitted (they use the
-	// opaque-string fast path in [OnCreate]/[OnMatch]).
-	OnCreateExprs []MergeSetExpr
-	OnMatchExprs  []MergeSetExpr
-	// OnCreateSetAll / OnMatchSetAll carry whole-entity ON CREATE / ON MATCH
-	// SET items (`SET n = <expr>` / `SET n += <expr>`) whose target is a node
-	// variable rather than a property. The per-property opaque-string path
-	// drops such keyless items; the physical builder installs a per-row
-	// expression evaluator for each so the whole map/entity value is written
-	// (#2031).
+	// OnCreateExprs, OnMatchExprs, OnCreateSetAll and OnMatchSetAll once held the items.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreateExprs  []MergeSetExpr
+	OnMatchExprs   []MergeSetExpr
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
 }
 
-// MergeSetItem is one property item (`SET <TargetVar>.<Key> = <Value>`) or label
-// item (`SET <TargetVar>:<Labels>`) of a MERGE's ON CREATE or ON MATCH list.
-// Names are the parser's, never re-read from printed text (rmp #3780).
-type MergeSetItem struct {
-	TargetVar string
-	// Key and Value are set for a property item; Value is the printed
-	// right-hand side, which the exec layer parses when it is a literal.
-	Key, Value string
-	// Labels is set for a label item.
-	Labels []string
-	// Ord is the item's position in its list; see [MergeSetAll].
-	Ord int
+// MergeActions runs the items of ON CREATE SET and ON MATCH SET. For each row of the
+// MERGE below it, it runs one of two plans over that row: OnCreate when the MERGE created
+// the pattern for the row, OnMatch when it found it. Both are the plans of a SET clause
+// with the same items, so an item means here what it means there (rmp #4082).
+type MergeActions struct {
+	// Merge is the [Merge], [MergePattern] or [MergeRelationship] that gives the rows, or
+	// the [NamedPath] over it.
+	Merge LogicalPlan
+	// OnCreate and OnMatch are the plans of the two branches, nil for a branch without
+	// items. The leaf of each is an [Argument] with the tag of the branch.
+	OnCreate, OnMatch LogicalPlan
+	CreateTag         uint32
+	MatchTag          uint32
 }
+
+// Children implements LogicalPlan: the MERGE, then the branches that have items.
+func (m *MergeActions) Children() []LogicalPlan {
+	out := []LogicalPlan{m.Merge}
+	if m.OnCreate != nil {
+		out = append(out, m.OnCreate)
+	}
+	if m.OnMatch != nil {
+		out = append(out, m.OnMatch)
+	}
+	return out
+}
+
+// Vars implements LogicalPlan. The items bind nothing.
+func (m *MergeActions) Vars() []string { return m.Merge.Vars() }
 
 // MergeSetAll carries a whole-entity ON CREATE / ON MATCH SET item
 // (`SET <TargetVar> = <Value>` / `SET <TargetVar> += <Value>`) on a MERGE. The
 // physical builder installs a per-row evaluator for Value; the exec operator
 // dispatches on the evaluated value's runtime kind (map / node / relationship /
 // null / other). IsReplace selects `=` (true) vs `+=` (false).
+//
+// Deprecated: the engine no longer uses it. It holds only an item whose target is a
+// variable, and whatever filled it skipped the others; see [MergeActions].
 type MergeSetAll struct {
 	Value     ast.Expression
 	TargetVar string
@@ -2223,6 +2226,9 @@ type MergeSetAll struct {
 // TargetVar and Key identify which entity property the item writes (the
 // pattern node, bound endpoint, or relationship variable); Value is the
 // right-hand-side expression evaluated per row.
+//
+// Deprecated: the engine no longer uses it. It holds only an item whose target is
+// `variable.key`, and whatever filled it skipped the others; see [MergeActions].
 type MergeSetExpr struct {
 	Value     ast.Expression
 	TargetVar string
@@ -2238,13 +2244,9 @@ type MergeSetExpr struct {
 // endpoints are bound by an upstream operator (a preceding MATCH or
 // CREATE). The physical builder emits an exec.MergeRelationship that
 // checks for an existing edge between the bound endpoints with the
-// requested type and creates one when absent. ON CREATE / ON MATCH
-// actions targeting the relationship variable are applied to the
-// matched-or-created edge.
+// requested type and creates one when absent.
 //
-// More elaborate MERGE shapes (multi-hop patterns, inline relationship
-// properties, ON-actions on a different variable, re-asserted endpoint
-// predicates) keep using the node-only [Merge] path.
+// Every other pattern with a relationship is a [MergePattern].
 type MergeRelationship struct {
 	// RelPropsAST carries the inline relationship property-map AST when it
 	// contains a non-literal value (a variable reference, property access,
@@ -2274,17 +2276,13 @@ type MergeRelationship struct {
 	// exec operator filters the search by these properties and writes them on
 	// creation.
 	RelProps ast.Expression
-	// OnCreate is the list of (key, value) pairs to set on the
-	// relationship when a new edge is created.
-	OnCreate []KVAction
-	// OnMatch is the list of (key, value) pairs to set on the
-	// relationship when an existing edge is matched.
-	OnMatch []KVAction
-	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
-	// ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression (e.g. `ON MATCH SET r.n = r.n + 1`). See
-	// [MergeSetExpr]; literal RHS items are omitted (handled via the
-	// [KVAction] opaque-string fast path).
+	// OnCreate, OnMatch, OnCreateExprs and OnMatchExprs once held the items of ON CREATE
+	// SET and ON MATCH SET that write the relationship.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreate      []KVAction
+	OnMatch       []KVAction
 	OnCreateExprs []MergeSetExpr
 	OnMatchExprs  []MergeSetExpr
 	// Undirected reports whether the MERGE relationship pattern declares
@@ -2306,6 +2304,9 @@ type MergeRelationship struct {
 // write actions for the map form, so the exec layer clears the edge's existing
 // properties absent from the RHS before applying the writes. The mutate form
 // (`SET <relVar> += {…}`) carries Replace=false and is purely additive.
+//
+// Deprecated: the engine no longer uses it. It holds only a property or an all-literal map
+// of the relationship, and has no form for another item; see [MergeActions].
 type KVAction struct {
 	Key   string
 	Value string // opaque literal string (parsed at physical-build time)
@@ -2333,6 +2334,8 @@ func NewMergeRelationship(srcVar, dstVar, relVar, relType string, child LogicalP
 
 // NewMergeRelationshipWithActions creates a MergeRelationship that also
 // applies the supplied ON CREATE / ON MATCH actions.
+//
+// Deprecated: the engine no longer uses it, and refuses the plan it makes; see [KVAction].
 func NewMergeRelationshipWithActions(srcVar, dstVar, relVar, relType string, onCreate, onMatch []KVAction, child LogicalPlan) *MergeRelationship {
 	oc := make([]KVAction, len(onCreate))
 	copy(oc, onCreate)
@@ -2440,8 +2443,7 @@ type MergePatternHop struct {
 //
 // MergePattern complements [Merge] (a lone node, no relationship) and
 // [MergeRelationship] (a single relationship hop whose endpoints are BOTH
-// already bound and whose ON CREATE/ON MATCH actions target only the
-// relationship — the narrower, more efficient case). The translator
+// already bound — the narrower, more efficient case). The translator
 // (mergeClause in cypher/ir/writes.go) routes a MERGE pattern with at least
 // one relationship hop to whichever of the two IR nodes matches its exact
 // shape, falling back to MergePattern for everything MergeRelationship's
@@ -2457,18 +2459,12 @@ type MergePattern struct {
 	// [Merge] uses.
 	OnCreate []string
 	OnMatch  []string
-	// OnCreateItems and OnMatchItems are those items in structured form, the one
-	// the physical builder uses; see [Merge.OnCreateItems] (rmp #3780).
-	OnCreateItems, OnMatchItems []MergeSetItem
-	// OnCreateExprs / OnMatchExprs carry the value-expression ASTs of the
-	// ON CREATE / ON MATCH property-set items whose right-hand side is a
-	// non-literal expression. See [MergeSetExpr]; literal RHS items are
-	// omitted (handled via the opaque-string fast path in [OnCreate]/[OnMatch]).
-	OnCreateExprs []MergeSetExpr
-	OnMatchExprs  []MergeSetExpr
-	// OnCreateSetAll / OnMatchSetAll carry whole-entity ON CREATE / ON MATCH
-	// SET items on a chain node variable, which the per-property opaque-string
-	// path drops. See [MergeSetAll] (#2031).
+	// OnCreateExprs, OnMatchExprs, OnCreateSetAll and OnMatchSetAll once held the items.
+	//
+	// Deprecated: the translator leaves them empty, and the engine refuses a plan that
+	// has them. They cannot express every item; see [MergeActions].
+	OnCreateExprs  []MergeSetExpr
+	OnMatchExprs   []MergeSetExpr
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
 }

@@ -200,6 +200,7 @@ var dbHitsCensus = map[string]struct {
 	"RemoveProperty":     {classUnknown, "reads the entity and maintains indexes"},
 	"Merge":              {classUnknown, "searches for a match before creating"},
 	"MergePattern":       {classUnknown, "searches for a matching pattern before creating"},
+	"MergeActions":       {classUnknown, "reads the entities again that several rows of one search hold"},
 	"MergeRelationship":  {classUnknown, "searches for a matching relationship before creating"},
 }
 

@@ -176,6 +176,10 @@ func operatorName(plan LogicalPlan) string {
 		return "Merge"
 	case *MergePattern:
 		return "MergePattern"
+	case *MergeRelationship:
+		return "MergeRelationship"
+	case *MergeActions:
+		return "MergeActions"
 	case *ProcedureCall:
 		return "ProcedureCall"
 

@@ -659,6 +659,12 @@ MERGE (n:Person {email: 'alice@example.com'})
 self-loop matches. A list of numbers on an indexed key is matched by a label scan, because no
 index seek answers it.
 
+`ON CREATE SET` runs for a row for which the pattern was created, `ON MATCH SET` for each match. Their
+items are those of [`SET`](#set), with every target, value, error and counter it has: `ON MATCH SET
+n[$key] = 1, l[0].seen = true, n += {a: 1}, n:Known`. They may write any variable in scope, the ones of
+earlier clauses too, and read the path the `MERGE` names. All matches of a row are written before the
+row goes on, and the next row finds what they wrote.
+
 ### SET
 
 Sets node properties or adds a label.

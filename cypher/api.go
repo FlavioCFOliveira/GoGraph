@@ -7644,7 +7644,6 @@ func buildOperatorWriteRec(
 			capturedParams := params
 			capturedReg := reg
 			capturedBopts := bopts
-			capturedScalarSnap := scalarColSnapshot(bopts, schemaCopy)
 			var capturedG *lpg.ReadView[string, float64]
 			if lw, ok := walker.(*lpgNodeWalker); ok {
 				capturedG = lw.g
@@ -7681,16 +7680,11 @@ func buildOperatorWriteRec(
 				// A node-, relationship- or path-valued RHS is equally
 				// unstorable and must be REFUSED, not dropped into the
 				// !hasValue no-op below that reported success and wrote
-				// nothing (rmp #2816). The scalar-column escape hatch applies
-				// here for the same reason it does in buildPropsEvalFn: a
-				// scalar integer column can be mis-upgraded to a NodeValue when
-				// it coincides with a live node id, and that mis-upgrade must
-				// stay a drop rather than become a spurious error.
+				// nothing (rmp #2816), also when it comes from the element of an
+				// UNWIND: the integer of such a column is never read as the id of a
+				// node, so what it holds is an entity (rmp #4082).
 				if isEntityPropertyValue(v) {
-					if !valueExprIsScalarCol(capturedExpr, capturedScalarSnap) {
-						return lpg.PropertyValue{}, false, false, errEntityPropertyValue("SET", p.PropertyKey)
-					}
-					return lpg.PropertyValue{}, false, false, nil
+					return lpg.PropertyValue{}, false, false, errEntityPropertyValue("SET", p.PropertyKey)
 				}
 				// A list with a null element is refused, not dropped into the
 				// !ok no-op below that reported success and kept the old value
@@ -7972,6 +7966,9 @@ func buildOperatorWriteRec(
 		return dd, nil
 
 	case *ir.MergeRelationship:
+		if len(p.OnCreate)+len(p.OnMatch)+len(p.OnCreateExprs)+len(p.OnMatchExprs) > 0 { //nolint:staticcheck // SA1019: read to refuse them
+			return nil, errMergeItemsInPlan
+		}
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -8042,36 +8039,12 @@ func buildOperatorWriteRec(
 		}
 		schema[relKey] = relCol
 		bopts.noteWidth(p, schema, relCol+1)
-		relSchema := mergeColumns(schema, []string{p.RelVar}, [][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, nil)
-		op = op.WithRelColumn(relCol).WithSchema(relSchema)
-		if len(p.OnCreate) > 0 {
-			actions := make([]exec.MergeRelAction, 0, len(p.OnCreate))
-			for _, kv := range p.OnCreate {
-				actions = append(actions, exec.MergeRelActionReplaceFromKV(kv.Key, kv.Value, kv.Replace, kv.RetainKeys).At(kv.Ord))
-			}
-			op = op.WithOnCreate(p.RelVar, actions)
-		}
-		if len(p.OnMatch) > 0 {
-			actions := make([]exec.MergeRelAction, 0, len(p.OnMatch))
-			for _, kv := range p.OnMatch {
-				actions = append(actions, exec.MergeRelActionReplaceFromKV(kv.Key, kv.Value, kv.Replace, kv.RetainKeys).At(kv.Ord))
-			}
-			op = op.WithOnMatch(p.RelVar, actions)
-		}
-		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS on
-		// the relationship variable (e.g. `ON MATCH SET r.n = r.n + 1`).
-		// Without these this fast path surfaced a literal-parse error instead
-		// of evaluating the expression (#1965). relSchema includes the
-		// relationship column so the evaluator row binds `r` as a
-		// RelationshipValue carrying its current properties.
-		op = op.WithActionEvals(
-			buildMergeActionEvals(p.OnCreateExprs, relSchema, params, reg, mutator, bopts),
-			buildMergeActionEvals(p.OnMatchExprs, relSchema, params, reg, mutator, bopts),
-		)
-		op = op.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, relSchema, bopts))
-		return op, nil
+		return op.WithRelColumn(relCol).WithSchema(columnsFor(schema, nil, p.SrcVar, p.DstVar)), nil
 
 	case *ir.MergePattern:
+		if len(p.OnCreateExprs)+len(p.OnMatchExprs)+len(p.OnCreateSetAll)+len(p.OnMatchSetAll) > 0 { //nolint:staticcheck // SA1019: read to refuse them
+			return nil, errMergeItemsInPlan
+		}
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -8085,7 +8058,6 @@ func buildOperatorWriteRec(
 		// and it owns the query's one initial empty row. Any other shape is
 		// driven by a real subplan and must fire once per row that subplan
 		// delivers — zero rows, zero firings (rmp #2512).
-		childWidth := bopts.columns(schema)
 		mp := exec.NewMergePattern(child, mutator).
 			WithLabelSource(mergeLabelSource(labelSrc)).
 			WithLeadingClause(p.Child == nil)
@@ -8175,35 +8147,45 @@ func buildOperatorWriteRec(
 				return nil, err
 			}
 		}
-		mp.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
-		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS on
-		// any chain node or relationship variable (#1965). The schema is
-		// captured AFTER every pattern column was assigned above, so it
-		// matches the emitted row the operator hands the evaluator (nodes at
-		// their output columns, relationships at theirs).
-		actionSchema := mergeColumns(schema, mergeActionNames(p.OnCreateItems, p.OnMatchItems),
-			[][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, [][]ir.MergeSetAll{p.OnCreateSetAll, p.OnMatchSetAll})
-		// The same map is where the operator finds an action's target, so an ON CREATE /
-		// ON MATCH action may name a variable a PRECEDING clause bound and not
-		// only one this pattern introduces (rmp #2511). Without it such a target
-		// resolved to nothing and its write was dropped silently.
-		mp.WithSchema(actionSchema).WithOuterRelCols(mergeOuterRelCols(actionSchema, bopts)).
-			WithTargetCheck(mergeTargetCheck(actionSchema, childWidth, bopts))
-		mp.WithActionEvals(
-			buildMergeActionEvals(p.OnCreateExprs, actionSchema, params, reg, mutator, bopts),
-			buildMergeActionEvals(p.OnMatchExprs, actionSchema, params, reg, mutator, bopts),
-		)
-		mp.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, actionSchema, bopts))
-		mp.WithSetAllActions(
-			buildMergeSetAllActions(p.OnCreateSetAll, actionSchema, params, reg, mutator, bopts),
-			buildMergeSetAllActions(p.OnMatchSetAll, actionSchema, params, reg, mutator, bopts),
-		)
 		if constraintReg != nil {
 			mp.WithConstraints(constraintReg, idxMgr)
 		}
 		return mp, nil
 
+	case *ir.MergeActions:
+		child, err := buildOperatorWrite(p.Merge, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
+		if err != nil {
+			return nil, err
+		}
+		width := bopts.columns(schema)
+		// The items see the columns of the MERGE, and their own go with them.
+		branch := func(items ir.LogicalPlan, tag uint32) (b exec.MergeBranch, err error) {
+			if items == nil {
+				return b, nil
+			}
+			body, outer := bopts.beginBody(items, schema, width)
+			defer bopts.endBody(outer)
+			b.Arg = exec.NewArgument()
+			argByTag[tag] = b.Arg
+			defer delete(argByTag, tag)
+			b.Plan, err = buildOperatorWrite(items, walker, labelSrc, reg, params, body, mutator, constraintReg, idxMgr, argByTag, bopts)
+			return b, err
+		}
+		onCreate, err := branch(p.OnCreate, p.CreateTag)
+		if err != nil {
+			return nil, err
+		}
+		onMatch, err := branch(p.OnMatch, p.MatchTag)
+		if err != nil {
+			return nil, err
+		}
+		bopts.noteWidth(p, schema, width)
+		return exec.NewMergeActions(child, onCreate, onMatch, mutator)
+
 	case *ir.Merge:
+		if len(p.OnCreateExprs)+len(p.OnMatchExprs)+len(p.OnCreateSetAll)+len(p.OnMatchSetAll) > 0 { //nolint:staticcheck // SA1019: read to refuse them
+			return nil, errMergeItemsInPlan
+		}
 		child, err := buildOperatorWrite(p.Child, walker, labelSrc, reg, params, schema, mutator, constraintReg, idxMgr, argByTag, bopts)
 		if err != nil {
 			return nil, err
@@ -8211,7 +8193,6 @@ func buildOperatorWriteRec(
 		// The labels and the property map come from the parsed pattern, never
 		// from its printed text (rmp #3180, #3780). The bound vars become the
 		// output schema columns.
-		childWidth := bopts.columns(schema)
 		for _, v := range p.BoundVars {
 			if v != "" {
 				col := bopts.columns(schema)
@@ -8219,8 +8200,7 @@ func buildOperatorWriteRec(
 				bopts.noteWidth(p, schema, col+1)
 			}
 		}
-		schemaCopy := mergeColumns(schema, append(mergeActionNames(p.OnCreateItems, p.OnMatchItems), p.BoundVars...),
-			[][]ir.MergeSetExpr{p.OnCreateExprs, p.OnMatchExprs}, [][]ir.MergeSetAll{p.OnCreateSetAll, p.OnMatchSetAll})
+		schemaCopy := columnsFor(schema, nil, p.BoundVars...)
 		labels := p.Labels
 		props := p.NodePropsAST
 		// MERGE with a null property literal can never match its own write —
@@ -8266,7 +8246,6 @@ func buildOperatorWriteRec(
 		if buildErr != nil {
 			return nil, buildErr
 		}
-		m.WithActionItems(mergeItems(p.OnCreateItems), mergeItems(p.OnMatchItems))
 		if len(params) > 0 {
 			if m, buildErr = m.WithParams(params); buildErr != nil {
 				return nil, buildErr
@@ -8286,12 +8265,6 @@ func buildOperatorWriteRec(
 		// and it owns the query's one initial empty row. Any other shape fires
 		// once per row its subplan delivers — zero rows, zero firings (#2512).
 		m.WithLeadingClause(p.Child == nil)
-		// An ON CREATE / ON MATCH action may target a RELATIONSHIP bound by a
-		// preceding clause. The operator resolves a node target through
-		// schemaCopy already; a relationship needs its endpoint/handle triplet
-		// too, and without it the write was dropped silently (rmp #2511).
-		m.WithOuterRelCols(mergeOuterRelCols(schemaCopy, bopts)).
-			WithTargetCheck(mergeTargetCheck(schemaCopy, childWidth, bopts))
 		// Row-aware property map: when the IR carried a *ast.MapLiteral whose
 		// values include non-literal expressions (variable references,
 		// property accesses, parameter forms outside `$name`), install a
@@ -8302,19 +8275,6 @@ func buildOperatorWriteRec(
 		if fn := maybePropsEvalFn(p.NodePropsAST, schema, params, reg, mutator, bopts); fn != nil {
 			m.WithPropsEvalFn(fn)
 		}
-		// Per-row evaluators for non-literal ON CREATE / ON MATCH SET RHS
-		// (e.g. `ON MATCH SET n.num = n.num + 1`). Without these the operator
-		// silently drops the assignment (#1965). schemaCopy matches the
-		// combined row the operator hands the evaluator.
-		m.WithActionEvals(
-			buildMergeActionEvals(p.OnCreateExprs, schemaCopy, params, reg, mutator, bopts),
-			buildMergeActionEvals(p.OnMatchExprs, schemaCopy, params, reg, mutator, bopts),
-		)
-		m.WithActionIndependence(buildMergeIndependence(p.OnCreateExprs, p.OnMatchExprs, schemaCopy, bopts))
-		m.WithSetAllActions(
-			buildMergeSetAllActions(p.OnCreateSetAll, schemaCopy, params, reg, mutator, bopts),
-			buildMergeSetAllActions(p.OnMatchSetAll, schemaCopy, params, reg, mutator, bopts),
-		)
 		return m, nil
 
 	case *ir.CallSubquery:
@@ -8775,24 +8735,11 @@ func buildPropsEvalFn(
 				// (property values are primitives or homogeneous lists of
 				// primitives) — raise rather than silently drop the key (#2025).
 				//
-				// The lone exception is the scalar-vs-NodeID mis-upgrade: a
-				// scalar integer from a known scalar column (an UNWIND element,
-				// an aggregate output, or an integer projection alias) can be
-				// upgraded to a NodeValue by buildRowCtxFromMutator when it
-				// coincides with a live node id. scalarSnap normally prevents
-				// that upgrade; when the source expression is a bare reference
-				// to such a column, drop the mis-upgrade rather than error
-				// (Merge1 flake guard) — a genuine entity reference is never a
-				// scalar column.
-				//
 				// A PATH is equally unstorable and equally silent when dropped,
 				// so the guard classifies by [isEntityPropertyValue] — which also
 				// reaches an entity nested inside a list (rmp #2816).
 				if isEntityPropertyValue(v) {
-					if !valueExprIsScalarCol(vals[i], scalarSnap) {
-						return nil, errEntityPropertyValue("property", k)
-					}
-					continue // scalar-vs-NodeID mis-upgrade: drop, as before
+					return nil, errEntityPropertyValue("property", k)
 				}
 				return nil, errUnstorablePropertyValue("property", k)
 			}
@@ -8800,24 +8747,6 @@ func buildPropsEvalFn(
 		}
 		return out, nil
 	}
-}
-
-// valueExprIsScalarCol reports whether e is a bare reference to a known scalar
-// column (an UNWIND element, aggregate output, or integer projection alias, per
-// scalarSnap). Such a column's integer value can be mis-upgraded to a NodeValue
-// by buildRowCtxFromMutator when it coincides with a live node id; a genuine
-// node/relationship variable is never a scalar column. Used to distinguish a
-// mis-upgrade (drop) from a real entity-valued property (InvalidPropertyType).
-func valueExprIsScalarCol(e ast.Expression, scalarSnap map[string]struct{}) bool {
-	if scalarSnap == nil {
-		return false
-	}
-	v, ok := e.(*ast.Variable)
-	if !ok {
-		return false
-	}
-	_, isScalar := scalarSnap[v.Name]
-	return isScalar
 }
 
 // maybePropsEvalFn returns a per-row property evaluator for propsAST when it is
@@ -8878,8 +8807,7 @@ func maybeMapEvalFn(
 // silently omitting a key whose value evaluates to null, it reports that key in
 // nullKeys — SET-map semantics delete such keys from the target (openCypher:
 // `SET n += {k: null}` removes k). Runtime evaluation errors and every invalid
-// property type fail-stop; only the shared scalar-vs-NodeID mis-upgrade is
-// dropped. A nil ml produces a nil closure.
+// property type fail-stop. A nil ml produces a nil closure.
 func buildMapEvalFn(
 	ml *ast.MapLiteral,
 	schemaCopy map[string]int,
@@ -8925,10 +8853,7 @@ func buildMapEvalFn(
 			// success while writing nothing — and, because `=` is a REPLACE, the
 			// dropped entry still cleared every key the entity already carried.
 			if isEntityPropertyValue(v) {
-				if !valueExprIsScalarCol(vals[i], scalarSnap) {
-					return nil, nil, errEntityPropertyValue("property", k)
-				}
-				continue // scalar-vs-NodeID mis-upgrade: drop, as before
+				return nil, nil, errEntityPropertyValue("property", k)
 			}
 			// A list with a null element is refused, not dropped: dropping it
 			// made `SET n += {k: [1, null]}` report success and keep the old
@@ -9031,86 +8956,6 @@ func evalDynamicPropertyEntry(bopts *buildOpts, key, value ast.Expression, rowCt
 	return expr.MapValue{string(ks): v}, nil
 }
 
-// buildMergeSetAllActions builds the per-row whole-entity ON CREATE / ON MATCH
-// SET actions (`SET n = <expr>` / `SET n += <expr>`) for a node Merge or
-// MergePattern operator. Each carries the target variable, the `=`/`+=` flag,
-// and a per-row evaluator for the RHS expression (via [buildExprMapEvalFn]);
-// the operator dispatches on the evaluated value's runtime kind. Returns nil
-// when there are no whole-entity items (the common case), keeping the literal
-// fast path untouched. #2031.
-func buildMergeSetAllActions(
-	items []ir.MergeSetAll,
-	schemaCopy map[string]int,
-	params map[string]expr.Value,
-	reg expr.FunctionRegistry,
-	mutator exec.GraphMutator,
-	bopts *buildOpts,
-) []exec.MergeSetAllAction {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]exec.MergeSetAllAction, 0, len(items))
-	for _, it := range items {
-		out = append(out, exec.MergeSetAllAction{
-			TargetVar: it.TargetVar,
-			IsReplace: it.IsReplace,
-			Ord:       it.Ord,
-			Eval:      buildExprMapEvalFn(it.Value, schemaCopy, params, reg, mutator, bopts),
-		})
-	}
-	return out
-}
-
-// mergeTargetCheck returns the check a MERGE makes of an ON CREATE / ON MATCH target that
-// a preceding clause computed, as [writeTargetGuard] does for SET, or nil when schema has
-// none. The columns from width up are those of the pattern itself.
-func mergeTargetCheck(schema map[string]int, width int, bopts *buildOpts) exec.MergeTargetCheck {
-	var cols map[string]int
-	for name, col := range schema {
-		if col < width && bopts.aliasHasScalarFact(name) {
-			if cols == nil {
-				cols = make(map[string]int)
-			}
-			cols[name] = col
-		}
-	}
-	if cols == nil {
-		return nil
-	}
-	return func(varName string, row exec.Row) error {
-		if col, ok := cols[varName]; ok && col < len(row) {
-			return checkEntityTarget(row[col], false)
-		}
-		return nil
-	}
-}
-
-// mergeOuterRelCols returns, for every relationship variable that is visible in
-// schema and was bound by an [exec.Expand] in the child plan, the (src, edge,
-// dst) column triplet that Expand writes into each row.
-//
-// A MERGE ON CREATE / ON MATCH action may target such a variable, and the merge
-// operators need the triplet to resolve it: the variable's own column holds a
-// bare edge handle, indistinguishable from a NodeID without this map. Before rmp
-// #2511 no merge operator was given it and every such action was silently
-// dropped. Returns nil when the child bound no relationship variable, which
-// leaves the operators on their pattern-local dispatch.
-func mergeOuterRelCols(schema map[string]int, bopts *buildOpts) map[string]exec.RelCols {
-	if bopts == nil || len(bopts.edgeVarMeta) == 0 {
-		return nil
-	}
-	out := make(map[string]exec.RelCols)
-	for name := range schema {
-		if info, isRel := bopts.edgeVarMeta[name]; isRel {
-			out[name] = exec.RelCols{SrcCol: info.srcCol, DstCol: info.dstCol, EdgeCol: info.edgeCol}
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 // scalarColSnapshot returns the names of schema that are scalar columns (UNWIND element
 // variables, aggregate outputs, and integer-typed projection aliases), so a
 // per-row RowContext builder does not upgrade a scalar integer that happens to
@@ -9132,36 +8977,6 @@ func scalarColSnapshot(bopts *buildOpts, schema map[string]int) map[string]struc
 		}
 	}
 	return out
-}
-
-// mergeActionNames returns the variables the property and label items of a MERGE's ON
-// CREATE and ON MATCH lists write.
-func mergeActionNames(lists ...[]ir.MergeSetItem) []string {
-	var names []string
-	for _, items := range lists {
-		for i := range items {
-			names = append(names, items[i].TargetVar)
-		}
-	}
-	return names
-}
-
-// mergeColumns returns the columns of schema a merge operator and the evaluators of
-// its ON CREATE and ON MATCH items read: names, the targets of the items, and what
-// their right-hand sides read ([columnsForAll]).
-func mergeColumns(schema map[string]int, names []string, sets [][]ir.MergeSetExpr, setAlls [][]ir.MergeSetAll) map[string]int {
-	var exprs []ast.Expression
-	for _, items := range sets {
-		for i := range items {
-			names, exprs = append(names, items[i].TargetVar), append(exprs, items[i].Value)
-		}
-	}
-	for _, items := range setAlls {
-		for i := range items {
-			names, exprs = append(names, items[i].TargetVar), append(exprs, items[i].Value)
-		}
-	}
-	return columnsForAll(schema, exprs, names)
 }
 
 // edgeVarSnapshot copies, from bopts, the column triplets of the relationship
@@ -9308,81 +9123,6 @@ func relValueFromMutator(row exec.Row, info *edgeVarInfo, mutator exec.GraphMuta
 		rv.Type = pickEdgeType(types, info.acceptedTypes)
 	}
 	return rv
-}
-
-// buildMergeActionEvals builds the per-row RHS evaluator map for a MERGE
-// operator's ON CREATE / ON MATCH property-set items whose right-hand side is a
-// non-literal expression (e.g. `ON MATCH SET n.num = n.num + 1`). Each
-// evaluator mirrors the regular SetProperty evaluator (see the *ir.SetProperty
-// build case): it builds a RowContext from the matched/created row, evaluates
-// the value expression, and converts the result to an lpg.PropertyValue —
-// degrading to a no-op on an evaluation error or unstorable type exactly as
-// regular SET does, and reporting an unstorable map RHS as InvalidPropertyType.
-//
-// The returned map is keyed by [exec.MergeActionEvalKey] on the item's position,
-// target variable and property key, the same key the merge operators look up at apply
-// time. Returns nil when exprs is empty (all-literal action set), which keeps
-// the literal fast path byte-identical. #1965.
-func buildMergeActionEvals(
-	exprs []ir.MergeSetExpr,
-	schemaCopy map[string]int,
-	params map[string]expr.Value,
-	reg expr.FunctionRegistry,
-	mutator exec.GraphMutator,
-	bopts *buildOpts,
-) map[string]exec.ValueEvalFn {
-	if len(exprs) == 0 {
-		return nil
-	}
-	out := make(map[string]exec.ValueEvalFn, len(exprs))
-	for _, e := range exprs {
-		valAST := e.Value
-		propKey := e.Key
-		itemSchema := writeEvalRowSchema(schemaCopy, valAST)
-		scalarSnap := scalarColSnapshot(bopts, itemSchema)
-		relSnap := edgeVarSnapshot(bopts, itemSchema)
-		mrs := newMutatorRowSchema(itemSchema).withLists(bopts)
-		out[exec.MergeActionEvalKey(e.Ord, e.TargetVar, e.Key)] = func(row exec.Row) (lpg.PropertyValue, bool, bool, error) {
-			rowCtx := buildRowCtxFromMutator(row, mrs, mutator, scalarSnap, relSnap)
-			// evalRow, not expr.Eval — same reason as [buildPropsEvalFn]: a
-			// MERGE ON CREATE / ON MATCH SET right-hand side is an ordinary
-			// expression and may carry a subquery or a pattern predicate
-			// (rmp #2781).
-			v, evalErr := evalRow(bopts, valAST, rowCtx, params, reg)
-			if evalErr != nil {
-				// Fail-stop, matching regular SET: a MERGE ON CREATE/ON MATCH SET
-				// RHS runtime error fails the statement rather than being swallowed
-				// into a silent no-op (audit 2026-07-13 cypher F1).
-				return lpg.PropertyValue{}, false, false, evalErr
-			}
-			if v == nil || expr.IsNull(v) {
-				return lpg.PropertyValue{}, true, false, nil
-			}
-			if !isStorableProperty(v) {
-				return lpg.PropertyValue{}, false, false, fmt.Errorf("exec: MERGE SET %s: maps cannot be stored as property values: %w", propKey, exec.ErrNestedPropertyValue)
-			}
-			// Entity-valued RHS: refuse, matching regular SET, rather than fall
-			// into the !hasValue no-op that reported success and wrote nothing
-			// (rmp #2816).
-			if isEntityPropertyValue(v) {
-				if !valueExprIsScalarCol(valAST, scalarSnap) {
-					return lpg.PropertyValue{}, false, false, errEntityPropertyValue("MERGE SET", propKey)
-				}
-				return lpg.PropertyValue{}, false, false, nil
-			}
-			// A list with a null element is refused, matching regular SET
-			// (rmp #2941).
-			if listHasNullElement(v) {
-				return lpg.PropertyValue{}, false, false, errNullListElementProperty("MERGE SET", propKey)
-			}
-			pv, ok := exprValueToLPGProp(v)
-			if !ok {
-				return lpg.PropertyValue{}, false, false, errUnstorablePropertyValue("MERGE SET", propKey)
-			}
-			return pv, false, true, nil
-		}
-	}
-	return out
 }
 
 // buildRowCtxFromMutator builds an [expr.RowContext] from a row using the
@@ -9768,19 +9508,6 @@ func firstVar(vars []string) string {
 		}
 	}
 	return ""
-}
-
-// mergeItems converts the ON CREATE / ON MATCH items of a MERGE plan node to the
-// operators' form.
-func mergeItems(items []ir.MergeSetItem) []exec.MergeItem {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]exec.MergeItem, len(items))
-	for i := range items {
-		out[i] = exec.MergeItem(items[i])
-	}
-	return out
 }
 
 // BuildPlan converts an IR [ir.LogicalPlan] tree into a physical [exec.Operator]
@@ -11783,6 +11510,10 @@ func buildOperatorRec(
 		return nil, fmt.Errorf("cypher: unsupported IR node %T", plan)
 	}
 }
+
+// errMergeItemsInPlan refuses a plan with items in the fields of a MERGE that the engine no
+// longer reads: they would be skipped.
+var errMergeItemsInPlan = errors.New("cypher: the items of ON CREATE SET and ON MATCH SET belong in ir.MergeActions, not in the MERGE")
 
 // writeTargetGuard returns the check that makes a SET or REMOVE whose target variable holds a
 // scalar raise openCypher's InvalidArgumentType instead of writing to a node (rmp
@@ -14139,8 +13870,8 @@ var sortKeyEvalCount atomic.Uint64
 //     compile an expression evaluator that derives the sort value from the row
 //     context at runtime. This handles ORDER BY on expressions that are not
 //     direct projection outputs (e.g. ORDER BY n.age after RETURN n).
-//  3. If both fail, the item is skipped (callers treat empty result as
-//     "no sort needed").
+//  3. If both fail, the key is one whose value is an error: a key left out would give
+//     rows in another order than the statement asks for. The translator makes none.
 //
 // The g, params, reg, and bopts arguments are used only when compiling an
 // expression evaluator (case 2). Pass nil/zero values when the caller does
@@ -14208,7 +13939,10 @@ func irSortKeys(
 			continue
 		}
 
-		// Case 3: unresolvable — skip.
+		// Case 3: unresolvable.
+		keys = append(keys, exec.SortKey{Eval: func(exec.Row) (expr.Value, error) {
+			return nil, fmt.Errorf("cypher: the ORDER BY key %q names no column", si.Expression)
+		}})
 	}
 	return keys
 }
@@ -17421,7 +17155,9 @@ func buildIRProjection(
 				return expr.Null, nil
 			}
 		} else {
-			evalFn = func(_ exec.Row) (expr.Value, error) { return expr.Null, nil }
+			evalFn = func(exec.Row) (expr.Value, error) {
+				return nil, fmt.Errorf("cypher: the item %q of a projection names no column", name)
+			}
 		}
 
 		// The schema update is deferred to the post-projection reset below:

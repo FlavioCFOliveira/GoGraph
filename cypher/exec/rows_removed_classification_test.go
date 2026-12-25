@@ -170,6 +170,7 @@ var rowsRemovedCensus = map[string]struct {
 	"RemoveProperty":     {classSilentRemoved, "writes and forwards"},
 	"Merge":              {classSilentRemoved, "searches for a match before creating; every input row leaves the operator"},
 	"MergePattern":       {classSilentRemoved, "as Merge, over a pattern"},
+	"MergeActions":       {classSilentRemoved, "runs the items of a MERGE and forwards its rows"},
 	"MergeRelationship":  {classSilentRemoved, "as Merge, over a relationship"},
 }
 

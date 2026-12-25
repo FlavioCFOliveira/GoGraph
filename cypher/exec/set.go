@@ -465,7 +465,7 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 				}
 				return nil
 			}
-			return nil // non-literal expression: no-op for current IR
+			return op.unevaluated(parseErr)
 		}
 		// Released-then-reserved inside SetNodeProperty (rmp #2358).
 		if serr := op.mutator.SetNodeProperty(nodeKey, op.propertyKey, pv); serr != nil {
@@ -481,6 +481,12 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 	}
 	// SET n = {…}: replace all properties, in the one write that sets the new ones.
 	return editProps(op.mutator, &entityBinding{nodeKey: nodeKey}, &PropsEdit{Set: propEntries(op.parsedMap, new([]PropEntry)), Replace: true, CountReplaced: true})
+}
+
+// unevaluated is the error of a value that is no literal and has no evaluator
+// ([SetProperty.WithValueEvalFn]): skipped, the item would leave the old value without a word.
+func (op *SetProperty) unevaluated(err error) error {
+	return fmt.Errorf("exec: SET %s.%s: the value %q has no evaluator: %w", op.entityVar, op.propertyKey, op.valueExpr, err)
 }
 
 // applyToRelationship applies the configured property mutation to the bound
@@ -517,7 +523,7 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 				}
 				return nil
 			}
-			return nil // non-literal expression: no-op for current IR
+			return op.unevaluated(parseErr)
 		}
 		return op.setRelProp(ent, op.propertyKey, pv)
 	}

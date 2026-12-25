@@ -28,6 +28,7 @@ var writeOperators3915 = []LogicalPlan{
 	&Merge{BoundVars: []string{"a"}},
 	&MergeRelationship{SrcVar: "a", DstVar: "b", RelVar: "r", RelType: "T"},
 	&MergePattern{},
+	&MergeActions{Merge: &Merge{BoundVars: []string{"a"}}},
 }
 
 // deleteOperators3915 are the operators of writeOperators3915 that delete an entity.

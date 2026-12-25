@@ -136,6 +136,9 @@ func liveOutputVars(plan LogicalPlan) map[string]struct{} { // case-per-operator
 		// the body's bindings are scoped to the body and are not visible
 		// after the FOREACH.
 		return liveOutputVars(p.Outer)
+	case *MergeActions:
+		// The items bind nothing that goes on.
+		return liveOutputVars(p.Merge)
 	case *CallSubquery:
 		// The outer side's live outputs and the returned columns. The body's
 		// own bindings are private to it (rmp #2046).

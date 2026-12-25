@@ -366,8 +366,7 @@ deprecated before.
   each of them, and a scan that has ended gives its page buffers back: 100 KB of either took 777 MB and 298 MB. New, for
   the engine: `paged.PropEdit`, `paged.Tx.EditNodeProperties`, `EditRelProperties`, `SetNodeProperties`,
   `SetRelProperties`, `AddLabels` and `RemoveLabels`, `exec.ListWriter`, `exec.PropsEdit`, `exec.WriteList`,
-  `exec.JoinWrites`, `exec.SetIndependence`, `exec.PendingKeys`, `exec.Constant`, and `WithActionIndependence` of the `MERGE` operators
-  (rmp #4048, #4058).
+  `exec.JoinWrites`, `exec.SetIndependence`, `exec.PendingKeys` and `exec.Constant` (rmp #4048, #4058).
 - The text of a plan grows with the length of the statement, not with its square. `ExplainLogical` of a
   statement of 24.6 KB held 393 to 742 MB, and `ExplainTable` twice that, outside every limit; `Explain`, `Profile` and
   `ProfileTable` grew alike. An operator more than 100 levels deep now has the number of its level in place of its
@@ -575,6 +574,19 @@ deprecated before.
   "sync: WaitGroup is reused before previous Wait has returned", or was served by a store that was being closed. Such a
   client is now closed unserved. A `Shutdown` before `Serve` had started was forgotten; `Serve` now returns the new
   `server.ErrServerClosed`. Earlier versions are affected (rmp #4088).
+- `MERGE … ON CREATE SET` and `ON MATCH SET` do every item, as `SET` does. An item whose target was not
+  `variable.key` was dropped without an error: `m['z'] = 4`, `m[$key] = 4`, `l[0].q = 5`, `l.a.q = 5`. So was the value of
+  one that read the path the `MERGE` names. v0.19.0 loses them too: run such statements again. `m[3] = 6` is an error
+  now. A node that came from `UNWIND`, `FOREACH`, `head()` or `coalesce()` and was also the target was read as its
+  internal id, and `w.plus = w + 1` stored a number. Both lists of items are now compiled as `SET` clauses; the plan shows
+  them under `MergeActions`, and `ir.MergeActions`, `exec.MergeActions`, `exec.MergeBranch` and `exec.NewMergeActions`
+  are new. `SET r = {…}` in them counts a property that gets a new value as removed and set, as `SET` does (rmp #4082, #4086).
+- A node, a relationship or a path as the value of a property is refused with `InvalidPropertyType` also when it comes
+  from the element of an `UNWIND`: `UNWIND [n] AS w SET w.b = w`, and the same in a map, in `CREATE` and in `MERGE`,
+  succeeded and stored nothing, in v0.19.0 too (rmp #4086).
+- `n:N` on a node that the same statement deleted is false; it was true for the variable of the `DELETE`, in v0.19.0 too
+  (rmp #4085). A deleted node that a statement returns is its id alone, and a deleted relationship its id, type and
+  endpoints: return the values before the `DELETE` to see them (rmp #4090).
 - Adding many new property keys, labels or relationship types takes time in proportion to their number. Each new name
   copied the table of the names known so far. Earlier versions are affected (rmp #4066).
 - A relationship between nodes with many labels cost time and memory for every pair of their labels: in v0.19.0,

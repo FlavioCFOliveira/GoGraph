@@ -1,6 +1,6 @@
 package exec
 
-// write_list.go — the items of SET, REMOVE, ON CREATE SET and ON MATCH SET written
+// write_list.go — the items of SET, REMOVE, ON CREATE SET and ON MATCH SET, written
 // together (rmp #4048, #4058).
 //
 // The store keeps the labels and the properties of an entity as a list each, and a write
@@ -329,13 +329,15 @@ func (b *writeBatch) label(t *batchTarget, labels []string, remove bool) error {
 	return nil
 }
 
-// flush writes what is pending, and refreshes the row.
+// flush writes what is pending, and refreshes the row. After an error nothing is pending:
+// the store takes no write after one that failed, and its refusal says nothing of the cause.
 func (b *writeBatch) flush() error {
 	if b.empty() {
 		return nil
 	}
 	for _, t := range b.order {
 		if err := b.write(t); err != nil {
+			b.order = b.order[:0]
 			return err
 		}
 	}
@@ -591,8 +593,9 @@ type mergeActionOf struct {
 	value   func(evalRow Row) (pv lpg.PropertyValue, ok, remove bool, err error)
 }
 
-// action adds the item a to b.
-func (b *writeBatch) action(a *mergeAction, how mergeActionOf, independent SetIndependence) error {
+// action adds the item a to b, for the item methods of the MERGE operators that the engine
+// no longer uses.
+func (b *writeBatch) action(a *mergeAction, how mergeActionOf) error {
 	t := b.target(a.nodeVar)
 	if !t.bound {
 		ent, evalRow, ok := how.bind()
@@ -609,6 +612,7 @@ func (b *writeBatch) action(a *mergeAction, how mergeActionOf, independent SetIn
 		return b.label(t, a.setLabels, false)
 	}
 	if !b.empty() {
+		var independent SetIndependence
 		if _, err := parsePropValue(a.value); err == nil || isNullPropertyValueErr(err) {
 			independent = Constant
 		}
@@ -669,7 +673,10 @@ func (op *SetProperty) itemValue(row Row) (pv lpg.PropertyValue, isNull, ok bool
 	if errors.Is(err, ErrPropertyValueIsNull) {
 		return pv, true, false, nil
 	}
-	return pv, false, err == nil, nil // a non-literal expression is a no-op for the current IR
+	if err != nil {
+		return pv, false, false, op.unevaluated(err)
+	}
+	return pv, false, true, nil
 }
 
 func (op *SetLabels) item() (writeItem, bool) {
