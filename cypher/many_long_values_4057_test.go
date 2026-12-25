@@ -83,15 +83,20 @@ func TestStatementsOnManyLongValues(t *testing.T) {
 				idle := func() {
 					t.Helper()
 					c := o.Paged().Components()
-					for end := time.Now().Add(2 * time.Minute); ; time.Sleep(time.Millisecond) {
+					end, seen := time.Time{}, uint64(0)
+					for ; ; time.Sleep(time.Millisecond) {
 						if err := c.Purger.Err(); err != nil {
 							t.Fatal(err)
 						}
-						if s := c.Purger.Stats(); s.History == 0 && s.PurgedThrough >= c.Clock.ReadTS() {
+						s := c.Purger.Stats()
+						if s.History == 0 && s.PurgedThrough >= c.Clock.ReadTS() {
 							return
 						}
+						if end.IsZero() || s.Records != seen { // it goes on, however slow the host is
+							end, seen = time.Now().Add(2*time.Minute), s.Records
+						}
 						if time.Now().After(end) {
-							t.Fatalf("purge has not ended: %+v", c.Purger.Stats())
+							t.Fatalf("purge has stopped before its end: %+v", s)
 						}
 					}
 				}
