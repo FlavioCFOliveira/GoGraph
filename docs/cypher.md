@@ -1126,6 +1126,22 @@ The following forms are **not supported** and are rejected with a specific
 error: relationship constraints (`FOR ()-[r:T]-() REQUIRE …`), composite
 (multi-property) constraints, and `NODE KEY` / relationship key.
 
+A schema statement is about one label or relationship type and one property of
+the variable that its pattern declares. Every other form is a syntax error that
+names its place: a label expression (`n:A|B`, `n:!A`), several labels, a
+property map, a path (`n.a.b`), an undeclared variable, an unknown option, text
+after the end. A name is written as in a query; one with other characters than
+letters, digits and `_` needs backticks, also after `DROP`.
+
+> **Constraints of earlier versions.** v0.19.0 accepted such forms, reported
+> success, and protected nothing: `FOR (n:A|B)` made a constraint on a label
+> with the name `A|B`, and `REQUIRE n.a.b` one on the property `b`. A store keeps
+> what it has. Find a constraint on such a label with
+> `SHOW CONSTRAINTS YIELD name, labelsOrTypes, properties WHERE any(l IN labelsOrTypes WHERE l =~ '.*[^\\p{L}\\p{N}_].*')`,
+> compare the `properties` of the others with what you declared, drop the wrong
+> ones (`` DROP CONSTRAINT `a|b_i_unique` ``) and declare one constraint for each
+> label. `SHOW INDEXES` shows the same for indexes.
+
 ### DROP CONSTRAINT
 
 `DROP CONSTRAINT` removes a constraint by its declared name (the name shown in

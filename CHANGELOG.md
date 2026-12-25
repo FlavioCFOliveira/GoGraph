@@ -562,6 +562,12 @@ deprecated before.
 - WITH keeps the type of the variables it forwards, so their misuse is refused at compile time
   (rmp #3801).
 - Schema statements refuse text after their end, and an unclosed or nested `OPTIONS` map (rmp #3802).
+- **A constraint of v0.19.0 can protect nothing.** `CREATE CONSTRAINT` and `CREATE INDEX` took any text for a label or a
+  property: `FOR (n:A|B)` made a constraint on a label with the name `A|B`, `REQUIRE n.a.b` one on `b`, and an undeclared
+  variable was accepted. A schema statement now refuses every form that it does not know, unknown options included, and
+  names the place; a name with other characters than letters, digits and `_` needs backticks, also in `DROP`. A
+  store keeps the constraints that it has: [docs/cypher.md](docs/cypher.md#create-constraint) says how to find and replace
+  them (rmp #4083).
 - A count of the relationships of one or more types over a directed pattern with nothing else in it, such as
   `MATCH ()-[r:KNOWS]->() RETURN count(r)`, reads one durable counter per type instead of expanding every
   node. The plan shows `PagedRelCount` (rmp #3582).
