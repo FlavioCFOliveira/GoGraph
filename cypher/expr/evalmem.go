@@ -2,11 +2,11 @@ package expr
 
 // evalmem.go — the memory one evaluation holds, charged to its statement (rmp #3986).
 //
-// An expression can build strings and lists far larger than its row before any operator
-// sees them: `size(split(s, ','))` keeps nothing, and holds a list of every part while
-// it runs. The evaluation counts what it builds and, from evalHoldFree on, draws it from
-// the statement ([memtrack]) before it allocates it. A row of small values pays an
-// addition for each string or list it builds and reads no shared state.
+// An expression can build strings, lists and maps far larger than its row before any
+// operator sees them: `size(split(s, ','))` keeps nothing, and holds a list of every part
+// while it runs. The evaluation counts what it builds ([HeapSize]) and, from evalHoldFree
+// on, draws it from the statement ([memtrack]) before it allocates it. A row of small
+// values pays an addition for each value it builds and reads no shared state.
 //
 // What an evaluation holds is an estimate from above: a value it drops still counts until
 // the loop that dropped it goes on ([evalCallState.settle]). When the evaluation ends,
@@ -26,7 +26,7 @@ const (
 	// [memtrack.LocalSlack] is for an operator.
 	evalHoldFree = 256 << 10
 	// evalSlotBytes is a list element: its slot, and the box of a small value.
-	evalSlotBytes = 24
+	evalSlotBytes = valueSlotBytes + 8
 	// evalLargeString is the length from which the result of a function over a string is
 	// charged. A shorter one costs less than the check.
 	evalLargeString = 4 << 10
@@ -41,15 +41,10 @@ type memoryOpener interface {
 	OpenMemory(ctx context.Context) (st *memtrack.Stmt, done func(), err error)
 }
 
-// evalHeld is what an evaluation holds: bytes of strings, and list elements.
-type evalHeld struct{ bytes, slots int64 }
-
-func (h evalHeld) total() int64 { return h.bytes + h.slots*evalSlotBytes }
-
 // evalMemory is what one evaluation holds and, once that is worth an account, the
 // account. The zero value has drawn nothing.
 type evalMemory struct {
-	held  evalHeld
+	held  int64 // bytes
 	drawn *evalAccount
 }
 
@@ -58,15 +53,14 @@ type evalAccount struct {
 	done  func()
 }
 
-// hold records that the evaluation is about to build bytes of strings and slots of list
-// elements, and returns the error of a statement that may not have them.
+// hold records that the evaluation is about to build bytes, and slots list elements
+// besides, and returns the error of a statement that may not have them.
 func (st *evalCallState) hold(bytes, slots int64) error {
 	if st == nil {
 		return nil
 	}
-	st.mem.held.bytes += bytes
-	st.mem.held.slots += slots
-	if st.mem.held.total() <= evalHoldFree {
+	st.mem.held += bytes + slots*evalSlotBytes
+	if st.mem.held <= evalHoldFree {
 		return nil
 	}
 	return st.draw()
@@ -88,7 +82,7 @@ func (st *evalCallState) draw() error {
 		st.mem.drawn = a
 	}
 	a := st.mem.drawn
-	return a.local.Grow(st.mem.held.total() - a.local.Used())
+	return a.local.Grow(st.mem.held - a.local.Used())
 }
 
 // release returns what the evaluation drew.
@@ -100,33 +94,132 @@ func (st *evalCallState) release() {
 }
 
 // holding returns what the evaluation holds, for a later [evalCallState.settle].
-func (st *evalCallState) holding() evalHeld {
+func (st *evalCallState) holding() int64 {
 	if st == nil {
-		return evalHeld{}
+		return 0
 	}
 	return st.mem.held
 }
 
-// settle records that, of all the evaluation built since before, only v remains. The
-// strings inside a list are not looked at: they count as if all remained.
-func (st *evalCallState) settle(before evalHeld, v Value) {
+// settle records that, of all the evaluation built since before, only v remains, which a
+// loop keeps. It returns the error of a statement that may not have it.
+//
+// What v holds may be older than before, so it counts for no more than was built since.
+// That bounds the walk over v by the work of building it, too. A list or map is not walked
+// before the evaluation draws on the statement, as nothing depends on the number yet, nor
+// when the values it holds are all that can have been dropped, a quarter of it at most.
+func (st *evalCallState) settle(before int64, v Value) error {
 	if st == nil {
-		return
+		return nil
 	}
+	var own int64 // what v takes without the values it holds
 	switch x := v.(type) {
+	case IntegerValue:
+		own = heapBehind(x, math.MaxInt64)
 	case StringValue:
-		st.mem.held = evalHeld{bytes: before.bytes + int64(len(x)), slots: before.slots}
+		own = stringBytes(len(x))
 	case ListValue:
-		st.mem.held.slots = min(st.mem.held.slots, before.slots+int64(len(x)))
-	case MapValue, NodeValue, RelationshipValue, PathValue:
+		return st.settleHolder(before, v, listBytes(cap(x)))
+	case MapValue:
+		return st.settleHolder(before, v, mapBytes(len(x)))
+	case NodeValue, RelationshipValue, PathValue:
+		return st.settleHolder(before, v, nodeBytes)
 	default:
+		own = heapBehind(v, math.MaxInt64)
+	}
+	st.mem.held = before + own
+	if st.mem.held <= evalHoldFree {
+		return nil
+	}
+	return st.draw()
+}
+
+// settleHolder is [evalCallState.settle] for a value that holds others and takes own bytes
+// without them.
+func (st *evalCallState) settleHolder(before int64, v Value, own int64) error {
+	built := st.mem.held - before
+	if built > own+own/4 && st.mem.held > evalHoldFree {
+		st.mem.held = before + min(built, heapBehind(v, built))
+	}
+	return nil
+}
+
+// drop records that nothing remains of what the evaluation built since before.
+func (st *evalCallState) drop(before int64) {
+	if st != nil {
 		st.mem.held = before
 	}
 }
 
+// settleAccumulator is [evalCallState.settle] for the accumulator v of a reduce, which had
+// size when it was last settled; it returns the size for the next call. Each step may add
+// little to much, so v is walked only when the steps since have built a quarter of size:
+// the walks then cost no more than the building.
+func (st *evalCallState) settleAccumulator(before, size int64, v Value) (int64, error) {
+	switch v.(type) {
+	case IntegerValue, FloatValue:
+		st.drop(before)
+		return 0, nil
+	case ListValue, MapValue:
+		if st.holding()-before <= size+size/4 {
+			return size, nil
+		}
+	}
+	err := st.settle(before, v)
+	return st.holding() - before, err
+}
+
+// holdNew records the value v that the evaluation was given for its own, and passes v and
+// err on.
+func (st *evalCallState) holdNew(v Value, err error) (Value, error) {
+	if err != nil || st == nil {
+		return v, err
+	}
+	if err := st.hold(heapBehind(v, math.MaxInt64), 0); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// holdLazy is [evalCallState.hold] for [resolveLazyNodes], which has no error to return: a
+// refusal ends the work of the evaluation.
+func (st *evalCallState) holdLazy(bytes int64) {
+	if err := st.hold(bytes, 0); err != nil && st.work.err == nil {
+		st.work.err = err
+	}
+}
+
+// holdMap records that the evaluation is about to build a map of n entries.
+func (st *evalCallState) holdMap(n int) error {
+	return st.hold(mapBytes(n)+(evalSlotBytes-valueSlotBytes)*int64(n), 0)
+}
+
+// holdResult records the result v of a built-in function, unless [functionBuilds] or the
+// function that made it did. element says that v may be an element of the argument. Maps,
+// nodes and relationships are not here: the functions return those they were given.
+func (st *evalCallState) holdResult(v Value, element bool) error {
+	switch x := v.(type) {
+	case IntegerValue, BoolValue, FloatValue, MapValue, RelationshipValue, PathValue:
+		return nil
+	case StringValue:
+		if element || len(x) >= evalLargeString {
+			return nil
+		}
+		return st.hold(stringBytes(len(x)), 0)
+	case ListValue:
+		return st.hold(listHeaderBytes, 0)
+	case NodeValue:
+		return st.hold(nodeBytes, 0) // startNode() and endNode()
+	}
+	if element {
+		return nil
+	}
+	return st.hold(heapBehind(v, math.MaxInt64), 0)
+}
+
 // functionBuilds returns what the built-in function name allocates over args, its result
 // and its working copy: bytes of strings, and list elements. It is 0 for a function that
-// copies nothing, and for arguments too small to matter.
+// copies nothing, and for strings too small to matter.
 func functionBuilds(name string, args []Value) (bytes, slots int64) {
 	if len(args) == 0 {
 		return 0, 0
@@ -152,8 +245,32 @@ func functionBuilds(name string, args []Value) (bytes, slots int64) {
 		}
 	case ListValue:
 		switch name {
-		case "tail", "reverse", "sort", "tostringlist", "tointegerlist", "tofloatlist", "tobooleanlist":
+		case "tail", "reverse", "sort", "tointegerlist", "tofloatlist", "tobooleanlist":
 			return 0, int64(len(a))
+		case "tostringlist":
+			return 0, 2 * int64(len(a)) // the strings, and the list of them
+		}
+	case MapValue:
+		if name == "keys" {
+			return 0, 2 * int64(len(a))
+		}
+	case NodeValue:
+		switch name {
+		case "keys":
+			return 0, 2 * int64(len(a.Properties))
+		case "labels":
+			return 0, 2 * int64(len(a.Labels))
+		}
+	case RelationshipValue:
+		if name == "keys" {
+			return 0, 2 * int64(len(a.Properties))
+		}
+	case PathValue:
+		switch name { // each element is copied out of the path into a box
+		case "nodes":
+			return 0, 3 * int64(len(a.Nodes))
+		case "relationships":
+			return 0, 3 * int64(len(a.Relationships))
 		}
 	case IntegerValue:
 		if name == "range" {

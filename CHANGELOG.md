@@ -91,6 +91,12 @@ no second type on a relationship. Address a relationship by its handle.
   projection of a value that is no map, and `n.k:Label` where `n.k` is no node. An invalid pattern of `=~`,
   and one that is no string, is an error too. A null operand still gives null. An error does not hide a
   result that another operand decides: `error OR true` is true (rmp #3920).
+- The sign `+` before a value that is no number, `+'a'` or `+[1]`, raises `InvalidArgumentType`, as `-` does; it gave the
+  value itself. `rand()` and `randomUUID()` inside an aggregate are a syntax error in `WITH` and in ORDER BY too, as in
+  an item of `RETURN` (rmp #4120).
+- A date-time in the zone `GMT`, `GMT0`, `Greenwich`, `UCT`, `Universal` or `Zulu` keeps the name:
+  `toString(datetime('2020-01-01T00:00[GMT]'))` is `2020-01-01T00:00Z[GMT]`, not `2020-01-01T00:00Z`. So does a
+  `time.Time` whose location has one of these names at offset 0. A stored value has lost its name (rmp #4120).
 - `sum()`, `avg()`, `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()`
   raise `InvalidArgumentType` for a value that is neither null nor of a type they accept; they skipped
   it. `sum()` and `avg()` accept durations and return a duration, where they returned 0 and null;
@@ -388,6 +394,15 @@ deprecated before.
 
 ### Security
 
+- A store directory that somebody else made cannot stop a program, or make it write elsewhere. A named pipe in the place
+  of `wal`, `wal.control` or a log segment made an open wait for ever, whatever its context said, and `wal.d` as a
+  symbolic link to another store made it write into that one, under a lock of its own. **v0.19.0 has both faults: open no
+  store from an untrusted source with it.** The same held for `pages`, and for `store/check`. Every file of a store is now
+  opened without waiting and refused when it is no regular file or when it, `pages/`, `wal.d/` or `snapshot/` is a
+  symbolic link: `*store.UnsafeFileError`, which wraps `store.ErrUnsafeFile` and names the path. The store directory
+  itself may still be a link; to keep a store on another disk, link or mount the whole directory. The scan of the log, and
+  the reads of a migration, end with their context; a log segment of more than 8 GiB is corrupt
+  (`wal.ErrSegmentLength`) (rmp #4125).
 - A pattern of `=~` is bounded in size, and a long match ends with the context of its
   statement. A pattern of 24 KB took 512 MiB for its groups, which are no longer kept, and a match of 64 KiB
   held a deadline of 200 ms for 4.5 s. The cache of compiled patterns is bounded by bytes too (rmp #3988).
@@ -446,6 +461,14 @@ deprecated before.
   deep is refused before its tree is built, and a text with an error is read only up to the error. The plan cache keeps
   at most 256 MiB of plans of long texts. `cypher/ir.ParseDDLReserved` and `cypher/parser.Options.Reserve` are new
   (rmp #4031).
+- **`MaxStatementMemory` and `MemoryBudget` count the maps, the lists inside lists, the paths and the temporal values a
+  statement holds.** `RETURN size([y IN range(1, 4000) | [x IN range(1, 4000) | {a: {a: {a: {a: x}}}}]])`, 81 bytes of
+  text, took more than 3 GiB under a limit of 128 MiB; nodes, paths and maps under `collect()`, in sorted rows and out of
+  a pattern comprehension took 4 to 24 times the limit. A value now counts with the memory it takes: an integer 24
+  bytes instead of 16, a map of one entry 360 instead of 33. **A statement near its limit can now be refused**, by these
+  two options and by `MaxResultBytes` and `GlobalMaxResultBytes`, which count alike: 1 GiB of results is 44 million
+  integers instead of 67, or 3 million maps of one entry. The rows of a statement that only returns them count from
+  the first execution on (rmp #4123).
 - `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
   `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
   limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
@@ -477,6 +500,21 @@ deprecated before.
   slot for ever, without credentials (rmp #3989).
 - `bolt/server`: a client that stopped reading held its connection for ever, and `Serve` never returned
   after `Shutdown`, so `Options.Closer` was not closed (rmp #3990).
+- `bolt/server`: clients could fill the log of the host, also without credentials. Each malformed message, failed
+  statement, refused password and broken connection wrote a record, with the whole text of an error that can quote 1 MB
+  of the client: 14 MB sent wrote 254 MB. Of each kind the server now writes up to 64 records at once and then one each
+  second, which says in `suppressed_since_last_line` how many it left out; an error is cut at 1 KiB. **A tool that counts
+  lines of the log must read the metrics instead.** A malformed message before the login now closes the connection after
+  its `FAILURE`, as the Bolt specification asks for a message that is not `HELLO` or `LOGON` (rmp #4129).
+- `bolt/server`: connections that hold large messages they do not finish no longer refuse the small requests of all
+  others. A connection that holds more than 64 KiB of `Options.MaxInboundDecodeBytes` leaves one eighth of it to the
+  rest, so large messages have seven eighths of it together. `packstream.InboundBudget.ForConnection` is new
+  (rmp #4130).
+- A node pattern with a long list of labels no longer takes memory with the square of its length when it is planned:
+  5,000 labels, a text of 30 KB, took 400 MB outside every limit, and twice as many four times that. The filter over
+  such a list looks at the context of the statement every 16 rows, not once in 4,096. The time to create a node with
+  many labels, and to compare the labels and types a statement reads with those it writes, no longer grows with the
+  square either (rmp #4131).
 
 ### Added
 
@@ -527,6 +565,8 @@ deprecated before.
   the store and its background services for a health check (rmp #3948).
 - `store/wal.LockDir`, `DirLock` and `LockPath`: the lock of a store directory without an open writer
   (rmp #3993).
+- `store/wal.OpenCtx`, `OpenFSCtx`, `OpenLogCtx` and `OpenLogFSCtx`: the opens of a log with a context for the scan;
+  `wal.MaxSegmentSize`, 1 GiB, the largest `Options.SegmentSize` of a paged writer (rmp #4125).
 - `bolt/server.Options.AuthTimeout` (default 30 s) and `Options.StallTimeout` (default 15 min), with
   `DefaultAuthTimeout`, `DefaultStallTimeout` and `NoTimeout`; the metrics
   `bolt.server.conn.closures{reason}` and `bolt.server.accept.errors`; and
@@ -638,6 +678,12 @@ deprecated before.
 
 ### Fixed
 
+- `duration.inDays(a, b)` counts whole days towards zero when `b` is before `a`. It gave one day too many when the
+  difference was less than a second short of a whole number of days: -1 for `2020-01-01T23:59:59.5` and
+  `2020-01-01T00:00`, not 0 (rmp #4134).
+- A string literal may hold a line break. v0.19.0 refused it as unterminated (rmp #4120).
+- `CREATE (a)<-[:R]->(b)` is refused with "a relationship to write must have one direction", and the other relationships
+  that cannot be written with what they lack. v0.19.0 spoke of Boolean operands (rmp #4120).
 - An open makes the name of the store durable before it returns, also when the directory was moved since the last one. On a
   file system without one ordered journal for all names, such as ext2, a power failure could bring the old name back after
   commits at the new path had been acknowledged; the next open of the new path then created an empty store without an
@@ -774,8 +820,8 @@ deprecated before.
 - A log segment that could not be prepared, for example on a full disk, no longer stops the store at a later
   commit with `file exists`. On Linux an `fdatasync` that a signal interrupts is repeated (rmp #3994).
 - A statement of many small operators is charged for what they hold. Each operator that held more than 32 KiB took at
-  least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`, so 2,000 `MERGE` clauses with a relationship
-  were refused with a limit of 256 MiB although they held 83 MiB (rmp #4008).
+  least 256 KiB of `EngineOptions.MaxStatementMemory` and `MemoryBudget`: 1,600 `MERGE` clauses with a relationship needed
+  a limit of more than 384 MiB, and fit in 208 MiB now (rmp #4008).
 - A pattern comprehension or a subquery in a map projection, as in `MATCH (n:A) RETURN n {.v, l: [(n)-->(m) | m.v]}`, is
   evaluated by one goroutine. Over more nodes than `EngineOptions.ParallelScanThreshold` (50,000 by default) the workers
   of the parallel scan shared its evaluator: the process ended with a concurrent map write or a panic, or a value was

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -41,6 +42,70 @@ func (e *subqueryEvaluator) OpenMemory(ctx context.Context) (*memtrack.Stmt, fun
 // OpenMemory gives an evaluation its memory account. It does not build the evaluators.
 func (s *scaffoldSubEval) OpenMemory(ctx context.Context) (*memtrack.Stmt, func(), error) {
 	return openEvalMemory(ctx, s.labelSrc.eng.memPool, s.labelSrc.eng.maxStmtMemory)
+}
+
+// listMemory charges to the statement what grows outside the operators and outside an
+// evaluation: the list an evaluator of a subquery or of a pattern comprehension builds, and
+// the rows of a result whose statement has no account. Up to listMemoryFree the statement
+// is told nothing, and close returns the rest.
+type listMemory struct {
+	ctx   context.Context //nolint:containedctx // the statement's, for the one call that builds the list
+	open  memoryOpener    // nil when nothing bounds the memory
+	held  int64
+	local memtrack.Local
+	done  func()
+}
+
+// listMemoryFree is what one list takes without telling the statement.
+const listMemoryFree = 256 << 10
+
+// memoryOpener is the capability to give an account of the statement of ctx.
+type memoryOpener interface {
+	OpenMemory(ctx context.Context) (*memtrack.Stmt, func(), error)
+}
+
+// poolMemory is the [memoryOpener] of an engine.
+type poolMemory Engine
+
+// OpenMemory opens an account under the limits of the engine ([openEvalMemory]).
+func (p *poolMemory) OpenMemory(ctx context.Context) (*memtrack.Stmt, func(), error) {
+	return openEvalMemory(ctx, p.memPool, p.maxStmtMemory)
+}
+
+// newListMemory returns the account of a list that sub, or an evaluation with sub, builds.
+func newListMemory(ctx context.Context, sub expr.SubqueryEvaluator) listMemory {
+	open, _ := sub.(memoryOpener)
+	return listMemory{ctx: ctx, open: open}
+}
+
+// add charges v, which the list is about to hold.
+func (m *listMemory) add(v expr.Value) error {
+	return m.grow(expr.HeapSize(v) + memListItemBytes)
+}
+
+// grow charges n bytes.
+func (m *listMemory) grow(n int64) error {
+	m.held += n
+	if m.held <= listMemoryFree || m.open == nil {
+		return nil
+	}
+	if m.done == nil {
+		st, done, err := m.open.OpenMemory(m.ctx)
+		if err != nil {
+			return err
+		}
+		m.done = done
+		m.local.Bind(st)
+	}
+	return m.local.Grow(m.held - m.local.Used())
+}
+
+// close returns what was charged.
+func (m *listMemory) close() {
+	if m.done != nil {
+		m.local.Close()
+		m.done()
+	}
 }
 
 // MaxRegexSize gives an evaluation the size limit of a pattern of `=~` (rmp #3988).

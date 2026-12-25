@@ -605,6 +605,7 @@ func (a *analyser) withClause(w *ast.With) {
 	a.checkOrderByAggregation(w.Projection)
 	a.checkAmbiguousAggregation(w.Projection)
 	a.checkNestedAggregation(w.Projection)
+	a.checkConstantAggregation(w.Projection)
 
 	// 3. Reset scope: only projected names survive.
 	a.scope.reset()
@@ -912,6 +913,7 @@ func (a *analyser) itemsAfterStar(proj *ast.Projection) {
 		}
 	}
 	a.checkNestedAggregation(proj)
+	a.checkConstantAggregation(proj)
 	a.checkOrderByAggregation(proj)
 }
 
@@ -1860,17 +1862,11 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		seenCols[name] = struct{}{}
 	}
 	for _, item := range proj.Items {
-		// openCypher rejects non-deterministic function calls (rand,
-		// randomUUID) inside an aggregation argument because their value
-		// changes per call, leaving the aggregation result undefined.
-		// Surfaces as SyntaxError(NonConstantExpression) per Return6 [15].
-		if pos, ok := nondetInsideAggArg(item.Expr); ok {
-			a.error(invalidBooleanOperandError("aggregation-argument", "non-constant", pos))
-		}
 		a.checkProjected(item.Expr)
 	}
 	a.checkAmbiguousAggregation(proj)
 	a.checkNestedAggregation(proj)
+	a.checkConstantAggregation(proj)
 	// Introduce projected aliases (and bare-Variable projections) so that
 	// ORDER BY / SKIP / LIMIT references resolve. Redeclaration errors are
 	// suppressed here because the alias often shadows a pre-existing name
@@ -2450,6 +2446,26 @@ func (a *analyser) checkNestedAggregation(proj *ast.Projection) {
 	}
 }
 
+// checkConstantAggregation refuses a call of rand() or randomUUID() in the argument of an
+// aggregate, in an item and in ORDER BY: its value changes with each call, which leaves the
+// result undefined. It is SyntaxError(NonConstantExpression) of Return6 [15].
+func (a *analyser) checkConstantAggregation(proj *ast.Projection) {
+	if proj == nil {
+		return
+	}
+	check := func(e ast.Expression) {
+		if pos, ok := nondetInsideAggArg(e); ok {
+			a.error(nonConstantAggregationError(pos))
+		}
+	}
+	for _, item := range proj.Items {
+		check(item.Expr)
+	}
+	for _, s := range proj.OrderBy {
+		check(s.Expr)
+	}
+}
+
 // checkAmbiguousAggregation enforces openCypher 9 §5.3.3: in an item or a sort key that
 // aggregates, everything a variable reads OUTSIDE the aggregate calls (the `me.age` of
 // `me.age + count(you.age)`) must be a grouping key of the projection; otherwise it has
@@ -2937,13 +2953,13 @@ func (a *analyser) checkPathPatternRelTypes(pp *ast.PathPattern, requireDirectio
 			}
 		}
 		if el.Relationship.Range != nil {
-			a.error(invalidBooleanOperandError("relationship", "variable-length", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must not have a variable length", el.Relationship.Pos))
 		}
 		if len(el.Relationship.Types) != 1 {
-			a.error(invalidBooleanOperandError("relationship", "must have exactly one type", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must have exactly one type", el.Relationship.Pos))
 		}
 		if requireDirection && el.Relationship.Direction == ast.RelDirectionNone {
-			a.error(invalidBooleanOperandError("relationship", "must be directed", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must have one direction", el.Relationship.Pos))
 		}
 	}
 }

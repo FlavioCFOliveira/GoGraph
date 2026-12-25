@@ -215,6 +215,26 @@ func invalidBooleanOperandError(op, gotKind string, pos ast.Position) *ScopeErro
 	}
 }
 
+// nonConstantAggregationError constructs a KindInvalidArgumentType ScopeError for a call of
+// rand() or randomUUID() in the argument of an aggregate.
+func nonConstantAggregationError(pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "rand() and randomUUID() cannot be used inside an aggregate function",
+	}
+}
+
+// writtenRelationshipError constructs a KindInvalidArgumentType ScopeError for a
+// relationship that CREATE or MERGE cannot write; rule says what it must be.
+func writtenRelationshipError(rule string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a relationship to write " + rule,
+	}
+}
+
 // nonListSourceError constructs a KindInvalidArgumentType ScopeError for the
 // source of a list comprehension, quantifier or reduce that is statically
 // known not to be a List; got describes it (e.g. "Integer literal",

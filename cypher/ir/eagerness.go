@@ -350,9 +350,10 @@ func conflicts(r *readSet, w *writeSet) bool {
 			}
 		}
 	}
-	for typ := range w.rels {
+	if len(w.rels) > 0 {
+		_, anyType := w.rels[""]
 		for _, admit := range r.rels.lists {
-			if len(admit) == 0 || typ == "" || slices.Contains(admit, typ) {
+			if len(admit) == 0 || anyType || slices.ContainsFunc(admit, func(typ string) bool { return has(w.rels, typ) }) {
 				return true
 			}
 		}
@@ -373,21 +374,35 @@ func conflicts(r *readSet, w *writeSet) bool {
 			return true
 		}
 		for l := range w.labels {
-			if _, ok := r.labels[l]; ok {
+			if has(r.labels, l) {
 				return true
 			}
-			for _, need := range r.nodes.lists {
-				if slices.Contains(need, l) {
-					return true
-				}
+		}
+		for _, need := range r.nodes.lists {
+			if slices.ContainsFunc(need, func(l string) bool { return has(w.labels, l) }) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
+// has reports whether name is in set.
+func has(set map[string]struct{}, name string) bool {
+	_, ok := set[name]
+	return ok
+}
+
 // subset reports whether every element of a is in b.
 func subset(a, b []string) bool {
+	const few = 12 // up to here a scan of b costs less than a map
+	if min(len(a), len(b)) > few {
+		set := make(map[string]struct{}, len(b))
+		for _, x := range b {
+			set[x] = struct{}{}
+		}
+		return !slices.ContainsFunc(a, func(x string) bool { return !has(set, x) })
+	}
 	for _, x := range a {
 		if !slices.Contains(b, x) {
 			return false

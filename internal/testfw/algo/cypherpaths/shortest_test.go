@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -307,13 +308,12 @@ func (f *fixture) answers(ctx context.Context, op func(in exec.Operator) exec.Op
 func shortestPathOperators(t *testing.T, env *testfw.Env, f *fixture) int {
 	r, compared := env.Rand(), 0
 	for range testfw.AtLeast(r, 5) {
-		h, lo, hi := randomHop(r), r.IntN(2), 0
+		// Without an upper bound the operators get math.MaxInt, and the oracle -1. A bound of 0
+		// admits no relationship (rmp #4113).
+		h, lo, hi, limit := randomHop(r), r.IntN(2), math.MaxInt, -1
 		if r.IntN(2) == 0 {
-			hi = testfw.IntBetween(r, 1, 5)
-		}
-		limit := hi
-		if hi == 0 {
-			limit = -1
+			hi = testfw.IntBetween(r, 0, 5)
+			limit = hi
 		}
 		for form, runs := range inputs(r, f.nodes()) {
 			for i, variants := range [][]variant{shortestVariants(), allShortestVariants()} {

@@ -281,13 +281,14 @@ func (r *Result) CheckRow() error {
 		return r.rowsErr
 	}
 	if r.maxBytes > 0 {
-		// estimateRowSize counted each cell as one value; the boxed form also
-		// counts its property map and, for a relationship, its type.
+		// estimateRowSize counted the slot of each cell, and the reads the labels and
+		// the properties; the boxed form has a node or a relationship behind the slot.
 		for _, v := range r.rs.Row() {
 			if c, ok := v.(*entityCell); ok {
-				r.streamBytes += perValueOverhead
 				if c.rel {
-					r.streamBytes += int64(len(c.typ))
+					r.streamBytes += expr.HeapSize(expr.RelationshipValue{}) - perValueOverhead
+				} else {
+					r.streamBytes += expr.HeapSize(expr.NodeValue{}) - perValueOverhead
 				}
 			}
 		}

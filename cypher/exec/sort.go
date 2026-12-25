@@ -114,10 +114,9 @@ type Sort struct {
 	// ir.LogicalPlan, and the physical operator tree is rebuilt on every execution,
 	// so a re-executed cached query gets a fresh Sort whose buffers start nil.
 	//
-	// keyBuf is NOT charged against budget, which estimates the retained size of
-	// the ROWS only. It is bounded by maxRows all the same: at most one
-	// [expr.Value] per row per key, cleared as soon as the sort completes and
-	// released entirely by [Sort.Close].
+	// keyBuf is NOT charged against maxBytes, which bounds the ROWS only. The values
+	// that evaluators return are charged to the statement ([byteBudget.keyBytes]) until
+	// the sort completes, which clears keyBuf; [Sort.Close] releases it entirely.
 	keyBuf  []expr.Value
 	permBuf []int
 
@@ -384,7 +383,8 @@ func (op *Sort) sortDecorated() error {
 		kv = kv[:n*k]
 	}
 	op.keyBuf = kv[:0]
-	if err := decorateRows(op.ctx, op.keys, op.rows, kv); err != nil {
+	keyBytes, err := decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget)
+	if err != nil {
 		clear(kv)
 		return err
 	}
@@ -411,6 +411,9 @@ func (op *Sort) sortDecorated() error {
 	// are still being emitted, then keep both buffers' capacity for the next
 	// execution. clear compiles to a memclr, so this is not a per-value loop.
 	clear(kv)
+	if keyBytes != 0 {
+		op.budget.mem.Shrink(keyBytes)
+	}
 	op.permBuf = perm[:0]
 	return nil
 }
@@ -443,15 +446,23 @@ func sortDecoratedPerm(ctx context.Context, keys []SortKey, kv []expr.Value, per
 }
 
 // decorateRows materialises the keys of rows into kv, which holds len(rows)*len(keys)
-// values: the key j of row r is kv[r*len(keys)+j]. It returns the first error of a key.
-func decorateRows(ctx context.Context, keys []SortKey, rows []Row, kv []expr.Value) error {
+// values: the key j of row r is kv[r*len(keys)+j]. It charges the keys to the statement of
+// budget, and returns what it charged and the first error of a key.
+func decorateRows(ctx context.Context, keys []SortKey, rows []Row, kv []expr.Value, budget *byteBudget) (keyBytes int64, err error) {
 	k := len(keys)
 	for r, row := range rows {
-		if err := decorateRow(ctx, keys, row, r, kv[r*k:(r+1)*k]); err != nil {
-			return err
+		block := kv[r*k : (r+1)*k]
+		if err := decorateRow(ctx, keys, row, r, block); err != nil {
+			return keyBytes, err
+		}
+		if n := budget.keyBytes(keys, block); n != 0 {
+			if err := budget.mem.Grow(n); err != nil {
+				return keyBytes, err
+			}
+			keyBytes += n
 		}
 	}
-	return nil
+	return keyBytes, nil
 }
 
 // decorateRow materialises the keys of row, the one at index i of its input, into kv.

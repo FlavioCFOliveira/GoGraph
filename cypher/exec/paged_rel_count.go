@@ -3,7 +3,6 @@ package exec
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -53,17 +52,19 @@ func (op *PagedRelCount) Init(ctx context.Context) error {
 	snap := op.src.PagedSnapshot()
 	k := op.src.PagedKernel()
 	counts := k.Counts(snap, op.src.PagedCountDeltas())
-	for i, name := range op.types {
-		if slices.Contains(op.types[:i], name) {
-			continue
+	var counted smallSet[uint32]
+	for _, name := range op.types {
+		if err := ctx.Err(); err != nil {
+			return err // a statement can name a hundred thousand types
 		}
 		tok, ok, err := pagedToken(ctx, op.src.PagedTokens(), record.TokenRelType, name)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			continue // a type never created has no relationship
+		if !ok || counted.has(tok) {
+			continue // a type never created has no relationship; one named twice counts once
 		}
+		counted.add(tok)
 		n, exact, err := counts.Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
 		if err != nil {
 			return fmt.Errorf("exec: paged relationship count: %w", err)

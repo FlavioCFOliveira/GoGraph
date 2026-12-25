@@ -98,8 +98,8 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 
 	short := estimateValueSize(expr.StringValue("abc"))
 	long := estimateValueSize(expr.StringValue("abcdefghij"))
-	if short != perValueOverhead+3 {
-		t.Fatalf("short string estimate = %d, want %d", short, perValueOverhead+3)
+	if want := int64(16 + 16 + 8); short != want { // the slot, the box, the bytes rounded up
+		t.Fatalf("short string estimate = %d, want %d", short, want)
 	}
 	if long <= short {
 		t.Fatalf("string estimate not monotone: long %d <= short %d", long, short)
@@ -109,7 +109,7 @@ func TestEstimateValueSize_Coarse(t *testing.T) {
 	list := estimateValueSize(expr.ListValue{
 		expr.IntegerValue(1), expr.IntegerValue(2), expr.IntegerValue(3),
 	})
-	if want := perValueOverhead + 3*perValueOverhead; list != want {
+	if want := perValueOverhead + memListHeaderBytes + 3*perValueOverhead; list != want {
 		t.Fatalf("list estimate = %d, want %d", list, want)
 	}
 
@@ -132,11 +132,10 @@ func TestEstimateValueSize_NilAndNull(t *testing.T) {
 	if got := estimateValueSize(expr.Null); got != perValueOverhead {
 		t.Fatalf("null estimate = %d, want perValueOverhead (%d)", got, perValueOverhead)
 	}
-	// A node whose Properties map is nil ranges zero times — no panic, just the
-	// node overhead plus the (empty) map overhead.
+	// A node whose Properties map is nil is a slot and a box.
 	n := expr.NodeValue{ID: 7} // Properties is the nil MapValue
-	if got := estimateValueSize(n); got != 2*perValueOverhead {
-		t.Fatalf("nil-property node estimate = %d, want %d", got, 2*perValueOverhead)
+	if got := estimateValueSize(n); got != perValueOverhead+48 {
+		t.Fatalf("nil-property node estimate = %d, want %d", got, perValueOverhead+48)
 	}
 	// A value that is not an expr.Value at all falls into the default branch.
 	if got := estimateValueSize("a bare Go string, not an expr.Value"); got != perValueOverhead {

@@ -1,8 +1,12 @@
 package exec
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -79,5 +83,67 @@ func TestPagedRelCount_DeclinedCounterCountsByScan(t *testing.T) {
 		if err := op.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// endsAtLook is a context that ends once it was looked at so many times.
+type endsAtLook struct {
+	context.Context //nolint:containedctx // it is a context
+	left            int
+}
+
+func (c *endsAtLook) Err() error {
+	c.left--
+	if c.left < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A list of a hundred thousand types is counted in time linear in its length, looks at its
+// context, and counts a type that is named twice once (rmp #4131).
+func TestPagedRelCount_LongTypeList_4131(t *testing.T) {
+	testfw.Begin(t)
+	ctx := t.Context()
+	g := lpgtest.StringFloat64(t)
+	for _, e := range [][3]string{{"a", "b", "T"}, {"b", "a", "T"}, {"a", "c", "U"}} {
+		if err := g.AddEdgeLabeled(e[0], e[1], 1, e[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := g.BeginRead()
+	t.Cleanup(func() { g.EndRead(snap) })
+	ps, ok := g.ReadAt(snap).Paged().(PagedSource)
+	if !ok {
+		t.Fatal("the paged view does not implement PagedSource")
+	}
+	types := make([]string, 0, 100_004)
+	types = append(types, "T")
+	for i := range 100_000 {
+		types = append(types, fmt.Sprintf("T%d", i))
+	}
+	types = append(types, "T", "U", "U")
+
+	fastest := func(types []string) time.Duration {
+		best := time.Duration(math.MaxInt64)
+		for range 3 {
+			op := NewPagedRelCount(ps, types)
+			start := time.Now()
+			if err := op.Init(ctx); err != nil {
+				t.Fatal(err)
+			}
+			best = min(best, time.Since(start))
+			if types[len(types)-1] == "U" && op.count != 3 {
+				t.Fatalf("count %d, want 3", op.count)
+			}
+		}
+		return best
+	}
+	// Ten times the types take ten times the time, and took a hundred times.
+	if few, many := fastest(types[:10_000]), fastest(types); many > 40*few {
+		t.Errorf("10,000 types take %v and 100,000 take %v", few, many)
+	}
+	if err := NewPagedRelCount(ps, types).Init(&endsAtLook{ctx, 10}); !errors.Is(err, context.Canceled) {
+		t.Errorf("Init under a context that ends on the way: %v", err)
 	}
 }

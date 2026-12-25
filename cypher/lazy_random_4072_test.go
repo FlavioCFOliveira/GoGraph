@@ -302,7 +302,7 @@ func TestFreshRows_4072(t *testing.T) {
 		if !ok || len(n.Properties) != 3 {
 			t.Fatalf("%T %v", v, v)
 		}
-		size += estimateNodeSize(n)
+		size += expr.HeapSize(n)
 	}
 	if mem.Used() != size {
 		t.Errorf("charged %d bytes for %d read once", mem.Used(), size)

@@ -23,6 +23,7 @@ package expr
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 )
@@ -44,6 +45,9 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 	// A detached lazy node is observed whole here (rmp #3339).
 	if lz, ok := subject.(*LazyNodeValue); ok {
 		if nv, built := lz.Materialize(); built {
+			if err := st.hold(nodeBehind(&nv, math.MaxInt64), 0); err != nil {
+				return nil, err
+			}
 			subject = nv
 		}
 	}
@@ -64,6 +68,15 @@ func evalMapProjection(n *ast.MapProjection, row RowContext, st *evalCallState, 
 		return nil, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: a map projection requires Map, Node, or Relationship, got %s", subject.Kind())}
 	}
 
+	size := len(n.Items)
+	for _, item := range n.Items {
+		if item.IsAll {
+			size += len(srcProps)
+		}
+	}
+	if err := st.holdMap(size); err != nil {
+		return nil, err
+	}
 	result := make(MapValue, len(n.Items))
 	for _, item := range n.Items {
 		if deleted != "" && (item.IsAll || item.Value == nil) {

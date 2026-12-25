@@ -373,6 +373,8 @@ func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery
 		return nil, err
 	}
 	var nested expr.NestedElements
+	mem := newListMemory(ctx, e)
+	defer mem.close()
 	for {
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
@@ -392,6 +394,9 @@ func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery
 		}
 		if nested.Exceed(v, limit) {
 			return nil, funcs.ErrCollectItemsExceeded
+		}
+		if err := mem.add(v); err != nil {
+			return nil, err
 		}
 		out = append(out, v)
 	}

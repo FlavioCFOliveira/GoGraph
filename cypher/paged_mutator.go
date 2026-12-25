@@ -823,10 +823,8 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	a.minted.add(key, id)
 	a.counters.NodesCreated++
 	a.st.ops += 1 + len(labels) + len(props)
-	for i, l := range labels {
-		if !slices.Contains(labels[:i], l) {
-			a.countLabelAdded()
-		}
+	for range distinctNames(labels) {
+		a.countLabelAdded()
 	}
 	for range props {
 		a.countPropertySet()
@@ -834,6 +832,25 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	a.src.wrote()
 	a.recordStatsCreate(id, props)
 	return graph.NodeID(id), nil
+}
+
+// distinctNames returns how many different names there are.
+func distinctNames(names []string) int {
+	const few = 12 // up to here a scan costs less than a map
+	if len(names) > few {
+		set := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			set[name] = struct{}{}
+		}
+		return len(set)
+	}
+	n := 0
+	for i, name := range names {
+		if !slices.Contains(names[:i], name) {
+			n++
+		}
+	}
+	return n
 }
 
 // addNodeSequential is AddNodeWith's route for a key that is not a fresh

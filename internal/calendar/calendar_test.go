@@ -81,7 +81,7 @@ func TestZone(t *testing.T) {
 		offset     int
 	}{
 		{"+18:00", "+18:00", 64800}, {"-00:30", "-00:30", -1800}, {"+01:30:30", "+01:30:30", 5430},
-		{"+00:00", "UTC", 0}, {"Z", "UTC", 0}, {"utc", "UTC", 0}, {"GMT", "UTC", 0}, {"UTC+01:00", "UTC+01:00", 3600},
+		{"+00:00", "UTC", 0}, {"Z", "UTC", 0}, {"utc", "UTC", 0}, {"gmt", "GMT", 0}, {"zulu", "Zulu", 0}, {"UTC+01:00", "UTC+01:00", 3600},
 		{"europe/STOCKHOLM", "Europe/Stockholm", 3600}, {"America/New York", "America/New_York", -18000},
 		{"Etc/GMT+5", "Etc/GMT+5", -18000}, {"America/Port-au-Prince", "America/Port-au-Prince", -18000},
 	} {

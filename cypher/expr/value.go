@@ -752,20 +752,22 @@ func ResolveLazyNodes(v Value) Value {
 }
 
 // resolveLazyNodes is [ResolveLazyNodes], also reporting whether it replaced
-// anything.
-func resolveLazyNodes(w *Work, v Value) (Value, bool) {
+// anything. It ends early when the context of st does or its statement may not have the
+// nodes; the caller asks st.worker().Err().
+func resolveLazyNodes(st *evalCallState, v Value) (Value, bool) {
 	switch t := v.(type) {
 	case *LazyNodeValue:
 		if nv, built := t.Materialize(); built {
+			st.holdLazy(nodeBehind(&nv, math.MaxInt64))
 			return nv, true
 		}
 	case ListValue:
-		if w.Stopped(len(t)) {
+		if st.worker().Stopped(len(t)) {
 			return v, false
 		}
 		var out ListValue
 		for i, e := range t {
-			r, changed := resolveLazyNodes(w, e)
+			r, changed := resolveLazyNodes(st, e)
 			if !changed {
 				if out != nil {
 					out[i] = e
@@ -773,6 +775,7 @@ func resolveLazyNodes(w *Work, v Value) (Value, bool) {
 				continue
 			}
 			if out == nil {
+				st.holdLazy(listBytes(len(t)))
 				out = make(ListValue, len(t))
 				copy(out, t[:i])
 			}
@@ -782,16 +785,17 @@ func resolveLazyNodes(w *Work, v Value) (Value, bool) {
 			return out, true
 		}
 	case MapValue:
-		if w.Stopped(len(t)) {
+		if st.worker().Stopped(len(t)) {
 			return v, false
 		}
 		var out MapValue
 		for k, e := range t {
-			r, changed := resolveLazyNodes(w, e)
+			r, changed := resolveLazyNodes(st, e)
 			if !changed {
 				continue
 			}
 			if out == nil {
+				st.holdLazy(mapBytes(len(t)))
 				out = make(MapValue, len(t))
 				for k2, e2 := range t {
 					out[k2] = e2

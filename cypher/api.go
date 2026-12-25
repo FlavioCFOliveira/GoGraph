@@ -981,8 +981,8 @@ type EngineOptions struct {
 	// executing statements retain: the rows a Sort, Top, Distinct, Eager or hash
 	// join buffers, the groups and DISTINCT/collect state of an aggregation, the
 	// lists a pattern comprehension builds, and the rows a result materialises
-	// while its statement runs (rmp #3378). Sizes are heap-oriented estimates,
-	// not exact heap accounting.
+	// while its statement runs (rmp #3378), and what one evaluation of an expression
+	// builds. A value counts with [expr.HeapSize].
 	//
 	// A statement whose plan retains memory is admitted only when the pool can
 	// reserve the peak the same cached plan reached on its previous execution,
@@ -990,7 +990,8 @@ type EngineOptions struct {
 	// that grows past what the pool can supply during execution fails at once.
 	// Both refusals report [ErrMemoryPoolExhausted]; a failed write is rolled
 	// back completely. Statements whose plans retain nothing (index point
-	// lookups, plain projections) are never admitted, accounted or refused.
+	// lookups, plain projections) are neither admitted nor accounted, but for a
+	// result or an expression of more than 256 KiB.
 	//
 	// The parse of a text longer than 2 KiB reserves an estimate of its own memory in the
 	// same way, whatever the plan, and returns it before the statement is admitted. An
@@ -5596,6 +5597,11 @@ type Result struct {
 	// runs; the retained result is bounded by globalMem.
 	mem memtrack.Local
 
+	// late stands in for mem while a statement without an account materialises its rows:
+	// a plan that retains nothing may still return more than the statement may hold
+	// (rmp #4123).
+	late listMemory
+
 	// life is the lifecycle of a STREAMED Result ([Engine.RunStreamed]): the
 	// snapshot, operator tree and quota unit the Result reads through while it
 	// is iterated, released on exhaustion, on Close or by the finalizer. nil for
@@ -5944,12 +5950,12 @@ func (r *Result) materializeFresh(fresh *freshReader) {
 		// sooner — never miss — so the additions are deliberately unguarded against
 		// overflow. With the column-oriented store (#1499) the estimate reads the
 		// positional row slice directly — no map lookup per column.
-		if r.maxBytes > 0 || r.globalMem != nil || r.mem.Active() {
+		if r.maxBytes > 0 || r.globalMem != nil || r.charged() {
 			sz := estimateRowSize(row) + estimateRowSize(rowExtra)
 			// Statement memory account (rmp #3378): the row's values plus its
 			// share of the flat backing slice's growth slack.
-			if r.mem.Active() {
-				if err := r.mem.Grow(sz + memMatRowBytes(r.matRowLen)); err != nil {
+			if r.charged() {
+				if err := r.charge(sz + memMatRowBytes(r.matRowLen)); err != nil {
 					r.rowsErr = err
 					break
 				}
@@ -5991,12 +5997,6 @@ func (r *Result) materializeFresh(fresh *freshReader) {
 	}
 	r.matOn = true
 }
-
-// estimateExprValueSize adapts [estimateValueSize] to a func(expr.Value) int64 so
-// it can be threaded into [exec.Chunk.RowByteEstimate] as a plain top-level
-// function value (no per-call closure allocation) for the columnar drain's byte
-// accounting. It boxes nothing beyond what the value already carries.
-func estimateExprValueSize(v expr.Value) int64 { return estimateValueSize(v) }
 
 // materializeColumnar drains the columnar producer cp into r.matChunk, filling
 // the typed Chunk in batches. It is the column-major counterpart of the row drain
@@ -6050,6 +6050,7 @@ func (r *Result) materializeColumnar(cp exec.ChunkProducer) {
 			r.matErr = err
 			return
 		}
+		unboxed := memUnboxedCellBytes * int64(r.matChunk.UnboxedColumns())
 		// Apply the caps per newly-added row, mirroring the row drain exactly so a
 		// cap trips at the same row and the globalMem charge stays balanced.
 		for i := before; i < before+n; i++ {
@@ -6058,12 +6059,13 @@ func (r *Result) materializeColumnar(cp exec.ChunkProducer) {
 				r.rowsErr = ErrResultRowsExceeded
 				return
 			}
-			if r.maxBytes <= 0 && r.globalMem == nil && !r.mem.Active() {
+			if r.maxBytes <= 0 && r.globalMem == nil && !r.charged() {
 				continue
 			}
-			sz := r.matChunk.RowByteEstimate(i, perValueOverhead, estimateExprValueSize)
-			if r.mem.Active() {
-				if err := r.mem.Grow(sz); err != nil {
+			sz := r.matChunk.RowByteEstimate(i, perValueOverhead, expr.HeapSize)
+			if r.charged() {
+				// An unboxed cell takes less than the value sz counts.
+				if err := r.charge(sz - unboxed); err != nil {
 					r.rowsErr = err
 					return
 				}
@@ -6102,15 +6104,23 @@ func (r *Result) materializeColumnar(cp exec.ChunkProducer) {
 	}
 }
 
-// perValueOverhead is the flat byte charge attributed to every value regardless
-// of kind, covering the interface header, kind tag, and (for scalars) the small
-// fixed payload of an integer / float / bool / temporal / point value. It is a
-// coarse constant, not a measurement: the byte budget is a guard against
-// pathological memory use, not an exact heap accounting.
+// charged reports whether the materialised rows count for the statement.
+func (r *Result) charged() bool { return r.mem.Active() || r.late.open != nil }
+
+// charge counts n bytes of materialised rows.
+func (r *Result) charge(n int64) error {
+	if r.mem.Active() {
+		return r.mem.Grow(n)
+	}
+	return r.late.grow(n)
+}
+
+// perValueOverhead is the slot of a value in a row, all that a null, a Boolean and a small
+// integer take ([expr.HeapSize]).
 const perValueOverhead int64 = 16
 
-// estimateRecordSize returns a coarse, allocation-free estimate of the encoded
-// size of one result row, summing estimateValueSize over the row's column
+// estimateRecordSize returns an allocation-free estimate of the memory of one result row,
+// summing estimateValueSize over the row's column
 // values. It is the per-row term of the aggregate-byte budget (#1328) and is
 // called once per materialised row, so cheapness
 // is load-bearing.
@@ -6142,7 +6152,7 @@ func estimateRecordSize(cols []string, rec exec.Record) int64 {
 func estimateRowSize(row []expr.Value) int64 {
 	var total int64
 	for _, v := range row {
-		total += estimateValueSize(v)
+		total += expr.HeapSize(v)
 	}
 	return total
 }
@@ -6188,7 +6198,7 @@ func applyProjectionRowBudget(p *exec.Project, bopts *buildOpts) *exec.Project {
 	if p == nil || bopts == nil || bopts.maxResultBytes <= 0 {
 		return p
 	}
-	return p.WithRowByteBudget(bopts.maxResultBytes, func(v expr.Value) int64 { return estimateValueSize(v) })
+	return p.WithRowByteBudget(bopts.maxResultBytes, expr.HeapSize)
 }
 
 // applyColumnarAggRowBudget threads the SAME per-row byte ceiling
@@ -6216,7 +6226,7 @@ func applyColumnarAggRowBudget(cp *exec.ColumnarProject, bopts *buildOpts) *exec
 	}
 	_ = applyProjectionRowBudget(cp.Project, bopts)
 	return cp.WithChunkRowByteBudget(bopts.maxResultBytes, perValueOverhead,
-		func(v expr.Value) int64 { return estimateValueSize(v) })
+		expr.HeapSize)
 }
 
 // applyWorkerAggRowBudget threads the SAME per-row byte ceiling
@@ -6268,81 +6278,13 @@ func applyWorkerAggRowBudget(p *exec.Project, bopts *buildOpts) *exec.Project {
 	return applyProjectionRowBudget(p, bopts)
 }
 
-// estimateValueSize returns a coarse, allocation-free byte estimate for a single
-// column value. It takes any because a materialised [exec.Record] is a
-// map[string]interface{} (its values are [expr.Value] instances boxed as the
-// empty interface); a type switch over the empty interface adds no allocation
-// because the operand is already an interface value.
-//
-// The estimate is deliberately cheap: a fixed per-value overhead plus the
-// lengths of variable-size payloads (string bytes, list and map element counts,
-// node/relationship/path element counts). It NEVER fully encodes or serialises
-// the value — String() would allocate, defeating the point of a per-row
-// budget. The structural types (node/relationship/path) are unfolded inline
-// rather than recursing through the any boundary so iterating their by-value
-// element slices ([]NodeValue, []RelationshipValue) does not box each element.
-// List and map elements are already [expr.Value] interface values, so recursing
-// on them is a no-op conversion. Cypher values are acyclic, so the recursion is
-// bounded and the whole estimate is O(total elements in the row), allocation-free.
+// estimateValueSize is [expr.HeapSize] of a value of a [exec.Record], which holds its
+// values as any. It allocates nothing, and is O(elements of the value).
 func estimateValueSize(v any) int64 {
-	switch t := v.(type) {
-	case expr.StringValue:
-		return perValueOverhead + int64(len(t))
-	case expr.ListValue:
-		// Per-element overhead (carried by each element's own estimate) plus the
-		// recursive size of each element, so a long list of tiny scalars still
-		// counts against the budget rather than estimating near zero.
-		total := perValueOverhead
-		for _, e := range t {
-			total += estimateValueSize(e)
-		}
-		return total
-	case expr.MapValue:
-		return estimateMapSize(t)
-	case expr.NodeValue:
-		return estimateNodeSize(t)
-	case expr.RelationshipValue:
-		return estimateRelSize(t)
-	case expr.PathValue:
-		total := perValueOverhead
-		for i := range t.Nodes {
-			total += estimateNodeSize(t.Nodes[i])
-		}
-		for i := range t.Relationships {
-			total += estimateRelSize(t.Relationships[i])
-		}
-		return total
-	default:
-		// Integer, Float, Bool, Null, the temporal / point scalars, and any
-		// non-expr.Value a caller might place in a Record: a fixed, small
-		// footprint covered entirely by the per-value overhead.
-		return perValueOverhead
+	if ev, ok := v.(expr.Value); ok {
+		return expr.HeapSize(ev)
 	}
-}
-
-// estimateMapSize sums the per-value overhead, key lengths, and recursive value
-// sizes of a property map. Split out so the node/relationship paths can reuse it
-// without re-boxing the map through estimateValueSize's any parameter.
-func estimateMapSize(m expr.MapValue) int64 {
-	total := perValueOverhead
-	for k, e := range m {
-		total += int64(len(k)) + estimateValueSize(e)
-	}
-	return total
-}
-
-// estimateNodeSize accounts a node's label byte-lengths plus its property map.
-func estimateNodeSize(n expr.NodeValue) int64 {
-	total := perValueOverhead
-	for _, lbl := range n.Labels {
-		total += int64(len(lbl))
-	}
-	return total + estimateMapSize(n.Properties)
-}
-
-// estimateRelSize accounts a relationship's type byte-length plus its property map.
-func estimateRelSize(r expr.RelationshipValue) int64 {
-	return perValueOverhead + int64(len(r.Type)) + estimateMapSize(r.Properties)
+	return perValueOverhead
 }
 
 // Err returns the first error encountered during iteration, or nil.
@@ -13029,7 +12971,7 @@ func buildEagerAggregation(
 			// already consumes, rather than introducing a dedicated knob.
 			distinctMaxBytes, _ := resultByteBudget(capturedBopts)
 			factory = func() funcs.Aggregator {
-				return newDistinctAggregator(inner(), 0).WithByteBudget(distinctMaxBytes, func(v expr.Value) int64 { return estimateValueSize(v) })
+				return newDistinctAggregator(inner(), 0).WithByteBudget(distinctMaxBytes, expr.HeapSize)
 			}
 		}
 		aggFactories = append(aggFactories, factory)
@@ -19106,19 +19048,15 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 	id := graph.NodeID(id64)
 	switch tp.kind {
 	case typedPredLabel:
-		for _, name := range tp.labels {
-			if ps != nil {
-				rd := pagedReader(ps)
-				has, err := rd.nodeHasLabel(uint64(id), name)
-				if err != nil {
-					_ = rd.fail(err) // recorded on the view, which fails the statement
-					return false, true
-				}
-				if !has {
-					return false, true
-				}
-				continue
+		if ps != nil {
+			rd := pagedReader(ps)
+			has, err := rd.nodeHasLabels(uint64(id), tp.labels)
+			if err != nil {
+				_ = rd.fail(err) // recorded on the view, which fails the statement
 			}
+			return has, true
+		}
+		for _, name := range tp.labels {
 			if !g.HasNodeLabelByID(id, name) {
 				return false, true
 			}
@@ -19366,6 +19304,17 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 	g := bp.g
 	switch tp.kind {
 	case typedPredLabel:
+		if ps := pagedOf(g); ps != nil {
+			rd := pagedReader(ps)
+			has, err := rd.nodeHasLabels(uint64(id), tp.labels)
+			if err != nil {
+				_ = rd.fail(err) // recorded on the view, which fails the statement
+			}
+			if !has {
+				return triFalse
+			}
+			return triTrue
+		}
 		for _, name := range tp.labels {
 			if !g.HasNodeLabelByID(id, name) {
 				return triFalse

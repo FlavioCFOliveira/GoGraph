@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata" // every known zone loads on a host without a database
 )
@@ -204,25 +205,34 @@ func Offset(s string) (int, error) {
 	return total, nil
 }
 
-// NamedZone returns the time zone called name, in any case: Z, UTC, GMT, UT or a name of
+// zones holds each zone that was loaded, by its name in [zoneList], which bounds it. A
+// zone takes some kilobytes, and every date-time holds its zone: a list of a million
+// date-times in one zone would hold it a million times (rmp #4123).
+var zones sync.Map // map[string]*time.Location
+
+// NamedZone returns the time zone called name, in any case: Z, UTC, UT or a name of
 // the time zone database, in which a space stands for an underscore. The data comes from
 // the file that ZONEINFO names, from the system, or from the copy that the import of
 // time/tzdata puts in the program, in this order.
 func NamedZone(name string) (*time.Location, error) {
 	lower := strings.ToLower(strings.ReplaceAll(name, " ", "_"))
 	switch lower {
-	case "z", "utc", "gmt", "ut":
+	case "z", "utc", "ut":
 		return time.UTC, nil
 	}
 	known, ok := zoneNames()[lower]
 	if !ok {
 		return nil, fmt.Errorf("unknown time zone %.64q", name)
 	}
+	if loc, ok := zones.Load(known); ok {
+		return loc.(*time.Location), nil //nolint:forcetypeassert // only *time.Location is stored
+	}
 	loc, err := time.LoadLocation(known)
 	if err != nil {
 		return nil, fmt.Errorf("time zone %q: %w", known, err)
 	}
-	return loc, nil
+	shared, _ := zones.LoadOrStore(known, loc)
+	return shared.(*time.Location), nil //nolint:forcetypeassert // only *time.Location is stored
 }
 
 // ZoneName returns the name of the zone of t in the time zone database, and "" when t is
@@ -233,6 +243,8 @@ func NamedZone(name string) (*time.Location, error) {
 // A name with "/" is a zone, known to this program or not. A name without one (CET,
 // Japan) is a zone when it is known and its offset changes over time; a [time.FixedZone]
 // may carry any name, also one of a zone whose offset is another, and is then an offset.
+// The names of UTC in the database (GMT, Zulu) are the exception, as such a location is
+// that zone whoever made it. UTC itself is what a value without a zone has, and no name.
 func ZoneName(t time.Time) string {
 	name := t.Location().String()
 	switch name {
@@ -242,7 +254,16 @@ func ZoneName(t time.Time) string {
 	start, end := t.ZoneBounds()
 	fixed := start.IsZero() && end.IsZero()
 	if !strings.Contains(name, "/") {
-		if fixed || zoneNames()[strings.ToLower(name)] != name {
+		if fixed {
+			switch name {
+			case "GMT", "GMT0", "Greenwich", "UCT", "Universal", "Zulu":
+				if _, offset := t.Zone(); offset == 0 {
+					return name
+				}
+			}
+			return ""
+		}
+		if zoneNames()[strings.ToLower(name)] != name {
 			return ""
 		}
 		return name

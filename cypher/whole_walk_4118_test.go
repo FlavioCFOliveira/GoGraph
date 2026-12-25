@@ -207,9 +207,9 @@ func TestAnalysesSeeThroughEveryExpression(t *testing.T) {
 		refused("MATCH (n:A)-->(q) RETURN n, collect("+in("count(q)")+") AS x", "NestedAggregation", "InvalidAggregation")
 		refused("MATCH (n:A)-->(q) RETURN n, "+in("collect(count(q))")+" AS x", "NestedAggregation", "InvalidAggregation")
 		// rand() in an aggregate, and in what stands around it.
-		refused("MATCH (n:A)-->(q) RETURN n, count("+in("rand()")+") AS x", "non-constant")
+		refused("MATCH (n:A)-->(q) RETURN n, count("+in("rand()")+") AS x", "inside an aggregate function")
 		if inRow {
-			refused("MATCH (n:A)-->(q) RETURN n, "+in("count(rand())")+" AS x", "non-constant")
+			refused("MATCH (n:A)-->(q) RETURN n, "+in("count(rand())")+" AS x", "inside an aggregate function")
 		}
 
 		// A variable of the row where there is no row.

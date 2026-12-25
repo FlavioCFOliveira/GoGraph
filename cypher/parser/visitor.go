@@ -2014,9 +2014,19 @@ func (v *visitor) VisitUnaryAddSubExpression(ctx *gen.UnaryAddSubExpressionConte
 		return &SemaError{Rule: "unaryAddSubExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
 	for _, sign := range slices.Backward(signs) {
-		if sign.GetTokenType() == gen.CypherParserSUB { // a plus changes nothing
-			inner = &ast.UnaryOp{Pos: positionOfToken(sign), EndPos: endPositionOf(ctx), Operator: "-", Operand: inner}
+		op := "-"
+		if sign.GetTokenType() == gen.CypherParserPLUS {
+			switch e := inner.(type) {
+			case *ast.IntLiteral, *ast.FloatLiteral:
+				continue
+			case *ast.UnaryOp:
+				if e.Operator == "-" || e.Operator == "+" {
+					continue // it refuses what is not a number
+				}
+			}
+			op = "+" // changes no number, and refuses anything else (rmp #4120)
 		}
+		inner = &ast.UnaryOp{Pos: positionOfToken(sign), EndPos: endPositionOf(ctx), Operator: op, Operand: inner}
 	}
 	return inner
 }

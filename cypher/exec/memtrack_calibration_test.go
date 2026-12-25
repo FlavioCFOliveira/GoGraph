@@ -41,15 +41,11 @@ func (g *genSource) Next(out *Row) (bool, error) {
 	return true, nil
 }
 
-// calibrationEstimate is package cypher's estimateRowSize for the value kinds
-// genSource emits: 16 bytes per value plus a string's bytes.
+// calibrationEstimate is package cypher's estimateRowSize.
 func calibrationEstimate(r Row) int64 {
 	var n int64
 	for _, v := range r {
-		n += 16
-		if s, ok := v.(expr.StringValue); ok {
-			n += int64(len(s))
-		}
+		n += expr.HeapSize(v)
 	}
 	return n
 }

@@ -234,7 +234,7 @@ func (f *freshReader) node(v *expr.NodeValue) (expr.NodeValue, bool) {
 		return expr.NodeValue{ID: v.ID, Deleted: true}, true
 	}
 	if f.handover != nil {
-		f.handover.took(estimateNodeSize(n), nil)
+		f.handover.took(expr.HeapSize(n), nil)
 	}
 	return n, true
 }
@@ -256,7 +256,7 @@ func (f *freshReader) rel(v *expr.RelationshipValue) (expr.RelationshipValue, bo
 		n = *v
 		n.Properties, n.Deleted = nil, true
 	} else if f.handover != nil {
-		f.handover.took(estimateRelSize(n), nil)
+		f.handover.took(expr.HeapSize(n), nil)
 	}
 	return n, true
 }

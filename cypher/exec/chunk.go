@@ -997,11 +997,10 @@ func (c *Chunk) BoxRow(row int, dst Row) Row {
 
 // RowByteEstimate returns a coarse, allocation-free byte estimate for the whole
 // logical row at index row, for a columnar sink's byte-budget accounting: per
-// column it charges overhead for a NULL cell or a fixed-width scalar
-// (int64/float64/bool), overhead plus the byte length for a string cell, and
-// estimateBoxed applied to the stored [expr.Value] for a boxed cell. It boxes
-// nothing. Summed this way it equals what a per-value estimator (overhead-based,
-// string-length-aware) summed over the row's boxed values would yield, so a
+// column it charges overhead for a NULL cell or a Boolean, [expr.HeapSize] of the
+// value of any other typed cell, and estimateBoxed applied to the stored
+// [expr.Value] for a boxed cell. It boxes nothing. Summed this way it equals what
+// [expr.HeapSize] summed over the row's boxed values yields, so a
 // columnar drain's byte budget trips at the same point the row-oriented drain
 // does. It panics on an out-of-range row.
 func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr.Value) int64) int64 {
@@ -1015,14 +1014,30 @@ func (c *Chunk) RowByteEstimate(row int, overhead int64, estimateBoxed func(expr
 		}
 		switch col.store {
 		case stStr:
-			total += overhead + int64(len(col.str[row]))
+			total += expr.HeapSize(expr.StringValue(col.str[row]))
 		case stBoxed:
 			total += estimateBoxed(col.boxed[row])
-		default: // stI64 / stF64 / stBool
+		case stI64:
+			total += expr.HeapSize(expr.IntegerValue(col.i64[row]))
+		case stF64:
+			total += expr.HeapSize(expr.FloatValue(0))
+		default: // stBool
 			total += overhead
 		}
 	}
 	return total
+}
+
+// UnboxedColumns returns the number of columns whose cells are not stored as
+// [expr.Value]: such a cell takes less memory than [Chunk.RowByteEstimate] says.
+func (c *Chunk) UnboxedColumns() int {
+	n := 0
+	for j := range c.cols {
+		if c.cols[j].store != stBoxed {
+			n++
+		}
+	}
+	return n
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

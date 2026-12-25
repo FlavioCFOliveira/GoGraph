@@ -31,8 +31,8 @@ func TestWalkGaps_4118(t *testing.T) {
 		// The aggregate in an aggregate, the call of rand() in an aggregate.
 		{"MATCH (n:N) RETURN [x IN collect(count(n)) | x] AS x", "NestedAggregation"},
 		{"MATCH (n:N) RETURN any(x IN collect(count(n)) WHERE x > 3) AS x", "NestedAggregation"},
-		{"MATCH (n:N) RETURN count([x IN [1] | rand()]) AS x", "non-constant"},
-		{"MATCH (n:N) RETURN count(n {.v, r: rand()}) AS x", "non-constant"},
+		{"MATCH (n:N) RETURN count([x IN [1] | rand()]) AS x", "inside an aggregate function"},
+		{"MATCH (n:N) RETURN count(n {.v, r: rand()}) AS x", "inside an aggregate function"},
 		// The variable where there is no row, and the names that are no such variable.
 		{"MATCH (n:N) RETURN n.v AS v LIMIT CASE WHEN n.v IS NOT NULL THEN 1 ELSE 3 END", "InvalidArgumentType"},
 		{"MATCH (n:N) RETURN n.v AS v SKIP size([x IN [1, 2] WHERE n.v IS NULL])", "InvalidArgumentType"},

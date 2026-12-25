@@ -59,7 +59,7 @@ type RollUpApply struct {
 	maxItems int
 
 	// mem is the operator's statement memory account (rmp #3378): each collected
-	// element grows it by memRollUpItem while the list is built, and listBytes is
+	// element grows it by its size while the list is built, and listBytes is
 	// returned when the next outer row starts, because the finished list belongs
 	// to the consumer from then on.
 	mem       memtrack.Local
@@ -232,10 +232,11 @@ func (op *RollUpApply) drainInner() (expr.ListValue, error) {
 			return nil, funcs.ErrCollectItemsExceeded
 		}
 		if op.mem.Active() {
-			if err := op.mem.Grow(memRollUpItem); err != nil {
+			size := expr.HeapSize(v) + memRollUpItem
+			if err := op.mem.Grow(size); err != nil {
 				return nil, err
 			}
-			op.listBytes += memRollUpItem
+			op.listBytes += size
 		}
 		list = append(list, v)
 		// Per-collected-item cancellation: the outer per-inner-row ctx.Err()

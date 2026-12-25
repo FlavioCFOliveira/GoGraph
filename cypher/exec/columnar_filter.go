@@ -38,6 +38,10 @@ import (
 // back to the boxed row path.
 const metricColumnarFilterBatch = "cypher.exec.columnar_filter.batch"
 
+// filterPoll is the number of rows of a batch between two looks at the context. A
+// predicate over a hundred thousand labels takes tens of milliseconds for one row.
+const filterPoll = 16
+
 // ChunkPredicate decides, WITHOUT boxing, whether source row `row` of `src`
 // passes the filter predicate. It returns (keep, decided): decided=true means
 // keep is authoritative (the predicate was fully evaluated over the unboxed
@@ -154,6 +158,11 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 		}
 		row := op.scratchPos
 		op.scratchPos++
+		if row%filterPoll == filterPoll-1 {
+			if err := op.ctx.Err(); err != nil {
+				return appended, err
+			}
+		}
 
 		keep, decided := false, false
 		if op.pred != nil {

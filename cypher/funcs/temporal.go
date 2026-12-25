@@ -1204,7 +1204,7 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		if !ok {
 			return nil, &TypeError{Function: "duration.inDays", ArgIndex: 0, Got: args[0].Kind(), Want: "Duration"}
 		}
-		totalDays := d.Days + (d.Seconds / 86400)
+		totalDays := d.Days + wholeDays(d.Seconds, d.Nanos)
 		return expr.NewDuration(0, totalDays, 0, 0), nil
 	case 2:
 		if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
@@ -1213,14 +1213,23 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		if days, ok := zonedCalendarDays(args[0], args[1]); ok {
 			return expr.NewDuration(0, days, 0, 0), nil
 		}
-		secs, _, ok := elapsedSecsAndNanos(args[0], args[1])
+		secs, nanos, ok := elapsedSecsAndNanos(args[0], args[1])
 		if !ok {
 			return nil, nonTemporalError("duration.inDays", args)
 		}
-		return expr.NewDuration(0, secs/86_400, 0, 0), nil
+		return expr.NewDuration(0, wholeDays(secs, nanos), 0, 0), nil
 	default:
 		return nil, &ArityError{Function: "duration.inDays", Got: len(args), Want: "1..2"}
 	}
+}
+
+// wholeDays returns the days of 24 hours in secs seconds and nanos nanoseconds, nanos in
+// [0, 1e9), rounded towards zero: half a second less than a day back is no day.
+func wholeDays(secs int64, nanos int32) int64 {
+	if secs < 0 && nanos > 0 {
+		secs++ // secs is rounded down
+	}
+	return secs / 86_400
 }
 
 // zonedCalendarDays counts the whole days from a to b, two values with a date of

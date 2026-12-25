@@ -355,6 +355,36 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	return exists && has, nil
 }
 
+// nodeHasLabels reports whether node id exists and carries every one of labels. Of a long
+// list it reads the labels of the node once: one read for each took time with the square of
+// their number (rmp #4131).
+func (r pagedRead) nodeHasLabels(id uint64, labels []string) (bool, error) {
+	const few = 12
+	first := labels[:min(few, len(labels))] // most nodes lack one of these
+	for _, label := range first {
+		if has, err := r.nodeHasLabel(id, label); err != nil || !has {
+			return false, err
+		}
+	}
+	if len(labels) == len(first) {
+		return true, nil
+	}
+	nv, ok, err := r.node(id, true, propsNone, nil)
+	if err != nil || !ok {
+		return false, err
+	}
+	carried := make(map[string]struct{}, len(nv.Labels))
+	for _, label := range nv.Labels {
+		carried[label] = struct{}{}
+	}
+	for _, label := range labels[few:] {
+		if _, ok := carried[label]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // rel reads relationship relID: its stored endpoints and type, and its
 // properties as mode selects. ok is false when the relationship does not exist
 // at the snapshot.

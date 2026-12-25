@@ -15,7 +15,8 @@ func TestZoneName_4000(t *testing.T) {
 	at := time.Unix(r.Int64N(1<<31), 0)
 	for name, want := range map[string]string{
 		"Europe/Lisbon": "Europe/Lisbon", "CET": "CET", "Japan": "Japan", "EST5EDT": "EST5EDT",
-		"Etc/GMT+5": "Etc/GMT+5", "UTC": "", "Universal": "",
+		"Etc/GMT+5": "Etc/GMT+5", "UTC": "", "Universal": "Universal", "GMT": "GMT",
+		"GMT0": "GMT0", "Greenwich": "Greenwich", "UCT": "UCT", "Zulu": "Zulu", "EST": "",
 	} {
 		loc, err := time.LoadLocation(name)
 		if err != nil {
@@ -30,7 +31,7 @@ func TestZoneName_4000(t *testing.T) {
 		offset int
 		want   string
 	}{
-		{"", 3600, ""}, {"CET", 3600, ""}, {"+01:00", 3600, ""}, {"UTC+01:00", 3600, ""},
+		{"", 3600, ""}, {"GMT", 0, "GMT"}, {"GMT", 3600, ""}, {"CET", 0, ""}, {"CET", 3600, ""}, {"+01:00", 3600, ""}, {"UTC+01:00", 3600, ""},
 		{"Europe/Lisbon", 5 * 3600, ""}, {"Future/Zone", 3600, "Future/Zone"},
 	} {
 		if got := calendar.ZoneName(at.In(time.FixedZone(c.name, c.offset))); got != c.want {

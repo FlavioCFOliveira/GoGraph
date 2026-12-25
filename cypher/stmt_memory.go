@@ -29,16 +29,24 @@ const memBigResultRows = 1024
 const memLongStatementBytes = 2 << 10
 
 // Heap overheads charged per retained value by the aggregators that grow per
-// value, on top of the value's estimate (estimateValueSize). Calibrated against
-// the runtime/metrics live heap with the Q073 shape (TestMemtrackCalibration).
+// value, on top of the value's estimate ([expr.HeapSize]). Calibrated against the
+// live heap for every kind of value (TestAggregationsAgainstHeap).
 const (
 	// memDistinctAggBase: a group's distinctAggregator and its empty seen-map.
 	memDistinctAggBase int64 = 128
 	// memDistinctValueBytes: a seen-map slot and bucket element, plus the slot
 	// of the collect buffer a DISTINCT collect also appends the value to.
-	memDistinctValueBytes int64 = 80
-	// memCollectItemBytes: one buffered element's slot, amortised over growth.
-	memCollectItemBytes int64 = 24
+	memDistinctValueBytes int64 = 96
+	// memListItemBytes: the spare room of a buffer that grows, for one element. The slot
+	// of the element is in the value's estimate.
+	memListItemBytes int64 = 8
+	// memCollectItemBytes: the same, and the slot in the list that is made of the buffer.
+	memCollectItemBytes int64 = 32
+	// memUnboxedCellBytes: what a cell of a typed column takes less than the value of a
+	// row: the interface, against the spare room of a column that grows.
+	memUnboxedCellBytes int64 = 8
+	// memListHeaderBytes: the box of a list.
+	memListHeaderBytes int64 = 24
 )
 
 // memMatRowBytes is the heap a row materialised into the flat backing slice
@@ -182,7 +190,7 @@ func (a *memAggregator) BindMemory(account *memtrack.Local) { a.mem = account }
 // forwards it.
 func (a *memAggregator) Step(v expr.Value) error {
 	if a.mem != nil && !expr.IsNull(v) {
-		if err := a.mem.Grow(estimateValueSize(v) + memCollectItemBytes); err != nil {
+		if err := a.mem.Grow(expr.HeapSize(v) + memCollectItemBytes); err != nil {
 			return err
 		}
 	}

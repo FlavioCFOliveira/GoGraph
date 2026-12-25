@@ -259,6 +259,10 @@ re-applied after any upstream refresh:
 
   `DIGIT` and `FLOAT` moved before `ID`, so every token from there on has another id.
 
+- **Line breaks in a string** (rmp #4120) — lexer only. `CHAR_LITERAL` and `STRING_LITERAL` take a line break, as
+  StringLiteral of openCypher 1.0.0-M23 does (`007895af`, `grammar/basic-grammar.xml`: any character but the quote and
+  the backslash). Upstream refuses it. No token id and no parser state moved.
+
 ## How to update
 
 1. Identify the new commit hash:

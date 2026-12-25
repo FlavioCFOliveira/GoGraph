@@ -338,6 +338,8 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 	}
 	results := expr.ListValue{}
 	appended := 0
+	mem := newListMemory(ctx, pe.subEval)
+	defer mem.close()
 	err := pe.enumeratePatternMatches(ctx, pp, row, func(innerRow expr.RowContext) error {
 		// Honour cancellation per appended result, not only per start-node /
 		// candidate-hop: a comprehension over a supernode anchor enumerates a
@@ -381,6 +383,9 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 		// list without limit, exhausting memory. A zero budget is the explicit opt-out (no cap).
 		if pe.maxCollectItems > 0 && appended >= pe.maxCollectItems {
 			return funcs.ErrCollectItemsExceeded
+		}
+		if merr := mem.add(projVal); merr != nil {
+			return merr
 		}
 		results = append(results, projVal)
 		appended++

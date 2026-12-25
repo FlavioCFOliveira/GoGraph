@@ -404,7 +404,7 @@ time({hour: 12, timezone: '[europe/stockholm]'})	ERR
 datetime({year: 2020, timezone: '[europe/stockholm]'})	ERR
 datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[europe/stockholm]'})	ERR
 time('12:30[GMT]')	ERR
-datetime('2020-01-01T12:30:15[GMT]')	2020-01-01T12:30:15Z
+datetime('2020-01-01T12:30:15[GMT]')	2020-01-01T12:30:15Z[GMT]
 time({hour: 12, timezone: '[GMT]'})	ERR
 datetime({year: 2020, timezone: '[GMT]'})	ERR
 datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[GMT]'})	ERR
@@ -1979,7 +1979,7 @@ date({year: 999999999, month: 12, day: 31})	+999999999-12-31
 date('+999999999-W53-7')	ERR
 datetime({year: 2020, timezone: 'EST'})	ERR
 datetime({year: 2020, timezone: 'GMT+0'})	ERR
-datetime({year: 2020, timezone: 'GMT0'})	2020-01-01T00:00Z
+datetime({year: 2020, timezone: 'GMT0'})	2020-01-01T00:00Z[GMT0]
 datetime({year: 2020, timezone: 'localtime'})	ERR
 datetime({year: 2020, timezone: 'posixrules'})	ERR
 datetime({year: 2020, timezone: 'SystemV/EST5'})	ERR	2020-01-01T00:00:00-05:00[SystemV/EST5]

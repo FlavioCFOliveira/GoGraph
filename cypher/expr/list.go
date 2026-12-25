@@ -87,7 +87,7 @@ func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[s
 	if from > to {
 		from = to
 	}
-	if err := st.hold(0, int64(to-from)); err != nil {
+	if err := st.hold(listHeaderBytes, int64(to-from)); err != nil {
 		return nil, err
 	}
 	if err := st.spend(to - from); err != nil {
@@ -122,6 +122,7 @@ func resolveIndex(idx, length int) int {
 // Any other non-list source is an InvalidArgumentType TypeError
 // ([nonListSourceError]; rmp #3325).
 func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
+	before := st.holding()
 	src, err := evalExpr(n.Source, row, st, params, reg)
 	if err != nil {
 		return nil, err
@@ -133,12 +134,17 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 	if !ok {
 		return nil, nonListSourceError("list comprehension", src)
 	}
+	// If the evaluation built the source, its slots are gone when the loop ends.
+	dropped := min(st.holding()-before, listBytes(len(list)))
 
 	// ctx is the (possibly cancellable) context the evaluation state carries;
 	// on the bare Eval path it is context.Background() and the per-stride
 	// cancellation check (#1477) never fires.
 	ctx := st.evalContext()
 
+	if err := st.hold(listBytes(len(list)), 0); err != nil {
+		return nil, err
+	}
 	result := make(ListValue, 0, len(list))
 	for i, elem := range list {
 		// Honour cancellation/deadline on a fixed stride so a comprehension
@@ -156,7 +162,7 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 			if err != nil {
 				return nil, err
 			}
-			st.settle(before, pv)
+			st.drop(before)
 			holds, err := Holds(pv)
 			if err != nil {
 				return nil, err
@@ -169,8 +175,10 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 		// Charge the element this iteration appends against the per-evaluation
 		// list-element budget so nested comprehensions (whose product is
 		// N^depth) cannot materialise without bound (#1475).
-		if err := chargeListGrowth(st, 1); err != nil {
-			return nil, err
+		if st != nil {
+			if err := st.budget.charge(1); err != nil {
+				return nil, err
+			}
 		}
 
 		// Apply projection if present, otherwise use the element as-is.
@@ -180,7 +188,9 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 			if err != nil {
 				return nil, err
 			}
-			st.settle(before, out)
+			if err := st.settle(before, out); err != nil {
+				return nil, err
+			}
 			if err := st.admit(out); err != nil {
 				return nil, err
 			}
@@ -188,6 +198,13 @@ func evalListComprehension(n *ast.ListComprehension, row RowContext, st *evalCal
 		} else {
 			result = append(result, elem)
 		}
+	}
+	if len(result) < len(list)/2 { // the predicate refused most: give the room back
+		result = append(make(ListValue, 0, len(result)), result...)
+		dropped += valueSlotBytes * int64(len(list)-len(result))
+	}
+	if st != nil {
+		st.mem.held -= dropped
 	}
 	return result, nil
 }

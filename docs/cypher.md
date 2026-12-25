@@ -1487,7 +1487,7 @@ conversions are:
 | `bool`, `string` | the same value; a string keeps its bytes, invalid UTF-8 included |
 | every signed and unsigned integer width | INTEGER, the same number; an unsigned value above `math.MaxInt64` is refused |
 | `float32`, `float64` | FLOAT, exact, NaN and the infinities included |
-| `time.Time` | DATETIME: the instant, the offset, and the zone when it is one of the time zone database (`time.Local` and a `time.FixedZone` keep the offset only); the monotonic reading is dropped |
+| `time.Time` | DATETIME: the instant, the offset, and the zone when it is one of the time zone database (`time.Local` and a `time.FixedZone` keep the offset only, but a zone called `GMT` at offset 0 its name); the monotonic reading is dropped |
 | `time.Duration` | DURATION of seconds and nanoseconds |
 | any slice or array, any map with string keys | LIST, MAP, recursively; a nil one is empty, not `null` |
 | a pointer; a named type over a scalar | the value it points to; the value of its underlying type |
@@ -1733,9 +1733,9 @@ the cap entirely.
   `cypher.ErrResultRowsExceeded`.
 - **`MaxResultBytes`** is a coarse aggregate-byte budget complementing the row
   cap: a handful of rows carrying very large values (a node with megabyte-scale
-  string properties) can dwarf a high row count. The estimate is intentionally
-  cheap (`O(columns)` per row, no allocation, no serialisation). When the
-  cumulative estimated encoded size exceeds the budget, `Result.Err` reports
+  string properties) can dwarf a high row count. A value counts with the memory it
+  takes ([Statement memory budget](#statement-memory-budget)). When the
+  sum exceeds the budget, `Result.Err` reports
   `cypher.ErrResultBytesExceeded`.
 - **`MaxCollectItems`** bounds the number of values a single buffering
   aggregator — `collect()`, `collect(DISTINCT …)`, `percentileCont()`,
@@ -1817,8 +1817,13 @@ hold at most ten times `MaxCollectItems` values together.
 that executing statements retain (rmp #3378): the rows a Sort, Top, Distinct,
 Eager or hash join buffers, the groups and DISTINCT/collect state of an
 aggregation, the lists a pattern comprehension builds, and the rows a result
-materialises while its statement runs. Sizes are heap-oriented estimates, not
-exact heap accounting.
+materialises while its statement runs, and what one evaluation of an expression
+builds. The size of a value is what the Go runtime allocates for it (`expr.HeapSize`):
+16 bytes for the slot of any value, and behind it 8 for a number, 24 to 32 for a temporal value or a point,
+16 and its length for a string, 24 and its slots for a list, and 336 for a map of one to eight entries. A node is
+48 bytes, its labels and its map of properties. The memory that is charged is 0.8 to 1.5 times the live heap (rmp #4123).
+A string, a map, a node or a relationship that several rows or values share counts in each of them, so a statement that
+shares many is charged with more than it holds, and may be refused below the limit it would fit in.
 
 | Option | Zero (default) | Positive | Negative | Refusal |
 |---|---|---|---|---|
@@ -1833,8 +1838,9 @@ exact heap accounting.
   refused at once. A plan with no learned peak is admitted at once. `MemoryAdmissionWait` has effect only when `MemoryBudget`
   is positive.
 - **Exempt statements.** A statement whose plan retains nothing (an index point
-  lookup, a plain projection) is never admitted, accounted or refused, unless its
-  text is longer than 2 KiB. Such a plan becomes accounted on its next executions
+  lookup, a plain projection) is neither admitted nor accounted, unless its
+  text is longer than 2 KiB. Its result counts from 256 KiB on, and so does what one evaluation
+  of an expression holds. Such a plan becomes accounted on its next executions
   once one execution returns at least 1024 rows.
 - **Long plans.** Every operator keeps the row it emits, with a column for each
   variable so far, and a scan or a hop keeps a cursor of 56 or 112 KiB, so a plan
@@ -2608,8 +2614,9 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
 **Time zones.**
 
 - A value without a zone is in UTC.
-- `timezone` takes an offset `±HH:MM[:SS]`, the same after `UTC`, or a name of the time zone database in any
-  case. An unknown name is an error, and so are null, `EST`, `HST`, `MST` and `ROC`, which Neo4j does not know,
+- `timezone` takes an offset `±HH:MM[:SS]`, the same after `UTC`, `GMT` or `UT`, or a name of the time zone database in
+  any case. An unknown name is an error, and so are null, `EST`, `HST`, `MST`, `ROC`, `GMT+0` and `GMT-0`, which Neo4j does
+  not know (`Etc/GMT+0` and `GMT0` are names),
   and an offset that the named zone does not have at that time (`+05:00[Europe/Lisbon]`).
 - A time that a clock change skips moves forward by the length of the gap, and a time that it repeats is the
   first of the two, unless an offset selects the second.
@@ -2623,7 +2630,9 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
 (`localtime('10:00').year`, `d.foo`) is an error, and so is one that does not fit in an Integer, such as the
 `milliseconds` of a duration of 9e18 seconds, where Neo4j wraps.
 
-**Differences from Neo4j.** A null date component gives null, and a null time component counts as left out.
+**Differences from Neo4j.** The names `UTC` and `UT` are not kept: `datetime({year: 2020, timezone: 'UTC'})` is written
+`2020-01-01T00:00Z`, not `2020-01-01T00:00Z[UTC]`; the other names of UTC, such as `GMT` and `Zulu`, are. An offset
+after `UTC` or `GMT` is kept without that prefix. A null date component gives null, and a null time component counts as left out.
 `dayOfYear` is another name of `ordinalDay`, and `duration()` accepts `quarters`. Component names are
 case-sensitive in the constructors. A `datetime` base keeps its instant in the hour that a zone repeats. After a
 truncation to a part of a second, every given part of a second counts.
@@ -2782,7 +2791,7 @@ outside a string literal, and to an unterminated string literal.
 
 In a string literal a backslash begins one of the escapes `\\`, `\'`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` (two
 of them for a surrogate pair) and `\UXXXXXXXX`; any other is a syntax error, so the regular expression `\d+` is
-written `'\\d+'`.
+written `'\\d+'`. A line break in a string literal is part of the string.
 
 An unrecognised character inside a string literal, a backtick-quoted identifier
 or a comment is ordinary content and is unaffected:

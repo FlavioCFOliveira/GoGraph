@@ -414,7 +414,8 @@ func (op *Top) decorateArrivals() error {
 		kv = kv[:n*k]
 	}
 	op.kvBuf = kv
-	return decorateRows(op.ctx, op.keys, op.rows, kv)
+	_, err := decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget)
+	return err
 }
 
 // drainChild consumes the child for its side effects and the errors of its rows' keys.
@@ -527,7 +528,7 @@ func (op *Top) selectBest() error {
 		if op.h.decorated {
 			e.kv = op.kvBuf[i*k : (i+1)*k : (i+1)*k]
 		}
-		e.bytes = op.budget.sizeOf(e.row)
+		e.bytes = op.budget.sizeOf(e.row) + op.budget.keyBytes(op.keys, e.kv)
 		op.budget.retain(e.bytes)
 		ents = append(ents, e)
 	}
@@ -660,7 +661,7 @@ func (op *Top) replaceWorst(row Row, scratch []expr.Value, seq int) error {
 	// order, 860 when it opposes it — at most 0.05% of the query's allocs/op.
 	cp := make(Row, len(row))
 	copy(cp, row)
-	size := op.budget.sizeOf(cp)
+	size := op.budget.sizeOf(cp) + op.budget.keyBytes(op.keys, scratch)
 	e := &op.h.entries[0]
 	op.budget.release(e.bytes)
 	if op.budget.retain(size) {

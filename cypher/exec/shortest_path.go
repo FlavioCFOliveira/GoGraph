@@ -683,6 +683,9 @@ func testPathCandidate(pred func(Row) (bool, error), inputRow Row, cand expr.Lis
 //     1978 branch-collision algorithm is used instead (see
 //     [ShortestPath.bfsShortestCycleBranch]).
 func (op *ShortestPath) bfsShortestCycle(src uint64) (expr.Value, bool, error) {
+	if op.maxHops < 1 {
+		return expr.Null, false, nil // a cycle has a relationship
+	}
 	if op.dir == DirBoth {
 		return op.bfsShortestCycleBranch(src)
 	}
@@ -1964,6 +1967,9 @@ func (op *AllShortestPaths) reconstructAll(preds map[uint64][]aspPredEntry, src,
 // reuses the same physical edge, but is coded generally so the edge-simplicity
 // invariant is explicit.
 func (op *AllShortestPaths) bfsAllShortestCycle(src uint64) ([]expr.ListValue, error) {
+	if op.maxHops < 1 {
+		return nil, nil // a cycle has a relationship
+	}
 	// preds[node] = all predecessor entries reaching node at its shortest BFS
 	// distance from src (src excluded). dist[node] = that shortest distance.
 	preds := make(map[uint64][]aspPredEntry)

@@ -225,9 +225,10 @@ ID: LetterOrDigit+;
 // (677cbafa) grammar/openCypher.bnf. The visitor's symbolText unescapes it.
 ESC_LITERAL    : ('`' ~'`'* '`')+;
 // CHAR_LITERAL is a string in single quotes, STRING_LITERAL one in double quotes: they
-// denote the same (rmp #4109).
-CHAR_LITERAL   : '\'' (~['\\\r\n] | EscapeSequence)* '\'';
-STRING_LITERAL : '"' (~["\\\r\n] | EscapeSequence)* '"';
+// denote the same (rmp #4109). A line break in one is a character like any other, as in
+// openCypher's StringLiteral (rmp #4120).
+CHAR_LITERAL   : '\'' (~['\\] | EscapeSequence)* '\'';
+STRING_LITERAL : '"' (~["\\] | EscapeSequence)* '"';
 
 WS           : [ \t\r\n\u000C]+ -> channel(HIDDEN);
 COMMENT      : '/*' .*? '*/'    -> channel(COMMENTS);

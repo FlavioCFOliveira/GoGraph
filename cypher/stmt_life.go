@@ -169,7 +169,7 @@ func (l *stmtLife) closeTree() {
 // tree closed and what the Result charged engine-wide returned, so nothing of the
 // statement stays open when the caller ends its snapshot or its transaction
 // (rmp #4016). The caller recovers the panic. fresh is nil for a reading statement
-// and mem for one that is not accounted.
+// and mem for one that is not accounted: its rows get an account once they are many.
 func (e *Engine) runMaterialised(ctx context.Context, op exec.Operator, cols []string, maxRows, maxBytes int64, mem *memtrack.Stmt, fresh *freshReader) *Result {
 	if e.treeForTest != nil {
 		op = e.treeForTest(op)
@@ -182,6 +182,10 @@ func (e *Engine) runMaterialised(ctx context.Context, op exec.Operator, cols []s
 	open = r // closes the tree too
 	r.globalMem = e.globalMem
 	r.mem.Bind(mem)
+	if mem == nil && e.memPool != nil {
+		r.late = listMemory{ctx: ctx, open: (*poolMemory)(e)}
+		defer r.late.close()
+	}
 	r.materializeFresh(fresh)
 	ended = true
 	return r
