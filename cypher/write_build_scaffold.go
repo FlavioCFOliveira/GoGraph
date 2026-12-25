@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // writeEvalScaffold is the write path's counterpart to the two evaluator fields
@@ -60,6 +61,8 @@ type writeEvalScaffold struct {
 	// so a subquery drive started from an expression honours the deadline of the
 	// query that started it rather than falling back to context.Background().
 	ctx context.Context //nolint:containedctx // per-statement build scope, mirrors buildOpts.queryCtx
+	// readCtx is the context the statement runs under ([endAtReadFailure]).
+	readCtx readfail.Statement
 }
 
 // init wires the scaffold for one writing statement against wv — that

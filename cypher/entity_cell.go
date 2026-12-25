@@ -228,7 +228,7 @@ func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
 // false) or the relationship-record id (rel true) at ps's snapshot, with the
 // value as stored. An entity absent at the snapshot has none.
 func pagedVisitProperties(ps exec.PagedSource, rel bool, id uint64, visit func(string, lpg.PropertyValue)) error {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	pc := ps.PagedKernel().PropertyCursor()
 	defer pc.Close()
 	var exists bool

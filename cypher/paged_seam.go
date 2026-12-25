@@ -45,6 +45,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -82,9 +83,22 @@ type pagedRead struct {
 	ctx context.Context //nolint:containedctx // a per-call value, never stored beyond the call
 }
 
-// pagedReader returns the read of ps under a context that is never cancelled.
+// pagedReader returns the read of ps under the context of [pagedReadContext].
 func pagedReader(ps exec.PagedSource) pagedRead {
-	return pagedRead{ps: ps, ctx: context.Background()}
+	return pagedRead{ps: ps, ctx: pagedReadContext(ps)}
+}
+
+// pagedReadContext returns the context of a read whose caller has none: one that is never
+// cancelled, or, once a read of ps has failed, one that has ended. The statement can then only
+// fail, and an expression may still read thousands of entities before it looks at the context
+// of the statement; none of them waits for a page frame any more (rmp #4065).
+func pagedReadContext(ps exec.PagedSource) context.Context {
+	if v, ok := ps.(pagedViewErr); ok {
+		if err := v.Err(); err != nil {
+			return readfail.Ended(err)
+		}
+	}
+	return context.Background()
 }
 
 // fail records err on the view and returns it.
@@ -496,7 +510,7 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 // a context that is never cancelled as every [pagedRead] does: it runs once
 // per row and bound node (task 3610).
 func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
-	ok, err := ps.PagedKernel().NodeExists(context.Background(), ps.PagedSnapshot(), uint64(id))
+	ok, err := ps.PagedKernel().NodeExists(pagedReadContext(ps), ps.PagedSnapshot(), uint64(id))
 	if err != nil {
 		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err)) // fails the statement
 		return false
@@ -632,7 +646,7 @@ func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
 // ascending id order, through one kernel node scan, until fn returns false. A
 // read failure ends the walk and is recorded on the view.
 func pagedWalkNodeIDs(ps exec.PagedSource, fn func(graph.NodeID) bool) {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	nc := ps.PagedKernel().NodeCursor()
 	defer nc.Close()
 	nc.Scan(ctx, ps.PagedSnapshot(), 0, 0)
@@ -650,7 +664,7 @@ func pagedWalkNodeIDs(ps exec.PagedSource, fn func(graph.NodeID) bool) {
 // snapshot in ascending id order, through the token index (every candidate
 // rechecked, D9a), until fn returns false.
 func pagedWalkLabel(ps exec.PagedSource, label string, fn func(graph.NodeID) bool) {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	tok, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenLabel, label)
 	if err != nil {
 		ps.PagedReadFailed(fmt.Errorf("cypher: resolve label %q: %w", label, err))
@@ -706,7 +720,7 @@ func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
 	if len(names) > len(buf) {
 		return 0, false
 	}
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	ts := ps.PagedTokens()
 	toks := buf[:0]
 	for _, l := range names {

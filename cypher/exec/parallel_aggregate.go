@@ -78,6 +78,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
@@ -222,7 +223,7 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	}
 	close(workCh)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.partials = make([]int64, nWorkers)
 	op.wg.Add(nWorkers)
@@ -252,7 +253,7 @@ func (op *ParallelCountScan) startRanged(ctx context.Context, rm *nodeRangeMorse
 			return err
 		}
 	}
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.partials = make([]int64, nWorkers)
 	op.errs = make([]error, nWorkers)

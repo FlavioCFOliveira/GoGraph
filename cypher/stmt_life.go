@@ -25,6 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // stmtLife owns, or borrows, one statement's read snapshot.
@@ -49,6 +50,10 @@ type stmtLife struct {
 	// materialisers record read failures on it ([exec.PagedSource.PagedReadFailed])
 	// instead of returning them; check surfaces the first one.
 	pv exec.PagedSource
+	// ctx is the context the statement's operators run under, set by the build:
+	// the caller's, which also ends at the first read failure recorded on pv
+	// (rmp #4065).
+	ctx context.Context //nolint:containedctx // the statement's, for its lifetime
 
 	// The three fields below are set only for a streamed Result.
 	//
@@ -95,6 +100,14 @@ func (l *stmtLife) viewErr() error {
 		return v.Err()
 	}
 	return nil
+}
+
+// endAtReadFailure returns ctx for a statement that reads through ps: its error is also the
+// first read failure recorded on ps, so the operators and the expressions of the statement end
+// there (rmp #4065). room holds the context.
+func endAtReadFailure(ctx context.Context, ps exec.PagedSource, room *readfail.Statement) context.Context {
+	v, _ := ps.(readfail.Source)
+	return room.Bind(ctx, v)
 }
 
 // pagedViewErr is the failure report of a paged read view

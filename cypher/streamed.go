@@ -27,6 +27,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // DefaultMaxDeferredResults is the default of [EngineOptions.MaxDeferredResults]:
@@ -134,7 +135,7 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	}
 	// The tree runs under a context of its own, so releasing the Result cancels
 	// whatever work its operators have in flight.
-	opCtx, cancel := context.WithCancel(ctx)
+	opCtx, cancel := readfail.WithCancel(life.ctx)
 	life.cancel = cancel
 	if e.treeForTest != nil {
 		op = e.treeForTest(op)

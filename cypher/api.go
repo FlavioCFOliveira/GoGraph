@@ -2721,7 +2721,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 			buildErr = err
 			return
 		}
-		r = e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
+		r = e.runMaterialised(life.ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		learnResultSize(entry, r)
 	}()
@@ -2828,6 +2828,8 @@ func (e *Engine) buildReadPhysicalNotes(
 	rv := &sc.view
 	if life != nil {
 		life.pv = pagedOf(rv)
+		ctx = endAtReadFailure(ctx, life.pv, &sc.readCtx)
+		life.ctx = ctx
 	}
 	queryReg = sc.stmtReg.bind(queryReg, rv)
 	// ONE heap object for the per-execution build objects (rmp #2693): the
@@ -3322,7 +3324,7 @@ func (e *Engine) profileMaterialised(
 			buildErr = berr
 			return
 		}
-		r := e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
+		r := e.runMaterialised(life.ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
 		// Capture the tree BEFORE any Close, while the wrappers still hold their
 		// counters, so the rendering survives teardown. materialize has already
 		// driven every operator to exhaustion, so the counters are final here.

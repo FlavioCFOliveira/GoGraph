@@ -116,6 +116,7 @@ func (e *Engine) execPagedStatement(
 	queryReg = pagedStatementRegistry(queryReg, wv)
 	walker, labelSrc := a.buildScratch.bind(wv)
 	var evals writeEvalScaffold
+	ctx = endAtReadFailure(ctx, &a.src, &evals.readCtx)
 	evals.init(ctx, e, wv, walker, labelSrc, queryReg)
 	// The constraint registry is nil: the paged store enforces its own
 	// constraints through the adapter, and the in-memory registry describes
@@ -181,10 +182,7 @@ func (a *pagedMutatorAdapter) statementErr(r *Result) error {
 		}
 		return d
 	}
-	readErr := a.src.Err()
-	if readErr == nil {
-		readErr = a.tx.ReadFailure()
-	}
+	readErr := a.readFailure()
 	if r != nil {
 		// The Result's error: a tripped resource guard, the pipeline's error
 		// (row or columnar drain).
@@ -201,6 +199,15 @@ func (a *pagedMutatorAdapter) statementErr(r *Result) error {
 		return a.werr
 	}
 	return readErr
+}
+
+// readFailure returns the first read failure recorded on the statement's view or on its
+// transaction, or nil.
+func (a *pagedMutatorAdapter) readFailure() error {
+	if err := a.src.Err(); err != nil {
+		return err
+	}
+	return a.tx.ReadFailure()
 }
 
 // pagedCheckTxnOps refuses the commit of a transaction that wrote more ops
@@ -300,6 +307,9 @@ type pagedAttempt struct {
 	buildErr error
 	pipeErr  error
 	counters *exec.QueryCounters
+	// readFailed reports that a read of the statement failed: its rows may hold a
+	// stand-in for what was not read.
+	readFailed bool
 }
 
 // discard closes the attempt's Result, if any, and forgets the attempt.
@@ -368,6 +378,7 @@ func (e *Engine) runPagedAttempts(
 		at.r, at.notes = r, notes
 		if serr := a.statementErr(r); serr != nil {
 			at.pipeErr = serr
+			at.readFailed = a.readFailure() != nil
 			return serr
 		}
 		if before != nil {
@@ -401,7 +412,8 @@ func (e *Engine) runPagedAttempts(
 // in one storage transaction, committed by [paged.Graph.Update] or rolled
 // back with its error. A statement whose pipeline failed is returned as a
 // Result carrying the error, as on the in-memory engine; a build error, a
-// commit-time violation and a storage failure are returned as the error.
+// failed read, a commit-time violation and a storage failure are returned as
+// the error.
 // sess is the caller's session, or nil.
 func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float64], sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, prof *exec.Profiler, stmtNow time.Time) (*Result, error) {
 	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
@@ -417,10 +429,12 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 			}
 			return nil, fmt.Errorf("cypher: build plan: %w", err)
 		}
-		if at.r != nil && at.pipeErr != nil && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr { //nolint:errorlint // identity: the Result must report this very error, not one that wraps it
+		if at.r != nil && at.pipeErr != nil && !at.readFailed && errors.Is(err, at.pipeErr) && at.r.Err() == at.pipeErr { //nolint:errorlint // identity: the Result must report this very error, not one that wraps it
 			// The statement's own error or a tripped result cap, reported
 			// through its Result; the transaction is already rolled back, so
-			// the Result reports no write effect (rmp #2823).
+			// the Result reports no write effect (rmp #2823). Not after a failed
+			// read: the last rows may hold a stand-in for what was not read, so
+			// none is handed out (rmp #4065).
 			at.r.counters = nil
 			return at.r, nil
 		}

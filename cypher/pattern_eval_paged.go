@@ -80,7 +80,7 @@ func (pe *patternEvaluator) valueNodeID(v expr.Value) (graph.NodeID, bool) {
 // the node exists at the snapshot, carries every label of np and holds every
 // property of props with an equal value (openCypher equality).
 func (pe *patternEvaluator) pagedNodePatternOK(np *ast.NodePattern, props *nodePropValues, id graph.NodeID) bool {
-	ok, err := pagedNodeMatches(context.Background(), pe.paged, uint64(id), np.Labels, props)
+	ok, err := pagedNodeMatches(pagedReadContext(pe.paged), pe.paged, uint64(id), np.Labels, props)
 	if err != nil {
 		pe.paged.PagedReadFailed(err)
 		return false
@@ -280,7 +280,7 @@ func (pe *patternEvaluator) pagedMatchHop(ctx context.Context, srcID graph.NodeI
 	var labelBuf [labelTokenRoom]uint32
 	checkEnd := s.node != nil && (len(s.node.Labels) > 0 || s.nodeProps != nil)
 	if checkEnd {
-		toks, known, err := pagedLabelTokens(context.Background(), pe.paged, s.node.Labels, labelBuf[:0])
+		toks, known, err := pagedLabelTokens(pagedReadContext(pe.paged), pe.paged, s.node.Labels, labelBuf[:0])
 		if err != nil {
 			pe.paged.PagedReadFailed(err)
 		}
@@ -304,7 +304,7 @@ func (pe *patternEvaluator) pagedMatchHop(ctx context.Context, srcID graph.NodeI
 		}
 		dst := c.traversalDst()
 		if checkEnd {
-			ok, err := pagedNodeHolds(context.Background(), pe.paged, uint64(dst), endLabels, s.nodeProps)
+			ok, err := pagedNodeHolds(pagedReadContext(pe.paged), pe.paged, uint64(dst), endLabels, s.nodeProps)
 			if err != nil {
 				pe.paged.PagedReadFailed(err)
 			}
@@ -424,7 +424,7 @@ func (pe *patternEvaluator) pagedEnumeratePatternMatches(ctx context.Context, pp
 // the hop's properties. A read failure is recorded on the view and fills no
 // hop.
 func (pe *patternEvaluator) pagedBoundRel(c candidateHop, id uint64, start, end graph.NodeID, s step) (candidateHop, bool) {
-	ok, err := pe.pagedRelFillsHop(context.Background(), id, start, end, s)
+	ok, err := pe.pagedRelFillsHop(pagedReadContext(pe.paged), id, start, end, s)
 	if err != nil {
 		pe.paged.PagedReadFailed(err)
 		return c, false
@@ -500,7 +500,7 @@ func pagedAnchorExists(ctx context.Context, ps exec.PagedSource, id graph.NodeID
 // (recorded on the view); the caller then drives its inner plan. A type or
 // label that was never created yields an exact zero.
 func pagedOutDegree(ps exec.PagedSource, anchor graph.NodeID, relType string, typed bool, farLabels []string, ceiling int) (int64, bool) {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	if !pagedAnchorExists(ctx, ps, anchor) {
 		return 0, false
 	}

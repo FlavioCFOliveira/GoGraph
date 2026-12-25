@@ -110,6 +110,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // AggReducerKind identifies the deterministic, byte-identical-to-serial combine a
@@ -447,7 +448,7 @@ func (op *ParallelAggregateScan) Init(ctx context.Context) error {
 	}
 	close(workCh)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.states = make([]*workerState, nWorkers)
 	op.workErr = make(chan error, nWorkers)
@@ -503,7 +504,7 @@ func (op *ParallelAggregateScan) startRanged(ctx context.Context, rm *nodeRangeM
 		return nil
 	}
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.states = make([]*workerState, nWorkers)
 	op.workErr = make(chan error, nWorkers)

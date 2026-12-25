@@ -106,6 +106,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // errBudgetReached is an INTERNAL sentinel a worker returns from runMorsel once
@@ -607,7 +608,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	}
 	close(workCh)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.results = make([][]rowBatch, nWorkers)
 	op.workErr = make(chan error, nWorkers)
@@ -652,7 +653,7 @@ func (op *ParallelScanProject) startRanged(ctx context.Context, rm *nodeRangeMor
 	}
 	op.setBudgetThresholds(nWorkers)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.results = make([][]rowBatch, nWorkers)
 	op.workErr = make(chan error, nWorkers)

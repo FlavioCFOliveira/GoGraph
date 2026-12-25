@@ -9,6 +9,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // readBuildScaffold is the set of per-execution objects [Engine.buildReadPhysical]
@@ -63,6 +64,8 @@ type readBuildScaffold struct {
 	// them.
 	view    lpg.ReadView[string, float64]
 	stmtReg statementGraphAwareRegistry
+	// readCtx is the context the statement runs under ([endAtReadFailure]).
+	readCtx readfail.Statement
 
 	walker   lpgNodeWalker
 	labelSrc lpgLabelResolver

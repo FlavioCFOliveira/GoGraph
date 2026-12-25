@@ -226,7 +226,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	concludes := entry.plan == ir.LogicalPlan(cs)
 
 	// Step 1: the outer query, at S0.
-	outerLife := stmtLife{g: e.g}
+	outerLife := stmtLife{g: e.g, ctx: ctx}
 	outerLife.own(beginReadFor(ctx, e, sess))
 	defer outerLife.release()
 	var outer exec.Operator = exec.NewSingleRowOperator()
@@ -241,7 +241,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	}
 	outerClosed := false
 	defer closeUnlessEnded(outer, &outerClosed)
-	if ierr := outer.Init(ctx); ierr != nil {
+	if ierr := outer.Init(outerLife.ctx); ierr != nil {
 		return nil, &InTransactionsError{Batch: 1, Err: ierr}
 	}
 
@@ -368,7 +368,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	if berr != nil {
 		return nil, fail(0, fmt.Errorf("cypher: build plan: %w", berr))
 	}
-	r := e.runMaterialised(ctx, op, cols, e.maxResultRows, e.maxResultBytes, nil, nil)
+	r := e.runMaterialised(endLife.ctx, op, cols, e.maxResultRows, e.maxResultBytes, nil, nil)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
 	r.counters = &counters
 	if serr := endLife.check(); serr != nil {

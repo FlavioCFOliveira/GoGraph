@@ -52,6 +52,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // windowState is the streaming window of a [ParallelScanProject].
@@ -141,7 +142,7 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeM
 		w.slots[i] = make(chan windowMorsel, 1)
 	}
 	w.tokens = make(chan struct{}, window)
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
 	op.wg.Add(nWorkers + 1)
 	go func() {
