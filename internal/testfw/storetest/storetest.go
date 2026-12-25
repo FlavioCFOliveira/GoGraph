@@ -518,7 +518,7 @@ func (s *Store[N, W]) Crash(kind CrashKind) {
 
 // crashTorn crashes the host while the write-back of everything unsynced was in flight:
 // any of the changed sectors may be on the disk, in any file, and a file that grew may have
-// its old size or the new one. It is the worst that the device assumptions of the storage
+// its old size or the new one, a log segment also one between. It is the worst that the device assumptions of the storage
 // format (§14.8, A1 to A4) allow.
 func (s *Store[N, W]) crashTorn() {
 	r := s.env.Rand()

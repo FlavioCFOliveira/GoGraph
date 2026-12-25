@@ -3,10 +3,12 @@ package simdisk
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -81,6 +83,14 @@ func (h host) files(content bool) string {
 		out = append(out, p)
 	}
 	return strings.Join(out, " ")
+}
+
+// size returns the size of the file at path.
+func (h host) size(path string) string {
+	h.t.Helper()
+	b, err := h.ReadFile(path)
+	h.ok(err)
+	return strconv.Itoa(len(b))
 }
 
 // sector is a sector full of c.
@@ -184,6 +194,23 @@ var outcomeCases = []struct {
 		h.CrashHostSectors(func(string, int64) bool { return false }, func(string) bool { return true })
 		return strings.ReplaceAll(h.files(true)[4:6], "\x00", "z")
 	}, []string{"=z"}, []string{"=o"}},
+
+	{OutcomeSegmentSize, "a segment grown by three blocks", func(h host) string {
+		f := h.open("/d/1.wal")
+		h.write(f, 0, sector("0"))
+		h.ok(f.Sync(), h.DirSync("/d"))
+		h.write(f, sectorSize, strings.Repeat("1", 3*blockSize))
+		everything(h)
+		return h.size("/d/1.wal")
+	}, []string{"12800"}, []string{"4096", "8192", "12288"}},
+
+	{OutcomeSegmentNames, "two segments removed", func(h host) string {
+		h.file("/d/1.wal", "")
+		h.file("/d/2.wal", "")
+		h.ok(h.DirSync("/d"), h.Remove("/d/1.wal"), h.Remove("/d/2.wal"))
+		h.CrashHost()
+		return h.files(false)
+	}, []string{"/d/1.wal /d/2.wal", "/d/2.wal", ""}, []string{"/d/1.wal"}},
 }
 
 // TestOutcomes: across seeds, the disk leaves exactly what each outcome allows, all of it, and
@@ -372,6 +399,59 @@ var protocols = []struct {
 		}
 		return nil
 	}},
+	// A record of three blocks is appended to a log, whose size tells if it is there. Broken: the
+	// space is not made before, durably.
+	{"size as commit", OutcomeSegmentSize, func(h host, broken bool) error {
+		const size = 3 * blockSize
+		f := h.open("/d/1.wal")
+		if !broken {
+			h.ok(f.Truncate(size))
+		}
+		h.ok(f.Sync(), h.DirSync("/d"))
+		h.write(f, 0, strings.Repeat("1", size))
+		everything(h)
+		if got := h.size("/d/1.wal"); got != "0" && got != strconv.Itoa(size) {
+			return fmt.Errorf("%s bytes of the record are there", got)
+		}
+		return nil
+	}},
+	// The oldest segments of a log are removed, the lowest number first, and a gap between numbers is
+	// taken for damage. Broken: no fsync after each.
+	{"segments in a row", OutcomeSegmentNames, func(h host, broken bool) error {
+		for _, p := range []string{"/d/1.wal", "/d/2.wal", "/d/3.wal"} {
+			h.file(p, "")
+		}
+		h.ok(h.DirSync("/d"), h.Remove("/d/1.wal"))
+		if !broken {
+			h.ok(h.DirSync("/d"))
+		}
+		h.ok(h.Remove("/d/2.wal"))
+		h.CrashHost()
+		if h.Exists("/d/1.wal") && !h.Exists("/d/2.wal") {
+			return errors.New("segment 2 is missing")
+		}
+		return nil
+	}},
+}
+
+// TestSegmentNamesKeepTheOrderOfOneName: a segment that is removed, made anew and renamed is there
+// under one name, with all that this needs, or as it was at one of these steps.
+func TestSegmentNamesKeepTheOrderOfOneName(t *testing.T) {
+	testfw.Begin(t)
+	seen := map[string]bool{}
+	for seed := range uint64(300) {
+		h := newHost(t, seed, OutcomeNamesSurvive, OutcomeDirsUnordered, OutcomeSegmentNames)
+		h.file("/d/1.wal", "old")
+		h.ok(h.DirSync("/d"), h.Remove("/d/1.wal"))
+		h.file("/d/1.wal", "new")
+		h.ok(h.Rename("/d/1.wal", "/d/2.wal"))
+		h.CrashHost()
+		seen[h.files(true)] = true
+	}
+	want := []string{"", "/d/1.wal=new", "/d/1.wal=old", "/d/2.wal=new"}
+	if got := slices.Sorted(maps.Keys(seen)); !slices.Equal(got, want) {
+		t.Errorf("the disk leaves %q, want %q", got, want)
+	}
 }
 
 // TestOutcomesFindBrokenProtocols: each broken protocol fails with its outcome, and with no other;

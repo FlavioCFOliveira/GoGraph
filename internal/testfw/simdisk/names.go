@@ -19,9 +19,10 @@ import (
 //
 // An operation needs those before it that a file system cannot leave out when it writes this one
 // (nameOp.needs). They become durable with it, and a power failure that loses one of them loses it
-// too. An operation always needs the one before it in the same directory. The others depend on the
-// outcomes: without [OutcomeDirsUnordered] and [OutcomeInnerNames] it needs all before it, as in a
-// file system with one journal for all.
+// too. An operation always needs the one before it in the same directory, but with
+// [OutcomeSegmentNames] one on log segments (nameOp.free) needs, and is needed by, only those that
+// changed the same name. The others depend on the outcomes: without [OutcomeDirsUnordered] and
+// [OutcomeInnerNames] it needs all before it, as in a file system with one journal for all.
 
 // entry is what a name leads to, a file or a directory. The zero entry is no name.
 type entry struct {
@@ -32,7 +33,7 @@ type entry struct {
 // directory is a directory, wherever it is and whatever its name.
 type directory struct {
 	disk map[string]entry // the names in it that are durable
-	last *nameOp          // the latest operation on a name in it
+	last *nameOp          // the latest operation on a name in it that is not free
 }
 
 type nameOpKind uint8
@@ -57,6 +58,7 @@ type nameOp struct {
 	needs   []*nameOp
 	// movedBy holds the later renames that moved the directory of this operation.
 	movedBy []*nameOp
+	free    bool // it keeps no order with those on other names (OutcomeSegmentNames)
 
 	pinnedLost bool // by an arm: a power failure loses it
 	revokeBoth bool // by an arm: and the old name with it, which no file system does
@@ -80,6 +82,13 @@ func (op *nameOp) isIn(dirs map[*directory]bool) bool {
 	return slices.ContainsFunc(op.changes, func(c nameChange) bool { return dirs[c.in] })
 }
 
+// sharesName reports whether both operations changed the same name.
+func (op *nameOp) sharesName(p *nameOp) bool {
+	return slices.ContainsFunc(op.changes, func(a nameChange) bool {
+		return slices.ContainsFunc(p.changes, func(b nameChange) bool { return a.in == b.in && a.name == b.name })
+	})
+}
+
 // changeNamesLocked records an operation that has just been done; moved holds the directories
 // that a rename of a directory took along, itself included. The caller holds d.mu.
 func (d *Disk) changeNamesLocked(op *nameOp, durable bool, moved ...*directory) {
@@ -88,10 +97,19 @@ func (d *Disk) changeNamesLocked(op *nameOp, durable bool, moved ...*directory) 
 			op.needs = append(op.needs, p)
 		}
 	}
-	op.dirs(func(in *directory) {
-		need(in.last)
-		in.last = op
-	})
+	op.free = !d.outcomes.off[OutcomeSegmentNames] &&
+		!slices.ContainsFunc(op.changes, func(c nameChange) bool { return !isSegment(c.name) })
+	for _, p := range d.names {
+		if (op.free || p.free) && op.sharesName(p) {
+			need(p)
+		}
+	}
+	if !op.free {
+		op.dirs(func(in *directory) {
+			need(in.last)
+			in.last = op
+		})
+	}
 	inner := map[*directory]bool{}
 	for _, m := range moved {
 		inner[m] = true
@@ -106,9 +124,9 @@ func (d *Disk) changeNamesLocked(op *nameOp, durable bool, moved ...*directory) 
 			}
 		}
 	}
-	if d.outcomes.off[OutcomeDirsUnordered] {
+	if d.outcomes.off[OutcomeDirsUnordered] && !op.free {
 		for _, p := range slices.Backward(d.names) {
-			if !p.isIn(inner) {
+			if !p.free && !p.isIn(inner) {
 				need(p) // and this one needs those before it
 				break
 			}
@@ -230,7 +248,11 @@ func (d *Disk) crashNamesLocked() {
 		if slices.ContainsFunc(op.movedBy, func(m *nameOp) bool { return m.onDisk }) {
 			d.outcomes.hits[OutcomeInnerNames]++
 		} else if later || op.overtaken {
-			d.outcomes.hits[OutcomeDirsUnordered]++
+			if op.free {
+				d.outcomes.hits[OutcomeSegmentNames]++
+			} else {
+				d.outcomes.hits[OutcomeDirsUnordered]++
+			}
 		}
 	}
 	for _, op := range d.names {
@@ -256,10 +278,14 @@ func (d *Disk) crashNamesLocked() {
 }
 
 // drawNamesLocked sets onDisk for the operations that a power failure keeps: in each directory the
-// first ones up to a point, without those that need a lost one. The caller holds d.mu.
+// first ones up to a point, and any of the free ones, without those that need a lost one. The
+// caller holds d.mu.
 func (d *Disk) drawNamesLocked() {
-	// Without OutcomeDirsUnordered all of them are one sequence, under nil.
+	// Without OutcomeDirsUnordered all of them are one sequence, under nil. Free ones are in none.
 	in := func(op *nameOp, f func(*directory)) {
+		if op.free {
+			return
+		}
 		if d.outcomes.off[OutcomeDirsUnordered] {
 			f(nil)
 		} else {
@@ -280,7 +306,7 @@ func (d *Disk) drawNamesLocked() {
 		keep[n] = d.direntSeed.IntN(keep[n] + 1)
 	}
 	for _, op := range d.names {
-		op.onDisk = !op.pinnedLost
+		op.onDisk = !op.pinnedLost && (!op.free || d.outcomes.seed[OutcomeSegmentNames].Bool(0.5))
 		in(op, func(n *directory) { op.onDisk = op.onDisk && keep[n] > 0 })
 		for _, p := range op.needs {
 			op.onDisk = op.onDisk && (p.done || p.onDisk)

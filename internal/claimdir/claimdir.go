@@ -212,6 +212,9 @@ func (d *Dir) Release() { d.lock.Unlock() }
 // does every directory that holds one; the error says so. The mark of an unfinished copy goes
 // last, when the rest is durably gone, so that a crash leaves nothing that looks like a
 // damaged store.
+//
+// When the removal of the control file cannot be made durable, it stops there: the rest and the
+// mark stay, for another call of Discard or for whoever removes the directory.
 func (d *Dir) Discard() error {
 	var errs []error
 	remove := func(p string) {
@@ -222,9 +225,10 @@ func (d *Dir) Discard() error {
 	// The control file first: without it nothing is left that looks like a store.
 	remove(wal.ControlPath(d.wal))
 	remove(wal.ControlPath(d.wal) + ".tmp")
-	// And durably: a power failure could bring it back beside files that are gone (rmp #4121).
+	// And durably: a power failure could bring it back beside files that are gone (rmp #4121). So
+	// nothing else goes when that fails (rmp #4133).
 	if err := d.fsys.SyncDir(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		errs = append(errs, err)
+		return fmt.Errorf("remove the unfinished copy: its other files stay in %s: %w", d.path, errors.Join(append(errs, err)...))
 	}
 	segs := wal.SegmentDir(d.wal)
 	names, err := d.dirs.ReadDir(segs)

@@ -70,8 +70,8 @@
 // Linux 6.12 is meant, and ALICE is Pillai et al., "All File Systems Are Not Created
 // Equal" (OSDI 2014), §2.2 and Table 1. The storage format names what it assumes of the
 // device in docs/storage-format-v1.md, §14.8, A1 to A4, and assumes nothing of the order in
-// which names become durable. So every outcome is on by default but the last, which
-// breaks A3. Apple documents no order of names for APFS.
+// which names become durable. So every outcome is on by default but
+// [OutcomeStaleBlocks], which breaks A3. Apple documents no order of names for APFS.
 //
 //   - [OutcomeNamesSurvive]: every file system. ext4 commits its journal every 5 seconds,
 //     whether somebody calls fsync or not (Documentation/admin-guide/ext4.rst, commit=).
@@ -95,6 +95,10 @@
 //   - [OutcomeStaleBlocks]: ext4 with data=writeback, which "can potentially leave stale data
 //     exposed in recently written files in case of an unclean shutdown"
 //     (Documentation/admin-guide/ext4.rst). Not ext4 as it is mounted by default.
+//   - [OutcomeSegmentSize]: ext4 sets the size on the disk with each extent that it writes back, so
+//     a file that grew by many blocks can have reached any of them. A4 allows it.
+//   - [OutcomeSegmentNames]: ext2 and ext4 without a journal. The names of a large directory are in
+//     many blocks, which are written in any order.
 //
 // # Memory
 //
@@ -124,7 +128,9 @@
 //     a directory to have their names crash-checked.
 //   - A rename without a failed fsync is atomic. In ext2 it is not (ALICE, Table 1).
 //   - RemoveAll is one change of a name: a crash keeps all of it or nothing.
-//   - A file that grew has its old size or its new one after a crash, never one between.
+//   - A file that grew has its old size or its new one after a crash, never one between, and the
+//     changes of names in one directory survive in their order. Log segments (*.wal) are the
+//     exception: [OutcomeSegmentSize], [OutcomeSegmentNames].
 //   - [Disk.CrashHost] keeps no unsynced data but that of an fsync in flight. The write-back
 //     of the rest is [Disk.CrashHostSectors].
 //   - Writes are never short or failed except by ENOSPC; arbitrary partial

@@ -1045,7 +1045,7 @@ WAL credits are taken before the data X latch (3390 C8) **per record shape**, no
 | A1 | When fsync returns nil, every byte written before it is durable |
 | A2 | A 512-byte aligned sector is written whole or not at all |
 | A3 | A sector never written since the file was extended reads as zeros. Where this fails (ext4 `data=writeback`), a power failure can lead to a refused open, never to a dropped commit |
-| A4 | After a power failure any subset of the unsynced sectors may be present, in any order, and the file size may be old or new |
+| A4 | After a power failure any subset of the unsynced sectors may be present, in any order, and the file size may be the old one, the new one or, for a log segment, any between |
 
 After an fsync that failed, A1 holds for the bytes written since then only: the pages it did not write can still be read, and no later fsync writes them (§15.7 step 2) [rmp #4050].
 

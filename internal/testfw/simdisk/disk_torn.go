@@ -107,7 +107,8 @@ func (d *Disk) LastCrashTornSectors() int64 {
 // CrashHostSectors is [Disk.CrashHost] in which the write-back of every unsynced change
 // was in flight when the power went, growing files included: each sector of a file that
 // differs from its durable image reaches stable storage when keep says so, and each file
-// whose size differs has its new size when resized says so, else its old one. A sector
+// whose size differs has its new size when resized says so, else its old one; a log segment may
+// have one between instead of the new one ([OutcomeSegmentSize]). A sector
 // that did not get there holds what it held before, and zeros where the file grew.
 //
 // It is the state that assumptions A2 to A4 of the storage format allow: a sector is

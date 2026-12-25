@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // outcomes.go: what a power failure may leave beyond losing all that was not synced (rmp #4092).
@@ -42,6 +43,14 @@ const (
 	// (§14.8), so it is off on a new disk: with it an open may be refused, and still no
 	// acknowledged commit may be dropped.
 	OutcomeStaleBlocks
+	// OutcomeSegmentSize means that a log segment (*.wal) that grew, and whose new size a crash keeps,
+	// may have any size in whole blocks between the old and the new one instead. Without it a
+	// file has its old size or the new one.
+	OutcomeSegmentSize
+	// OutcomeSegmentNames means that of the unsynced changes of names of log segments (*.wal) in one
+	// directory any may be there; only those of the same name keep their order. Without it those
+	// that are there are the first ones, as in a directory of one block.
+	OutcomeSegmentNames
 
 	outcomeCount
 )
@@ -98,6 +107,10 @@ func (d *Disk) OutcomeCount(o Outcome) int64 {
 	defer d.mu.Unlock()
 	return d.outcomes.hits[o]
 }
+
+// isSegment reports whether path names a log segment. Their directory can have many blocks, and
+// they grow by many writes; data files grow by truncate, and their directory holds six names.
+func isSegment(path string) bool { return strings.HasSuffix(path, ".wal") }
 
 // happens draws whether o happens now. The caller holds d.mu.
 func (d *Disk) happens(o Outcome) bool {
@@ -223,6 +236,10 @@ func (d *Disk) tearLocked(p string, f *simFile, keep func(string, int64) bool, r
 	size := len(old)
 	if len(f.data) != len(old) && resized(p) {
 		size = len(f.data)
+		// The ends of blocks between the two sizes.
+		if n := (size-1)/blockSize - len(old)/blockSize; n > 0 && isSegment(p) && d.happens(OutcomeSegmentSize) {
+			size = (len(old)/blockSize + 1 + d.outcomes.seed[OutcomeSegmentSize].IntN(n)) * blockSize
+		}
 	}
 	img := make([]byte, size)
 	copy(img, old)

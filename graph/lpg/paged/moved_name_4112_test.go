@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -219,4 +220,40 @@ func TestOpenBelowClosedDirectories(t *testing.T) {
 		}
 		close3996(t, o)
 	}
+}
+
+// TestOpenThroughABrokenChainOfLinks: an open syncs only the first of a chain of links. When a power
+// failure has taken the second one, the open fails and creates nothing (docs/persistence.md §6,
+// rmp #4133); with that link made again the store is there.
+func TestOpenThroughABrokenChainOfLinks(t *testing.T) {
+	testfw.Begin(t)
+	root := t.TempDir()
+	dir, first, second := filepath.Join(root, "store"), filepath.Join(root, "first"), filepath.Join(root, "second")
+	if err := errors.Join(os.Symlink(second, first), os.Symlink(dir, second)); err != nil {
+		t.Fatal(err)
+	}
+	close3996(t, must3996(t, dir, nil))
+	o := must3996(t, first, nil)
+	if err := set3996(o.Paged(), 3); err != nil {
+		t.Error(err)
+	}
+	close3996(t, o)
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := open3996(first, nil); err == nil {
+		close3996(t, o)
+		t.Error("a store was opened through a link that leads nowhere")
+	}
+	if names, err := pagefile.NewOSFS(nil).ReadDir(root); err != nil || !slices.Equal(names, []string{"first", "store"}) {
+		t.Errorf("after the refused open there are %v, %v", names, err)
+	}
+	if err := os.Symlink(dir, second); err != nil {
+		t.Fatal(err)
+	}
+	o = must3996(t, first, nil)
+	if v, err := get3996(o.Paged()); err != nil || strings.TrimLeft(v, "0") != "3" {
+		t.Errorf("the store holds %s, %v, want 3", v, err)
+	}
+	close3996(t, o)
 }
