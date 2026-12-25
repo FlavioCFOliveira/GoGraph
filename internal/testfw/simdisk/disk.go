@@ -939,6 +939,9 @@ type renameUndo struct {
 	// the physically IMPOSSIBLE outcome on purpose
 	// ([Disk.ArmRenameRevokeBothForPath]).
 	revokeBoth bool
+	// oldRenewed says that oldPath was made anew after this rename and synced: the undo takes
+	// newPath away and leaves oldPath as it is ([Disk.forgetLostLocked]).
+	oldRenewed bool
 }
 
 // NewDisk returns an empty in-memory filesystem. faultRate is the
@@ -2956,7 +2959,10 @@ func (d *Disk) undoRenameLocked(rec *renameUndo) {
 	if rec.dirRename {
 		files, dirs := d.captureSubtreeLocked(rec.newPath)
 		d.removeSubtreeLocked(rec.newPath)
-		if !rec.revokeBoth {
+		if !rec.revokeBoth && !rec.oldRenewed {
+			// A directory made at oldPath since goes away whole: its name was never synced, and
+			// the synced names in it are unreachable without it.
+			d.removeSubtreeLocked(rec.oldPath)
 			prefix := rec.newPath + "/"
 			for p, f := range files {
 				if p == rec.newPath {
@@ -2978,7 +2984,7 @@ func (d *Disk) undoRenameLocked(rec *renameUndo) {
 		}
 	} else if f, ok := d.files[rec.newPath]; ok {
 		delete(d.files, rec.newPath)
-		if !rec.revokeBoth {
+		if !rec.revokeBoth && !rec.oldRenewed {
 			f.direntDurable = rec.oldDurable
 			d.files[rec.oldPath] = f
 		}

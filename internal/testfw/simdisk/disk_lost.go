@@ -195,9 +195,19 @@ func (u *direntUndo) name() string {
 	return u.rename.newPath
 }
 
-// forgetLostLocked drops the lost changes of the name path, which is durable now. The caller
-// holds d.mu.
+// forgetLostLocked drops the lost changes of the name path, which is durable now. A lost rename
+// away from path stays lost for its new name only: path is another entry since.
+//
+// It is milder than the rule in one case: when path is the new name of a lost rename, the removal
+// of the old name counts as durable too, and the old name does not come back. In a store only
+// leftovers could: wal.control.tmp, the temporary directory of pages/, and DIR.failed-*.
+// The caller holds d.mu.
 func (d *Disk) forgetLostLocked(path string) {
+	for i := range d.lostDirents {
+		if u := &d.lostDirents[i]; u.kind == direntUndoRename && u.rename.oldPath == path {
+			u.rename.oldRenewed = true
+		}
+	}
 	d.lostDirents = slices.DeleteFunc(d.lostDirents, func(u direntUndo) bool { return u.name() == path })
 }
 
