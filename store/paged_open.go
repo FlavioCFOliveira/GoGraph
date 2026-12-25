@@ -169,9 +169,28 @@ const (
 	formatMigration
 )
 
+// maxLooks bounds the looks of [inspectFormatWith]. A migration renames the directory twice.
+const maxLooks = 8
+
 // inspectFormatWith classifies dir, reading through p, without writing anything.
 // version is the WAL control file's version, 0 when there is none.
+//
+// A look reads one name after the other. When a migration or a restore gives the name dir to
+// another directory meanwhile, the answer is of neither, so it looks again (rmp #4128).
 func inspectFormatWith(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
+	for range maxLooks {
+		before, _ := os.Stat(dir) // nil: no directory, or one that the look reports on
+		f, version, err = lookAtFormat(dir, p)
+		after, _ := os.Stat(dir)
+		if before == nil && after == nil || before != nil && after != nil && os.SameFile(before, after) {
+			break
+		}
+	}
+	return f, version, err
+}
+
+// lookAtFormat is one look of [inspectFormatWith].
+func lookAtFormat(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
 	if marked, err := p.migrating(dir); err != nil || marked {
 		return formatMigration, 0, err
 	}
