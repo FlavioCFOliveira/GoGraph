@@ -187,7 +187,7 @@ type TokenStoreConfig struct {
 //
 // TokenStore is safe for concurrent use by any number of goroutines. Cache
 // hits of [TokenStore.Lookup], [TokenStore.Resolve] and [TokenStore.Token]
-// are lock-free (one atomic pointer load and a map or slice read); misses read
+// are lock-free (atomic pointer loads in a hash table or an id directory); misses read
 // the B+trees, which never block writers. [TokenStore.Create] of a new name
 // serialises with the other creations of the same kind only. The store
 // assumes it is the only writer of the TOKENS and TOKEN_NAMES trees and of
@@ -823,127 +823,194 @@ func decodeTokenNamesValue(v []byte, flags btree.EntryFlags) (uint32, error) {
 	return id, nil
 }
 
-// Token cache (task 3417): per kind, tokenShards copy-on-write shards behind
-// atomic pointers, as graph/lpg's LabelRegistry and PropertyKeyRegistry keep
-// their tables. A name lives in the name map of shard hash(name) mod
-// tokenShards; an id in the slot slice of shard id mod tokenShards, at index
-// id / tokenShards. Sharding bounds the copy of a fill to about 1/tokenShards
-// of the cached vocabulary, so a cold start of n tokens costs O(n²/64), not
-// O(n²).
+// Token cache (task 3417; growth, rmp #4066): per kind, two tables that grow in place.
+//
+//   - names is an open-addressed hash table of pointers to immutable entries, with
+//     linear probing. It has no more than three entries for each four slots, so a
+//     probe always meets an empty slot; nothing is ever removed from it.
+//   - ids is a directory of chunks of tokenChunkIDs slots. A chunk is made when its
+//     first id is cached, so a few ids of a store with many cost their chunks and 8
+//     bytes of directory for each chunk below the largest one. A slot is written once,
+//     before its flag is set.
+//
+// A fill writes one slot in each table. A table that is full is replaced by one at
+// least twice as large, which copies pointers only: n fills copy O(n) of them together.
+// Before, a fill copied the 64th part of the cached names.
 const (
-	tokenShards    = 64
-	tokenShardMask = tokenShards - 1
-	tokenShardBits = 6
-	// tokenSlotBytes is the size of one tokenSlot (string header 16 + 8).
-	tokenSlotBytes = 24
-	// tokenMapEntryBytes approximates one name-map entry: key string header,
-	// value and the map's per-entry overhead.
-	tokenMapEntryBytes = 48
+	tokenChunkBits = 6
+	// tokenChunkIDs is the number of ids of a chunk.
+	tokenChunkIDs  = 1 << tokenChunkBits
+	tokenChunkMask = tokenChunkIDs - 1
+	// tokenMinNames is the size of the first name table, a power of two.
+	tokenMinNames = 16
+	// tokenPtrBytes is the size of one slot of the name table and of the directory.
+	tokenPtrBytes = 8
+	// tokenEntryRAMBytes and tokenSlotBytes are the sizes of a tokenEntry and of a
+	// tokenSlot without the bytes of the name, which they share.
+	tokenEntryRAMBytes = 32
+	tokenSlotBytes     = 24
 )
 
-// tokenSlot is one cached token of an id slice; ok is false for a hole.
+// tokenEntry is one cached name. It is immutable once published.
+type tokenEntry struct {
+	name string
+	hash uint64
+	id   uint32
+}
+
+// tokenSlot is one cached id. The fields other than ok are written once, before ok is
+// set, and read only after it was seen set.
 type tokenSlot struct {
 	name       string
+	ok         atomic.Bool
 	threshold  uint16
 	entryBytes uint8
-	ok         bool
 }
 
-// tokenShard is one immutable shard: never mutated once published.
-type tokenShard struct {
-	ids   map[string]uint32
-	slots []tokenSlot
-}
+// tokenNames is a name table: its length is a power of two.
+type tokenNames []atomic.Pointer[tokenEntry]
 
-// tokenCache is the RAM cache of one token kind. Reads are lock-free; fills
-// and reset serialise on mu.
+// tokenChunk holds the slots of tokenChunkIDs successive ids.
+type tokenChunk [tokenChunkIDs]tokenSlot
+
+// tokenDir is the directory of the chunks, indexed by id / tokenChunkIDs.
+type tokenDir []atomic.Pointer[tokenChunk]
+
+// tokenCache is the RAM cache of one token kind. Reads take no lock and allocate
+// nothing: they load the table and probe it. A replaced table stays complete for
+// the readers that hold it; what is cached later they miss, and read from the
+// trees. Fills are serialised by mu.
 type tokenCache struct {
-	shards  [tokenShards]atomic.Pointer[tokenShard]
-	mu      sync.Mutex
-	charged int64
-	closed  bool
-}
+	names atomic.Pointer[tokenNames]
+	ids   atomic.Pointer[tokenDir]
 
-// tokenNameShard returns the shard of name.
-func tokenNameShard(seed maphash.Seed, name string) int {
-	return int(maphash.String(seed, name) & tokenShardMask)
+	mu      sync.Mutex
+	n       int   // entries in names
+	charged int64 // bytes reserved in the account
+	closed  bool
 }
 
 // lookup returns the cached id of name.
 func (c *tokenCache) lookup(seed maphash.Seed, name string) (uint32, bool) {
-	sh := c.shards[tokenNameShard(seed, name)].Load()
-	if sh == nil {
+	t := c.names.Load()
+	if t == nil {
 		return 0, false
 	}
-	id, ok := sh.ids[name]
-	return id, ok
+	h := maphash.String(seed, name)
+	mask := uint64(len(*t) - 1) //nolint:gosec // G115: a length
+	for i := h & mask; ; i = (i + 1) & mask {
+		e := (*t)[i].Load()
+		if e == nil {
+			return 0, false
+		}
+		if e.hash == h && e.name == name {
+			return e.id, true
+		}
+	}
+}
+
+// slot returns the slot of id when it is cached, or nil.
+func (c *tokenCache) slot(id uint32) *tokenSlot {
+	d := c.ids.Load()
+	if d == nil {
+		return nil
+	}
+	i := int(id >> tokenChunkBits)
+	if i >= len(*d) {
+		return nil
+	}
+	ch := (*d)[i].Load()
+	if ch == nil {
+		return nil
+	}
+	if s := &ch[id&tokenChunkMask]; s.ok.Load() {
+		return s
+	}
+	return nil
 }
 
 // token returns the cached token kind/id.
 func (c *tokenCache) token(kind TokenKind, id uint32) (Token, bool) {
-	sh := c.shards[id&tokenShardMask].Load()
-	if sh == nil {
+	s := c.slot(id)
+	if s == nil {
 		return Token{}, false
 	}
-	i := uint64(id >> tokenShardBits)
-	if i >= uint64(len(sh.slots)) || !sh.slots[i].ok {
-		return Token{}, false
-	}
-	sl := &sh.slots[i]
-	return Token{Name: sl.name, ID: id, Kind: kind, DenseThreshold: sl.threshold, EntryBytes: sl.entryBytes}, true
+	return Token{Name: s.name, ID: id, Kind: kind, DenseThreshold: s.threshold, EntryBytes: s.entryBytes}, true
 }
 
-// fill caches tok, charging acct. A refused reservation leaves the cache
-// unchanged (the token is served uncached). The id→name shard is published
-// before the name→id shard, so an id found by lookup always resolves.
+// fill caches tok, charging acct for the entry and for what the tables grow. A
+// refused reservation leaves the cache unchanged (the token is served uncached). The
+// id is published before the name, so an id found by lookup always resolves.
 func (c *tokenCache) fill(acct *memtrack.Account, seed maphash.Seed, tok Token) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.closed || c.slot(tok.ID) != nil {
 		return
 	}
-	si := int(tok.ID & tokenShardMask)
-	ni := tokenNameShard(seed, tok.Name)
-	cur := c.shards[si].Load()
-	if cur == nil {
-		cur = &tokenShard{}
+	names := c.names.Load()
+	size, grown := 0, tokenMinNames
+	if names != nil {
+		size, grown = len(*names), len(*names)
 	}
-	idx := int(tok.ID >> tokenShardBits)
-	if idx < len(cur.slots) && cur.slots[idx].ok {
-		return
+	if c.n+1 > grown/4*3 {
+		grown *= 2
 	}
-	grow := max(0, idx+1-len(cur.slots))
-	cost := int64(len(tok.Name)) + tokenMapEntryBytes + int64(grow)*tokenSlotBytes
+	dir, i := c.ids.Load(), int(tok.ID>>tokenChunkBits)
+	chunks, dirGrown := 0, 0
+	if dir != nil {
+		chunks, dirGrown = len(*dir), len(*dir)
+	}
+	if i >= chunks {
+		dirGrown = max(i+1, 2*chunks)
+	}
+	newChunk := i >= chunks || (*dir)[i].Load() == nil
+	cost := int64(tokenEntryRAMBytes + len(tok.Name) + (grown-size+dirGrown-chunks)*tokenPtrBytes)
+	if newChunk {
+		cost += tokenChunkIDs * tokenSlotBytes
+	}
 	if acct != nil && acct.Reserve(cost) != nil {
 		return
 	}
 	c.charged += cost
+
+	if dirGrown != chunks {
+		d := make(tokenDir, dirGrown)
+		for j := range chunks {
+			d[j].Store((*dir)[j].Load())
+		}
+		c.ids.Store(&d)
+		dir = &d
+	}
+	if newChunk {
+		(*dir)[i].Store(new(tokenChunk))
+	}
+	if grown != size {
+		t := make(tokenNames, grown)
+		for j := range size {
+			if e := (*names)[j].Load(); e != nil {
+				t.put(e)
+			}
+		}
+		c.names.Store(&t)
+		names = &t
+	}
 	name := strings.Clone(tok.Name)
-	slots := make([]tokenSlot, len(cur.slots)+grow)
-	copy(slots, cur.slots)
-	slots[idx] = tokenSlot{name: name, threshold: tok.DenseThreshold, entryBytes: tok.EntryBytes, ok: true}
-	next := &tokenShard{ids: cur.ids, slots: slots}
-	if ni == si {
-		next.ids = tokenWithName(cur.ids, name, tok.ID)
-		c.shards[si].Store(next)
-		return
-	}
-	c.shards[si].Store(next)
-	nc := c.shards[ni].Load()
-	if nc == nil {
-		nc = &tokenShard{}
-	}
-	c.shards[ni].Store(&tokenShard{ids: tokenWithName(nc.ids, name, tok.ID), slots: nc.slots})
+	s := &(*dir)[i].Load()[tok.ID&tokenChunkMask]
+	s.name, s.threshold, s.entryBytes = name, tok.DenseThreshold, tok.EntryBytes
+	s.ok.Store(true)
+	names.put(&tokenEntry{name: name, hash: maphash.String(seed, name), id: tok.ID})
+	c.n++
 }
 
-// tokenWithName returns a copy of m with name → id added.
-func tokenWithName(m map[string]uint32, name string, id uint32) map[string]uint32 {
-	n := make(map[string]uint32, len(m)+1)
-	for k, v := range m {
-		n[k] = v
+// put stores e in the first empty slot of its probe sequence. The caller holds the
+// mutex of the cache, and the table has an empty slot.
+func (t tokenNames) put(e *tokenEntry) {
+	mask := uint64(len(t) - 1) //nolint:gosec // G115: a length
+	i := e.hash & mask
+	for t[i].Load() != nil {
+		i = (i + 1) & mask
 	}
-	n[name] = id
-	return n
+	t[i].Store(e)
 }
 
 // reset empties the cache for good and returns its reservation to acct.
@@ -951,9 +1018,9 @@ func (c *tokenCache) reset(acct *memtrack.Account) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	for i := range c.shards {
-		c.shards[i].Store(nil)
-	}
+	c.names.Store(nil)
+	c.ids.Store(nil)
+	c.n = 0
 	if acct != nil {
 		acct.Release(c.charged)
 	}

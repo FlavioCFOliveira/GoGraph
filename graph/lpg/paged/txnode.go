@@ -323,6 +323,9 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 		}
 	}
 	if labelsChanged {
+		if err := value.CheckLabelCount(len(sc.newLbl)); err != nil {
+			return false, false, err
+		}
 		changed = true
 		if _, wasChained := chainOf(spec.LabelChain); wasChained {
 			purge = true

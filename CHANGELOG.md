@@ -542,6 +542,8 @@ deprecated before.
 
 ### Fixed
 
+- Adding many new property keys, labels or relationship types takes time in proportion to their number. Each new name
+  copied the table of the names known so far. Earlier versions are affected (rmp #4066).
 - A panic in the clauses before or after a `CALL { … } IN TRANSACTIONS`, in a procedure or function of the host for
   example, is reported as a `*cypher.InTransactionsError` with the number of batches that stay committed, over Bolt
   as `Neo.DatabaseError.Statement.ExecutionFailed`. The error named the panic alone, so a caller could repeat the
@@ -550,6 +552,10 @@ deprecated before.
   `CALL { CREATE (:X) } IN TRANSACTIONS UNWIND [7] AS x RETURN x` returned null, and `MATCH (n:X) RETURN count(n)`
   after the same call ended with an internal panic, with the batches committed. Correct before: a `RETURN` in the body,
   a clause before the `CALL`, and a `WITH` or `RETURN` directly after it. Earlier versions are affected (rmp #4032).
+- Bolt: a result value nested deeper than 128 levels, and the plan of an `EXPLAIN` or `PROFILE` nested so deep, is
+  answered with `Neo.ClientError.General.LimitExceeded`, and the connection goes on after a `RESET`. The server closed the
+  connection without an answer, so a driver tried a managed transaction again until its limit. Earlier versions are
+  affected (rmp #4067).
 - Several `cypher.Engine` over one store: a `CREATE` or `DROP` of an index or a constraint decided from the catalogue its
   engine had before another engine changed the schema. `CREATE CONSTRAINT ... IF NOT EXISTS` succeeded and no constraint
   existed; the plain `CREATE` was refused for a constraint that was dropped already. And an engine kept the old shape of

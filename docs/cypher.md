@@ -658,6 +658,9 @@ MATCH (n {name: 'Alice'})
 SET   n:Employee
 ```
 
+A node has at most 65,535 labels. A `CREATE` or `SET` that would give it more fails with
+`lpg.ErrTooManyLabels`, whose text names the limit, and changes nothing.
+
 The target of a property `SET` is any expression that evaluates to a node or
 a relationship, followed by a property lookup, as openCypher's
 `<set property item>` allows — for example `SET l[0].age = 31` or

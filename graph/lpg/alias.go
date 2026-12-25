@@ -60,12 +60,16 @@ const (
 
 	// MaxTokenLen is [value.MaxTokenLen].
 	MaxTokenLen = value.MaxTokenLen
+	// MaxNodeLabels is [value.MaxNodeLabels].
+	MaxNodeLabels = value.MaxNodeLabels
 )
 
 // Errors of the property-value model.
 var (
 	// ErrTokenTooLong is [value.ErrTokenTooLong].
 	ErrTokenTooLong = value.ErrTokenTooLong
+	// ErrTooManyLabels is [value.ErrTooManyLabels].
+	ErrTooManyLabels = value.ErrTooManyLabels
 	// ErrInvalidTemporal is [value.ErrInvalidTemporal].
 	ErrInvalidTemporal = value.ErrInvalidTemporal
 )
