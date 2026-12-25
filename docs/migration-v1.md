@@ -108,8 +108,29 @@ Memory use within `-memory-mib` (M):
 | Bulk build | M/2 |
 | Staged store, opened for the tail replay | page cache of min(M/2, M − 16 MiB WAL buffer − 16 MiB replay headroom), rounded down to 16 KiB pages; refused with `migrate.ErrBudget` when below `paged.MinPageCacheBytes` (1 MiB) |
 
+The tail replay collects the operations of old transactions up to about 8 MiB, and always whole
+transactions, so a larger transaction of the old log is in memory beside M.
+
 SIGINT and SIGTERM cancel the run; the source stays intact and a rerun starts
 over.
+
+### How the log tail is replayed
+
+The old log has one record for each property value that was set or removed. The replay brings the
+records of one node or relationship together and writes them at once, also when different
+transactions made them, so the new log grows with the values and not with the square of their
+number. The new store has fewer transactions than the old log; the graph is the same.
+
+These records are still replayed one at a time, each with a new version of the whole node or
+relationship:
+
+* labels added and removed;
+* values of a property key that has a constraint;
+* values of a relationship that the log names by its endpoints and not by a handle.
+
+For a node that has very many values and very many of these records in the tail, make a checkpoint
+with GoGraph v0.19.0 before the migration
+([how](#tails-that-need-the-previous-engine)): the tail is then empty.
 
 ### Steps and crash safety
 

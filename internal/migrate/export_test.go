@@ -1,0 +1,29 @@
+package migrate
+
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
+)
+
+// ReplayOps replays txns, the operations of old transactions, into g as [ReplayTail] does,
+// with windows of about window bytes; 0 means the usual size.
+func ReplayOps[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], cons []legacylog.ConstraintRecord, txns [][]txn.Op[N, W], window int) error {
+	b, err := pagedcommit.New(g)
+	if err != nil {
+		return err
+	}
+	r := newReplayer(b, 0, cons)
+	if window > 0 {
+		r.window = window
+	}
+	for i, ops := range txns {
+		if err := r.collect(ctx, &legacylog.TailTxn[N, W]{Ops: ops, TxnSeq: uint64(i + 1), Frame: i + 1}); err != nil {
+			return err
+		}
+	}
+	return r.commit(ctx)
+}

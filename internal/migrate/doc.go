@@ -34,9 +34,10 @@
 // the staged store's page cache. Per node and per relationship pair it holds
 // one entity's facts: its labels and properties, and the pair's distinct
 // overflow and cell types (schema-sized), per direction when folding, and one
-// handle's two arcs. The tail step holds one old transaction at a time plus
-// one map entry per relationship the tail creates and per snapshot
-// relationship it references, bounded by the tail.
+// handle's two arcs. The tail step holds a window of about 8 MiB of operations
+// and at most one old transaction more (window.go), plus one map entry per
+// relationship the tail creates and per snapshot relationship it references,
+// bounded by the tail.
 // One record larger than a quarter of a sort buffer, a value of some MiB, is held beside
 // the budget while it passes (extsort.go).
 //

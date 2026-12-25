@@ -203,11 +203,10 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 //
 // Before the first commit it raises g's commit-timestamp floor to
 // [TailReport.Floor], so every replayed and later commit gets a larger
-// timestamp; the old commit order is preserved because the transactions are
-// committed one at a time, in log order. Each old committed transaction
-// becomes one transaction of g, applied and made durable by the paged commit
-// path (pagedcommit): it is visible whole once its commit returns, and a
-// failure leaves nothing of it. Ops name nodes by user key; a relationship of
+// timestamp. Several old transactions that follow one another become one transaction of g,
+// applied and made durable by the paged commit path (pagedcommit), and the property writes
+// of one entity in it become one version (window.go): the new log then grows with the
+// values of the tail and not with the square of their number. Ops name nodes by user key; a relationship of
 // the snapshot by the paged ids gate.Refs maps its old handle to (ids are not
 // preserved: the bulk build assigned them); a relationship created by an
 // earlier replayed transaction by the id the paged engine gave it.
@@ -231,9 +230,9 @@ func ScanTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W]) (T
 // metadata-only relationship removal) fails the replay with an error wrapping
 // [txn.ErrNotSupportedByPagedStore]; one that does not fit the graph, with an error wrapping
 // [ErrLogMismatch]. The replay stops at the first error, which
-// it returns with the report so far: the transactions before it are committed
+// it returns with the report so far: transactions before it are committed
 // in g, so a failed migration discards g. ctx is checked before every
-// transaction. g must have no other writer while the replay runs.
+// transaction. Memory: one window of operations (windowBytes and one old transaction). g must have no other writer while the replay runs.
 func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], g *paged.Graph[N, W], gate *TailReport) (TailReport, error) {
 	defer metrics.Time("internal.migrate.ReplayTail").Stop()
 	ctx = temporalbound.KeepStored(ctx) // the tail's values were durable: keep them (rmp #3767)
@@ -252,12 +251,7 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 		// the precondition of RatchetTo.
 		g.Components().Clock.RatchetTo(f)
 	}
-	r := &replayer[N, W]{
-		backend: backend,
-		remap:   make(map[uint64]uint64, len(gate.Refs)),
-		splits:  make(map[uint64][]RelRef),
-		inBatch: make(map[uint64]uint64),
-	}
+	r := newReplayer(backend, len(gate.Refs), cfg.Constraints, gate.Constraints)
 	for h, refs := range gate.Refs {
 		if len(refs) == 0 {
 			continue
@@ -269,8 +263,11 @@ func ReplayTail[N comparable, W any](ctx context.Context, cfg TailConfig[N, W], 
 			r.splits[h] = refs
 		}
 	}
-	rep, err := scan(ctx, &cfg, r.commit)
+	rep, err := scan(ctx, &cfg, r.collect)
 	if err != nil {
+		return rep, err
+	}
+	if err := r.commit(ctx); err != nil {
 		return rep, err
 	}
 	if rep.Txns != gate.Txns || rep.End != gate.End {
@@ -374,24 +371,43 @@ type replayer[N comparable, W any] struct {
 	// relationships, all of them in ascending type order (remap holds the
 	// first).
 	splits map[uint64][]RelRef
-	// inBatch maps the old handle of each relationship the transaction being
-	// replayed creates to its local handle; localOld is the inverse, indexed
-	// by the local sequence minus one. removed lists the old handles of
-	// earlier-created relationships the transaction deletes.
+	// inBatch maps the old handle of each relationship the window creates to its local
+	// handle; localOld is the inverse, indexed by the local sequence minus one.
 	inBatch  map[uint64]uint64
 	localOld []uint64
-	removed  []uint64
-	ops      []txn.Op[N, W]
+	// ops is the window: the operations of old transactions first to last that are not
+	// committed yet, of about size bytes. sorted is where they are ordered.
+	ops, sorted []txn.Op[N, W]
+	order       *orderer[N, W]
+	size, txns  int
+	window      int // the size from which the window is committed
+	first, last oldTxn
 }
 
-// commit replays one old committed transaction as one paged transaction.
-func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
+// newReplayer returns a replayer that knows no relationship yet, with room for refs, of a
+// store with the constraints of sets.
+func newReplayer[N comparable, W any](b *pagedcommit.Backend[N, W], refs int, sets ...[]legacylog.ConstraintRecord) *replayer[N, W] {
+	return &replayer[N, W]{
+		backend: b, window: windowBytes,
+		remap:   make(map[uint64]uint64, refs),
+		splits:  make(map[uint64][]RelRef),
+		inBatch: make(map[uint64]uint64),
+		order:   newOrderer[N, W](sets...),
+	}
+}
+
+// oldTxn names an old transaction in an error.
+type oldTxn struct {
+	seq   uint64
+	frame int
+}
+
+// collect adds one old committed transaction to the window, and commits a full one.
+func (r *replayer[N, W]) collect(ctx context.Context, t *legacylog.TailTxn[N, W]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	clear(r.inBatch)
-	r.localOld, r.removed = r.localOld[:0], r.removed[:0]
-	ops := r.ops[:0]
+	ops, before := r.ops, len(r.ops)
 	for i := range t.Ops {
 		op := t.Ops[i]
 		switch op.Kind {
@@ -423,12 +439,14 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W])
 				metrics.IncCounter("internal.migrate.ReplayTail.absentHandle", 1)
 				continue
 			}
+			refs, split := r.splits[op.Handle]
 			if op.Kind == txn.OpRemoveEdgeByHandle {
-				if _, local := r.inBatch[op.Handle]; !local {
-					r.removed = append(r.removed, op.Handle)
-				}
+				// An operation after it names no relationship.
+				delete(r.inBatch, op.Handle)
+				delete(r.remap, op.Handle)
+				delete(r.splits, op.Handle)
 			}
-			if refs, split := r.splits[op.Handle]; split {
+			if split {
 				for _, ref := range refs {
 					op.Handle = ref.ID
 					ops = append(ops, op)
@@ -440,11 +458,37 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W])
 		ops = append(ops, op)
 	}
 	r.ops = ops
-	if len(ops) == 0 {
+	metrics.IncCounter("internal.migrate.ReplayTail.txns", 1)
+	if len(ops) == before {
 		return nil
 	}
-	err := r.backend.CommitOpsCreated(ctx, ops, r.created)
-	clear(ops)
+	r.last = oldTxn{t.TxnSeq, t.Frame}
+	r.txns++
+	if r.txns == 1 {
+		r.first = r.last
+	}
+	for i := before; i < len(ops); i++ {
+		r.size += opSize(&ops[i])
+	}
+	if r.size < r.window {
+		return nil
+	}
+	return r.commit(ctx)
+}
+
+// commit replays the window as one paged transaction and empties it.
+func (r *replayer[N, W]) commit(ctx context.Context) error {
+	if len(r.ops) == 0 {
+		return nil
+	}
+	r.sorted = r.order.order(r.sorted[:0], r.ops)
+	err := r.backend.CommitOpsCreated(ctx, r.sorted, r.created)
+	if cap(r.ops) > maxKeptOps {
+		r.ops, r.sorted = nil, nil
+	}
+	clear(r.ops)
+	clear(r.sorted)
+	r.ops = r.ops[:0]
 	if err != nil {
 		for _, m := range []error{paged.ErrNodeHasRelationships, paged.ErrNodeNotFound, paged.ErrRelNotFound, index.ErrConstraintViolation} {
 			if errors.Is(err, m) {
@@ -452,18 +496,19 @@ func (r *replayer[N, W]) commit(ctx context.Context, t *legacylog.TailTxn[N, W])
 				break
 			}
 		}
-		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", t.TxnSeq, t.Frame, err)
+		if r.txns > 1 {
+			return fmt.Errorf("migrate: replay old transactions %d to %d (WAL frames %d to %d): %w", r.first.seq, r.last.seq, r.first.frame, r.last.frame, err)
+		}
+		return fmt.Errorf("migrate: replay old transaction %d (WAL frame %d): %w", r.last.seq, r.last.frame, err)
 	}
-	for _, h := range r.removed {
-		delete(r.remap, h)
-		delete(r.splits, h)
-	}
-	metrics.IncCounter("internal.migrate.ReplayTail.txns", 1)
+	clear(r.inBatch)
+	r.localOld = r.localOld[:0]
+	r.size, r.txns = 0, 0
 	return nil
 }
 
 // resolve returns the handle the paged commit path must see for old handle h:
-// the local handle of a relationship the transaction creates, or the paged id
+// the local handle of a relationship the window creates, or the paged id
 // of a snapshot relationship or of one an earlier replayed transaction
 // created. ok is false when h names no relationship the replay knows.
 func (r *replayer[N, W]) resolve(h uint64) (uint64, bool) {

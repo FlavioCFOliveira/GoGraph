@@ -130,7 +130,10 @@ func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error
 //
 // It exists for the offline migration (internal/migrate, task 3464), whose
 // later transactions name a relationship created by an earlier one by the
-// handle the old store gave it.
+// handle the old store gave it. It writes the property ops that follow one another on one
+// node or relationship as one version of it, so many of them cost no more than their
+// values; a value that a later one of them replaces is not checked against the constraints
+// (rmp #4068).
 func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W], created func(handle, id uint64)) error {
 	if len(ops) == 0 {
 		return nil
@@ -139,6 +142,7 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 	if !ok {
 		a = &applier[N, W]{g: b.g}
 	}
+	a.grouping = true
 	err := b.update(ctx, a, ops)
 	if err == nil && created != nil {
 		// a.handles holds the creations of the attempt that committed: Update
@@ -182,6 +186,23 @@ type pendingEdge[N comparable, W any] struct {
 	relType  string
 	typed    bool
 	props    []paged.Property
+	at       map[string]int // the place of each key in props, once there are many
+}
+
+// manyProps is the number of pending properties from which their places are kept in a map.
+const manyProps = 32
+
+// propGroup holds back the property ops that follow one another on one existing node or
+// relationship, so that they are written as one version of it.
+type propGroup[N comparable] struct {
+	active bool
+	node   bool
+	set    bool   // it sets a value: an absent node is created
+	key    N      // of the node
+	rel    uint64 // the relationship
+	// props are the ops in their order; the zero value stands for a removal.
+	props   []paged.Property
+	removes bool // there is a removal
 }
 
 // applier is the working state of one CommitOps attempt. It is owned by one
@@ -197,11 +218,16 @@ type applier[N comparable, W any] struct {
 	// their record ids.
 	handles map[uint64]uint64
 	pending pendingEdge[N, W]
+	// grouping writes consecutive property ops on one entity as one version of it
+	// ([Backend.CommitOpsCreated]).
+	grouping bool
+	group    propGroup[N]
 }
 
 // trim drops oversized working memory before the applier is pooled.
 func (a *applier[N, W]) trim() {
-	a.tx = nil
+	a.tx, a.grouping = nil, false
+	a.dropGroup()
 	if len(a.ids) > maxRetainedEntries {
 		a.ids = nil
 	}
@@ -221,6 +247,7 @@ func (a *applier[N, W]) trim() {
 // attempt on a fresh transaction, so nothing of an earlier attempt is kept.
 func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 	a.tx = tx
+	a.dropGroup()
 	if a.ids == nil {
 		a.ids = make(map[N]uint64)
 	}
@@ -266,6 +293,11 @@ func (a *applier[N, W]) applyOp(ctx context.Context, op *txn.Op[N, W]) error {
 	switch op.Kind {
 	case txn.OpSetNodeProperty, txn.OpSetEdgeProperty, txn.OpSetEdgePropertyByHandle:
 		if err := checkFlatList(op.Value); err != nil {
+			return err
+		}
+	}
+	if a.grouping {
+		if done, err := a.groupOp(ctx, op); done || err != nil {
 			return err
 		}
 	}
@@ -517,29 +549,167 @@ func (a *applier[N, W]) typePending(label string) error {
 	return fmt.Errorf("%w: a second relationship type %q on a relationship of type %q", txn.ErrNotSupportedByPagedStore, label, p.relType)
 }
 
-// setPendingProp sets property key of the pending creation.
-func (a *applier[N, W]) setPendingProp(key string, v lpg.PropertyValue) {
-	for i := range a.pending.props {
-		if a.pending.props[i].Key == key {
-			a.pending.props[i].Value = v
-			return
+// groupOp takes a property op on an existing entity into the group, after it has written the
+// group of another entity. done is false for every other op, before which the group is
+// written.
+func (a *applier[N, W]) groupOp(ctx context.Context, op *txn.Op[N, W]) (done bool, err error) {
+	g := &a.group
+	switch op.Kind {
+	case txn.OpSetNodeProperty, txn.OpDelNodeProperty:
+		if !g.active || !g.node || g.key != op.Src {
+			if err := a.flush(ctx); err != nil {
+				return true, err
+			}
+			g.active, g.node, g.key = true, true, op.Src
+		}
+	case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle:
+		if a.pendingHandle(op.Handle) {
+			return false, nil
+		}
+		if rel := a.relOfHandle(op.Handle); !g.active || g.node || g.rel != rel {
+			if err := a.flush(ctx); err != nil {
+				return true, err
+			}
+			// flush may have created the relationship that the handle names.
+			g.active, g.node, g.rel = true, false, a.relOfHandle(op.Handle)
+		}
+	default:
+		return false, a.flushGroup(ctx)
+	}
+	p := paged.Property{Key: op.Key}
+	switch op.Kind {
+	case txn.OpSetNodeProperty, txn.OpSetEdgePropertyByHandle:
+		if op.Value.Kind() == 0 {
+			return true, fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, op.Key)
+		}
+		p.Value, g.set = op.Value, true
+	default:
+		g.removes = true
+	}
+	g.props = append(g.props, p)
+	return true, nil
+}
+
+// flushGroup writes the group, if any.
+func (a *applier[N, W]) flushGroup(ctx context.Context) error {
+	g := &a.group
+	if !g.active {
+		return nil
+	}
+	defer a.dropGroup()
+	if !g.node {
+		_, _, err := a.tx.EditRelProperties(ctx, g.rel, g.edit())
+		return err
+	}
+	var (
+		id  uint64
+		ok  = true
+		err error
+	)
+	if g.set {
+		id, err = a.merge(ctx, g.key)
+	} else {
+		id, ok, err = a.lookup(ctx, g.key)
+	}
+	if err != nil || !ok {
+		return err
+	}
+	_, _, err = a.tx.EditNodeProperties(ctx, id, g.edit())
+	return err
+}
+
+// edit returns the change that the ops of the group make together: the last op of a key
+// counts.
+func (g *propGroup[N]) edit() paged.PropEdit {
+	if !g.removes {
+		return paged.PropEdit{Set: g.props} // a repeated key keeps its last value
+	}
+	last := make(map[string]int, len(g.props))
+	for i := range g.props {
+		last[g.props[i].Key] = i
+	}
+	var e paged.PropEdit
+	for i, p := range g.props {
+		switch {
+		case last[p.Key] != i:
+		case p.Value.Kind() == 0:
+			e.Remove = append(e.Remove, p.Key)
+		default:
+			e.Set = append(e.Set, p)
 		}
 	}
-	a.pending.props = append(a.pending.props, paged.Property{Key: key, Value: v})
+	return e
+}
+
+// dropGroup empties the group and keeps its buffer, unless it is large.
+func (a *applier[N, W]) dropGroup() {
+	props := a.group.props
+	if cap(props) > maxRetainedEntries {
+		props = nil
+	}
+	clear(props)
+	a.group = propGroup[N]{props: props[:0]}
+}
+
+// pendingAt returns the place of key in the properties of the pending creation, or -1.
+func (a *applier[N, W]) pendingAt(key string) int {
+	p := &a.pending
+	if len(p.props) < manyProps {
+		return slices.IndexFunc(p.props, func(q paged.Property) bool { return q.Key == key })
+	}
+	if len(p.at) != len(p.props) {
+		p.at = make(map[string]int, 2*len(p.props))
+		for i := range p.props {
+			p.at[p.props[i].Key] = i
+		}
+	}
+	if i, ok := p.at[key]; ok {
+		return i
+	}
+	return -1
+}
+
+// setPendingProp sets property key of the pending creation.
+func (a *applier[N, W]) setPendingProp(key string, v lpg.PropertyValue) {
+	p := &a.pending
+	if i := a.pendingAt(key); i >= 0 {
+		p.props[i].Value = v
+		return
+	}
+	if len(p.props) >= manyProps {
+		p.at[key] = len(p.props)
+	}
+	p.props = append(p.props, paged.Property{Key: key, Value: v})
 }
 
 // delPendingProp removes property key of the pending creation.
 func (a *applier[N, W]) delPendingProp(key string) {
-	for i := range a.pending.props {
-		if a.pending.props[i].Key == key {
-			a.pending.props = slices.Delete(a.pending.props, i, i+1)
-			return
-		}
+	p := &a.pending
+	i := a.pendingAt(key)
+	if i < 0 {
+		return
+	}
+	// The order of the properties means nothing: the last one takes the free place.
+	last := len(p.props) - 1
+	p.props[i] = p.props[last]
+	p.props[last] = paged.Property{}
+	p.props = p.props[:last]
+	if last < manyProps {
+		p.at = nil
+		return
+	}
+	delete(p.at, key)
+	if i < last {
+		p.at[p.props[i].Key] = i
 	}
 }
 
-// flush writes the pending creation, if any, with its type and properties.
+// flush writes the group, if any, and the pending creation, if any, with its type and
+// properties. At most one of them is there.
 func (a *applier[N, W]) flush(ctx context.Context) error {
+	if err := a.flushGroup(ctx); err != nil {
+		return err
+	}
 	p := &a.pending
 	if !p.active {
 		return nil
@@ -559,7 +729,7 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 	}
 	id, err := a.tx.CreateRel(ctx, p.src, p.dst, p.relType, p.w, p.props)
 	clear(p.props)
-	p.props = p.props[:0]
+	p.props, p.at = p.props[:0], nil
 	if err != nil {
 		return err
 	}
