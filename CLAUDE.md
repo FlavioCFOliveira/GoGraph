@@ -97,6 +97,23 @@ read of partial state, a commit without a durable flush — is rejected.
    investigating a problem, choose the technique (profiling, tracing, metrics,
    logs) that locates it, and act only on a certain cause.
 
+### No wasted work
+
+**Redundant work, repeated work, and work that produces neither an effect nor knowledge
+are forbidden**, for the coordinator and for every sub-agent.
+
+* **Before each action**, name the effect it has on the deliverable or the question it
+  answers. An action with neither is not done.
+* **Redundant:** two agents on the same problem, a second analysis of a settled fact, a
+  test run whose claim another valid run already proves.
+* **Repeated:** the same action on the same state. Repeat only when the code, the input,
+  the environment, or the seed has changed, when the first result was invalid, or when the
+  number of repetitions is itself the evidence (rare failures, benchmarks); fix that number
+  beforehand.
+* **Without effect or knowledge:** polling, waiting that a notification replaces, output
+  nobody reads, reports that repeat an earlier one.
+* Verification that the mandates and [Testing](#testing) require is never waste.
+
 ### Decision autonomy
 
 * **Decide every choice that does not affect the architecture**: apply the
