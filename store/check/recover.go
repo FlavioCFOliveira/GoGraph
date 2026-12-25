@@ -64,6 +64,9 @@ func settle(ctx context.Context, c *paged.Components) (pending bool, err error) 
 		pending = pending || def.State == record.SchemaPopulating
 	}
 	pending = pending || c.Rollback.Stats().Losers > 0
+	// A log that ends in a CHECKPOINT is that of a closed store, or of one where a commit came after
+	// that checkpoint had folded the counters: only the recovery has its counts (rmp #4126).
+	pending = pending || c.Recovery != nil && c.Recovery.Stats.CountReplays > 0
 	cfg := paged.Config[string, []byte]{Codec: rawKey{}, Weightless: true}
 	if c.Files.Weight().Kind != pagefile.WeightNone {
 		cfg.WeightCodec, cfg.Weightless = rawWeight{}, false
