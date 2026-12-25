@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"io/fs"
 	"os"
@@ -42,76 +41,58 @@ import (
 //
 //   - The content of a file can be made durable all the same: written once more, with the bytes
 //     that it holds, its pages are dirty again. The next open does so for the one file whose
-//     fsync was not seen to succeed, in pieces, and goes on after the files and the pieces that
-//     are done. Checksums say whether the file still is what the first open read, and each piece
+//     fsync was not seen to succeed, in pieces, and goes on after the pieces that are done.
+//     Checksums say whether the file still is what the first open read, and each piece
 //     what this open read; pages that have left the cache meanwhile are gone, and the copy is
 //     refused.
 //   - The name of a file cannot be made anew without a moment at which the store looks damaged.
 //     The four fsyncs of directories take milliseconds, after the contents. An open that ended
 //     in them, or in which one failed, leaves a copy that the next one refuses.
 //
-// The state is in the directory stateName, as the names of empty directories in it. It needs
-// no fsync: after a power failure, what can be read is what the disk holds.
+// The state is in the directory pagefile.UnsyncedDir, as the names of empty directories in it.
+// It needs no fsync: after a power failure, what can be read is what the disk holds. It counts for
+// whoever finds it, whatever has been written over the copy since, by rsync for example, and
+// wherever the directory is now: nothing tells for certain whether a file is another one.
 
 const (
-	// statePrefix begins the name of the state directory of a first open of a copy.
-	statePrefix = ".unsynced-copy-"
-	// stateNames in it: the names of the files may be lost.
+	// stateNames in pagefile.UnsyncedDir: the names of the files may be lost.
 	stateNames = "names"
-	// The state of a data file: its name, one of these, and a number.
+	// The state of a data file: its name, one of these, and a hexadecimal number.
 	stateBegun = ".begun-" // digest: its fsync was begun
 	stateAt    = ".at-"    // page: it is being written again, and is durable below that page
-	stateDone  = ".done-"  // 0: it is durable
+	stateDone  = ".done-"  // digest: it is durable with that content
 	// stateLog, in pagefile.CopyDir: the end of the log, which the open writes again itself.
 	stateLog = "log-"
 )
 
 // errCopyLost refuses a copy that may not be on the disk. It matches pagefile.ErrIOFailure.
 func errCopyLost(dir string) error {
-	return fmt.Errorf("paged: open %s: %w: the first open of this copy ended before the copy was on the disk, and a power failure could take parts of it away; copy the directory once more, to another place, and open the new copy",
-		dir, pagefile.ErrIOFailure)
+	return fmt.Errorf("paged: open %s: %w: the first open of a copy in this directory ended before it was on the disk, and parts of it can be lost, now or at a power failure; copy the store again from its source into an empty directory (when this directory is the only copy left, copy it without %s and %s in it, and check the new copy with gograph-check before you use it)",
+		dir, pagefile.ErrIOFailure, pagefile.UnsyncedDir, pagefile.CopyDir)
 }
 
-// copyState is the state directory of the first open of a copy.
+// copyState is the state of the first open of a copy.
 type copyState struct {
-	fsys pagefile.FS
-	dirs pagefile.DirFS
-	path string
+	fsys  pagefile.FS
+	dirs  pagefile.DirFS
+	dir   string // the real path of the store
+	path  string // of the state directory
+	names []string
 }
 
-// copyStateOf returns the state directory of this copy. Its name holds the identity of the
-// control file, so a copy of the directory does not inherit the state, and the store has left it
-// behind once it has published a control file of its own. Files without an identity are known by
-// the path of the store instead.
-func (c *Components) copyStateOf(fsys pagefile.FS, copied string) (*copyState, error) {
+// copyStateOf reads the state of this copy.
+func (c *Components) copyStateOf(fsys pagefile.FS) (*copyState, error) {
 	dirs, ok := fsys.(pagefile.DirFS)
 	if !ok {
 		return nil, fmt.Errorf("paged: open the copy %s: %T does not implement pagefile.DirFS", c.Dir, fsys)
 	}
-	dir := claimdir.RealDir(c.Dir)
-	h := fnv.New64a()
-	_, _ = io.WriteString(h, dir) // a hash returns no error
-	name := fmt.Sprintf("%spath-%x", statePrefix, h.Sum64())
-	if copied != wal.CopyNoIdentity {
-		var ids wal.IdentityFS = wal.OSIdentity{}
-		if c.walLog != nil {
-			ids, ok = c.walLog.(wal.IdentityFS)
-		}
-		if ok {
-			if id, _, err := ids.Identity(wal.ControlPath(c.WALPath)); err == nil && id.Valid {
-				name = fmt.Sprintf("%s%x-%x-%x", statePrefix, id.Inode, uint64(id.BirthSec), id.BirthNsec)
-			}
-		}
-	}
-	return &copyState{fsys: fsys, dirs: dirs, path: filepath.Join(dir, name)}, nil
-}
-
-func (s *copyState) list() ([]string, error) {
-	names, err := s.dirs.ReadDir(s.path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	s := &copyState{fsys: fsys, dirs: dirs, dir: claimdir.RealDir(c.Dir)}
+	s.path = filepath.Join(s.dir, pagefile.UnsyncedDir)
+	var err error
+	if s.names, err = dirs.ReadDir(s.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("paged: read the state of a copy: %w", err)
 	}
-	return names, nil
+	return s, nil
 }
 
 func (s *copyState) set(name string) error {
@@ -128,36 +109,64 @@ func (s *copyState) unset(name string) error {
 	return nil
 }
 
-// file returns the state of data file k, "" when its fsync was never begun, and its number. Of
-// two states, left by a kill between set and unset, the later one counts.
-func (s *copyState) file(names []string, k pagefile.FileKind) (state string, n uint64) {
-	for _, st := range [...]string{stateDone, stateAt, stateBegun} {
-		found := false
-		for _, name := range names {
-			if v, ok := strings.CutPrefix(name, k.String()+st); ok {
-				if x, err := strconv.ParseUint(v, 16, 64); err == nil {
-					n, found = max(n, x), true
-				}
+// numbers returns the numbers noted for data file k under state.
+func (s *copyState) numbers(k pagefile.FileKind, state string) (ns []uint64) {
+	for _, name := range s.names {
+		if v, ok := strings.CutPrefix(name, k.String()+state); ok {
+			if n, err := strconv.ParseUint(v, 16, 64); err == nil {
+				ns = append(ns, n)
 			}
 		}
-		if found {
-			return st, n
+	}
+	return ns
+}
+
+// doubt says whether data file k, whose content has the digest now, is in doubt: its fsync was
+// begun and not seen to succeed. Then a plain fsync may write nothing, and the file has to be
+// written again, from page from. lost reports that the content is not the one that fsync had to
+// write: another copy was written over it, or pages of it are gone, and writing it again
+// would make that durable.
+func (s *copyState) doubt(k pagefile.FileKind, digest uint64) (again bool, from uint64, lost bool) {
+	done := s.numbers(k, stateDone)
+	for _, n := range s.numbers(k, stateBegun) {
+		if slices.Contains(done, n) {
+			continue
+		}
+		if n != digest {
+			return true, 0, true
+		}
+		again = true
+	}
+	if at := s.numbers(k, stateAt); again && len(at) > 0 {
+		from = slices.Max(at)
+	}
+	return again, from, false
+}
+
+// begin notes that data file k is in doubt from now on, and then takes back what was noted about
+// it before, how far it had been written again included.
+func (s *copyState) begin(k pagefile.FileKind, digest uint64) error {
+	begun := fmt.Sprintf("%s%s%x", k, stateBegun, digest)
+	if err := s.set(begun); err != nil {
+		return err
+	}
+	for _, name := range s.names {
+		if strings.HasPrefix(name, k.String()+".") && name != begun {
+			if err := s.unset(name); err != nil {
+				return err
+			}
 		}
 	}
-	return "", 0
+	return nil
 }
 
 // checkNames refuses a copy whose names may be lost. It writes nothing.
-func (c *Components) checkNames(fsys pagefile.FS, copied string) error {
-	s, err := c.copyStateOf(fsys, copied)
+func (c *Components) checkNames(fsys pagefile.FS) error {
+	s, err := c.copyStateOf(fsys)
 	if err != nil {
 		return err
 	}
-	names, err := s.list()
-	if err != nil {
-		return err
-	}
-	if slices.Contains(names, stateNames) {
+	if slices.Contains(s.names, stateNames) {
 		return errCopyLost(c.Dir)
 	}
 	return nil
@@ -170,20 +179,16 @@ func (c *Components) checkNames(fsys pagefile.FS, copied string) error {
 // It leaves the mark of an unfinished copy (pagefile.CopyDir): the control file that the open
 // publishes at its end may lose its name.
 func (c *Components) secureCopy(ctx context.Context, fsys pagefile.FS, copied string, end int64) error {
-	s, err := c.copyStateOf(fsys, copied)
+	s, err := c.copyStateOf(fsys)
 	if err != nil {
 		return err
 	}
-	names, err := s.list()
-	if err != nil {
-		return err
-	}
-	mark := filepath.Join(filepath.Dir(s.path), pagefile.CopyDir)
+	mark := filepath.Join(s.dir, pagefile.CopyDir)
 	if err := s.checkLog(mark, end); err != nil {
 		return errors.Join(errCopyLost(c.Dir), err)
 	}
 	for _, k := range pagefile.FileKinds() {
-		if err := c.secureFile(ctx, s, names, k); err != nil {
+		if err := c.secureFile(ctx, s, k); err != nil {
 			return err
 		}
 	}
@@ -193,10 +198,13 @@ func (c *Components) secureCopy(ctx context.Context, fsys pagefile.FS, copied st
 	if err := c.syncNames(s, copied); err != nil {
 		return err
 	}
-	if err := fsys.MkdirAll(filepath.Join(mark, stateLog+strconv.FormatInt(end, 16))); err != nil {
+	if err := fsys.MkdirAll(filepath.Join(mark, fmt.Sprintf("%s%x", stateLog, end))); err != nil {
 		return errors.Join(fmt.Errorf("paged: mark a copy: %w", pagefile.WrapDiskFull(err)), s.unset(stateNames))
 	}
-	return s.removeAll()
+	if err := s.dirs.RemoveAll(s.path); err != nil {
+		return fmt.Errorf("paged: remove %s: %w", pagefile.UnsyncedDir, err)
+	}
+	return nil
 }
 
 // checkLog compares end, the end of the log, with the one that an earlier first open found and
@@ -219,48 +227,49 @@ func (s *copyState) checkLog(mark string, end int64) error {
 	return nil
 }
 
-// secureFile makes data file k durable.
-func (c *Components) secureFile(ctx context.Context, s *copyState, names []string, k pagefile.FileKind) error {
-	done := k.String() + stateDone + "0"
+// secureFile makes data file k durable. A file that an earlier open has made durable is synced
+// all the same, since it may be another one now: that costs nothing when it is not.
+func (c *Components) secureFile(ctx context.Context, s *copyState, k pagefile.FileKind) error {
 	digest := c.Files.Digest(k)
-	begun := func(n uint64) string { return k.String() + stateBegun + strconv.FormatUint(n, 16) }
-	at := func(n uint64) string { return k.String() + stateAt + strconv.FormatUint(n, 16) }
-	switch state, n := s.file(names, k); state {
-	case stateDone:
-		return nil
-	case "":
-		if err := s.set(begun(digest)); err != nil {
-			return err
-		}
-		if err := c.Files.File(k).Sync(); err != nil {
-			return fmt.Errorf("paged: sync %s of a copy: %w: %w", k, pagefile.ErrIOFailure, err)
-		}
-	default:
-		if !slices.Contains(names, begun(digest)) {
-			return errCopyLost(c.Dir)
-		}
-		if state != stateAt {
-			n = 0
-		}
-		last := ""
-		if err := c.Files.Rewrite(ctx, k, n, func(next uint64) error {
-			if err := s.set(at(next)); err != nil {
+	again, from, lost := s.doubt(k, digest)
+	if lost {
+		return errCopyLost(c.Dir)
+	}
+	if err := s.begin(k, digest); err != nil {
+		return err
+	}
+	var err error
+	if again {
+		last := from
+		if from > 0 {
+			// Another file with the same content may be here now, whose pages below from nobody has
+			// synced. When this fsync fails, or the process ends in it, no note says that they are
+			// durable, and the next open begins at page 0.
+			if err := c.Files.File(k).Sync(); err != nil {
+				return fmt.Errorf("paged: sync %s of a copy: %w: %w", k, pagefile.ErrIOFailure, err)
+			}
+			if err := s.set(fmt.Sprintf("%s%s%x", k, stateAt, from)); err != nil {
 				return err
 			}
-			if last != "" {
-				if err := s.unset(last); err != nil {
-					return err
-				}
-			}
-			last = at(next)
-			return nil
-		}); errors.Is(err, pagefile.ErrCorrupt) {
-			return errors.Join(errCopyLost(c.Dir), err)
-		} else if err != nil {
-			return err
 		}
+		err = c.Files.Rewrite(ctx, k, from, func(next uint64) error {
+			if err := s.set(fmt.Sprintf("%s%s%x", k, stateAt, next)); err != nil {
+				return err
+			}
+			old := last
+			last = next
+			return s.unset(fmt.Sprintf("%s%s%x", k, stateAt, old))
+		})
+		if errors.Is(err, pagefile.ErrCorrupt) {
+			return errors.Join(errCopyLost(c.Dir), err)
+		}
+	} else if err = c.Files.File(k).Sync(); err != nil {
+		err = fmt.Errorf("paged: sync %s of a copy: %w: %w", k, pagefile.ErrIOFailure, err)
 	}
-	return s.set(done)
+	if err != nil {
+		return err
+	}
+	return s.set(fmt.Sprintf("%s%s%x", k, stateDone, digest))
 }
 
 // secureLogMarker writes the file that keeps older versions away from the store again.
@@ -298,7 +307,7 @@ func (c *Components) syncNames(s *copyState, copied string) error {
 			return err
 		}
 	}
-	dir := filepath.Dir(s.path)
+	dir := s.dir
 	for _, d := range [...]string{filepath.Join(dir, pagefile.PagesDir), filepath.Join(dir, filepath.Base(wal.SegmentDir(c.WALPath))), dir, filepath.Dir(dir)} {
 		err := s.fsys.SyncDir(d)
 		if err == nil {
@@ -310,23 +319,6 @@ func (c *Components) syncNames(s *copyState, copied string) error {
 			return errors.Join(err, s.unset(stateNames)) // no fsync has failed
 		}
 		return errors.Join(err, s.set(stateNames))
-	}
-	return nil
-}
-
-// removeAll removes the state, and those that came with the files of another copy.
-func (s *copyState) removeAll() error {
-	dir := filepath.Dir(s.path)
-	names, err := s.dirs.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("paged: list %s: %w", dir, err)
-	}
-	for _, n := range names {
-		if strings.HasPrefix(n, statePrefix) {
-			if err := s.dirs.RemoveAll(filepath.Join(dir, n)); err != nil {
-				return fmt.Errorf("paged: remove %s: %w", n, err)
-			}
-		}
 	}
 	return nil
 }

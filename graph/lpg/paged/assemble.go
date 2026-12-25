@@ -328,7 +328,7 @@ func (c *Components) assemble(ctx context.Context, o *Options) error {
 		copied = c.copyReason(&ctl)
 	}
 	if copied != "" {
-		if err := c.checkNames(fsys, copied); err != nil {
+		if err := c.checkNames(fsys); err != nil {
 			return err
 		}
 	}

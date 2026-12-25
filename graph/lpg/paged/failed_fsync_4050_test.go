@@ -78,7 +78,7 @@ func open4050(t *testing.T, env *testfw.Env) *store4050 {
 
 // mayRefuse reports whether err refuses a fresh copy that may not be on the disk.
 func (s *store4050) mayRefuse(err error) bool {
-	return s.fresh && (s.evicted || errors.Is(err, store.ErrIOFailure) && strings.Contains(err.Error(), "copy the directory once more"))
+	return s.fresh && (s.evicted || errors.Is(err, store.ErrIOFailure) && strings.Contains(err.Error(), "copy the store again from its source"))
 }
 
 // anonymous4054 is a WAL filesystem whose files have no identity.

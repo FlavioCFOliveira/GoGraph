@@ -8,11 +8,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -206,4 +208,116 @@ func TestCopyAfterAnErrorThatIsNoFsync(t *testing.T) {
 			close3996(t, o)
 		})
 	}
+}
+
+// TestSoundCopyOverAnInterruptedOne: the first open of a copy was interrupted, and what it noted
+// stays, because the names are hidden. The same copy put into the directory again opens. One
+// that may lack something is refused, and opens once the user has done what the error says.
+func TestSoundCopyOverAnInterruptedOne(t *testing.T) {
+	testfw.Begin(t)
+	root := t.TempDir()
+	cp := copy4054(t, root)
+	src := filepath.Join(root, "src")
+	marks := func(dir string) (m []string) {
+		es, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range es {
+			if e.Name()[0] == '.' {
+				m = append(m, e.Name())
+			}
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		at      string // the note after which the open ends
+		refused bool
+	}{
+		{"nodes.bin.begun-", false}, {"undo.bin.done-", false}, {"nodes.bin.begun-1", true}, {"log-fffffff", true}, {"names", true},
+	} {
+		t.Run(tc.at, func(t *testing.T) {
+			dir := cp(filepath.Join(filepath.Base(t.Name()), "copy"))
+			if tc.refused { // as a kill leaves it, of a copy with another content
+				note := filepath.Join(dir, pagefile.UnsyncedDir, tc.at)
+				if tc.at == "log-fffffff" {
+					note = filepath.Join(dir, pagefile.CopyDir, tc.at)
+				}
+				if err := os.MkdirAll(note, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				hit := false
+				fsys := &syncedDirs{OSFS: pagefile.NewOSFS(nil), dirs: map[string]bool{}, mkdir: func(d string) error {
+					if hit {
+						return errors.New("the open ends here")
+					}
+					hit = strings.HasPrefix(filepath.Base(d), tc.at)
+					return nil
+				}}
+				if o, err := open3996(dir, func(o *paged.Options) { o.FS = fsys }); err == nil {
+					close3996(t, o)
+					t.Fatal("the first open was not interrupted")
+				}
+			}
+			if len(marks(dir)) == 0 {
+				t.Fatal("the interrupted open left no note")
+			}
+			es, err := os.ReadDir(dir) // emptied by hand, except for the hidden names
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range es {
+				if e.Name()[0] != '.' {
+					if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
+				t.Fatal(err)
+			}
+			o, err := open3996(dir, nil)
+			if tc.refused {
+				if !errors.Is(err, store.ErrIOFailure) || !strings.Contains(err.Error(), pagefile.UnsyncedDir) || !strings.Contains(err.Error(), pagefile.CopyDir) {
+					t.Fatalf("open = %v, want a refusal that names both directories", err)
+				}
+				for _, m := range []string{pagefile.UnsyncedDir, pagefile.CopyDir} {
+					if err := os.RemoveAll(filepath.Join(dir, m)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				other := filepath.Join(filepath.Dir(dir), "other") // what is left is copied without them
+				if err := os.CopyFS(other, os.DirFS(dir)); err != nil {
+					t.Fatal(err)
+				}
+				dir = other
+				o, err = open3996(dir, nil)
+			}
+			if err != nil {
+				t.Fatalf("a sound copy: %v", err)
+			}
+			if err := set3996(o.Paged(), 2); err != nil {
+				t.Error(err)
+			}
+			close3996(t, o)
+			if m := marks(dir); len(m) > 0 {
+				t.Errorf("the open leaves %v", m)
+			}
+		})
+	}
+	dst := filepath.Join(root, "backup")
+	if err := os.MkdirAll(filepath.Join(dst, pagefile.CopyDir, "log-fffffff"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	o := must3996(t, src, nil)
+	if _, err := o.BackupDir(t.Context(), dst, store.BackupOptions{}); err != nil {
+		t.Fatalf("a backup into a directory with an old mark: %v", err)
+	}
+	close3996(t, o)
+	if m := marks(dst); len(m) > 0 {
+		t.Errorf("the backup leaves %v", m)
+	}
+	o = must3996(t, dst, nil)
+	close3996(t, o)
 }

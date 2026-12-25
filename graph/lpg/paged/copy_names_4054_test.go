@@ -8,11 +8,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
@@ -28,10 +32,13 @@ func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, sync bool) {
 		t.Fatal(err)
 	}
 	es, err := d.ReadDir(src)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) { // an empty directory after a power failure
 		t.Fatal(err)
 	}
 	for _, e := range es {
+		if e.Name() == pagefile.UnsyncedDir || e.Name() == pagefile.CopyDir {
+			continue // as the refusal says for the only copy left
+		}
 		a, b := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		if e.IsDir() {
 			cp4054(t, d, a, b, sync)
@@ -184,16 +191,7 @@ func TestKilledFirstOpenOfACopy(t *testing.T) {
 				break
 			}
 			runs++
-			names := false
-			es, err := s.d.ReadDir(s.dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range es {
-				if m, _ := filepath.Match(".unsynced-copy-*", e.Name()); m {
-					names = dirExists4054(s.d, filepath.Join(s.dir, e.Name(), "names"))
-				}
-			}
+			names := dirExists4054(s.d, filepath.Join(s.dir, pagefile.UnsyncedDir, "names"))
 			s.life(fault4050{power: true})
 			if s.refused {
 				refused++
@@ -244,26 +242,16 @@ func TestCopyOpenedAgainAfterFailedFsync(t *testing.T) {
 func TestOldNamesMarkShutsNoStore(t *testing.T) {
 	env := testfw.Begin(t)
 	s := copied4054(t, env, false, false)
-	var marks []string
-	s.onNames = func() {
-		es, err := s.d.ReadDir(s.dir)
-		if err != nil {
-			t.Error(err)
-		}
-		for _, e := range es {
-			if m, _ := filepath.Match(".unsynced-copy-*", e.Name()); m {
-				marks = append(marks, filepath.Join(s.dir, e.Name()))
-			}
-		}
-	}
+	mark, seen := filepath.Join(s.dir, pagefile.UnsyncedDir), false
+	s.onNames = func() { seen = seen || dirExists4054(s.d, filepath.Join(mark, "names")) }
 	s.life(fault4050{})
-	if len(marks) == 0 {
+	if !seen {
 		t.Fatal("no mark was seen while the names were synced")
 	}
-	if s.d.Exists(marks[0]) {
+	if s.d.Exists(mark) {
 		t.Fatal("the mark stays in the directory after the open")
 	}
-	if err := errors.Join(s.d.MkdirAll(marks[0], 0), s.d.DirSync(s.dir)); err != nil {
+	if err := errors.Join(s.d.MkdirAll(filepath.Join(mark, "names"), 0), s.d.DirSync(mark), s.d.DirSync(s.dir)); err != nil {
 		t.Fatal(err)
 	}
 	s.fresh = false
@@ -302,8 +290,7 @@ func TestCopyPageLostAfterItsCheck(t *testing.T) {
 					}
 					return nil
 				})
-				o, err := fail.open(t.Context(), s.d, s.dir)
-				if err == nil {
+				if _, err := fail.open(t.Context(), s.d, s.dir); err == nil {
 					t.Fatalf("%s: the open succeeded with a failed fsync", name)
 				}
 				s.d.CrashProcess()
@@ -343,7 +330,7 @@ func TestCopyPageLostAfterItsCheck(t *testing.T) {
 					}
 					return nil
 				})
-				o, err = l.open(t.Context(), s.d, s.dir)
+				o, err := l.open(t.Context(), s.d, s.dir)
 				what := fmt.Sprintf("%s, older content %t, page %d", name, older, victim/4)
 				if gone == 0 {
 					l.end(s.d, o)
@@ -366,6 +353,385 @@ func TestCopyPageLostAfterItsCheck(t *testing.T) {
 		t.Errorf("refused %v: too few to prove anything", refused)
 	}
 	t.Logf("refused: %v", refused)
+}
+
+// TestCopyWrittenOverAnInterruptedOne: the first open of a copy ends when some of its files are
+// noted as durable. cp then writes a newer copy over it, and keeps the files. The next open must
+// not count them as durable: it syncs each before it syncs the names.
+func TestCopyWrittenOverAnInterruptedOne(t *testing.T) {
+	env := testfw.Begin(t)
+	for _, noIdentity := range []bool{false, true} {
+		s := copied4054(t, env, false, noIdentity)
+		l := begin4053(env, s.d, fault4053{})
+		l.c.FailOn(func(op faultfs.Op) error {
+			if l.dead.Load() {
+				return errDied3992
+			}
+			if op.Kind == faultfs.KindMkdirAll && strings.HasPrefix(filepath.Base(op.Path), "undo.bin.begun-") {
+				l.dead.Store(true)
+				return errDied3992
+			}
+			return nil
+		})
+		if o, err := s.open(t.Context(), l.life3992); err == nil {
+			l.end(s.d, o)
+			t.Fatal("the first open was not interrupted")
+		}
+		s.d.CrashProcess()
+		s.dir = filepath.Join(filepath.Dir(s.dir), "store")
+		s.life(fault4050{})
+		s.copyTo("copy", false)
+		synced := map[string]bool{}
+		names := false
+		l = begin4053(env, s.d, fault4053{})
+		l.c.FailOn(func(op faultfs.Op) error {
+			names = names || op.Kind == faultfs.KindSyncDir
+			if op.Kind == faultfs.KindSync && !names {
+				synced[filepath.Base(op.Path)] = true
+			}
+			return nil
+		})
+		o, err := s.open(t.Context(), l.life3992)
+		if err != nil {
+			t.Fatalf("no identity %t: %v", noIdentity, err)
+		}
+		l.end(s.d, o)
+		for _, k := range pagefile.FileKinds() {
+			if !synced[k.String()] {
+				t.Errorf("no identity %t: %s was not synced before the names; synced: %v", noIdentity, k, synced)
+			}
+		}
+		s.life(fault4050{power: true})
+		s.finish()
+	}
+}
+
+// rsync4054 brings the copy dst up to date with src as rsync does: it leaves a file alone whose
+// content is the same, as every process sees it, and writes the others to a new file that it
+// renames, or in place, only the blocks that differ. It syncs nothing.
+func rsync4054(t *testing.T, d *simdisk.Disk, src, dst string, inPlace bool) {
+	t.Helper()
+	es, err := d.ReadDir(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		a, b := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			if err := d.MkdirAll(b, 0); err != nil {
+				t.Fatal(err)
+			}
+			rsync4054(t, d, a, b, inPlace)
+			continue
+		}
+		want, err := d.ReadFile(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		have, err := d.ReadFile(b)
+		if err == nil && bytes.Equal(have, want) {
+			continue
+		}
+		path := b
+		if !inPlace {
+			path, have = b+".rsync", nil
+		}
+		h, err := d.OpenFile(path, os.O_CREATE|os.O_RDWR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for off := 0; off < len(want); off += 4096 {
+			end := min(off+4096, len(want))
+			if end <= len(have) && bytes.Equal(have[off:end], want[off:end]) {
+				continue
+			}
+			if _, err := h.Seek(int64(off), io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Write(want[off:end]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := errors.Join(h.Truncate(int64(len(want))), h.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if !inPlace {
+			if err := d.Rename(path, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// TestCopyChangedAfterAnInterruptedOpen: an fsync fails in the first open of a copy, and the
+// process sees it or is killed in it. Then somebody changes the directory: replaces or touches
+// wal.control, updates the copy from the same or from a later state of the store, or moves it.
+// The next open gives a sound store, whose commits stay after a power failure, or it refuses
+// the copy; another copy, to another place, then opens.
+func TestCopyChangedAfterAnInterruptedOpen(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	probe := copied4054(t, env, false, false)
+	syncs, _, open, _ := probe.life(fault4050{power: true})
+	changes := []struct {
+		name string
+		do   func(s *store4050, src string)
+	}{
+		{"control file replaced", func(s *store4050, _ string) {
+			ctl := filepath.Join(s.dir, "wal.control")
+			b, err := s.d.ReadFile(ctl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := s.d.OpenFile(ctl+".new", os.O_CREATE|os.O_RDWR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(h.Close(), s.d.Rename(ctl+".new", ctl)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"control file touched", func(s *store4050, _ string) {
+			if err := s.d.WALFS().SetModTime(filepath.Join(s.dir, "wal.control"), time.Unix(1700000000, 5)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"updated", func(s *store4050, src string) { rsync4054(t, s.d, src, s.dir, false) }},
+		{"updated in place", func(s *store4050, src string) { rsync4054(t, s.d, src, s.dir, true) }},
+		{"updated from a later state", func(s *store4050, src string) { s.later(src); rsync4054(t, s.d, src, s.dir, false) }},
+		{"updated in place from a later state", func(s *store4050, src string) { s.later(src); rsync4054(t, s.d, src, s.dir, true) }},
+		{"moved", func(s *store4050, _ string) {
+			to := s.dir + "-moved"
+			if err := s.d.Rename(s.dir, to); err != nil {
+				t.Fatal(err)
+			}
+			s.dir = to
+		}},
+	}
+	seen, results := map[string]bool{}, map[string]map[string]int{}
+	for _, y := range syncs {
+		base := filepath.Base(y.path)
+		if y.at > open || seen[base] {
+			continue
+		}
+		seen[base] = true
+		for i, c := range changes {
+			for _, after := range []int64{-1, 0} {
+				for _, evict := range []int{0, 2} {
+					if testfw.Layer() == testfw.Short && r.IntN(4) != 0 {
+						continue
+					}
+					t.Run(fmt.Sprintf("%s-%d-%d-%d", base, i, after, evict), func(t *testing.T) {
+						// Without identity a kill in the fsyncs of the names is not noted: a gap that is documented.
+						s := copied4054(t, testfw.Begin(t), false, r.IntN(4) == 0 && (after != 0 || filepath.Ext(base) != "" && base != "wal.d"))
+						src := filepath.Join(filepath.Dir(s.dir), "store")
+						s.life(fault4050{at: y.at, fsync: true, after: after, evict: evict})
+						if !s.fresh {
+							return // the open does not need this fsync
+						}
+						lost := s.evicted
+						c.do(s, src)
+						res := "sound"
+						s.history = append(s.history, c.name)
+						s.life(fault4050{power: true})
+						if s.refused {
+							res = "refused"
+							if !lost {
+								s.copyTo("elsewhere", false)
+								s.life(fault4050{power: true})
+								if s.refused {
+									t.Fatalf("%s: a copy of the refused one is refused too", c.name)
+								}
+								s.finish()
+							}
+						} else {
+							s.finish()
+						}
+						if results[c.name] == nil {
+							results[c.name] = map[string]int{}
+						}
+						results[c.name][res]++
+					})
+				}
+			}
+		}
+	}
+	for _, c := range changes {
+		if results[c.name]["sound"] == 0 {
+			t.Errorf("%s: %v: no copy was opened", c.name, results[c.name])
+		}
+		t.Logf("%s: %v", c.name, results[c.name])
+	}
+}
+
+// later lets the store at src make more commits, and closes it by a kill.
+func (s *store4050) later(src string) {
+	copied := s.dir
+	s.dir, s.fresh = src, false
+	s.life(fault4050{})
+	s.dir, s.fresh = copied, true
+}
+
+// replace4054 writes the file at path anew, with the same content, and renames it over the old
+// one, as rsync does when only the times differ. It syncs nothing.
+func replace4054(t *testing.T, d *simdisk.Disk, path string) {
+	t.Helper()
+	b, err := d.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := d.OpenFile(path+".new", os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(h.Close(), d.Rename(path+".new", path)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCopyOpenedAgainAndAgain: the first open of a copy ends early several times: at any change,
+// or at a failed fsync, seen or not. In between somebody replaces files by equal ones, updates
+// the copy, or moves it, and lost pages may leave the cache. The open that succeeds at last gives
+// a sound store whose commits stay after a power failure; or the copy is refused.
+func TestCopyOpenedAgainAndAgain(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	probe := copied4054(t, env, false, false)
+	syncs, _, open, _ := probe.life(fault4050{power: true})
+	kinds := make([]string, 0, 8) // the names of the files, for the changes
+	for _, k := range pagefile.FileKinds() {
+		kinds = append(kinds, filepath.Join(pagefile.PagesDir, k.String()))
+	}
+	results := map[string]int{}
+	n := 60
+	if testfw.Layer() != testfw.Short {
+		n = 1500
+	}
+	for i := range n {
+		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
+			s := copied4054(t, testfw.Begin(t), false, false)
+			src := filepath.Join(filepath.Dir(s.dir), "store")
+			// Most faults meet one file, so that the opens build on each other's notes.
+			file := kinds[r.IntN(len(kinds))]
+			cuts := 2 + r.IntN(4)
+			for range cuts {
+				f := fault4053{}
+				p := begin4053(env, s.d, f)
+				switch r.IntN(5) {
+				case 0: // killed at any change
+					left := 1 + r.Int64N(open)
+					p.c.FailOn(func(op faultfs.Op) error {
+						switch op.Kind {
+						case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose, faultfs.KindReadDir:
+							return nil
+						}
+						left--
+						if left < 0 {
+							p.dead.Store(true)
+							return errDied3992
+						}
+						return nil
+					})
+				case 1: // killed before a note about the file
+					note := []string{".begun-", ".at-", ".done-"}[r.IntN(3)]
+					p.c.FailOn(func(op faultfs.Op) error {
+						if p.dead.Load() || op.Kind == faultfs.KindMkdirAll && strings.HasPrefix(filepath.Base(op.Path), filepath.Base(file)+note) {
+							p.dead.Store(true)
+							return errDied3992
+						}
+						return nil
+					})
+				default: // an fsync fails, of the file or of anything, and the process ends in it or sees it
+					path := filepath.Join(s.dir, file)
+					if r.IntN(4) == 0 {
+						path = ""
+					}
+					skip, seen, failed := r.IntN(2), r.IntN(2) == 0, false
+					any := syncs[r.IntN(len(syncs))].at
+					count := int64(0)
+					p.c.FailOn(func(op faultfs.Op) error {
+						if p.dead.Load() {
+							return errDied3992
+						}
+						count++
+						if failed {
+							if !seen {
+								p.dead.Store(true)
+								return errDied3992
+							}
+							return nil
+						}
+						if op.Kind == faultfs.KindSync && (op.Path == path || path == "" && count >= any) {
+							if skip > 0 && path != "" {
+								skip--
+								return nil
+							}
+							failed = true
+							s.d.ArmSyncFaultForPath(op.Path)
+						}
+						return nil
+					})
+				}
+				o, err := s.open(t.Context(), p.life3992)
+				p.end(s.d, o)
+				if err == nil {
+					s.fresh = false // it is a store of its own now
+					break
+				}
+				s.history = append(s.history, fmt.Sprintf("open: %.300v", err))
+				if r.IntN(3) == 0 {
+					if s.d.EvictLost(func(string, int64) bool { return r.IntN(4) == 0 }) > 0 {
+						s.evicted = true
+					}
+				}
+				change := r.IntN(8)
+				s.history = append(s.history, fmt.Sprintf("change %d", change))
+				switch change {
+				case 0, 1, 2:
+					replace4054(t, s.d, filepath.Join(s.dir, file))
+				case 3:
+					for _, k := range kinds {
+						replace4054(t, s.d, filepath.Join(s.dir, k))
+					}
+					replace4054(t, s.d, filepath.Join(s.dir, "wal.control"))
+				case 4:
+					rsync4054(t, s.d, src, s.dir, r.IntN(2) == 0)
+				case 5:
+					s.later(src)
+					rsync4054(t, s.d, src, s.dir, r.IntN(2) == 0)
+				case 6:
+					to := s.dir + "m"
+					if err := s.d.Rename(s.dir, to); err != nil {
+						t.Fatal(err)
+					}
+					s.dir = to
+				}
+			}
+			if !s.fresh {
+				results["opened early"]++
+				s.life(fault4050{power: true})
+				s.finish()
+				return
+			}
+			s.life(fault4050{power: true})
+			if s.refused {
+				results["refused"]++
+				return
+			}
+			results["sound"]++
+			s.finish()
+		})
+	}
+	if results["sound"] < n/6 {
+		t.Errorf("%v: too few copies opened to prove anything", results)
+	}
+	t.Logf("%v", results)
 }
 
 func dirExists4054(d *simdisk.Disk, dir string) bool {

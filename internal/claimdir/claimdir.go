@@ -130,7 +130,7 @@ func (d *Dir) begin(again bool) error {
 
 // Finish removes the mark of an unfinished copy. The caller has made the control file of the
 // store durable, and with it the copy complete: the next open removes a mark that stays.
-func (d *Dir) Finish() { _ = d.fsys.Remove(filepath.Join(d.path, pagefile.CopyDir)) }
+func (d *Dir) Finish() { _ = d.dirs.RemoveAll(filepath.Join(d.path, pagefile.CopyDir)) }
 
 // Claim takes dir, whose log will have the base name walBase, and creates it when it is
 // absent; it may hold nothing but the mark of an unfinished copy; its parent must exist. source is the directory of the store to copy. On the
@@ -240,7 +240,10 @@ func (d *Dir) Discard() error {
 		}
 	} else {
 		if len(errs) == 0 {
-			remove(filepath.Join(d.path, pagefile.CopyDir))
+			// With what the open of an earlier copy may have noted in it.
+			if err := d.dirs.RemoveAll(filepath.Join(d.path, pagefile.CopyDir)); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		remove(wal.LockPath(d.wal))
 		if d.made {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	pathpkg "path"
 	"slices"
@@ -2125,13 +2126,7 @@ func (d *Disk) dirExistsLocked(path string) bool {
 	if _, tracked := d.dirs[path]; tracked {
 		return true
 	}
-	prefix := path + "/"
-	for p := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	return false
+	return d.dirHasChildrenLocked(path)
 }
 
 // Remove deletes the file at path. Removing an absent path is a no-op, matching
@@ -2241,7 +2236,9 @@ func (d *Disk) noteRemoveHitLocked(path string) {
 // (see [Disk.Stat]). The caller holds d.mu.
 func (d *Disk) pruneGhostDirEntriesLocked(path string) map[string]bool {
 	var pruned map[string]bool
-	for dp, durable := range d.dirs {
+	dirs := slices.SortedFunc(maps.Keys(d.dirs), func(a, b string) int { return len(b) - len(a) }) // inner ones first
+	for _, dp := range dirs {
+		durable := d.dirs[dp]
 		if durable || (dp != path && !strings.HasPrefix(path, dp+"/")) {
 			continue
 		}
@@ -2260,16 +2257,13 @@ func (d *Disk) pruneGhostDirEntriesLocked(path string) map[string]bool {
 }
 
 // hasSubtreeLocked reports whether any file key sits at dir or under dir + "/",
-// which is what "the directory exists" means in the opaque-key model. The caller
-// holds d.mu.
+// or a directory under it, which is what "the directory exists" means in the
+// opaque-key model. The caller holds d.mu.
 func (d *Disk) hasSubtreeLocked(dir string) bool {
-	prefix := dir + "/"
-	for p := range d.files {
-		if p == dir || strings.HasPrefix(p, prefix) {
-			return true
-		}
+	if _, file := d.files[dir]; file {
+		return true
 	}
-	return false
+	return d.dirHasChildrenLocked(dir)
 }
 
 // RemoveAll deletes path and every file under path/. Removing an absent path is

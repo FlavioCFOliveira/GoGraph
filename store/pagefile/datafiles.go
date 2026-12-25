@@ -28,6 +28,9 @@ const (
 	// CopyDir is an empty directory that marks a store that a backup or a repair is still
 	// writing. Without a WAL control file beside it the copy was never finished.
 	CopyDir = ".unfinished-copy"
+	// UnsyncedDir holds the progress of the first open of a copy while it makes the files and
+	// their names durable.
+	UnsyncedDir = ".unsynced-copy"
 )
 
 // FileKinds lists the six data-file kinds in §3.1 order. It is a fresh array
@@ -361,7 +364,7 @@ func (d *DataFiles) RemoveLeftover() error {
 		return fmt.Errorf("pagefile: open: remove leftover %s: %w", PagesTmpDir, err)
 	}
 	if dirs, ok := d.fsys.(DirFS); ok {
-		for _, name := range [2]string{StagingDir, CopyDir} {
+		for _, name := range [3]string{StagingDir, CopyDir, UnsyncedDir} {
 			// It holds nothing the store needs, so one that stays does not keep the store shut:
 			// the next open tries again.
 			if err := dirs.RemoveAll(filepath.Join(d.store, name)); err != nil {
