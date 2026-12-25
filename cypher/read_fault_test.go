@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -29,6 +31,13 @@ type readFaultFS struct {
 	reads *atomic.Int64
 	hits  *atomic.Int64
 	all   *atomic.Bool
+	who   *failedReaders
+}
+
+// failedReaders keeps the callers of the failed reads.
+type failedReaders struct {
+	mu    sync.Mutex
+	calls [][]string // guarded by mu
 }
 
 type readFaultFile struct {
@@ -51,6 +60,11 @@ func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if f.fs.left.Load() >= 0 && f.fs.left.Add(-1) == -1 || f.fs.all.Load() && f.fs.hits.Load() > 0 {
 		f.fs.hits.Add(1)
+		f.fs.who.mu.Lock()
+		if len(f.fs.who.calls) < 40 {
+			f.fs.who.calls = append(f.fs.who.calls, readers())
+		}
+		f.fs.who.mu.Unlock()
 		return 0, &fs.PathError{Op: "read", Path: "page", Err: syscall.EIO}
 	}
 	return f.File.ReadAt(p, off)
@@ -60,17 +74,23 @@ func (f readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 // statement: by the purger, by the pool that ends the rollback of an earlier statement, or for a
 // block of synthetic keys, which a statement goes on without.
 func readOfTheStore() bool {
-	var pcs [64]uintptr
+	return slices.ContainsFunc(readers(), func(f string) bool {
+		return strings.HasSuffix(f, "/undo.(*Purger).run") || strings.HasSuffix(f, "/undo.(*RollbackPool).work") ||
+			strings.HasSuffix(f, ").NextSynthKeyValue")
+	})
+}
+
+// readers returns the functions of the module that wait for the read that calls it, innermost first.
+func readers() (names []string) {
+	var pcs [96]uintptr
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
 	for {
 		f, more := frames.Next()
-		for _, own := range []string{"/undo.(*Purger).run", "/undo.(*RollbackPool).work", ").NextSynthKeyValue"} {
-			if strings.HasSuffix(f.Function, own) {
-				return true
-			}
+		if strings.Contains(f.Function, "/GoGraph/") {
+			names = append(names, f.Function)
 		}
 		if !more {
-			return false
+			return names
 		}
 	}
 }
@@ -80,9 +100,32 @@ type readFaultStore struct {
 	fs  readFaultFS
 }
 
+// failedReads names, for each failed read since it was last called, who made it, and counts those
+// that the statement needed. It does not need the estimates of the planner, which goes on without
+// an index that it cannot estimate.
+func (s *readFaultStore) failedReads() (who string, needed int) {
+	s.fs.who.mu.Lock()
+	defer s.fs.who.mu.Unlock()
+	var b strings.Builder
+	for _, fs := range s.fs.who.calls {
+		if !slices.ContainsFunc(fs, func(f string) bool { return strings.HasSuffix(f, "/exec.(*PagedPropIndex).CountRange") }) {
+			needed++
+		}
+		b.WriteString("\n\t")
+		for _, f := range fs {
+			f = f[strings.LastIndex(f, "/GoGraph/")+len("/GoGraph/"):]
+			if !strings.HasPrefix(f, "store/page") && !strings.HasPrefix(f, "cypher_test.") {
+				b.WriteString(" < " + f)
+			}
+		}
+	}
+	s.fs.who.calls = nil
+	return b.String(), needed
+}
+
 func openReadFault(t *testing.T, dir string, cache int64, o *cypher.EngineOptions) *readFaultStore {
 	t.Helper()
-	s := &readFaultStore{fs: readFaultFS{pagefile.NewOSFS(nil), new(atomic.Int64), new(atomic.Int64), new(atomic.Int64), new(atomic.Bool)}}
+	s := &readFaultStore{fs: readFaultFS{pagefile.NewOSFS(nil), new(atomic.Int64), new(atomic.Int64), new(atomic.Int64), new(atomic.Bool), new(failedReaders)}}
 	s.fs.left.Store(-1)
 	db, err := store.OpenPaged(dir, store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()},
 		&paged.Options{NoSync: true, FS: s.fs, PageCacheBytes: cache})

@@ -387,22 +387,35 @@ func TestStatementEndsAtFailedPageRead_4065(t *testing.T) {
 		}
 		for _, w := range ways {
 			for _, q := range w.queries {
+				var want []string
+				if w.name != "RunInTx" {
+					rows, _, err := drainFault(w.run(ctx, q, nil))
+					if err != nil {
+						t.Fatalf("%s: %s: %v", w.name, q, err)
+					}
+					want = slices.Sorted(slices.Values(rows)) // another plan gives another order
+				}
 				for _, k := range []int64{0, 6, 12} {
 					s.chill(t)
+					_, _ = s.failedReads() // of an earlier statement
 					s.fs.hits.Store(0)
 					s.fs.all.Store(true)
 					s.fs.left.Store(k)
-					_, _, err := drainFault(w.run(ctx, q, nil))
+					rows, _, err := drainFault(w.run(ctx, q, nil))
 					s.fs.left.Store(-1)
 					s.fs.all.Store(false)
 					hits := s.fs.hits.Load()
+					who, needed := s.failedReads()
 					worst = max(worst, hits)
 					// A statement before may still be rolling back, since its reads failed too.
-					if hits > 0 && !errors.Is(err, syscall.EIO) && !errors.Is(err, cypher.ErrSerializationConflict) {
-						t.Errorf("%s: %s: from read %d on all failed: %v", w.name, q, k, err)
+					if (needed > 0 || err != nil && w.name != "RunInTx") && !errors.Is(err, syscall.EIO) && !errors.Is(err, cypher.ErrSerializationConflict) {
+						t.Errorf("%s: %s: from read %d on all failed: %v; the reads:%s", w.name, q, k, err, who)
+					}
+					if err == nil && w.name != "RunInTx" && !slices.Equal(slices.Sorted(slices.Values(rows)), want) {
+						t.Errorf("WRONG ROWS without an error: %s: %s: from read %d on all failed; the reads:%s", w.name, q, k, who)
 					}
 					if hits > most {
-						t.Errorf("%s: %s: tried %d reads after read %d had failed, want at most %d", w.name, q, hits, k, most)
+						t.Errorf("%s: %s: tried %d reads after read %d had failed, want at most %d; the reads:%s", w.name, q, hits, k, most, who)
 					}
 				}
 			}

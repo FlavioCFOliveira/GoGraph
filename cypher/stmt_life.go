@@ -102,6 +102,10 @@ func (l *stmtLife) check() error {
 // unrevoked after the other snapshot was opened, no id of its rows had a new owner by then, and
 // the other snapshot does not see an owner that came later. A check made before the other
 // snapshot is open proves nothing about the time between the two (rmp #4075).
+//
+// The rows after `CALL { … } IN TRANSACTIONS` also name entities that l never saw, because its
+// batches created them. The check covers those too: l is older than the batches, so while it is
+// not revoked it holds back every deletion made since, and no id is freed by one.
 func (l *stmtLife) checkHandover() error { return l.check() }
 
 // viewErr returns the first read failure recorded on the statement's view, or nil.

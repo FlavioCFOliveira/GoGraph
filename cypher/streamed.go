@@ -8,9 +8,10 @@ package cypher
 // row when Next is called:
 //
 //   - every row is read at the statement's one instant, and is exposed only after
-//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, so a
-//     revocation ends the iteration with ErrSnapshotTooOld and never delivers an
-//     inexact row;
+//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, and the end
+//     of the rows is reported only after the same check, so a revocation ends the
+//     iteration with ErrSnapshotTooOld and never delivers an inexact row or a
+//     result that lacks some;
 //   - the row and byte caps are enforced as rows are produced, so a cap trip ends
 //     the iteration after the rows below the cap (design decision D5);
 //   - the snapshot, the tree and the quota unit are released on exhaustion, on
@@ -179,6 +180,19 @@ func (r *Result) nextStreamed() bool {
 	}
 	r.streamRows++
 	return true
+}
+
+// checkEnd validates the end of a streamed Result that its operator tree reports without an
+// error. The check of each row says nothing of the rows that did not come: a revoked snapshot no
+// longer holds what was deleted since, so the tree finds the end too early, and a read that failed
+// can make a filter drop the last rows. Such an end is an error, not a complete result (rmp #4078).
+func (r *Result) checkEnd() {
+	if r.life == nil || r.life.released || r.rowsErr != nil || r.err() != nil {
+		return
+	}
+	if err := r.life.check(); err != nil {
+		r.rowsErr = fmt.Errorf("cypher: %w", err)
+	}
 }
 
 // endStream releases a streamed Result's lifecycle once its iteration has

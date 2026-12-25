@@ -151,8 +151,14 @@ func (v *ReadView[N, W]) checkRevoked() error {
 // record.Visibility.Resolve applies to the version walk, applied where every
 // read of the view ends. The end of a context, a failed undo store and a closed
 // view, whose slot may have another reader, are reported as they are.
+//
+// A read that ends without an error is checked too: a revoked reader does not find what was
+// deleted since, and the store reports no error for it (rmp #4078).
 func (v *ReadView[N, W]) readErr(err error) error {
-	if err == nil || v.tx != nil || v.closed.Load() ||
+	if err == nil {
+		return v.checkRevoked()
+	}
+	if v.tx != nil || v.closed.Load() ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, undo.ErrFailed) ||
 		!v.g.c.Horizon.SnapshotRevoked(v.snap) {
 		return storeerr.Map(err)
@@ -331,7 +337,8 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 				return
 			}
 		}
-		if err := cur.Err(); err != nil {
+		// The end is reported only when the reader is not revoked, as in [ReadView.Nodes].
+		if err := v.readErr(cur.Err()); err != nil {
 			v.PagedReadFailed(err)
 		}
 	}

@@ -5661,6 +5661,7 @@ func (r *Result) Next() bool {
 		return false
 	}
 	if !r.rsNext() {
+		r.checkEnd()
 		r.endStream()
 		return false
 	}

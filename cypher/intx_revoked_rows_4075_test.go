@@ -3,6 +3,7 @@ package cypher
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -141,6 +142,58 @@ func TestIdsReusedInsideBatch_4075(t *testing.T) {
 		strangers4075(t, e, q)
 		if got := answer4073(t, e, "MATCH (g:G) WHERE g.v RETURN count(g)"); got != "0" {
 			t.Errorf("WRONG DATA WRITTEN: %s: a label of the stranger", q)
+		}
+	}
+}
+
+// TestRowsOfBatchesAfterDeletion_4075: the clauses after the call name nodes that the batches created
+// and another transaction deleted. The snapshot of the first part, older than those nodes, keeps their
+// ids from new ones; once it is revoked, the statement ends.
+func TestRowsOfBatchesAfterDeletion_4075(t *testing.T) {
+	testfw.Begin(t)
+	for _, first := range []string{"UNWIND [1, 2] AS u ", "MATCH (u:N) ", ""} {
+		for _, revoked := range []bool{false, true} {
+			e := seed4073(t)
+			q := first + "CALL { CREATE (x:New {i: 5}) RETURN x } IN TRANSACTIONS RETURN x.i"
+			e.inTxBatchCommittedHookForTest = func(int64) {
+				e.inTxBatchCommittedHookForTest = nil
+				other := NewEngine(e.g)
+				run := func(q string) []string {
+					t.Helper()
+					return rows4072(t, q)(other.RunInTx(context.Background(), q, nil))
+				}
+				ids := run("MATCH (x:New) RETURN id(x)")
+				run("MATCH (x:New) DELETE x")
+				if revoked {
+					portCSetRetention(e.g, 1)
+					for i := 0; portCRevoked(e.g) == 0; i++ {
+						if i == 200_000 {
+							t.Fatal("the snapshot is not revoked")
+						}
+						run("MATCH (n:N {i: 1}) SET n.c = coalesce(n.c, 0) + 1")
+					}
+					portCSetRetention(e.g, 0)
+				}
+				used := false
+				for i := 0; i < 2_000 && !used; i++ {
+					if !revoked && i == 300 { // purge had its time: with a revocation a few rounds do
+						break
+					}
+					for _, id := range run("CREATE (x:Other {i: 999}) RETURN id(x)") {
+						used = used || slices.Contains(ids, id)
+					}
+				}
+				if used != revoked {
+					t.Errorf("%s: revoked %v, an id of the batch used again %v", q, revoked, used)
+				}
+			}
+			got := answer4073(t, e, q)
+			if want := gone4073; !revoked && got != want {
+				t.Errorf("%s: %s, want %s", q, got, want)
+			}
+			if revoked && !strings.Contains(got, mvcc.ErrSnapshotTooOld.Error()) {
+				t.Errorf("%s: %s, want %v", q, got, mvcc.ErrSnapshotTooOld)
+			}
 		}
 	}
 }

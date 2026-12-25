@@ -206,8 +206,8 @@ type CursorConfig[W any] struct {
 	Decode storecsr.WeightDecoder[W]
 	// Revoked, optional, reports whether the snapshot has been revoked by the
 	// undo retention budget. The source validates after reading: each arc and
-	// each Has answer is checked before it is handed on, and a revoked
-	// snapshot ends the iteration with an error wrapping
+	// each Has answer is checked before it is handed on, and so is the end of
+	// the arcs; a revoked snapshot ends the iteration with an error wrapping
 	// mvcc.ErrSnapshotTooOld.
 	Revoked func() bool
 }
@@ -348,6 +348,11 @@ func (s *CursorSource[W]) walk(yield func(Arc[W]) bool) {
 	}
 	if err := s.trav.Err(); err != nil {
 		s.err = s.fail(err)
+		return
+	}
+	// A revoked snapshot can end the arcs too early (rmp #4078).
+	if err := s.validate(); err != nil {
+		s.err = err
 	}
 }
 
