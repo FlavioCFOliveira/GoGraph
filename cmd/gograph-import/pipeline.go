@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -525,6 +526,9 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		if !pending || !bytes.Equal(k, key) {
 			key = append(key[:0], k...)
 			pending = true
+		} else if _, generated := synthkey.Value(string(key)); generated {
+			return fmt.Errorf("nodes file %q has two rows with the key %q, which Cypher generated: every graph numbers its nodes "+
+				"from one, so the rows of two graphs name different nodes and cannot be joined", p.cfg.nodesPath, key)
 		}
 		for cells := rest[seqBytes:]; len(cells) > 0; {
 			col, w := binary.Uvarint(cells)

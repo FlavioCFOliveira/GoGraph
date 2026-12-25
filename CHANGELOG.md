@@ -571,6 +571,12 @@ deprecated before.
   affected (rmp #4026).
 - `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
   `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
+- Two exports joined into one file were read as one graph, and nodes that have nothing in common became one, with the
+  labels of both and the properties of the last. Cypher numbers its nodes from one in every graph (`__cx_1`, ...), so
+  both files hold the same keys. A second node record with such a key is refused with `ErrGeneratedKey`; other keys are
+  merged as before. `ImportStore` refuses such a key also when the store has it, and
+  `gograph-import` two rows of it. Two CSV files that are joined cannot be
+  told apart: see [docs/io.md](docs/io.md#merging-with-the-nodes-of-a-store). Earlier versions are affected (rmp #4070).
 - An import refused files that the export had written without an error. JSON Lines had a limit of 16 MiB for a line on
   the side of the reader only, so a longer value could not be read back; GraphML had one of 65,536 property names, and
   of as many values in one node. Both sides have the same bounds now, 128 MiB for a line or an element, and an export

@@ -26,6 +26,9 @@ var (
 	// ErrUnsupportedWeight reports a store whose weights cannot be decoded
 	// with the graph's weight codec (a weight encoding without a codec).
 	ErrUnsupportedWeight = storeio.ErrUnsupportedWeight
+	// ErrGeneratedKey reports a node key that Cypher generated and that already names another
+	// node, of the store or, except in CSV, of the same input. Nothing was imported.
+	ErrGeneratedKey = storeio.ErrGeneratedKey
 )
 
 // WriteStore streams every node and relationship of the paged store g to w
@@ -236,6 +239,11 @@ func (sw *storeWriter) props(ctx context.Context) error {
 // their labels, "edge" records as one relationship of type
 // paged.DefaultRelType each (missing endpoints created), "property" records as
 // node properties.
+//
+// A node of the input whose key the store has is merged with it: the labels are added, and
+// a property replaces the one of its name. A key that Cypher generated (`__cx_...`) is not
+// merged, because it names another node in every graph: the import fails with
+// [ErrGeneratedKey]. Import such a file into an empty store.
 //
 // The import runs in one write transaction and is atomic: on success every
 // record is committed at once; on any error — a reader guard, a write

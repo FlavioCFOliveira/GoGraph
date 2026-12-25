@@ -141,6 +141,26 @@ properties. The rest is left out without an error:
 None of these formats is a backup: they leave out what is listed here. For a copy of a store use
 [`Opened.BackupDir`](persistence.md#11-backup-and-restore).
 
+## Merging with the nodes of a store
+
+`ImportStore` adds a file to a store that may hold nodes already. **A node of the file whose key the store has is the same
+node:** its labels are added, a property replaces the one of its name, and every relationship of the file is added, also
+when an equal one exists. Importing one file twice therefore gives its relationships twice.
+
+**A file with nodes that Cypher created goes into an empty store.** Cypher gives such a node a key of its own, `__cx_` and
+a number, which starts at one in every graph: the same key in two graphs names two nodes that have nothing in common. An
+import that meets such a key in a store that has it fails with `ErrGeneratedKey` of its package. So does one whose file
+declares such a node twice, as two exports joined into one file do; `ReadInto`, `ReadWithProps`, `BuildStore` and the
+nodes file of `gograph-import` refuse that too (rmp #4070). A key of that form that a program chose itself is treated in the same way.
+
+* The import is one transaction. The refusal can come late in a large file; everything is then rolled back, and no other
+  reader has seen any of it. A process that ends during an import leaves nothing behind either: begin again.
+* **CSV has no records of nodes**, so two CSV exports joined into one file cannot be told from one. Do not join files with
+  generated keys.
+* After an import into an empty store, Cypher gives new nodes keys that the store does not have.
+* To add such data to a store that is in use, give its nodes keys of your own: create them with `lpg.Graph.AddNode` or in
+  a file with other keys.
+
 ## Bounds
 
 **An import with default options reads what an export wrote.** A writer applies the bounds of the readers, and refuses

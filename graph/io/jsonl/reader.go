@@ -256,6 +256,12 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
 				return nil, rows, fmt.Errorf("jsonl row %d: node missing id", rows)
 			}
+			if storeio.IsGeneratedKey(*rec.ID) {
+				if _, repeated := a.Mapper().Lookup(*rec.ID); repeated {
+					metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
+					return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, storeio.RepeatedKeyError(*rec.ID))
+				}
+			}
 			if err := a.AddNode(*rec.ID); err != nil {
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
 				return nil, rows, fmt.Errorf("jsonl row %d: AddNode: %w", rows, err)

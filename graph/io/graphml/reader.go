@@ -436,6 +436,11 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjli
 			return nil
 		},
 		onNode: func(id string) error {
+			if storeio.IsGeneratedKey(id) {
+				if _, repeated := a.Mapper().Lookup(id); repeated {
+					return fmt.Errorf("graphml: %w", storeio.RepeatedKeyError(id))
+				}
+			}
 			if err := a.AddNode(id); err != nil {
 				return fmt.Errorf("graphml: AddNode(%s): %w", storeio.Brief(id), err)
 			}

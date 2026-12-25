@@ -105,6 +105,11 @@ func (b *Builder) node(key string) uint64 {
 
 // AddNode implements [Sink].
 func (b *Builder) AddNode(_ context.Context, key string) error {
+	if IsGeneratedKey(key) {
+		if _, repeated := b.ids[key]; repeated {
+			return RepeatedKeyError(key)
+		}
+	}
 	b.node(key)
 	return nil
 }
