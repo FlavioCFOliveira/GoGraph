@@ -654,7 +654,9 @@ if err := srv.Shutdown(ctx); err != nil {
 ```
 
 `Shutdown` stops accepting new connections and waits for all active connections
-to end. An idle connection ends at once and a running statement is interrupted; a
+to end. A client that connects meanwhile is closed unserved. The stop is final: a
+`Serve` or `ListenAndServe` after it, also one that was about to start, returns
+`server.ErrServerClosed`; a `Serve` that was running returns nil. An idle connection ends at once and a running statement is interrupted; a
 client that does not read the response being sent holds the wait. The wait is the
 **shorter** of the context deadline and a fixed 30 s drain timeout, so a context
 deadline longer than 30 s does not extend it. If the drain does not complete,
@@ -739,7 +741,10 @@ func run() error {
 	if err := srv.Shutdown(shutCtx); err != nil {
 		return err // connections are still open, or the store did not close cleanly
 	}
-	return <-served
+	if err := <-served; !errors.Is(err, server.ErrServerClosed) {
+		return err // nil, or why the server could not listen
+	}
+	return nil // the signal came before the server had started
 }
 ```
 

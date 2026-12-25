@@ -943,10 +943,16 @@ type Server struct {
 	// bookmarks numbers the bookmarks of every session of this Server, and of
 	// no other Server (rmp #3772). Safe for concurrent use.
 	bookmarks *bookmarkSeq
-	cancel    context.CancelFunc     // guarded by mu; stops the accept loop
 	conns     map[*peerConn]struct{} // guarded by mu; every open connection, at most MaxConnections
 	opts      Options
-	wg        sync.WaitGroup
+	// loops holds the accept loops that run, one for each call of Serve, and handlers
+	// counts the goroutines that serve a connection. Both are guarded by mu, and so is
+	// stopping: Shutdown sets it for good before it waits, and neither grows after that.
+	loops    map[*acceptLoop]struct{}
+	handlers int
+	// changed is closed, and forgotten, when a loop or a handler ends. It is guarded by
+	// mu, and nil while nobody waits.
+	changed chan struct{}
 	// drainTimeout is shutdownDrainTimeout, except in tests.
 	drainTimeout time.Duration
 	// closeOnce guards the one-and-only Close of closer: Serve's drained-exit
@@ -958,7 +964,97 @@ type Server struct {
 	closeOnce sync.Once
 	mu        sync.Mutex
 	closing   bool // guarded by mu; closeConns ran, so a late connection closes at once
+	stopping  bool // guarded by mu; see loops
 }
+
+// acceptLoop is a running accept loop: what Shutdown needs to end it.
+type acceptLoop struct {
+	ln     net.Listener
+	cancel context.CancelFunc
+}
+
+// ErrServerClosed is returned by [Server.Serve] and [Server.ListenAndServe] when
+// [Server.Shutdown] was called before them: a server that was shut down serves no more.
+var ErrServerClosed = errors.New("bolt: server closed")
+
+// addLoop registers an accept loop on ln, or reports false when the server is stopping.
+func (s *Server) addLoop(l *acceptLoop) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.loops[l] = struct{}{}
+	s.ln = l.ln
+	s.closing = false
+	return true
+}
+
+// addHandler counts a goroutine that is about to serve a connection, or reports false
+// when the server is stopping: the connection must then be closed. A sync.WaitGroup
+// cannot do this, because its Add must not run beside a Wait that sees zero, and a client
+// can connect at any moment of Shutdown (rmp #4088).
+func (s *Server) addHandler() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.handlers++
+	return true
+}
+
+// endLoop and endHandler undo addLoop and addHandler.
+func (s *Server) endLoop(l *acceptLoop) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.loops, l)
+	s.noteChange()
+}
+
+func (s *Server) endHandler() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.handlers--
+	s.noteChange()
+}
+
+// noteChange wakes those that wait in await. The caller holds mu.
+func (s *Server) noteChange() {
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
+}
+
+// await waits until done, which it calls with mu held, reports true, or until stop is
+// closed. It reports what done said last.
+func (s *Server) await(done func() bool, stop <-chan struct{}) bool {
+	for {
+		s.mu.Lock()
+		if done() {
+			s.mu.Unlock()
+			return true
+		}
+		if s.changed == nil {
+			s.changed = make(chan struct{})
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-stop:
+			s.mu.Lock()
+			met := done() // both may have been ready
+			s.mu.Unlock()
+			return met
+		}
+	}
+}
+
+// noHandlers and noLoops are conditions of await.
+func (s *Server) noHandlers() bool { return s.handlers == 0 }
+func (s *Server) noLoops() bool    { return len(s.loops) == 0 }
 
 // NewServer creates a Server backed by eng. Zero-value Options fields are
 // filled with sensible defaults.
@@ -1053,6 +1149,7 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 		clk:     clock.Real(),
 		closer:  opts.Closer,
 		conns:   make(map[*peerConn]struct{}),
+		loops:   make(map[*acceptLoop]struct{}),
 		txQuota: newTxQuota(opts.MaxOpenTxPerPrincipal),
 		txReg:   newTxRegistry(clock.Real()),
 		inbound: packstream.NewInboundBudget(resolveMaxInboundDecodeBytesReserved(opts.MaxInboundDecodeBytes, enginePageCacheBytes(eng))),
@@ -1107,6 +1204,9 @@ func (s *Server) setClock(clk clock.Clock) {
 // When it stops, Serve gives the active connections the same 30 seconds as
 // [Server.Shutdown] to end, and then closes those that remain.
 //
+// When [Server.Shutdown] was called before, Serve closes ln and returns
+// [ErrServerClosed]. A Shutdown while Serve runs makes it return nil.
+//
 // Once every connection has drained, Serve also closes the owned
 // [Options.Closer] (the store-level teardown owner for the durability stack,
 // typically a *[github.com/FlavioCFOliveira/GoGraph/store.DB]), so stopping
@@ -1114,7 +1214,9 @@ func (s *Server) setClock(clk clock.Clock) {
 // crash-safe order exactly as [Server.Shutdown] does — no checkpoint goroutine
 // or WAL handle outlives Serve. The close happens strictly after the drain, so
 // it can never race an in-flight write, and it is once-guarded, so a
-// subsequent (or concurrent) Shutdown does not close the closer again. A
+// subsequent (or concurrent) Shutdown does not close the closer again. With two
+// calls of Serve on one Server, the first to end closes it under the other: stop
+// such a server with Shutdown, which ends both first. A
 // failed close is returned (joined with any accept error) rather than
 // swallowed. After Serve returns, the durability stack is closed: the Server
 // must not be reused to serve writes again.
@@ -1123,11 +1225,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 	metrics.SetGauge(metricSlotsCapacity, float64(cap(s.sem)))
 	noteSlots(s.sem)
 
-	s.mu.Lock()
-	s.ln = ln
-	s.cancel = cancel
-	s.closing = false
-	s.mu.Unlock()
+	loop := &acceptLoop{ln: ln, cancel: cancel}
+	if !s.addLoop(loop) {
+		cancel()
+		_ = ln.Close() // nobody will accept from it; the error is not actionable
+		return ErrServerClosed
+	}
 
 	// Track the listener-close goroutine so we can wait for it in the deferred
 	// cleanup and avoid spurious goroutine-leak reports.
@@ -1142,11 +1245,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 	defer func() {
 		cancel()       // signals the close goroutine to run
 		closeWG.Wait() // wait for the close goroutine to finish
+		s.endLoop(loop)
 		// Wait for all connection goroutines to finish. A client that does not
 		// read can hold one in a write, so what is left when the drain time ends
 		// is closed (rmp #3990).
 		force := time.AfterFunc(s.drainTimeout, s.closeConns)
-		s.wg.Wait()
+		s.await(s.noHandlers, nil)
 		force.Stop()
 		// Every connection has finished, so no transaction can still be
 		// writing: tear the owned durability stack down in its crash-safe
@@ -1158,8 +1262,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		// (#1351). A close failure must surface, not be swallowed.
 		err = errors.Join(err, s.closeOwned())
 		s.mu.Lock()
-		s.ln = nil
-		s.cancel = nil
+		if s.ln == ln {
+			s.ln = nil
+		}
 		s.mu.Unlock()
 	}()
 
@@ -1239,7 +1344,18 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		// it, because the socket options live on the underlying *net.TCPConn.
 		s.configureKeepAlive(conn)
 
-		s.wg.Add(1)
+		// Directly before the goroutine that calls endHandler: a panic between the
+		// two, of the host's metrics backend for example, would leave a connection
+		// counted that nobody ends, and Serve would wait for it for ever.
+		if !s.addHandler() {
+			// Accepted just before Shutdown closed the listener. Nothing was read
+			// from it, and Shutdown does not wait for it.
+			_ = conn.Close() // the peer learns it from the closed connection
+			incCounter(metricConnClosed)
+			<-s.sem
+			noteSlots(s.sem)
+			return nil
+		}
 		go func(c net.Conn) {
 			defer func() {
 				// Pair the accepted increment: the live-connection gauge is derived
@@ -1249,7 +1365,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 				incCounter(metricConnClosed)
 				<-s.sem
 				noteSlots(s.sem)
-				s.wg.Done()
+				s.endHandler()
 			}()
 			s.handleConn(acceptCtx, c)
 		}(conn)
@@ -1268,10 +1384,14 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	return s.Serve(ctx, ln)
 }
 
-// Shutdown gracefully stops the server: it stops accepting connections and waits
-// for the active ones to end. An idle connection ends at once, and a running
+// Shutdown gracefully stops the server, for good: it stops accepting connections and
+// waits for the active ones to end. An idle connection ends at once, and a running
 // statement is interrupted; a connection whose client does not read the response
-// being sent holds the wait.
+// being sent holds the wait. A client that connects meanwhile is closed unserved.
+//
+// After a nil error no connection is served and none will be: nothing of the server
+// uses the store any more. A Shutdown before [Server.Serve] is not forgotten: Serve then
+// returns [ErrServerClosed].
 //
 // The wait ends when ctx does, and after 30 seconds at the latest. Shutdown then
 // closes every connection that remains and returns an error, without waiting for
@@ -1292,52 +1412,43 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 // swallowed.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	ln := s.ln
-	cancel := s.cancel
+	s.stopping = true
+	loops := make([]*acceptLoop, 0, len(s.loops))
+	for l := range s.loops {
+		loops = append(loops, l)
+	}
 	s.mu.Unlock()
 
-	// Stop the accept loop.
-	if cancel != nil {
-		cancel()
-	}
-	if ln != nil {
+	// Stop the accept loops.
+	for _, l := range loops {
+		l.cancel()
 		// Unblock Accept so the accept loop can observe context cancellation.
-		_ = ln.Close() // close error is not actionable during shutdown
+		_ = l.ln.Close() // close error is not actionable during shutdown
 	}
 
 	// Wait for active connections with a drain timeout.
-	done := make(chan struct{})
-	go pprof.Do(ctx, pprof.Labels("component", "bolt-server-drain"), func(_ context.Context) {
-		s.wg.Wait()
-		close(done)
-	})
-
-	drainTimeout := s.drainTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining < drainTimeout {
-			drainTimeout = remaining
+	wait, cancel := context.WithTimeout(ctx, s.drainTimeout)
+	defer cancel()
+	if !s.await(s.noHandlers, wait.Done()) {
+		s.closeConns()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	}
-
-	select {
-	case <-done:
-		// Every connection has finished, so no transaction can still be
-		// writing: it is now safe to tear the durability stack down in its
-		// crash-safe order (the closer stops the checkpoint goroutine, then
-		// closes the WAL).
-		return s.closeOwned()
-	case <-time.After(drainTimeout):
-		s.closeConns()
 		return errors.New("bolt: shutdown: drain timeout exceeded")
-	case <-ctx.Done():
-		s.closeConns()
-		return ctx.Err()
 	}
+	// Every connection has finished and none can start, so no transaction can still
+	// be writing: it is now safe to tear the durability stack down in its crash-safe
+	// order (the closer stops the checkpoint goroutine, then closes the WAL).
+	err := s.closeOwned()
+	// An accept loop ends as soon as its listener is closed. One whose listener ignores
+	// that is left behind when the time is up: it can only close what it accepts.
+	s.await(s.noLoops, wait.Done())
+	return err
 }
 
 // closeOwned closes the optional store-level teardown owner ([Options.Closer]),
 // if any. It is called only from fully-drained stop paths — Serve's deferred
-// exit cleanup (after its connection WaitGroup drains) and Shutdown's
+// exit cleanup (after its connections have drained) and Shutdown's
 // drain-success branch — where no connection, and therefore no transaction,
 // can still be writing, so the closer's WAL teardown cannot race an in-flight
 // write. A nil closer is a no-op. The close body runs exactly once under
@@ -1382,7 +1493,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// a stack trace, (b) increment a metric counter, and (c) terminate this one
 	// goroutine cleanly. The deferred conn.Close above (registered first, so it
 	// runs after this recover) closes the offending connection; the accept-loop
-	// wrapper's semaphore/WaitGroup release still runs because handleConn
+	// wrapper's release of the semaphore and the count still runs because handleConn
 	// returns normally. We do not swallow-and-continue: the connection dies.
 	//
 	// This guards RECOVERABLE panics only. A Go fatal runtime error (an
@@ -1433,9 +1544,15 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 
 	// Nothing is worth draining before Bolt is spoken, so the server's end closes
 	// a connection in this phase at once instead of waiting for the deadline.
-	stopWatch := context.AfterFunc(ctx, func() { peer.abort(closeShutdown) })
+	aborted := make(chan struct{})
+	stopWatch := context.AfterFunc(ctx, func() {
+		defer close(aborted)
+		peer.abort(closeShutdown)
+	})
 	ver, err := proto.Negotiate(ctx, conn)
-	stopWatch()
+	if !stopWatch() {
+		<-aborted // it runs: do not leave its goroutine behind (rmp #4088)
+	}
 	if err != nil {
 		if isDeadline(err) {
 			peer.note(closeHandshakeTimeout)

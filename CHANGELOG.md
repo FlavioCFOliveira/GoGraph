@@ -566,6 +566,10 @@ deprecated before.
 
 ### Fixed
 
+- Bolt: a client that connected while `Server.Shutdown` waited for the last connections could end the host process with
+  "sync: WaitGroup is reused before previous Wait has returned", or was served by a store that was being closed. Such a
+  client is now closed unserved. A `Shutdown` before `Serve` had started was forgotten; `Serve` now returns the new
+  `server.ErrServerClosed`. Earlier versions are affected (rmp #4088).
 - Adding many new property keys, labels or relationship types takes time in proportion to their number. Each new name
   copied the table of the names known so far. Earlier versions are affected (rmp #4066).
 - A relationship between nodes with many labels cost time and memory for every pair of their labels: in v0.19.0,

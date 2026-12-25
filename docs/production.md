@@ -123,7 +123,14 @@ func run() error {
 	adminServer := &http.Server{Addr: "127.0.0.1:9090", Handler: admin, ReadHeaderTimeout: 5 * time.Second}
 
 	served := make(chan error, 2)
-	go func() { served <- bolt.ListenAndServe(ctx, ":7687"); stop() }()
+	go func() {
+		err := bolt.ListenAndServe(ctx, ":7687")
+		if errors.Is(err, server.ErrServerClosed) { // the signal came first
+			err = nil
+		}
+		served <- err
+		stop()
+	}()
 	go func() {
 		err := adminServer.ListenAndServe()
 		if errors.Is(err, http.ErrServerClosed) {
