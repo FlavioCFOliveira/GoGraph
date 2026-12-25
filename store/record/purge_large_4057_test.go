@@ -112,7 +112,9 @@ func purged4057(t *testing.T, c *paged.Components) {
 			t.Fatalf("the reclaimer stopped: %v", err)
 		}
 		r := c.Reclaimer.Stats()
-		if s := c.Purger.Stats(); s.History == 0 && s.PurgedThrough >= c.Clock.ReadTS() && r.Queued+r.Held == 0 {
+		// The undo pages of a large transaction are freed after its history is gone, a part in
+		// each pass.
+		if s := c.Purger.Stats(); s.History == 0 && s.PurgedThrough >= c.Clock.ReadTS() && r.Queued+r.Held == 0 && c.Undo.LiveUndoBytes() == 0 {
 			return
 		}
 		if time.Now().After(end) {
