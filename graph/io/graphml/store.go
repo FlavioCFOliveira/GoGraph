@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
@@ -162,6 +161,16 @@ func scanStoreSchema(ctx context.Context, src *storeio.Source) (*storeSchema, er
 	}
 	sc.names = sortedNames(sc.keyKinds)
 	sc.ids = assignKeyIDs(sc.names, sc.keyKinds)
+	var budget keyBudget
+	// The keys of the weight and the labels count too.
+	if err := errors.Join(budget.add("w", "edge", "weight", "long"), budget.add(labelsKeyID, "node", "labels", "string")); err != nil {
+		return nil, err
+	}
+	for ref, id := range sc.ids {
+		if err := budget.add(id, "node", ref.name, graphMLAttrType(ref.kind)); err != nil {
+			return nil, err
+		}
+	}
 	return sc, nil
 }
 
@@ -268,6 +277,9 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 		if err := validateXMLText(name); err != nil {
 			return fmt.Errorf("graphml: node id %q: %w", name, err)
 		}
+		if err := checkText("node key", name, name); err != nil {
+			return err
+		}
 		nodeStart := xml.StartElement{Name: xml.Name{Local: "node"},
 			Attr: []xml.Attr{{Name: xml.Name{Local: "id"}, Value: name}}}
 		if err := enc.EncodeToken(nodeStart); err != nil {
@@ -284,6 +296,9 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 			if err := validateXMLText(sv); err != nil {
 				return fmt.Errorf("graphml: node %q property %q: %w", name, p.Key, err)
 			}
+			if err := checkText("property "+storeio.Brief(p.Key)+" of node", name, sv); err != nil {
+				return err
+			}
 			if err := encodeDataElem(enc, schema.ids[keyRef{p.Key, p.Value.Kind()}], sv); err != nil {
 				return err
 			}
@@ -298,6 +313,9 @@ func encodeStoreNodes(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 			}
 			if err := validateXMLText(string(lj)); err != nil {
 				return fmt.Errorf("graphml: node %q labels: %w", name, err)
+			}
+			if err := checkText("label list of node", name, string(lj)); err != nil {
+				return err
 			}
 			if err := encodeDataElem(enc, labelsKeyID, string(lj)); err != nil {
 				return err
@@ -328,7 +346,7 @@ func encodeStoreEdges(ctx context.Context, enc *xml.Encoder, src *storeio.Source
 
 // ImportStore parses a GraphML document from r — the streaming decoder and
 // every guard of [ReadWithPropsCappedCtx]: the maxBytes cap (zero or less
-// disables it), the <key> and <data> count caps and the ctx check every 4096
+// disables it), the [MaxElementBytes] cap, the <key> and <data> caps and the ctx check every 4096
 // edges — and imports it into the open paged store g: each <node> with its
 // labels and typed properties, each <edge> as one relationship of type
 // paged.DefaultRelType with its weight, creating missing endpoints.
@@ -395,15 +413,18 @@ func BuildStore(ctx context.Context, r io.Reader, dir string, maxBytes int64) (i
 	return edges, err
 }
 
-// readDocument is the element fold of [ReadWithPropsCappedCtx] feeding sink.
+// readDocument reads the document into sink, with every guard of
+// [ReadWithPropsCappedCtx], and returns the number of edges.
 func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.Sink) (int, error) {
 	var (
 		keyIndex  map[string]keyDecl
 		weightKey string
 		added     int
 	)
-	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
-		func(keys []keyDecl) error {
+	err := streamGraphMLFirstGraph(ctx, r, maxBytes, &handler{
+		// Keys precede <graph> per the GraphML spec and this package's writer, so the
+		// index is complete before any node or edge.
+		onGraph: func(keys []keyDecl) error {
 			keyIndex = make(map[string]keyDecl, len(keys))
 			for _, k := range keys {
 				keyIndex[k.ID] = k
@@ -411,54 +432,49 @@ func readDocument(ctx context.Context, r io.Reader, maxBytes int64, sink storeio
 			weightKey = findWeightKey(keys)
 			return nil
 		},
-		func(n *nodeElement) error {
-			if err := sink.AddNode(ctx, n.ID); err != nil {
-				return fmt.Errorf("graphml: AddNode(%q): %w", n.ID, err)
-			}
-			for _, d := range n.Data {
-				if d.Key == labelsKeyID {
-					var labels []string
-					if err := jsontext.Unmarshal([]byte(d.Value), &labels); err != nil {
-						return fmt.Errorf("graphml: node %q labels: %w", n.ID, surrogateErr(err))
-					}
-					for _, lbl := range labels {
-						if err := sink.AddLabel(ctx, n.ID, lbl); err != nil {
-							return fmt.Errorf("graphml: node %q SetNodeLabel(%q): %w", n.ID, lbl, err)
-						}
-					}
-					continue
-				}
-				decl, ok := keyIndex[d.Key]
-				if !ok || (d.Key == weightKey && decl.For == "edge") {
-					continue
-				}
-				pv, err := deserialisePropertyValue(decl.AttrType, d.Value)
-				if err != nil {
-					return fmt.Errorf("graphml: node %q key %q: %w", n.ID, decl.AttrName, err)
-				}
-				if err := sink.SetProperty(ctx, n.ID, decl.AttrName, pv); err != nil {
-					return fmt.Errorf("graphml: SetNodeProperty(%q, %q): %w", n.ID, decl.AttrName, err)
-				}
+		onNode: func(id string) error {
+			if err := sink.AddNode(ctx, id); err != nil {
+				return fmt.Errorf("graphml: AddNode(%s): %w", storeio.Brief(id), err)
 			}
 			return nil
 		},
-		func(e *edgeElement) error {
-			var w int64
-			for _, d := range e.Data {
-				if d.Key == weightKey && weightKey != "" {
-					v, err := strconv.ParseInt(d.Value, 10, 64)
-					if err != nil {
-						return fmt.Errorf("graphml: edge (%q,%q) weight %q: %w", e.Source, e.Target, d.Value, err)
+		onData: func(node string, d *dataElement) error {
+			// The reserved key of the node labels (#1793), a JSON array. It is looked at
+			// first, so it works also without its <key> declaration.
+			if d.Key == labelsKeyID {
+				err := jsontext.EachString([]byte(d.Value), func(lbl string) error {
+					if err := sink.AddLabel(ctx, node, lbl); err != nil {
+						return fmt.Errorf("SetNodeLabel(%s): %w", storeio.Brief(lbl), err)
 					}
-					w = v
+					return nil
+				})
+				if err != nil {
+					return fmt.Errorf("graphml: node %s labels: %w", storeio.Brief(node), surrogateErr(err))
 				}
+				return nil
 			}
-			if err := sink.AddEdge(ctx, e.Source, e.Target, w); err != nil {
-				return fmt.Errorf("graphml: AddEdge(%q, %q): %w", e.Source, e.Target, err)
+			// The edge-weight key is a property of the node only when it is declared for
+			// nodes too.
+			decl, ok := keyIndex[d.Key]
+			if !ok || (d.Key == weightKey && decl.For == "edge") {
+				return nil
+			}
+			pv, err := deserialisePropertyValue(decl.AttrType, d.Value)
+			if err != nil {
+				return fmt.Errorf("graphml: node %s key %s: %w", storeio.Brief(node), storeio.Brief(decl.AttrName), err)
+			}
+			if err := sink.SetProperty(ctx, node, decl.AttrName, pv); err != nil {
+				return fmt.Errorf("graphml: SetNodeProperty(%s, %s): %w", storeio.Brief(node), storeio.Brief(decl.AttrName), err)
+			}
+			return nil
+		},
+		onEdge: func(src, dst string, weight int64) error {
+			if err := sink.AddEdge(ctx, src, dst, weight); err != nil {
+				return fmt.Errorf("graphml: AddEdge(%s, %s): %w", storeio.Brief(src), storeio.Brief(dst), err)
 			}
 			added++
 			return nil
 		},
-	)
+	})
 	return added, err
 }

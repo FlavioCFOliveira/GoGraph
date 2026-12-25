@@ -2,6 +2,9 @@ package storeio
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
@@ -11,6 +14,22 @@ import (
 // cache is cleared when it reaches the bound; a miss costs one user-key
 // lookup in the transaction.
 const importKeyCache = 4096
+
+// importKeyCacheBytes is the length of the longest key the cache keeps: 4096 keys of the
+// longest line would take 512 GiB.
+const importKeyCacheBytes = 1 << 10
+
+const (
+	// importBufferBytes bounds the labels and properties an [Importer] holds before it
+	// writes them. Every write of a node copies its record, so a node written once for
+	// each property costs the square of their number: 65,535 integers, a file of
+	// 4.9 MB, took several GB (rmp #4062).
+	importBufferBytes = 16 << 20
+	// importEntryBytes is the charge of one buffered label or property beside its text.
+	importEntryBytes = 64
+	// importBatchOps is the number of operations after which a batch import commits.
+	importBatchOps = 1 << 16
+)
 
 // Sink receives the elements a reader decodes, in input order. [Importer]
 // and [Builder] implement it. A Sink is owned by the reader's goroutine: it
@@ -31,26 +50,57 @@ type Sink interface {
 }
 
 // Importer imports elements into an open paged store in one write
-// transaction: each element is written as it arrives, so the import holds no
-// buffer of pending elements and its RAM is independent of the input's size;
-// the transaction's size is bounded by the store's undo limits on disk (D1a),
-// and an import that exceeds them fails with an error wrapping
+// transaction. Nodes and relationships are written as they arrive; labels and
+// properties are held, up to importBufferBytes, and written together, each node
+// once. So its RAM is independent of the input's size, and what it writes is in
+// proportion to the input when the properties of a node follow one another, as in
+// every export. The transaction's size is bounded by the store's undo limits on disk
+// (D1a), and an import that exceeds them fails with an error wrapping
 // undo.ErrTxUndoLimit (the per-transaction bound) or undo.ErrUndoSpace (the
 // live undo space). [Importer.Commit] publishes every element at once;
 // [Importer.Rollback] discards them all, so an import is all-or-nothing.
 //
 // The transaction is explicit (paged.Graph.Begin): a concurrent writer that
 // holds a version the import must write refuses it at once with an
-// *mvcc.Conflict instead of parking it, since the input cannot be replayed.
+// *mvcc.Conflict instead of parking it, since the input cannot be replayed. A
+// label or property that the store refuses is reported by a later call, or by
+// Commit, with the key of its node.
 //
 // An Importer is owned by one goroutine and is not safe for concurrent use.
-// Its memory is the transaction's own state and a key → node-id cache of at
-// most importKeyCache entries.
+// Its memory is the transaction's own state, the buffer above and a key → node-id
+// cache of at most importKeyCache entries.
 type Importer struct {
 	g   *Graph
 	tx  *paged.Tx[string, int64]
 	ids map[string]uint64
 	ops int
+
+	// held are the labels and properties not yet written, by node id; order has the
+	// ids in the order they came, and heldBytes is the charge of both.
+	held      map[uint64]*heldNode
+	order     []uint64
+	heldBytes int
+
+	batch bool // commit every importBatchOps operations
+	since int  // operations since the last commit of a batch import
+}
+
+// heldNode is what an [Importer] has yet to write to one node.
+type heldNode struct {
+	key    string
+	labels []string
+	props  []paged.Property
+}
+
+// NewBatchImporter returns an Importer that commits as it goes, so the undo limits do not
+// bound the input. A failed import leaves a part behind: g must be the caller's own, to be
+// discarded then.
+func NewBatchImporter(g *Graph) (*Importer, error) {
+	im, err := NewImporter(g)
+	if err == nil {
+		im.batch = true
+	}
+	return im, err
 }
 
 // NewImporter returns an Importer writing into g. The transaction starts at
@@ -59,7 +109,7 @@ func NewImporter(g *Graph) (*Importer, error) {
 	if g == nil {
 		return nil, ErrNilGraph
 	}
-	return &Importer{g: g, ids: make(map[string]uint64, importKeyCache)}, nil
+	return &Importer{g: g, ids: make(map[string]uint64, importKeyCache), held: make(map[uint64]*heldNode)}, nil
 }
 
 // Ops returns the number of element operations written so far in the
@@ -69,25 +119,31 @@ func (im *Importer) Ops() int { return im.ops }
 // AddNode implements [Sink].
 func (im *Importer) AddNode(ctx context.Context, key string) error {
 	_, err := im.node(ctx, key)
-	return im.count(err)
+	return im.count(ctx, err)
 }
 
 // AddLabel implements [Sink].
 func (im *Importer) AddLabel(ctx context.Context, key, label string) error {
-	id, err := im.node(ctx, key)
-	if err == nil {
-		_, err = im.tx.AddLabel(ctx, id, label)
+	if err := lpg.CheckToken("node label", label); err != nil {
+		return err
 	}
-	return im.count(err)
+	n, err := im.hold(ctx, key, len(label))
+	if err == nil {
+		n.labels = append(n.labels, label)
+	}
+	return im.count(ctx, err)
 }
 
 // SetProperty implements [Sink].
 func (im *Importer) SetProperty(ctx context.Context, key, name string, v lpg.PropertyValue) error {
-	id, err := im.node(ctx, key)
-	if err == nil {
-		err = im.tx.SetNodeProperty(ctx, id, name, v)
+	if err := lpg.CheckToken("property key", name); err != nil {
+		return err
 	}
-	return im.count(err)
+	n, err := im.hold(ctx, key, len(name)+valueBytes(v))
+	if err == nil {
+		n.props = append(n.props, paged.Property{Key: name, Value: v})
+	}
+	return im.count(ctx, err)
 }
 
 // AddEdge implements [Sink].
@@ -100,15 +156,101 @@ func (im *Importer) AddEdge(ctx context.Context, src, dst string, w int64) error
 	if err == nil {
 		_, err = im.tx.CreateRel(ctx, s, d, paged.DefaultRelType, w, nil)
 	}
-	return im.count(err)
+	return im.count(ctx, err)
 }
 
-// count records one written operation when err is nil and returns err.
-func (im *Importer) count(err error) error {
-	if err == nil {
-		im.ops++
+// count records one operation when err is nil, writes the buffer once it is full and
+// commits a full batch.
+func (im *Importer) count(ctx context.Context, err error) error {
+	if err != nil {
+		return err
 	}
-	return err
+	im.ops++
+	im.since++
+	full := im.batch && im.since >= importBatchOps
+	if im.heldBytes >= importBufferBytes || full {
+		if err := im.flush(ctx); err != nil {
+			return err
+		}
+	}
+	if !full || im.tx == nil {
+		return nil
+	}
+	tx := im.tx
+	im.tx, im.since = nil, 0
+	return tx.Commit(ctx)
+}
+
+// hold returns the buffered writes of the node keyed key, creating the node when missing,
+// and charges one entry with size bytes of text.
+func (im *Importer) hold(ctx context.Context, key string, size int) (*heldNode, error) {
+	id, err := im.node(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	n, ok := im.held[id]
+	if !ok {
+		n = &heldNode{key: key}
+		im.held[id] = n
+		im.order = append(im.order, id)
+		im.heldBytes += importEntryBytes + len(key)
+	}
+	im.heldBytes += importEntryBytes + size
+	return n, nil
+}
+
+// flush writes the buffered labels and properties: each node once for its labels and once
+// for its properties.
+func (im *Importer) flush(ctx context.Context) error {
+	for _, id := range im.order {
+		n := im.held[id]
+		var err error
+		if len(n.labels) > 0 {
+			_, err = im.tx.AddLabels(ctx, id, n.labels)
+		}
+		if err == nil && len(n.props) > 0 {
+			err = im.tx.SetNodeProperties(ctx, id, n.props)
+		}
+		if err != nil {
+			return fmt.Errorf("node %s: %w", Brief(n.key), err)
+		}
+	}
+	im.drop()
+	return nil
+}
+
+// drop forgets the buffer.
+func (im *Importer) drop() {
+	clear(im.held)
+	clear(im.order)
+	im.order, im.heldBytes = im.order[:0], 0
+}
+
+// valueBytes estimates the memory of v.
+func valueBytes(v lpg.PropertyValue) int {
+	if s, ok := v.String(); ok {
+		return len(s)
+	}
+	if b, ok := v.Bytes(); ok {
+		return len(b)
+	}
+	n := 0
+	if l, ok := v.List(); ok {
+		for _, e := range l {
+			n += 24 + valueBytes(e)
+		}
+	}
+	return n
+}
+
+// Brief quotes s for an error, cut when it is long: a key or a value has no limit that a
+// message could bear.
+func Brief(s string) string {
+	const most = 64
+	if len(s) <= most {
+		return strconv.Quote(s)
+	}
+	return fmt.Sprintf("%q... (%d bytes)", s[:most], len(s))
 }
 
 // Commit commits the import's transaction: every element becomes visible at
@@ -117,6 +259,10 @@ func (im *Importer) count(err error) error {
 func (im *Importer) Commit(ctx context.Context) error {
 	if im.tx == nil {
 		return nil
+	}
+	err := im.flush(ctx)
+	if err != nil {
+		return errors.Join(err, im.Rollback(ctx))
 	}
 	tx := im.tx
 	im.tx = nil
@@ -135,6 +281,7 @@ func (im *Importer) Rollback(ctx context.Context) error {
 	tx := im.tx
 	im.tx = nil
 	clear(im.ids)
+	im.drop()
 	im.ops = 0
 	return tx.Rollback(context.WithoutCancel(ctx))
 }
@@ -155,6 +302,9 @@ func (im *Importer) node(ctx context.Context, key string) (uint64, error) {
 	id, _, err := im.tx.MergeNode(ctx, key)
 	if err != nil {
 		return 0, err
+	}
+	if len(key) > importKeyCacheBytes {
+		return id, nil
 	}
 	if len(im.ids) >= importKeyCache {
 		clear(im.ids)

@@ -10,6 +10,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
@@ -114,11 +115,6 @@ func (b *Builder) AddLabel(_ context.Context, key, label string) error {
 		return err
 	}
 	n := &b.nodes[b.node(key)-pagefile.FirstID]
-	for _, l := range n.labels {
-		if l == label {
-			return nil
-		}
-	}
 	n.labels = append(n.labels, label)
 	return nil
 }
@@ -130,12 +126,6 @@ func (b *Builder) SetProperty(_ context.Context, key, name string, v lpg.Propert
 		return err
 	}
 	n := &b.nodes[b.node(key)-pagefile.FirstID]
-	for i := range n.props {
-		if n.props[i].Key == name {
-			n.props[i].Value = v
-			return nil
-		}
-	}
 	n.props = append(n.props, bulk.Property{Key: name, Value: v})
 	return nil
 }
@@ -199,7 +189,7 @@ func (b *Builder) nodeSeq() iter.Seq2[*bulk.Node, error] {
 				yield(nil, err)
 				return
 			}
-			n = bulk.Node{Key: key, Labels: src.labels, Props: src.props}
+			n = bulk.Node{Key: key, Labels: distinctLabels(src.labels), Props: lastProps(src.props)}
 			if !yield(&n, nil) {
 				return
 			}
@@ -207,6 +197,39 @@ func (b *Builder) nodeSeq() iter.Seq2[*bulk.Node, error] {
 			*src = builderNode{}
 		}
 	}
+}
+
+// distinctLabels removes the repeated labels of a node in place. It is done once for each
+// node: a search at each addition would cost the square of their number.
+func distinctLabels(labels []string) []string {
+	if len(labels) < 2 {
+		return labels
+	}
+	seen := make(map[string]struct{}, len(labels))
+	return slices.DeleteFunc(labels, func(l string) bool {
+		_, dup := seen[l]
+		seen[l] = struct{}{}
+		return dup
+	})
+}
+
+// lastProps keeps the last value of each property of a node, at the place of the first, in
+// place, as [distinctLabels] does.
+func lastProps(props []bulk.Property) []bulk.Property {
+	if len(props) < 2 {
+		return props
+	}
+	at := make(map[string]int, len(props))
+	kept := props[:0]
+	for _, p := range props {
+		if i, ok := at[p.Key]; ok {
+			kept[i].Value = p.Value
+			continue
+		}
+		at[p.Key] = len(kept)
+		kept = append(kept, p)
+	}
+	return kept
 }
 
 // relSeq yields the spooled relationships in input order.

@@ -204,7 +204,7 @@ func (b *builder) nextSchemaID() (uint32, error) {
 // allocTree returns the next user tree id.
 func (b *builder) allocTree() (uint32, error) {
 	if b.nextTree >= btree.MaxTrees {
-		return 0, fmt.Errorf("%w: more than %d backing trees", ErrInvalidInput, btree.MaxTrees-btree.FirstUserTree)
+		return 0, fmt.Errorf("%w: more than %d indexes and UNIQUE constraints, the most a store holds", ErrInvalidInput, btree.MaxTrees-btree.FirstUserTree)
 	}
 	id := b.nextTree
 	b.nextTree++

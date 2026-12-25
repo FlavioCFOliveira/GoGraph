@@ -43,6 +43,21 @@ with `migrate.ErrNotFound`.
 | No `<store>.v2-backup` exists beside a non-paged `<store>` | The backup of an earlier migration must be moved away first. | `migrate.ErrBackupExists` |
 | Free disk space | See [Disk space](#disk-space). | `migrate.ErrInsufficientSpace` |
 
+### Limits of the new store
+
+v0.19.0 did not have these limits, so a store of it can be beyond them. The migration then stops, and the source stays as
+it is. Correct the store with v0.19.0, take a checkpoint, and migrate again.
+
+| What the old store can hold | Limit of the new one | When the migration stops |
+|---|---|---|
+| Indexes and UNIQUE constraints together | 4,080 | At the gate, before anything is converted, with `migrate.ErrTooManyIndexes`: the error says how many to drop |
+| Labels of one node | 65,535 | During the build, with `bulk.ErrInvalidInput` |
+| A label, relationship type or property name that is not valid UTF-8, which only the Go API could write | none | During the build, with `bulk.ErrInvalidInput`. Rename it |
+| Two values of one instant with different offsets under a UNIQUE constraint | one of them | During the build, with the values in the error ([`cypher.md`](cypher.md#declared-divergence-datetime-and-time-are-equal-by-instant)) |
+
+The size of a value is not limited by `-memory-mib`: a value larger than the buffers goes through a file in the scratch
+directory. While it is copied it is in memory, with a few times its size, beside the budget.
+
 ### Disk space
 
 The gate estimates the space from the snapshot size (the sum of the manifest's
@@ -168,7 +183,8 @@ text, and `errors.Is` matches it.
 | `ErrTailChanged` | The replay read a different tail than the gate scan: the source changed during the run. | Ensure nothing writes the store; rerun. |
 | `ErrLogMismatch` | A transaction of the log cannot be applied to what the snapshot holds. The snapshot is damaged or belongs to another state of the store. | Nothing is migrated. Bring back a copy of the store whose snapshot and log belong together. |
 | `ErrLegacyMirrorConflict` | A legacy undirected edge holds different values in its two directions. | Nothing is migrated; the tool offers no repair. |
-| `ErrBudget` | A sort buffer, a single record, or the staged store's page cache, WAL buffer and replay headroom do not fit `-memory-mib`. | Raise `-memory-mib`. |
+| `ErrTooManyIndexes` | The store has more indexes and UNIQUE constraints than the new one can hold. | See [Limits of the new store](#limits-of-the-new-store). |
+| `ErrBudget` | A sort buffer, or the staged store's page cache, WAL buffer and replay headroom do not fit `-memory-mib`. | Raise `-memory-mib`. |
 | `ErrSourceInvalid` | Content that cannot be carried over faithfully: a record the snapshot decoder skips, a duplicate node id, an unknown schema kind, a weight of the wrong width, a special file. | Nothing is migrated. |
 | `ErrScratchCorrupt` | A scratch file did not read back as written. | Check the scratch device; rerun. |
 

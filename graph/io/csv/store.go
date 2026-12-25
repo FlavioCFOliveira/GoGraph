@@ -146,6 +146,9 @@ func (rw *rowWriter) write(srcCell, dstCell string, weight int64) error {
 		dstCell = sanitizeFormulaCell(dstCell)
 		weightCell = sanitizeFormulaCell(weightCell)
 	}
+	if err := rw.opts.checkRecord(srcCell, dstCell, weightCell); err != nil {
+		return err
+	}
 	c := rw.opts.Comment
 	if startsWithRune(srcCell, c) || startsWithRune(dstCell, c) || startsWithRune(weightCell, c) ||
 		(rw.written == 0 && strings.HasPrefix(srcCell, bom)) {
@@ -185,7 +188,8 @@ func (rw *rowWriter) flush() error {
 }
 
 // ImportStore reads a CSV edge list from r — the format and every guard of
-// [ReadIntoCtx]: the opts.MaxBytes and opts.MaxRecordBytes caps, the BOM strip, the
+// [ReadIntoCtx]: the opts.MaxBytes cap (its default is no limit here), the
+// opts.MaxRecordBytes cap, the BOM strip, the
 // per-record field guard and the ctx check every 4096 rows — and imports it into the open
 // paged store g: each row creates its missing endpoints and one relationship
 // of type paged.DefaultRelType with the row's weight.
@@ -205,6 +209,9 @@ func (rw *rowWriter) flush() error {
 // writer of g; the import is serialisable against them.
 func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64], opts Options) (int, error) {
 	defer metrics.Time("graph.io.csv.ImportStore").Stop()
+	if opts.MaxBytes == DefaultMaxBytes {
+		opts.MaxBytes = 0 // it bounds memory, which does not grow with the input here
+	}
 	im, err := storeio.NewImporter(g)
 	if err != nil {
 		return 0, err

@@ -15,8 +15,8 @@
 //     relationship id) with their int64 weights
 //     decoded by the store's own weight codec,
 //     each node's labels and properties sorted by name;
-//   - [Importer]: an all-or-nothing import into an open store, written as
-//     the elements arrive into one write transaction;
+//   - [Importer]: an all-or-nothing import into an open store in one write
+//     transaction, which writes the labels and properties of a node together;
 //   - [Builder]: an import into a new store directory through the paged bulk
 //     builder (store/bulk.Build).
 //
@@ -30,8 +30,8 @@
 // # Resources
 //
 // A Source holds one snapshot and a fixed set of pooled cursors: its memory is
-// independent of the graph's size. An Importer buffers no element: its RAM
-// is a bounded key cache, and its transaction's size is bounded by the
+// independent of the graph's size. An Importer holds a bounded
+// buffer of labels and properties and a bounded key cache, and its transaction's size is bounded by the
 // store's undo space on disk. A Builder holds the key → node-id map and the
 // nodes' labels and properties in RAM — bounded by the input byte cap of the
 // calling reader — and spools relationships to a temporary file (mode 0600)

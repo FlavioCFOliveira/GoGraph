@@ -132,13 +132,48 @@ properties. The rest is left out without an error:
 - **CSV import** reads the first three columns of a row and ignores the others.
 - **CSV line ends** are LF or CR LF. A file with a CR outside quotes that no LF follows is refused with
   `csv.ErrBareCR`; `gograph-import` refuses it too.
-- **CSV records** of more than 16 MiB are refused with `csv.ErrRecordTooLarge`; `csv.Options.MaxRecordBytes` and
-  `gograph-import -max-record` set another limit. A quote that is never closed ends there, and the error names its line.
 - **GraphML import** ignores the `<data>` of an edge other than its weight, a
   `<data>` whose key has no `<key>` before the `<graph>`, the `<default>` of a
   key, and every `<graph>` after the first. An unknown `attr.type` is read as a
   string.
 - **JSON Lines import** ignores fields it does not know.
+
+None of these formats is a backup: they leave out what is listed here. For a copy of a store use
+[`Opened.BackupDir`](persistence.md#11-backup-and-restore).
+
+## Bounds
+
+**An import with default options reads what an export wrote.** A writer applies the bounds of the readers, and refuses
+what they would refuse with the same typed error, which names the node and the property (rmp #4062). An export that
+returns an error is not complete: do not keep its output.
+
+| Bound | Value | Writer and reader fail with |
+|---|---|---|
+| JSON Lines: one line, that is one value, one key with its labels, or the two keys of an edge | 128 MiB (`jsonl.MaxLineBytes`) | `jsonl.ErrLineTooLong` |
+| GraphML: one value, one label list, or the keys in one tag, as XML text | 128 MiB (`graphml.MaxElementBytes`) | `graphml.ErrElementTooLarge` |
+| GraphML: memory of the `<key>` declarations, one for each property name and kind | 128 MiB, some 400,000 names of 20 bytes | `graphml.ErrTooManyKeys` |
+| GraphML: `<data>` of one element | 65,536, or the number of declared keys and one more when that is higher | `graphml.ErrTooManyData` (reader only: no export has more) |
+| CSV: one row | 16 MiB (`csv.Options.MaxRecordBytes`, on both sides) | `csv.ErrRecordTooLarge` |
+| CSV: cells of one row | 65,536 | `csv.ErrTooManyFields` (reader only: an export has 3) |
+| List value: levels, and text | 64; 64 MiB | `ErrPropertyNestingTooDeep`, `ErrPropertyValueTooLarge`; the JSON Lines reader `ErrListTooDeep` |
+
+The store holds values and keys up to 4 GiB, so an export can refuse one. The text can be longer than the value: JSON
+takes 6 bytes for a control character, XML 5 for a quote, base64 4 for 3 bytes. A reader holds one line or element and
+its decoded values, a small multiple of the bound. A quote that is never closed ends a CSV row at its bound, and the
+error names its line.
+
+**Size of the whole input.** What builds the graph in memory has a ceiling, because the input's size bounds the memory:
+128 MiB for `graphml.ReadInto`, `csv.ReadInto` and `csv.BuildStore`, 1 GiB for `jsonl.ReadInto` (`DefaultMaxBytes` of
+each package). A larger export needs a higher one: the `Capped` functions and `csv.Options.MaxBytes` take it. The others
+have none by default: `ReadWithProps`, which builds its graph on disk under `$TMPDIR`, and `ImportStore`. For input from
+an untrusted source, give them one, or it can fill the disk. `BuildStore` of GraphML and JSON Lines takes `maxBytes`
+and holds the nodes in memory until it writes the store.
+
+**Size of an import.** `ImportStore` runs in one transaction, so `MaxTxUndoBytes` (2 GiB by default) bounds it: a larger
+file fails with `undo.ErrTxUndoLimit`, and nothing is imported. Raise the option, or use `BuildStore`. It writes the
+labels and the properties of a node together when they follow one another in the file, as in every export.
+
+`gograph-import` reads rows of up to 16 MiB (`-max-record` sets another limit) and 262,144 columns.
 
 A number in text is read as the nearest `float64`. The three spellings of a
 non-finite float stand for one NaN and two infinities, so the payload bits of a
@@ -213,15 +248,9 @@ GraphML with `attr.type="point"`. Both readers parse it back to the same value
 
 Both encoders serialise a list (`PropList`) property as a JSON array of
 `[kind, value]` pairs, embedding each nested level as a re-escaped JSON
-string. The escaping makes the serialised size grow by roughly a factor of
-four per nesting level, so to keep the writer's memory bounded each encoder
-fails fast — rather than exhausting memory — when a single property value
-either nests deeper than **128 levels** (`ErrPropertyNestingTooDeep`) or
-serialises to more than **64 MiB** (`ErrPropertyValueTooLarge`). Realistic
-list properties are orders of magnitude below both limits; the guards exist
-solely to reject pathological values that would otherwise OOM or hang the
-writer (the `WriteWithProps` call returns the typed error and writes
-nothing further for that graph).
+string, so its text at least doubles with each level. A writer refuses a list
+nested deeper than **64 levels** (`ErrPropertyNestingTooDeep`) or with more than
+**64 MiB** of text (`ErrPropertyValueTooLarge`).
 
 ## Tooling compatibility matrix
 

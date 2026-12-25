@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/snapshot"
@@ -83,4 +84,30 @@ func buildIndexes(rs []legacylog.IndexRecord) ([]bulk.IndexDef, error) {
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+// maxTrees is the number of indexes and UNIQUE constraints that a paged store holds: each
+// has a B+tree of its own. The lookup index of relationship types has none.
+const maxTrees = int(btree.MaxTrees) - int(btree.FirstUserTree)
+
+// checkIndexCount refuses a store with more indexes than the new one can hold. The previous
+// engine had no limit.
+func checkIndexCount(t *TailReport) error {
+	n := 0
+	for _, r := range t.Indexes {
+		if r.Kind != txn.IndexKindRelLookup {
+			n++
+		}
+	}
+	for _, r := range t.Constraints {
+		if r.Kind == txn.ConstraintUnique {
+			n++
+		}
+	}
+	if n <= maxTrees {
+		return nil
+	}
+	return fmt.Errorf("%w: %d indexes and UNIQUE constraints, and the new store holds %d; nothing was converted. "+
+		"Open the store with GoGraph v0.19.0, drop at least %d of them, take one checkpoint, then migrate; see docs/migration-v1.md",
+		ErrTooManyIndexes, n, maxTrees, n-maxTrees)
 }

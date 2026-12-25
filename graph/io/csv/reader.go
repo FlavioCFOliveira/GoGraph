@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
@@ -70,7 +71,10 @@ const DefaultMaxRecordBytes = csvguard.DefaultRecordBytes
 type Options struct {
 	// MaxBytes caps the number of bytes read from the input before the
 	// reader fails with [ErrInputTooLarge]. [DefaultOptions] sets it to
-	// [DefaultMaxBytes].
+	// [DefaultMaxBytes], which bounds the memory of the functions that hold the
+	// graph, or its keys, in memory: [ReadInto], [ReadIntoCtx] and [BuildStore].
+	// [ImportStore] does not, so it takes that value for no limit; any other
+	// positive value binds it too (rmp #4062).
 	//
 	// SECURITY: a value of zero or less DISABLES the cap entirely, so the
 	// reader will consume unbounded input. Because the zero value of an
@@ -82,7 +86,8 @@ type Options struct {
 	// fully trust.
 	MaxBytes int64
 	// MaxRecordBytes caps the bytes of one record, which may span lines within
-	// quotes; a longer one fails with [ErrRecordTooLarge]. 0 selects
+	// quotes; a longer one fails with [ErrRecordTooLarge], in a writer as in a
+	// reader, so that no export holds a row that its import refuses. 0 selects
 	// [DefaultMaxRecordBytes], a negative value disables the cap.
 	MaxRecordBytes int64
 	// Delimiter is the column separator; defaults to ','.
@@ -121,6 +126,26 @@ func (o *Options) limits() csvguard.Limits {
 		return csvguard.Limits{}
 	}
 	return csvguard.Limits{RecordBytes: o.MaxRecordBytes}
+}
+
+// checkRecord refuses a row that a reader with the same options would find too large. It
+// takes every cell for quoted, some bytes more than the row may need.
+func (o *Options) checkRecord(cells ...string) error {
+	limit := o.limits().RecordBytes
+	n := 0
+	for _, c := range cells {
+		n += len(c) + 2 + utf8.UTFMax
+	}
+	if limit <= 0 || 2*int64(n) <= limit {
+		return nil
+	}
+	for _, c := range cells {
+		n += strings.Count(c, `"`)
+	}
+	if int64(n) > limit {
+		return fmt.Errorf("%w: a row of %d bytes, at most %d (Options.MaxRecordBytes)", ErrRecordTooLarge, n, limit)
+	}
+	return nil
 }
 
 // DefaultOptions returns the minimal config: comma delimiter, '#'

@@ -162,18 +162,16 @@ func TestSec_IO_JSONLReadByteCapBoundary(t *testing.T) {
 }
 
 // TestSec_IO_JSONLReadLineTooLong pins the per-line scanner cap: a single
-// line longer than the 16 MiB token limit surfaces the typed ErrLineTooLong
+// line longer than MaxLineBytes surfaces the typed ErrLineTooLong
 // sentinel rather than a generic failure or OOM. The input is produced by a
-// streaming reader so the test process never itself holds 16 MiB of crafted
-// bytes in one buffer beyond what the scanner reads.
+// streaming reader so the test process never itself holds the line in a buffer
+// beyond what the scanner reads.
 func TestSec_IO_JSONLReadLineTooLong(t *testing.T) {
 	t.Parallel()
 
-	// One line of 'x' bytes, no newline, longer than the 16 MiB scanner
-	// token cap. A streaming reader emits it without us materialising a
-	// 16 MiB Go string literal. The byte cap is disabled (0) so the line
+	// One line of 'x' bytes, no newline, longer than the line cap. The byte cap is disabled (0) so the line
 	// cap is the boundary under test, not the aggregate cap.
-	const over = (16 << 20) + 1024
+	const over = jsonl.MaxLineBytes + 1024
 	r := &secIORepeatReader{b: 'x', remaining: over}
 
 	defer func() {
@@ -201,7 +199,7 @@ func TestSec_IO_JSONLReadLineTooLong(t *testing.T) {
 // The defence is structural: because each level embeds the inner level as a
 // JSON *string*, every level must JSON-escape the one below it, so the wire
 // size grows ~4x per level. A nesting depth deep enough to threaten the Go
-// stack would need a payload far larger than the 16 MiB per-line scanner cap
+// stack would need a payload far larger than the per-line cap
 // and the byte cap, so the reader rejects the line (ErrLineTooLong /
 // ErrInputTooLarge) long before the recursion can exhaust the stack. This
 // test builds the largest nested value that still fits comfortably under the
@@ -210,7 +208,7 @@ func TestSec_IO_JSONLReadWellFormedNestedListBounded(t *testing.T) {
 	t.Parallel()
 
 	// Build a valid nested list value. depth 12 yields a wire payload on the
-	// order of a megabyte (4x per level), still safely under the 16 MiB line
+	// order of a megabyte (4x per level), still safely under the line
 	// cap, and proves the recursion runs and unwinds without crashing.
 	const depth = 12
 	v := "[]"

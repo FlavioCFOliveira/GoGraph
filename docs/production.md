@@ -316,8 +316,9 @@ the [CHANGELOG](../CHANGELOG.md). Identifiers from `id()` change.
 | Undo records | 8 GiB (`UndoSpaceLimit`); one transaction 2 GiB (`MaxTxUndoBytes`) | [persistence.md §3.1](persistence.md#31-options) |
 | Text of a statement | 1 MiB; 20,000 steps; 2,000 levels of an expression | [cypher.md](cypher.md#statement-size) |
 | Result of a statement | 10,000,000 rows, 1 GiB | [cypher.md](cypher.md#resource-budgets) |
+| Labels of one node | 65,535 | [migration-v1.md](migration-v1.md#limits-of-the-new-store) |
 | Label, type, property name | 65,535 bytes | [bolt.md](bolt.md#common-error-codes) |
-| Constraints and indexes | one label and one property; no relationship constraints | [cypher.md](cypher.md) |
+| Constraints and indexes | one label and one property; no relationship constraints; 4,080 indexes and UNIQUE constraints together | [cypher.md](cypher.md) |
 | Users | one check of name and password; no roles | [bolt.md](bolt.md) |
 | Encryption of the files | none; use an encrypted disk | no package implements it |
 | Platforms | Windows and 32-bit systems are not supported | [semver.md](semver.md#supported-platforms) |

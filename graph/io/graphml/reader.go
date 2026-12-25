@@ -15,13 +15,14 @@ import (
 	"strconv"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // DefaultMaxBytes is the default ceiling, in bytes, on the amount of
-// input the default read entry points will consume before failing with
-// [ErrInputTooLarge]. It guards against memory exhaustion from untrusted
-// documents (a crafted multi-gigabyte GraphML file, for example). The
+// input that [ReadInto] and [ReadIntoCtx] consume before failing with
+// [ErrInputTooLarge]. They build the whole graph in memory, so its size bounds
+// theirs. [ReadWithProps] builds a graph on disk and has no such ceiling. The
 // capped variants ([ReadIntoCappedCtx], [ReadWithPropsCappedCtx]) accept
 // an explicit ceiling; a value of zero or less disables the cap.
 //
@@ -37,9 +38,9 @@ import (
 // tiny <edge/>/<node/>/<key/> tags then forced 2.2–3.4 GiB of transient heap.
 // See ReadIntoCappedCtx.) [encoding/xml] still does not bound the size of a
 // single token, so a pathological oversized token (an unterminated attribute
-// value or chardata run) is buffered up to maxBytes with the decoder's usual
-// ~3–4× working-set factor; that single-token transient — not a whole-document
-// DOM — is now the worst case.
+// value or chardata run) is buffered up to [MaxElementBytes], or maxBytes when that is
+// lower, with the decoder's usual ~3–4× working-set factor; that single-token
+// transient — not a whole-document DOM — is the worst case.
 //
 // DefaultMaxBytes is set to 128 MiB. Callers importing larger trusted
 // documents pass an explicit ceiling to the capped variants; callers parsing
@@ -62,60 +63,27 @@ type keyDecl struct {
 	AttrType string `xml:"attr.type,attr"`
 }
 
-// nodeElement mirrors a <node> element. Data carries any <data> children
-// for typed-property support (see [ReadWithPropsCtx]).
-type nodeElement struct {
-	ID   string        `xml:"id,attr"`
-	Data []dataElement `xml:"data"`
-}
-
 // dataElement mirrors a <data key="..."> with text content.
 type dataElement struct {
 	Key   string `xml:"key,attr"`
 	Value string `xml:",chardata"`
 }
 
-// edgeElement mirrors an <edge>.
-type edgeElement struct {
-	Source string        `xml:"source,attr"`
-	Target string        `xml:"target,attr"`
-	Data   []dataElement `xml:"data"`
-}
-
-// The reader streams the document with dec.Token and dec.DecodeElement one
-// <key>/<node>/<edge> at a time (see streamGraphMLFirstGraph); it never
-// materialises a whole-document DOM, so there is no aggregate document struct.
+// The reader streams the document one <key>, <data> or tag at a time (see
+// streamGraphMLFirstGraph); it never holds a whole <node>, less so a
+// whole-document DOM, so there is no aggregate document struct.
 // The <graphml> root and <graph> container are handled positionally by the
 // token loop. The <graph> edgedefault attribute is not consulted: every edge is
 // read as one directed relationship from source to target, whatever the
 // document declares.
 
-// maxKeyDecls bounds the number of <key> declarations a document may carry.
-// Keys are the schema (one per typed property) and, unlike <node>/<edge>, they
-// are retained in a lookup index rather than folded into the output graph, so
-// an unbounded <key/> flood would grow that index without limit — the
-// memory-amplification vector for keys. A real GraphML document declares a
-// handful of keys; 65536 is far above any legitimate schema while rejecting a
-// flood. Exceeding it fails with [ErrTooManyKeys].
-const maxKeyDecls = 1 << 16
-
-// ErrTooManyKeys is returned when a document declares more than [maxKeyDecls]
-// <key> elements — a schema flood used to amplify memory.
-var ErrTooManyKeys = errors.New("graphml: too many <key> declarations")
-
-// maxDataPerElement bounds the number of <data> children a single <node> or
-// <edge> may carry. Like [maxKeyDecls] it is defence-in-depth against a memory-
-// amplification flood — here one element declaring an enormous number of <data>
-// children. The overall input byte cap already bounds this, but the explicit
-// per-element ceiling yields a clear typed error and stays symmetric with the
-// <key> cap even if the byte cap is later raised. A real element carries one
-// <data> per declared property; 65536 is far above any legitimate element.
-// Exceeding it fails with [ErrTooManyData].
-const maxDataPerElement = 1 << 16
-
-// ErrTooManyData is returned when a single <node> or <edge> carries more than
-// [maxDataPerElement] <data> children.
-var ErrTooManyData = errors.New("graphml: too many <data> children on a single element")
+// handler receives the parts of a document's first <graph> in document order.
+type handler struct {
+	onGraph func(keys []keyDecl) error                // before every other, once
+	onNode  func(id string) error                     // for the start of a <node>
+	onData  func(node string, d *dataElement) error   // for each <data> of that <node>; may be nil
+	onEdge  func(src, dst string, weight int64) error // for a whole <edge>
+}
 
 // streamGraphMLFirstGraph reads r, of which it accepts at most maxBytes bytes when
 // maxBytes is positive, and drives the callbacks as [streamTokens] does. The decoder
@@ -126,9 +94,7 @@ func streamGraphMLFirstGraph(
 	ctx context.Context,
 	r io.Reader,
 	maxBytes int64,
-	onGraph func(keys []keyDecl) error,
-	onNode func(n *nodeElement) error,
-	onEdge func(e *edgeElement) error,
+	h *handler,
 ) error {
 	src := &sourceReader{r: r}
 	var in io.Reader = src
@@ -137,12 +103,16 @@ func streamGraphMLFirstGraph(
 		capped = newLimitReader(src, maxBytes)
 		in = capped
 	}
-	err := streamTokens(ctx, xml.NewDecoder(in), onGraph, onNode, onEdge)
+	elem := &elementReader{r: in, max: MaxElementBytes + elementSlack}
+	err := streamTokens(ctx, &tokenReader{Decoder: xml.NewDecoder(elem), in: elem}, h)
 	if err == nil {
 		return nil
 	}
 	if capped != nil && capped.exceeded && !errors.Is(err, ErrInputTooLarge) {
 		return fmt.Errorf("graphml: parse: %w", ErrInputTooLarge)
+	}
+	if elem.exceeded && !errors.Is(err, ErrElementTooLarge) {
+		return fmt.Errorf("graphml: parse: %w", ErrElementTooLarge)
 	}
 	var syntax *xml.SyntaxError
 	if src.err != nil && errors.As(err, &syntax) {
@@ -167,7 +137,7 @@ func (s *sourceReader) Read(p []byte) (int, error) {
 }
 
 // streamTokens tokenises dec and drives the callbacks as each
-// element is decoded, retaining at most one <node>/<edge> element at a time
+// part is decoded, retaining at most one <data> at a time
 // plus the (capped) <key> declarations — never the whole document. Per the
 // GraphML content model graphml ::= (desc?, key*, (data|graph)*) (and this
 // package's own writer) every <key> precedes <graph>, so onGraph fires with the
@@ -182,10 +152,8 @@ func (s *sourceReader) Read(p []byte) (int, error) {
 // callers can attach their own context. ctx is checked every 4096 edges.
 func streamTokens(
 	ctx context.Context,
-	dec *xml.Decoder,
-	onGraph func(keys []keyDecl) error,
-	onNode func(n *nodeElement) error,
-	onEdge func(e *edgeElement) error,
+	dec *tokenReader,
+	h *handler,
 ) error {
 	// The document root must be <graphml> (the prior DOM reader pinned this via
 	// its root struct tag); position the decoder just inside it so a non-graphml
@@ -193,7 +161,10 @@ func streamTokens(
 	if err := expectGraphMLRoot(dec); err != nil {
 		return err
 	}
-	var keys []keyDecl
+	var (
+		keys   []keyDecl
+		budget keyBudget
+	)
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -206,21 +177,21 @@ func streamTokens(
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "key":
-				if len(keys) >= maxKeyDecls {
-					return ErrTooManyKeys
-				}
 				var k keyDecl
 				if err := dec.DecodeElement(&k, &t); err != nil {
 					return fmt.Errorf("graphml: parse: %w", err)
 				}
+				if err := budget.add(k.ID, k.For, k.AttrName, k.AttrType); err != nil {
+					return err
+				}
 				keys = append(keys, k)
 			case "graph":
-				if err := onGraph(keys); err != nil {
+				if err := h.onGraph(keys); err != nil {
 					return err
 				}
 				// Stream this graph's children (only the first graph is
 				// processed, matching the prior reader's doc.Graphs[0])...
-				if err := streamGraphChildren(ctx, dec, onNode, onEdge); err != nil {
+				if err := streamGraphChildren(ctx, dec, h, findWeightKey(keys), max(minDataPerElement, len(keys)+1)); err != nil {
 					return err
 				}
 				// ...then consume the remaining <graphml> children up to
@@ -258,7 +229,7 @@ func streamTokens(
 // belt-and-braces backstop that keeps the all-or-nothing contract even if the
 // tokenizer ever returned a clean EOF with the root still open — a partial
 // parse must never silently succeed.
-func drainToGraphMLEnd(dec *xml.Decoder) error {
+func drainToGraphMLEnd(dec *tokenReader) error {
 	depth := 0 // nesting below the (already-open) <graphml> root
 	for {
 		tok, err := dec.Token()
@@ -285,7 +256,7 @@ func drainToGraphMLEnd(dec *xml.Decoder) error {
 // root. Leading ProcInst / Comment / CharData (the <?xml?> declaration,
 // comments, whitespace) are skipped. A foreign or deeply-nested non-graphml
 // root fails with a parse error before any content is folded.
-func expectGraphMLRoot(dec *xml.Decoder) error {
+func expectGraphMLRoot(dec *tokenReader) error {
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -300,15 +271,11 @@ func expectGraphMLRoot(dec *xml.Decoder) error {
 	}
 }
 
-// streamGraphChildren consumes the children of the current <graph> element,
-// decoding one <node>/<edge> at a time and folding it via the callbacks, until
-// the matching </graph> end tag. See [streamTokens].
-func streamGraphChildren(
-	ctx context.Context,
-	dec *xml.Decoder,
-	onNode func(n *nodeElement) error,
-	onEdge func(e *edgeElement) error,
-) error {
+// streamGraphChildren consumes the children of the current <graph> element and
+// hands them to h, until the matching </graph> end tag. weightKey is the id of the key of
+// the edge weights, "" for none, and maxData the most <data> of one element. See
+// [streamTokens].
+func streamGraphChildren(ctx context.Context, dec *tokenReader, h *handler, weightKey string, maxData int) error {
 	edgeCount := 0
 	for {
 		tok, err := dec.Token()
@@ -321,14 +288,17 @@ func streamGraphChildren(
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "node":
-				var n nodeElement
-				if err := dec.DecodeElement(&n, &t); err != nil {
-					return fmt.Errorf("graphml: parse: %w", err)
+				id := attr(&t, "id")
+				if err := h.onNode(id); err != nil {
+					return err
 				}
-				if len(n.Data) > maxDataPerElement {
-					return ErrTooManyData
-				}
-				if err := onNode(&n); err != nil {
+				err := streamData(dec, maxData, func(d *dataElement) error {
+					if h.onData == nil {
+						return nil
+					}
+					return h.onData(id, d)
+				})
+				if err != nil {
 					return err
 				}
 			case "edge":
@@ -337,17 +307,10 @@ func streamGraphChildren(
 						return err
 					}
 				}
-				var e edgeElement
-				if err := dec.DecodeElement(&e, &t); err != nil {
-					return fmt.Errorf("graphml: parse: %w", err)
-				}
-				if len(e.Data) > maxDataPerElement {
-					return ErrTooManyData
-				}
-				if err := onEdge(&e); err != nil {
+				edgeCount++
+				if err := streamEdge(dec, &t, h, weightKey, maxData); err != nil {
 					return err
 				}
-				edgeCount++
 			default:
 				if err := dec.Skip(); err != nil {
 					return fmt.Errorf("graphml: parse: %w", err)
@@ -359,6 +322,71 @@ func streamGraphChildren(
 			}
 		}
 	}
+}
+
+// streamEdge reads the rest of the <edge> that start opens and hands it to h.
+func streamEdge(dec *tokenReader, start *xml.StartElement, h *handler, weightKey string, maxData int) error {
+	src, dst := attr(start, "source"), attr(start, "target")
+	var weight int64
+	err := streamData(dec, maxData, func(d *dataElement) error {
+		if weightKey == "" || d.Key != weightKey {
+			return nil
+		}
+		v, err := strconv.ParseInt(d.Value, 10, 64)
+		if err != nil {
+			return fmt.Errorf("graphml: edge (%s,%s) weight %s: %w", storeio.Brief(src), storeio.Brief(dst), storeio.Brief(d.Value), err)
+		}
+		weight = v
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return h.onEdge(src, dst, weight)
+}
+
+// streamData reads the children of the open element to its end tag and calls fn with each
+// <data>, of which it accepts maxData.
+func streamData(dec *tokenReader, maxData int, fn func(d *dataElement) error) error {
+	for n := 0; ; {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("graphml: parse: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local != "data" {
+				if err := dec.Skip(); err != nil {
+					return fmt.Errorf("graphml: parse: %w", err)
+				}
+				continue
+			}
+			n++
+			if n > maxData {
+				return ErrTooManyData
+			}
+			var d dataElement
+			if err := dec.DecodeElement(&d, &t); err != nil {
+				return fmt.Errorf("graphml: parse: %w", err)
+			}
+			if err := fn(&d); err != nil {
+				return err
+			}
+		case xml.EndElement:
+			return nil
+		}
+	}
+}
+
+// attr returns the attribute name of start, "" when it has none.
+func attr(start *xml.StartElement, name string) string {
+	v := ""
+	for _, a := range start.Attr {
+		if a.Name.Local == name {
+			v = a.Value
+		}
+	}
+	return v
 }
 
 // ReadInto parses a GraphML document from r into an adjacency list.
@@ -399,40 +427,28 @@ func ReadIntoCtx(ctx context.Context, r io.Reader) (*adjlist.AdjList[string, int
 func ReadIntoCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*adjlist.AdjList[string, int64], int, error) {
 	defer metrics.Time("graph.io.graphml.ReadInto").Stop()
 	var (
-		a         *adjlist.AdjList[string, int64]
-		weightKey string
-		added     int
+		a     *adjlist.AdjList[string, int64]
+		added int
 	)
-	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
-		func(keys []keyDecl) error {
-			weightKey = findWeightKey(keys)
+	err := streamGraphMLFirstGraph(ctx, r, maxBytes, &handler{
+		onGraph: func([]keyDecl) error {
 			a = adjlist.New[string, int64](adjlist.Config{})
 			return nil
 		},
-		func(n *nodeElement) error {
-			if err := a.AddNode(n.ID); err != nil {
-				return fmt.Errorf("graphml: AddNode(%q): %w", n.ID, err)
+		onNode: func(id string) error {
+			if err := a.AddNode(id); err != nil {
+				return fmt.Errorf("graphml: AddNode(%s): %w", storeio.Brief(id), err)
 			}
 			return nil
 		},
-		func(e *edgeElement) error {
-			var w int64
-			for _, d := range e.Data {
-				if d.Key == weightKey && weightKey != "" {
-					v, perr := strconv.ParseInt(d.Value, 10, 64)
-					if perr != nil {
-						return fmt.Errorf("graphml: edge (%q,%q) weight %q: %w", e.Source, e.Target, d.Value, perr)
-					}
-					w = v
-				}
-			}
-			if err := a.AddEdge(e.Source, e.Target, w); err != nil {
-				return fmt.Errorf("graphml: AddEdge(%q, %q): %w", e.Source, e.Target, err)
+		onEdge: func(src, dst string, weight int64) error {
+			if err := a.AddEdge(src, dst, weight); err != nil {
+				return fmt.Errorf("graphml: AddEdge(%s, %s): %w", storeio.Brief(src), storeio.Brief(dst), err)
 			}
 			added++
 			return nil
 		},
-	)
+	})
 	if err != nil {
 		metrics.IncCounter("graph.io.graphml.ReadIntoCtx.errors", 1)
 		return nil, added, err

@@ -122,8 +122,7 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	}
 	defer src.Close()
 	bw := bufio.NewWriterSize(w, 64*1024)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
+	enc := newLineEncoder(bw)
 	sw := &storeWriter{bw: bw, enc: enc, src: src}
 	if err := sw.nodes(ctx, withProps); err != nil {
 		return sw.written, sw.abort(err)
@@ -172,7 +171,7 @@ func (sw *storeWriter) nodes(ctx context.Context, withLabels bool) error {
 			}
 		}
 		if err := sw.enc.Encode(&sw.rec); err != nil {
-			return err
+			return fmt.Errorf("jsonl: node %s: %w", storeio.Brief(sw.key), err)
 		}
 		sw.written++
 	}
@@ -189,7 +188,7 @@ func (sw *storeWriter) edges(ctx context.Context) error {
 			sw.dst = dst
 			sw.rec = Record{Type: "edge", Src: &sw.key, Dst: &sw.dst, Weight: weight}
 			if err := sw.enc.Encode(&sw.rec); err != nil {
-				return err
+				return fmt.Errorf("jsonl: edge from %s to %s: %w", storeio.Brief(sw.key), storeio.Brief(dst), err)
 			}
 			sw.written++
 			return nil
@@ -218,11 +217,11 @@ func (sw *storeWriter) props(ctx context.Context) error {
 			p := &props[i]
 			kindStr, valStr, perr := encodePropertyValue(p.Value)
 			if perr != nil {
-				return fmt.Errorf("jsonl: property %q on node %q: %w", p.Key, sw.key, perr)
+				return fmt.Errorf("jsonl: property %s on node %s: %w", storeio.Brief(p.Key), storeio.Brief(sw.key), perr)
 			}
 			sw.rec = Record{Type: "property", ID: &sw.key, Key: &p.Key, Value: valStr, Kind: kindStr}
 			if err := sw.enc.Encode(&sw.rec); err != nil {
-				return err
+				return fmt.Errorf("jsonl: property %s on node %s: %w", storeio.Brief(p.Key), storeio.Brief(sw.key), err)
 			}
 			sw.written++
 		}
@@ -232,7 +231,7 @@ func (sw *storeWriter) props(ctx context.Context) error {
 
 // ImportStore reads a JSON Lines stream from r — the record shapes and every
 // guard of [ReadWithPropsCappedCtx]: the maxBytes cap (zero or less disables
-// it), the 16 MiB line cap, the list-nesting guard and the ctx check every
+// it), the [MaxLineBytes] line cap, the list-nesting guard and the ctx check every
 // 4096 rows — and imports it into the open paged store g: "node" records with
 // their labels, "edge" records as one relationship of type
 // paged.DefaultRelType each (missing endpoints created), "property" records as
@@ -305,8 +304,7 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 	if maxBytes > 0 {
 		r = newLimitReader(r, maxBytes)
 	}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	sc := newLineScanner(r)
 	rows := 0
 	for sc.Scan() {
 		if rows&0xFFF == 0 {
@@ -319,7 +317,7 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 		if len(line) == 0 {
 			continue
 		}
-		var rec Record
+		var rec lineRecord
 		if err := decodeLine(sc, line, rows, &rec); err != nil {
 			return rows, err
 		}
@@ -335,7 +333,7 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 
 // applyRecord dispatches one decoded record to sink, with the validation of
 // [ReadWithPropsCappedCtx].
-func applyRecord(ctx context.Context, rec *Record, row int, sink storeio.Sink) error {
+func applyRecord(ctx context.Context, rec *lineRecord, row int, sink storeio.Sink) error {
 	switch rec.Type {
 	case "node":
 		if rec.ID == nil {
@@ -344,10 +342,14 @@ func applyRecord(ctx context.Context, rec *Record, row int, sink storeio.Sink) e
 		if err := sink.AddNode(ctx, *rec.ID); err != nil {
 			return fmt.Errorf("jsonl row %d: AddNode: %w", row, err)
 		}
-		for _, lbl := range rec.Labels {
+		err := rec.eachLabel(func(lbl string) error {
 			if err := sink.AddLabel(ctx, *rec.ID, lbl); err != nil {
-				return fmt.Errorf("jsonl row %d: SetNodeLabel(%q): %w", row, lbl, err)
+				return fmt.Errorf("SetNodeLabel(%s): %w", storeio.Brief(lbl), err)
 			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("jsonl row %d: %w", row, err)
 		}
 	case "edge":
 		if rec.Src == nil || rec.Dst == nil {

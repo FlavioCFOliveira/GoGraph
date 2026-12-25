@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"unicode/utf16"
 )
@@ -22,6 +23,14 @@ var ErrLoneSurrogate = errors.New("lone surrogate escape in JSON text")
 // escape as U+FFFD, which changes the string and gives two different keys one name
 // (rmp #4000). data without a backslash costs one search more.
 func Unmarshal(data []byte, v any) error {
+	if err := checkSurrogates(data); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, v)
+}
+
+// checkSurrogates refuses data holding a lone surrogate escape.
+func checkSurrogates(data []byte) error {
 	for i := bytes.IndexByte(data, '\\'); i >= 0 && i+1 < len(data); {
 		n := 2
 		if data[i+1] == 'u' {
@@ -39,23 +48,80 @@ func Unmarshal(data []byte, v any) error {
 		}
 		i += n + next
 	}
-	return json.Unmarshal(data, v)
+	return nil
 }
 
-// UnmarshalPairs decodes a JSON array of [kind, value] pairs, the form of a list
-// property, and refuses an element that does not hold exactly two strings:
+// EachPair calls fn with each element of a JSON array of [kind, value] pairs, the form of
+// a list property, and refuses an element that does not hold exactly two strings:
 // decoding into a Go array drops the third string and fills in a missing one.
-func UnmarshalPairs(data []byte) ([][]string, error) {
-	var pairs [][]string
-	if err := Unmarshal(data, &pairs); err != nil {
-		return nil, err
+//
+// The elements are decoded one at a time. Decoding them into one slice first would take
+// several times the memory of the text, which is a file's to choose.
+func EachPair(data []byte, fn func(i int, kind, value string) error) error {
+	var pair []string
+	return each(data, func(dec *json.Decoder, i int) error {
+		pair = nil // decoding null leaves the slice as it is
+		if err := dec.Decode(&pair); err != nil {
+			return err
+		}
+		if len(pair) != 2 {
+			return fmt.Errorf("element %d holds %d strings, want a [kind, value] pair", i, len(pair))
+		}
+		return fn(i, pair[0], pair[1])
+	})
+}
+
+// EachString calls fn with each element of a JSON array of strings, one at a time as
+// [EachPair] does. Empty data, for an absent field, holds none.
+func EachString(data []byte, fn func(s string) error) error {
+	if len(data) == 0 {
+		return nil
 	}
-	for i, p := range pairs {
-		if len(p) != 2 {
-			return nil, fmt.Errorf("element %d holds %d strings, want a [kind, value] pair", i, len(p))
+	return each(data, func(dec *json.Decoder, _ int) error {
+		var s string
+		if err := dec.Decode(&s); err != nil {
+			return err
+		}
+		return fn(s)
+	})
+}
+
+// each calls elem for each element of the JSON array data; null is an empty array.
+func each(data []byte, elem func(dec *json.Decoder, i int) error) error {
+	if err := checkSurrogates(data); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	switch {
+	case err != nil:
+		return unexpectedEnd(err)
+	case tok == nil:
+	case tok != json.Delim('['):
+		return fmt.Errorf("JSON text holds %v, want an array", tok)
+	default:
+		for i := 0; dec.More(); i++ {
+			if err := elem(dec, i); err != nil {
+				return unexpectedEnd(err)
+			}
+		}
+		if _, err := dec.Token(); err != nil { // the closing bracket
+			return unexpectedEnd(err)
 		}
 	}
-	return pairs, nil
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("JSON text goes on after its array")
+	}
+	return nil
+}
+
+// unexpectedEnd makes an end inside the array an error that no caller takes for the end
+// of its input.
+func unexpectedEnd(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // escaped returns the code unit of the \uXXXX escape at the head of b, and -1

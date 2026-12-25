@@ -94,13 +94,16 @@ const (
 // Errors of the migration.
 var (
 	// ErrBudget reports a memory budget too small for the migration: a sort
-	// buffer or a single record does not fit, or the staged store's page
+	// buffer does not fit, or the staged store's page
 	// cache, WAL buffer and replay headroom do not.
 	ErrBudget = errors.New("migrate: memory budget exhausted")
 	// ErrSourceInvalid reports source content the migration cannot carry over
 	// faithfully: a record the snapshot decoder skips, a duplicate node id,
 	// an unknown schema kind, a weight of the wrong width, a special file.
 	ErrSourceInvalid = errors.New("migrate: the old store holds content that cannot be migrated")
+	// ErrTooManyIndexes reports a store with more indexes and UNIQUE constraints than the
+	// paged store holds, 4080. Nothing was converted: the gate refuses it.
+	ErrTooManyIndexes = errors.New("migrate: the old store has too many indexes")
 	// ErrSourceIncomplete reports a store of which a part is missing: log segments, the
 	// log's control file, the snapshot or one of its components; or a snapshot whose
 	// components hold fewer or more nodes or relationships than its manifest counts. Migrating the rest would
@@ -195,7 +198,7 @@ type Report struct {
 // [ErrInsufficientSpace], [ErrSourceIncomplete], [ErrTailNotClean], [ErrTornTail],
 // [ErrTailNeedsOldRecovery],
 // [ErrTailChanged], [ErrLogMismatch], [ErrLegacyMirrorConflict], [ErrBudget],
-// [ErrSourceInvalid], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
+// [ErrSourceInvalid], [ErrTooManyIndexes], [ErrScratchCorrupt], snapshot.ErrCorrupted (a component
 // failing its checksum), the bulk build's errors (a constraint the data
 // violates among them), the paged store's, and ctx's.
 //
@@ -461,6 +464,9 @@ func openGate[N comparable, W any](ctx context.Context, cfg *Config[N, W], dir, 
 			err = fmt.Errorf("%w: %s", ErrTailNeedsOldRecovery, why)
 		}
 		return nil, fmt.Errorf("%w; open the store with GoGraph v0.19.0, take one checkpoint (Checkpointer.RunCheckpoint, or close with store.WithFinalCheckpoint on a DB that owns a checkpointer), then migrate; see docs/migration-v1.md", err)
+	}
+	if err := checkIndexCount(&g.tail); err != nil {
+		return nil, err
 	}
 	if err := checkSpace(dir, work, m); err != nil {
 		return nil, err

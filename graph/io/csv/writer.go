@@ -166,6 +166,12 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 				dstCell = sanitizeFormulaCell(dstCell)
 				weightCell = sanitizeFormulaCell(weightCell)
 			}
+			if err := opts.checkRecord(srcCell, dstCell, weightCell); err != nil {
+				cw.Flush()
+				_ = bw.Flush() // best effort, as for the other refusals: the refusal is the result
+				metrics.IncCounter("graph.io.csv.WriteCtx.errors", 1)
+				return written, err
+			}
 			if startsWithRune(srcCell, opts.Comment) ||
 				startsWithRune(dstCell, opts.Comment) ||
 				startsWithRune(weightCell, opts.Comment) ||

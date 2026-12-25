@@ -37,6 +37,8 @@
 // handle's two arcs. The tail step holds one old transaction at a time plus
 // one map entry per relationship the tail creates and per snapshot
 // relationship it references, bounded by the tail.
+// One record larger than a quarter of a sort buffer, a value of some MiB, is held beside
+// the budget while it passes (extsort.go).
 //
 // # Concurrency
 //

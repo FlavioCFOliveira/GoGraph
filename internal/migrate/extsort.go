@@ -29,8 +29,14 @@ import (
 //
 // Memory: the accumulation buffer and its index never exceed the chunk; the
 // merge readers use the same bound (one readerBufBytes buffer per run merged
-// at once). A record larger than a quarter of the chunk is refused with
-// ErrBudget.
+// at once).
+//
+// A record larger than a quarter of the chunk, which a value of a few MiB makes, goes to a
+// file beside the runs as it is; the sort carries its first largeKeyBytes bytes and its
+// place there. So a sort holds one large record at a time, in the cursor, whatever their
+// number: that one is memory beside the chunk, as it was at the caller of add. The first
+// largeKeyBytes bytes of a record decide its order: every record of this package has a
+// sequence number, a slot position or both in its first 35 bytes (rmp #4062).
 
 const (
 	// readerBufBytes is the read buffer of one run during a merge.
@@ -38,14 +44,22 @@ const (
 	// writerBufBytes is the write buffer of a run being written.
 	writerBufBytes = 256 << 10
 	// recRefBytes is the index cost of one buffered record.
-	recRefBytes = 8
+	recRefBytes = 12
+	// largeKeyBytes is the part of a large record that the sort compares.
+	largeKeyBytes = 64
+	// largeRefBytes is the length of what the sort carries for a large record: its key,
+	// and its offset and length in the file of the large records.
+	largeRefBytes = largeKeyBytes + 16
 	// minFanIn is the smallest merge fan-in; a chunk too small for it is
 	// refused at creation.
 	minFanIn = 2
 )
 
-// recRef locates one buffered record.
-type recRef struct{ off, n uint32 }
+// recRef locates one buffered record. large marks the reference to a large one.
+type recRef struct {
+	off, n uint32
+	large  bool
+}
 
 // sorter is one external sort. It is owned by the migration goroutine and is
 // not safe for concurrent use.
@@ -59,6 +73,9 @@ type sorter struct {
 	chunk int
 	count uint64
 	done  bool
+
+	large     *os.File // the large records, one after the other; nil without any
+	largeSize int64
 }
 
 // newSorter returns a sorter of records ordered by cmp, writing its runs under
@@ -70,7 +87,7 @@ func newSorter(dir, name string, chunk int, cmp func(a, b []byte) int) (*sorter,
 	return &sorter{cmp: cmp, dir: dir, name: name, chunk: chunk}, nil
 }
 
-// maxRecord returns the largest record the sorter accepts.
+// maxRecord returns the largest record the sorter keeps in its buffer.
 func (s *sorter) maxRecord() int { return s.chunk / 4 }
 
 // add appends a copy of rec. A full buffer is sorted and written as a run
@@ -79,9 +96,46 @@ func (s *sorter) add(rec []byte) error {
 	if s.done {
 		return errors.New("migrate: sorter already finished")
 	}
-	if len(rec) > s.maxRecord() {
-		return fmt.Errorf("%w: record of %d bytes exceeds the %q sort buffer", ErrBudget, len(rec), s.name)
+	if len(rec) <= s.maxRecord() {
+		return s.addBuffered(rec, false)
 	}
+	if s.large == nil {
+		f, err := os.CreateTemp(s.dir, s.name+"-*.large")
+		if err != nil {
+			return fmt.Errorf("migrate: create %q large records: %w", s.name, err)
+		}
+		s.large = f
+	}
+	if _, err := s.large.WriteAt(rec, s.largeSize); err != nil {
+		return fmt.Errorf("migrate: write %q large record: %w", s.name, err)
+	}
+	var ref [largeRefBytes]byte
+	copy(ref[:], rec[:largeKeyBytes])
+	binary.BigEndian.PutUint64(ref[largeKeyBytes:], uint64(s.largeSize)) //nolint:gosec // G115: a file offset
+	binary.BigEndian.PutUint64(ref[largeKeyBytes+8:], uint64(len(rec)))
+	s.largeSize += int64(len(rec))
+	return s.addBuffered(ref[:], true)
+}
+
+// readLarge reads the large record that ref names into buf.
+func (s *sorter) readLarge(ref, buf []byte) ([]byte, error) {
+	if len(ref) != largeRefBytes || s.large == nil {
+		return nil, fmt.Errorf("%w: reference of %d bytes to a large %q record", ErrScratchCorrupt, len(ref), s.name)
+	}
+	off, n := binary.BigEndian.Uint64(ref[largeKeyBytes:]), binary.BigEndian.Uint64(ref[largeKeyBytes+8:])
+	if size := uint64(s.largeSize); n > size || off > size-n { //nolint:gosec // G115: never negative
+		return nil, fmt.Errorf("%w: large %q record at %d of %d bytes, beyond %d", ErrScratchCorrupt, s.name, off, n, size)
+	}
+	buf = slices.Grow(buf[:0], int(n))[:n]                     //nolint:gosec // G115: the length of a slice that was in memory
+	if _, err := s.large.ReadAt(buf, int64(off)); err != nil { //nolint:gosec // G115: within the file
+		return nil, fmt.Errorf("migrate: read %q large record: %w", s.name, err)
+	}
+	return buf, nil
+}
+
+// addBuffered is [sorter.add] for what the buffer holds: a record, or the reference to a
+// large one.
+func (s *sorter) addBuffered(rec []byte, large bool) error {
 	if !s.room(len(rec)) {
 		if err := s.spill(); err != nil {
 			return err
@@ -95,7 +149,7 @@ func (s *sorter) add(rec []byte) error {
 			}
 		}
 	}
-	s.recs = append(s.recs, recRef{off: uint32(len(s.buf)), n: uint32(len(rec))}) //nolint:gosec // G115: both below the chunk, which is below 2^31
+	s.recs = append(s.recs, recRef{off: uint32(len(s.buf)), n: uint32(len(rec)), large: large}) //nolint:gosec // G115: both below the chunk, which is below 2^31
 	s.buf = append(s.buf, rec...)
 	s.count++
 	return nil
@@ -143,9 +197,9 @@ func (s *sorter) spill() error {
 		return nil
 	}
 	s.sortBuffer()
-	path, err := s.writeRun(func(yield func([]byte) error) error {
+	path, err := s.writeRun(func(yield func([]byte, bool) error) error {
 		for _, r := range s.recs {
-			if err := yield(s.buf[r.off : r.off+r.n]); err != nil {
+			if err := yield(s.buf[r.off:r.off+r.n], r.large); err != nil {
 				return err
 			}
 		}
@@ -160,8 +214,9 @@ func (s *sorter) spill() error {
 	return nil
 }
 
-// writeRun creates a run file and writes the records produced by fill.
-func (s *sorter) writeRun(fill func(yield func([]byte) error) error) (path string, err error) {
+// writeRun creates a run file and writes the records produced by fill. The length before
+// each record has a low bit that marks the reference to a large one.
+func (s *sorter) writeRun(fill func(yield func(rec []byte, large bool) error) error) (path string, err error) {
 	f, err := os.CreateTemp(s.dir, s.name+"-*.run")
 	if err != nil {
 		return "", fmt.Errorf("migrate: create %q run: %w", s.name, err)
@@ -177,8 +232,12 @@ func (s *sorter) writeRun(fill func(yield func([]byte) error) error) (path strin
 	}()
 	w := bufio.NewWriterSize(f, writerBufBytes)
 	var hdr [binary.MaxVarintLen64]byte
-	err = fill(func(rec []byte) error {
-		n := binary.PutUvarint(hdr[:], uint64(len(rec)))
+	err = fill(func(rec []byte, large bool) error {
+		head := uint64(len(rec)) << 1
+		if large {
+			head |= 1
+		}
+		n := binary.PutUvarint(hdr[:], head)
 		if _, err := w.Write(hdr[:n]); err != nil {
 			return err
 		}
@@ -248,13 +307,13 @@ func (s *sorter) mergeRuns(ctx context.Context, group []string) (string, error) 
 		return "", err
 	}
 	var n uint64
-	path, werr := s.writeRun(func(yield func([]byte) error) error {
+	path, werr := s.writeRun(func(yield func([]byte, bool) error) error {
 		for {
-			rec, ok, err := m.next()
+			rec, large, ok, err := m.next()
 			if err != nil || !ok {
 				return err
 			}
-			if err := yield(rec); err != nil {
+			if err := yield(rec, large); err != nil {
 				return err
 			}
 			n++
@@ -303,6 +362,11 @@ func (s *sorter) release() {
 	}
 	s.runs = nil
 	s.buf, s.recs = nil, nil
+	if s.large != nil {
+		_ = s.large.Close() // every byte needed was read; best effort, as above
+		_ = os.Remove(s.large.Name())
+		s.large = nil
+	}
 }
 
 // runReader is one run being merged.
@@ -311,11 +375,15 @@ type runReader struct {
 	br   *bufio.Reader
 	path string
 	rec  []byte
+	// large tells that rec is the reference to a large record.
+	large bool
 }
 
 // next reads the reader's next record; ok is false at the end of the run.
 func (r *runReader) next(maxRec int) (bool, error) {
-	n, err := binary.ReadUvarint(r.br)
+	head, err := binary.ReadUvarint(r.br)
+	n := head >> 1
+	r.large = head&1 != 0
 	if errors.Is(err, io.EOF) {
 		return false, nil
 	}
@@ -325,7 +393,7 @@ func (r *runReader) next(maxRec int) (bool, error) {
 	if n > uint64(max(maxRec, 0)) {
 		return false, fmt.Errorf("migrate: run %s holds a record of %d bytes, above %d", r.path, n, maxRec)
 	}
-	size := int(n) //nolint:gosec // G115: n <= maxRec, an int
+	size := int(n)
 	if cap(r.rec) < size {
 		r.rec = make([]byte, size)
 	}
@@ -357,23 +425,25 @@ func (m *runMerge) Pop() any {
 }
 
 // next returns the smallest remaining record (a copy valid until the next
-// call); ok is false when every run is exhausted.
-func (m *runMerge) next() ([]byte, bool, error) {
+// call) and whether it is the reference to a large one; ok is false when every run is
+// exhausted.
+func (m *runMerge) next() (rec []byte, large, ok bool, err error) {
 	if len(m.h) == 0 {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	r := m.h[0]
 	m.out = append(m.out[:0], r.rec...)
-	ok, err := r.next(m.maxRec)
+	large = r.large
+	ok, err = r.next(m.maxRec)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if ok {
 		heap.Fix(m, 0)
 	} else {
 		heap.Pop(m)
 	}
-	return m.out, true, nil
+	return m.out, large, true, nil
 }
 
 // close closes every run; remove also deletes the files.
@@ -404,6 +474,7 @@ type sortCursor struct {
 	merge  *runMerge
 	err    error
 	rec    []byte
+	big    []byte // the buffer of the large records
 	memIdx int
 	mem    bool
 	valid  bool
@@ -422,15 +493,27 @@ func (c *sortCursor) advance() {
 			return
 		}
 		r := c.s.recs[c.memIdx]
-		c.rec, c.valid = c.s.buf[r.off:r.off+r.n], true
+		c.set(c.s.buf[r.off:r.off+r.n], r.large)
 		return
 	}
-	rec, ok, err := c.merge.next()
-	if err != nil {
-		c.err, c.valid = err, false
+	rec, large, ok, err := c.merge.next()
+	if err != nil || !ok {
+		c.rec, c.err, c.valid = nil, err, false
 		return
 	}
-	c.rec, c.valid = rec, ok
+	c.set(rec, large)
+}
+
+// set makes rec, or the large record it refers to, the current one.
+func (c *sortCursor) set(rec []byte, large bool) {
+	if large {
+		if c.big, c.err = c.s.readLarge(rec, c.big); c.err != nil {
+			c.rec, c.valid = nil, false
+			return
+		}
+		rec = c.big
+	}
+	c.rec, c.valid = rec, true
 }
 
 // close ends the walk, removes the runs and drops the buffers.

@@ -282,7 +282,8 @@ deprecated before.
    answer for a store whose constraints were created after its last checkpoint. Take one checkpoint with v0.19.0, using
    the program in [docs/migration-v1.md](docs/migration-v1.md#tails-that-need-the-previous-engine), and repeat step 3.
    When it refuses with `ErrTornTail` or says that a part of the store is missing, see
-   [Incomplete stores](docs/migration-v1.md#incomplete-stores).
+   [Incomplete stores](docs/migration-v1.md#incomplete-stores). A store with more than 4,080 indexes and UNIQUE
+   constraints is refused too; the [limits](docs/migration-v1.md#limits-of-the-new-store) say what to do.
 5. Change the program: `lpg.New` as above; `cypher.NewEngineWithOpened(opened)` in place of the constructors with
    constraints, schema or recovery; no `store/checkpoint` wiring; `Opened.PagedRecovery` in place of `Opened.Recovery`.
 6. Open the store, and compare the second line of step 3 with the counts of the old store
@@ -559,6 +560,13 @@ deprecated before.
   affected (rmp #4026).
 - `<`, `<=`, `>` and `>=` over lists are false when a NaN decides them. `[1] < [0.0/0.0]` and
   `[0.0/0.0] <= [0.0/0.0]` were true. Earlier versions are affected (rmp #4028).
+- An import refused files that the export had written without an error. JSON Lines had a limit of 16 MiB for a line on
+  the side of the reader only, so a longer value could not be read back; GraphML had one of 65,536 property names, and
+  of as many values in one node. Both sides have the same bounds now, 128 MiB for a line or an element, and an export
+  refuses what is over them: `jsonl.MaxLineBytes`, `graphml.MaxElementBytes`, `graphml.ErrElementTooLarge`. The CSV
+  writers refuse a row over `Options.MaxRecordBytes`. `ReadWithProps` of both formats has no limit for the whole file
+  any more, as its memory does not grow with it; pass one to `ReadWithPropsCappedCtx` for untrusted input. The bounds
+  are in [docs/io.md](docs/io.md#bounds). Earlier versions are affected (rmp #4062).
 - `gograph-import` and the readers of `graph/io/csv` refuse a file whose lines end in CR alone, with
   `csv.ErrBareCR`. It was read as one line, so an import wrote a store without rows and reported success. Earlier
   versions are affected (rmp #4022).
