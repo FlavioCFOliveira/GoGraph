@@ -779,7 +779,8 @@ deprecated before.
 - A pattern comprehension or a subquery in a map projection, as in `MATCH (n:A) RETURN n {.v, l: [(n)-->(m) | m.v]}`, is
   evaluated by one goroutine. Over more nodes than `EngineOptions.ParallelScanThreshold` (50,000 by default) the workers
   of the parallel scan shared its evaluator: the process ended with a concurrent map write or a panic, or a value was
-  wrong. v0.19.0 is affected (rmp #4117).
+  wrong. The same as the key or the argument of `count()`, `min()` and `max()`, as in
+  `MATCH (n:A) RETURN EXISTS { (n)-->() } AS k, count(n.v)`. v0.19.0 is affected (rmp #4117).
 - A panic in a worker of a parallel scan or a parallel aggregate, as of a function of the host that is declared pure,
   ends the statement with `cypher.ErrInternalPanic`, as in a statement without workers. It ended the process. So did a
   panic while a streamed `Result` that nobody closed was released. New counters: `cypher.parallel.worker.panics` and

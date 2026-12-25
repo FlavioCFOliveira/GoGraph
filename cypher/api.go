@@ -12044,18 +12044,16 @@ func exprHasNonScalar(e ast.Expression) bool {
 //     exec.PlanChildren, so exec.PlanTree stops at it and nothing built below it
 //     was ever reachable from the output (rmp #2664).
 //
-// subEval and patEval are shared by the value copy — i.e. BY POINTER — and this
-// is safe ONLY because the caller has screened them out of reach. Both are
+// subEval and patEval would be shared by the value copy, BY POINTER, so a worker gets
+// stand-ins that refuse every pattern and subquery ([workerSubEval]). Both are
 // documented as not safe for concurrent use (cypher/subquery_eval.go,
 // cypher/pattern_eval.go), and both memoise into plain maps at eval time, so two
 // workers touching one instance is a `fatal error: concurrent map writes` — a
-// runtime throw no recover can contain. The invariant that makes the sharing
-// sound is that [tryBuildParallelScanProject] admits the fused shape only when
-// NEITHER the projection items NOR the Selection predicate contains an
-// expression that needs them (exprHasNonScalar on both). The Selection half of
-// that screen was missing and the result was a process-fatal crash on a default
-// engine (rmp #2257) — so if a future change widens what the fused shape accepts,
-// this pointer sharing is the first thing that must be revisited.
+// runtime throw no recover can contain. So the callers admit the fused shapes only when no
+// expression that a worker evaluates needs them: the projection items, the Selection
+// predicate, the group keys and the arguments of the aggregates ([exprHasNonScalar]). Each
+// of these screens was missing or had a gap once, and each time a default engine ended its
+// process (rmp #2257, #4117); the stand-ins turn the next gap into a failed statement.
 //
 // The remaining query-scope fields (queryCtx, params/reg captured by closures,
 // maxCollectItems, the enablement flags) are genuinely read-only after the build.
@@ -12105,6 +12103,9 @@ func (b *buildOpts) forWorker() *buildOpts {
 	// A probe-built seek belongs to the statement's own Selection build (rmp
 	// #3096); a worker must neither adopt nor release it.
 	cp.seekProbe = seekProbeVerdict{}
+	// SHARED EVALUATORS. The callers screen out what needs one ([exprHasNonScalar]); should
+	// a screen miss a case, the statement fails and the process lives (rmp #4117).
+	cp.subEval, cp.patEval = workerSubEval{b.subEval}, workerPatEval{}
 	return &cp
 }
 
@@ -12442,6 +12443,12 @@ func tryBuildParallelAggregateScan(
 		default:
 			return nil, false, nil // sum/avg/collect/percentile/stdev stay serial
 		}
+		if exprHasNonScalar(agg.ArgumentExpr) {
+			return nil, false, nil
+		}
+	}
+	if slices.ContainsFunc(p.GroupByExprs, exprHasNonScalar) {
+		return nil, false, nil
 	}
 
 	// The row source, resolved only now that the aggregate shape is admitted: a
@@ -12609,6 +12616,7 @@ func withSerialPlan(
 	return &serialPlanSource{nodeWalkerIface: src, serial: func() (exec.Operator, error) {
 		sb := bopts.forWorker()
 		sb.parallelScanEnabled = false
+		sb.subEval, sb.patEval = bopts.subEval, bopts.patEval // it runs on the goroutine of the statement
 		return buildOperator(node, walker, labelSrc, reg, params, make(map[string]int), idxMgr, procReg, nil, sb)
 	}}
 }
