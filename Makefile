@@ -74,8 +74,10 @@ fmt: ## Format all Go sources
 # `&& goimports -w . || echo ...` used to report "not installed" when goimports
 # was installed and FAILED, and exit 0 either way. The if/else distinguishes the
 # two: a missing tool is skipped, a failing tool fails the target.
+# Tracked files only: `goimports -w .` also rewrote every other checkout below the
+# directory (.claude/worktrees), 22 GB of them on 2026-12-29.
 	@if command -v goimports >/dev/null 2>&1; then \
-	   goimports -w .; \
+	   git ls-files -z -- '*.go' | xargs -0 goimports -w; \
 	 else \
 	   echo "goimports not installed; skipping (install: go install golang.org/x/tools/cmd/goimports@latest)"; \
 	 fi
