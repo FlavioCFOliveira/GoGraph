@@ -167,7 +167,11 @@ func TestRunUnprofiled(t *testing.T) {
 // profiles.
 func TestRunProfileRefused(t *testing.T) {
 	script := writeScript(t)
-	data := t.TempDir()
+	// Named through a symbolic link, as every directory below /var is on macOS.
+	data := filepath.Join(testbin.TempDir(t), "link")
+	if err := os.Symlink(t.TempDir(), data); err != nil {
+		t.Fatal(err)
+	}
 	nonEmpty := testbin.TempDir(t)
 	if err := os.WriteFile(filepath.Join(nonEmpty, "x"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -184,6 +188,7 @@ func TestRunProfileRefused(t *testing.T) {
 		{"negative rate", []string{"-prof", fresh(), "-mutexfrac", "-1"}, cli.ExitUsage, "negative"},
 		{"prof not empty", []string{"-prof", nonEmpty}, cli.ExitUsage, "not empty"},
 		{"prof inside data", []string{"-prof", filepath.Join(data, "prof")}, cli.ExitUsage, "inside -data"},
+		{"out inside data", []string{"-out", filepath.Join(data, "a", "out")}, cli.ExitUsage, "inside -data"},
 		{"unknown task type", []string{"-prof", fresh(), "-trace", "Nope"}, cli.ExitUsage, "unknown task type"},
 		{"undeclared parameter", []string{"-prof", fresh(), "-trace", "SelfWork(x: 1)"}, cli.ExitUsage, "no parameter"},
 		{"wrong literal kind", []string{"-prof", fresh(), "-trace", `SelfWork(n: "a")`}, cli.ExitUsage, "SelfWork.n"},
@@ -198,8 +203,10 @@ func TestRunProfileRefused(t *testing.T) {
 			t.Errorf("%s: exit %d, want %d; stderr %q lacks %q", c.name, code, c.want, stderr, c.msg)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(data, "prof")); err == nil {
-		t.Errorf("a refused -prof was created inside -data")
+	for _, name := range []string{"prof", "a"} {
+		if _, err := os.Stat(filepath.Join(data, name)); err == nil {
+			t.Errorf("the refused directory %s was created inside -data", name)
+		}
 	}
 }
 

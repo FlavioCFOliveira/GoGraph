@@ -675,8 +675,8 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `Checkpoint` | checkpoint |  | store/checkpoint, store/pagecache, store/wal |
 | `Closeness` | node | graph: string = rmat | search/centrality, graph/csr |
 | `CommitAbortMix` | tx | keys: string = disjoint | graph/lpg, graph/mvcc, store/record, store/undo |
-| `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/checkpoint, store/pagecache, store/txn, store/wal |
-| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/pagecache, store/txn, store/wal |
+| `ContentionFixture` | fixture (fixture build) | workload: string (required) | bolt/packstream, bolt/server, cypher, graph/adjlist, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/checkpoint, store/pagecache, store/txn, store/wal |
+| `ContentionOp` | ops |  | bolt/packstream, bolt/proto, bolt/server, cypher, cypher/exec, graph/csr, graph/generation, graph/index, graph/index/btree, graph/index/count, graph/index/hash, graph/index/label, graph/lpg, graph/mvcc, internal/metrics, internal/metrics/prometheus, search, search/centrality, store/pagecache, store/wal |
 | `CoreEdges` | arc (fixture build) | degree: int = 8, width: int = 0 | graph, bench/perf/feed, graph/adjlist |
 | `CountLookup` | query |  | store/kernel, graph/index/count |
 | `CountTriangles` | triangle | graph: string = simple | search, graph/csr |
@@ -685,13 +685,13 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `CypherExplain` | plan | golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/ir |
 | `CypherExplicitTx` | tx | stmt: string (required), n: int = 2 | cypher, cypher/exec, graph/lpg, graph/mvcc |
 | `CypherFunction` | rows | fn: string (required), n: int = 1000, golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/funcs |
-| `CypherMixed` | op | op: string (required), reads: int = 9 | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal, store/checkpoint |
+| `CypherMixed` | op | op: string (required), reads: int = 9 | cypher, cypher/exec, graph/lpg, graph/mvcc, store/wal, store/checkpoint |
 | `CypherMixedEngine` | block (fixture build) | dir: string = bench/perf/scripts/execution/ldbc, files: string = ic1,ic11,ic13,ic14, golden: string = bench/perf/scripts/mixed/loadtest.golden, blocks: int = 1024 | cypher, store |
 | `CypherProcedure` | rows | proc: string (required), golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/procs |
 | `CypherProfile` | plan | golden: string = bench/perf/scripts/execution/builtins.golden | cypher, cypher/exec |
 | `CypherQueries` | query (fixture build) | dir: string = bench/perf/scripts/execution/ldbc, files: string = ic1,ic2,ic3,ic4,ic5,ic6,ic7,ic8,ic9,ic10,ic11,ic12,ic13,ic14, golden: string = bench/perf/scripts/execution/ldbc-read.golden, reps: int = 10, width: int = 0 | bench/perf/feed |
-| `CypherQuery` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/index/stats, graph/lpg/value, store/record, store/pagefile |
-| `CypherQueryCold` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/index/stats, graph/lpg/value, store/record, store/pagefile |
+| `CypherQuery` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/lpg/value, store/record, store/pagefile |
+| `CypherQueryCold` | rows |  | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/lpg/value, store/record, store/pagefile |
 | `CypherVerifyWrites` | check |  | cypher |
 | `CypherWrite` | stmt | stmt: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc |
 | `DFS` | node | graph: string = rmat | search, graph/csr |
@@ -761,7 +761,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `PortalBaseQuestion` | question | id: string (required) | cypher, cypher/exec, cypher/expr, graph/lpg, graph/index, graph/csr, search, search/centrality, search/community |
 | `PortalBaseQuestions` | row (fixture build) |  | cypher, graph/adjlist, graph/csr |
 | `PortalBaseSchema` | object |  | cypher, cypher/exec, graph/index, graph/index/relprop |
-| `PortalBaseWrite` | question | id: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc, store/txn, store/wal |
+| `PortalBaseWrite` | question | id: string (required) | cypher, cypher/exec, graph/lpg, graph/mvcc, store/wal |
 | `PrepareCold` | stmt |  | cypher, cypher/parser, cypher/sema, cypher/ir |
 | `PrepareWarm` | stmt |  | cypher, cypher/parser, cypher/ir |
 | `PrimMST` | node | graph: string = simple | search, graph/csr |
@@ -786,7 +786,7 @@ go test ./cmd/gograph-bench -run TestCatalogueFresh -update
 | `SelfDraw` | item |  | bench/perf/feed |
 | `SelfFixture` | node (fixture build) | nodes: int = 200, degree: int = 4, target: string = store | bench/perf/fixture, store, store/bulk |
 | `SelfOpenFeed` | feed (fixture build) | width: int (required), count: int (required) | bench/perf/feed |
-| `SelfWork` | iter | n: int = 1000 | bench/perf |
+| `SelfWork` | iter | n: int = 1000 |  |
 | `Sema` | stmt |  | cypher/sema |
 | `SnapshotCheck` | check | wait: duration = 10s | graph/lpg, graph/mvcc |
 | `SnapshotPin` | node | n: int = 256 | graph/lpg, graph/mvcc |

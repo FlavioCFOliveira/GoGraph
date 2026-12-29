@@ -437,7 +437,7 @@ func (f *family) questionTypes() []*perf.TaskType {
 	return []*perf.TaskType{
 		{Name: "PortalBaseQuestions", Unit: "row", Serial: true, Fixture: true, Packages: []string{"cypher", "graph/adjlist", "graph/csr"}, New: f.newQuestions},
 		{Name: "PortalBaseQuestion", Unit: QuestionUnit, Packages: questionPackages, Params: idParam, Check: checkKind(false), New: f.newQuestion},
-		{Name: "PortalBaseWrite", Unit: QuestionUnit, Serial: true, Packages: []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/txn", "store/wal"},
+		{Name: "PortalBaseWrite", Unit: QuestionUnit, Serial: true, Packages: []string{"cypher", "cypher/exec", "graph/lpg", "graph/mvcc", "store/wal"},
 			Params: idParam, Check: checkKind(true), New: f.newQuestion},
 	}
 }

@@ -425,7 +425,7 @@ func wrapTraced(t perf.Task, p *profiler) perf.Task {
 // checkProfileDir creates the -prof directory, which must be empty, outside
 // the data directory and on another mount (profiles are artefacts).
 func checkProfileDir(dir, data string) (string, error) {
-	dir, err := filepath.Abs(dir)
+	dir, err := resolved(dir)
 	if err != nil {
 		return "", fmt.Errorf("%w: -prof: %w", ErrUsage, err)
 	}

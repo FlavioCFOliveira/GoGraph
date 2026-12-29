@@ -41,10 +41,11 @@ func (p *planCacheEvictionProbe) ObserveLatency(string, time.Duration) {}
 func (p *planCacheEvictionProbe) SetGauge(string, float64) {}
 
 // thrashQuery returns a syntactically valid Cypher query that is unique per
-// (goroutineID, index) pair. The WHERE clause uses a literal integer so each
-// text is different and occupies its own cache slot.
+// index. The name of the result column differs, so each has a plan of its own; a
+// literal would not do, because the engine makes a parameter of it and all the
+// texts share one plan.
 func thrashQuery(idx int) string {
-	return fmt.Sprintf("MATCH (n) WHERE n.x = %d RETURN n", idx)
+	return fmt.Sprintf("MATCH (n) WHERE n.x = 1 RETURN n AS r%d", idx)
 }
 
 // TestPlanCache_Thrash runs 16 goroutines submitting 1e5 distinct queries

@@ -247,6 +247,24 @@ func within(dir, path string) bool {
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
+// resolved returns the absolute path that path leads to once the symbolic links of its existing
+// part are followed. The rest need not exist, so a refused directory is refused before it is made.
+func resolved(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	for dir, rest := path, ""; ; dir, rest = filepath.Dir(dir), filepath.Join(filepath.Base(dir), rest) {
+		target, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(target, rest), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(dir) == dir {
+			return "", err
+		}
+	}
+}
+
 // checkDirs enforces the storage rules: -data exists, -out is created, -out
 // is not inside -data, and they do not share a mount.
 func checkDirs(data, out string) (string, string, error) {
@@ -260,7 +278,7 @@ func checkDirs(data, out string) (string, string, error) {
 	if data, err = filepath.Abs(data); err != nil {
 		return "", "", fmt.Errorf("%w: -data: %w", ErrUsage, err)
 	}
-	if out, err = filepath.Abs(out); err != nil {
+	if out, err = resolved(out); err != nil {
 		return "", "", fmt.Errorf("%w: -out: %w", ErrUsage, err)
 	}
 	if within(data, out) {
