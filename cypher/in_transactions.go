@@ -17,7 +17,8 @@ package cypher
 //  1. The OUTER query is built by the read builder at S0, a revocable snapshot
 //     taken when the statement starts, and pulled n rows at a time. S0 is
 //     validated after each batch's rows are pulled, so every outer row is exact
-//     at S0.
+//     at S0. A batch reads every entity its rows hold again, in its own view
+//     ([freshRows]): none of its values reads through the view of the outer query.
 //  2. Each BATCH is an ordinary autocommit write — its own storage transaction
 //     of the paged engine, committed or rolled back through its undo records
 //     ([Engine.runInTxBatch]) — whose plan is the body over the batch's
@@ -30,8 +31,12 @@ package cypher
 //     entity the body created, or a property it set, readable after the CALL;
 //     at S0 it would not exist yet.
 //
-// The schema gate is held weakly for the whole statement, so the catalog a batch
-// was planned against is the catalog it commits against.
+// Each batch holds the schema gate weakly from its physical build to its commit
+// checks, as every autocommit write does; nothing is held between batches, so a
+// DDL statement can take effect between two of them. The gate is not held for the
+// whole statement, because each batch waits for a write-admission slot and that
+// wait must hold no gate ([Engine.schemaGate], rmp #4011). The outer query and the
+// clauses after the CALL are reads and take no gate.
 
 import (
 	"context"
@@ -47,6 +52,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // DefaultInTransactionsBatchSize is the number of outer rows a
@@ -75,11 +81,12 @@ var errInTxPlanPrefix = errors.New("cypher: EXPLAIN and PROFILE are not supporte
 // The value is immutable once returned and safe for concurrent reads.
 type InTransactionsError struct {
 	// Err is the cause: the batch's own error, a revoked outer snapshot
-	// ([lpg.ErrSnapshotTooOld]), a cancelled context, or a result cap.
+	// ([mvcc.ErrSnapshotTooOld]), a cancelled context, or a result cap.
 	Err error
 	// Batch is the 1-based number of the batch that failed, or 0 when the
-	// failure lies after the last batch, in the read of the clauses that follow
-	// the CALL.
+	// failure lies after the last batch: in the read of the clauses that follow
+	// the CALL, or behind the commit of a batch, which then counts as committed.
+	// A batch whose Err matches [ErrCommitUnknown] may be committed too.
 	Batch int64
 	// CommittedBatches is the number of batches committed before the failure.
 	CommittedBatches int64
@@ -93,6 +100,9 @@ func (e *InTransactionsError) Prefix() string {
 	where := "after the last batch"
 	if e.Batch > 0 {
 		where = "in batch " + strconv.FormatInt(e.Batch, 10) + ", which was rolled back"
+		if errors.Is(e.Err, ErrCommitUnknown) {
+			where = "in batch " + strconv.FormatInt(e.Batch, 10) + ", of which it is not known whether it is committed"
+		}
 	}
 	return "cypher: CALL { … } IN TRANSACTIONS failed " + where + "; " +
 		strconv.FormatInt(e.CommittedBatches, 10) + " earlier batch(es) remain committed"
@@ -123,6 +133,9 @@ type inTxBuild struct {
 	// rows is the current batch's outer rows during a batch build, and every
 	// row the batches produced during the final read build.
 	rows []exec.Row
+	// first is the outer query, for what a batch or the final build finds deleted;
+	// nil when the statement begins with the CALL.
+	first *firstPart
 	// dry marks the build-only batch run when the outer query produced no row:
 	// it is rolled back, never committed, and only records the output layout.
 	dry bool
@@ -163,10 +176,10 @@ func (e *Engine) planHasInTransactions(query string) bool {
 
 // inTxBatchSize evaluates the batch size of cs: its literal, its parameter, or
 // [DefaultInTransactionsBatchSize].
-func inTxBatchSize(cs *ir.CallSubquery, params map[string]expr.Value, reg expr.FunctionRegistry) (int64, error) {
+func inTxBatchSize(ctx context.Context, cs *ir.CallSubquery, params map[string]expr.Value, reg expr.FunctionRegistry) (int64, error) {
 	n := cs.BatchSize
 	if cs.BatchSizeExpr != nil {
-		v, err := resolveCountExpr(cs.BatchSizeExpr, params, reg, "CALL { … } IN TRANSACTIONS OF")
+		v, err := resolveCountExpr(ctx, cs.BatchSizeExpr, params, reg, "CALL { … } IN TRANSACTIONS OF")
 		if err != nil {
 			return 0, err
 		}
@@ -183,18 +196,28 @@ func inTxBatchSize(cs *ir.CallSubquery, params map[string]expr.Value, reg expr.F
 // runInTransactions runs a `CALL { … } IN TRANSACTIONS` statement; see the file
 // comment. It is called by [Engine.runInTxAttempt] once the statement's
 // parameters are checked. sess is the caller's session, or nil.
-func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, stmtNow time.Time) (*Result, error) {
+func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string, float64], entry *planCacheEntry, params map[string]expr.Value, stmtNow time.Time) (res *Result, err error) {
+	// committed counts the batches that stay whatever becomes of the statement, and at
+	// is the batch it works on, 0 after the last one. A panic outside a batch, in a
+	// function of the host for example, must tell the caller both, as every error does: a
+	// caller that repeats the statement applies the batches again (rmp #4034). One inside
+	// a batch is an error of the batch already ([Engine.runInTxBatchPaged]).
+	var (
+		committed int64
+		at        int64 = 1
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			var cause error
+			convertQueryPanic(r, &cause, "cypher.RunInTx", "cypher.RunInTx.panics")
+			res, err = nil, &InTransactionsError{Batch: at, CommittedBatches: committed, Err: cause}
+		}
+	}()
 	cs := entry.inTx
-	n, err := inTxBatchSize(cs, params, e.reg)
+	n, err := inTxBatchSize(ctx, cs, params, e.reg)
 	if err != nil {
 		return nil, err
 	}
-	schemaTok, err := e.schemaGate.WeakLockCtxAuto(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("cypher: acquire schema gate: %w", err)
-	}
-	defer e.schemaGate.WeakUnlock(schemaTok)
-
 	// The batches commit through one session, so each one starts after the
 	// previous one is visible. The caller's own session serves when there is one,
 	// which also gives the caller read-your-own-writes on its next statement.
@@ -210,7 +233,7 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	concludes := entry.plan == ir.LogicalPlan(cs)
 
 	// Step 1: the outer query, at S0.
-	outerLife := stmtLife{g: e.g}
+	outerLife := stmtLife{g: e.g, ctx: ctx}
 	outerLife.own(beginReadFor(ctx, e, sess))
 	defer outerLife.release()
 	var outer exec.Operator = exec.NewSingleRowOperator()
@@ -222,14 +245,11 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			return nil, fmt.Errorf("cypher: build plan: %w", berr)
 		}
 		outer = op
+		st.first = &firstPart{life: &outerLife}
 	}
 	outerClosed := false
-	defer func() {
-		if !outerClosed {
-			_ = outer.Close()
-		}
-	}()
-	if ierr := outer.Init(ctx); ierr != nil {
+	defer closeUnlessEnded(outer, &outerClosed)
+	if ierr := outer.Init(outerLife.ctx); ierr != nil {
 		return nil, &InTransactionsError{Batch: 1, Err: ierr}
 	}
 
@@ -237,7 +257,6 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	var (
 		out        []exec.Row
 		outBytes   int64
-		committed  int64
 		counters   exec.QueryCounters
 		pull       exec.Row
 		outerDone  bool
@@ -248,11 +267,15 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	}
 	for !outerDone {
 		k := committed + 1
+		at = k
 		batch := make([]exec.Row, 0, min(n, 1024))
 		var inBytes int64
 		for int64(len(batch)) < n {
 			ok, nerr := outer.Next(&pull)
 			if nerr != nil {
+				if verr := outerLife.viewErr(); verr != nil && !errors.Is(nerr, verr) {
+					nerr = verr // the outer query failed on what a failed read left behind
+				}
 				return nil, fail(k, nerr)
 			}
 			if !ok {
@@ -293,6 +316,10 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			}
 		}
 		rows, bc, berr := e.runInTxBatch(ctx, lsess, cs, st, params, stmtNow)
+		if errors.Is(berr, ErrCommitted) {
+			committed++
+			return nil, fail(0, berr)
+		}
 		if berr != nil {
 			return nil, fail(k, berr)
 		}
@@ -317,18 +344,22 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			h(committed)
 		}
 	}
+	at = 0
 	outerClosed = true
 	if cerr := outer.Close(); cerr != nil {
 		return nil, fail(0, cerr)
 	}
-	outerLife.release()
+	// Its snapshot stays open: the clauses after the CALL may ask it for a
+	// relationship that is gone since ([firstPart]).
 
 	if concludes {
 		hintNotes, herr := st.hints.outcome(e.hintsError)
 		if herr != nil {
 			return nil, fail(0, herr)
 		}
-		r := newResultWithLimit(exec.Run(ctx, exec.NewStaticRows(nil), nil), nil, 0, 0)
+		// Every batch is committed and there is no row: the end of ctx must not turn that into a
+		// failure (rmp #4147).
+		r := newResultWithLimit(exec.Run(context.WithoutCancel(ctx), exec.NewStaticRows(nil), nil), nil, 0, 0)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.counters = &counters
 		return r, nil
@@ -339,16 +370,24 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 	endLife := stmtLife{g: e.g}
 	endLife.own(beginReadFor(ctx, e, lsess))
 	defer endLife.release()
-	st.rows = freshRows(out, pagedOf(e.g.ReadAt(endLife.snap)))
+	if serr := outerLife.checkHandover(); serr != nil {
+		return nil, fail(0, fmt.Errorf("cypher: %w", serr))
+	}
+	var rowsMem memtrack.Local
+	rowsMem.Bind(memtrack.FromContext(ctx))
+	defer rowsMem.Close()
+	endRows, ferr := freshRows(ctx, out, pagedOf(e.g.ReadAt(endLife.snap)), e.maxResultBytes, &rowsMem)
+	if ferr != nil {
+		return nil, fail(0, fmt.Errorf("cypher: %w", ferr))
+	}
+	st.rows = endRows
 	var hintNotes []Notification
 	op, cols, berr := e.buildReadPhysicalNotes(ctx, entry, entry.plan, params, queryReg, nil, endLife.snap, nil, &hintNotes, st, false, &endLife)
 	if berr != nil {
 		return nil, fail(0, fmt.Errorf("cypher: build plan: %w", berr))
 	}
-	r := newResultWithLimit(exec.Run(ctx, op, cols), cols, e.maxResultRows, e.maxResultBytes)
-	r.globalMem = e.globalMem
+	r := e.runMaterialised(endLife.ctx, op, cols, e.maxResultRows, e.maxResultBytes, nil, nil)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
-	r.materialize()
 	r.counters = &counters
 	if serr := endLife.check(); serr != nil {
 		_ = r.Close()

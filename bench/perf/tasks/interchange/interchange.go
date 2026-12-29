@@ -51,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/feed"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	gcodec "github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/csv"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/dot"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
@@ -59,6 +60,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -445,7 +447,7 @@ func buildInt64(ctx context.Context, dir string, nodes []fixture.Node, edges []f
 			}
 		},
 	}
-	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc})
+	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc, Codecs: pagefile.CodecNames{Key: gcodec.Name(keys), Weight: gcodec.Name(weights)}})
 	return err
 }
 
@@ -631,13 +633,15 @@ func encode(ctx context.Context, w io.Writer, c codec, g *paged.Graph[string, in
 	var err error
 	switch c {
 	case codecCSV:
-		_, err = csv.WriteStoreCtx(ctx, w, g, csv.DefaultOptions())
+		opts := csv.DefaultOptions()
+		opts.AllowLoss = true // the measure is the rows
+		_, err = csv.WriteStoreCtx(ctx, w, g, opts)
 	case codecGraphML:
 		err = graphml.WriteStoreWithPropsCtx(ctx, w, g)
 	case codecJSONL:
 		_, err = jsonl.WriteStoreWithPropsCtx(ctx, w, g)
 	default:
-		err = dot.WriteStoreCtx(ctx, w, g)
+		err = dot.WriteStoreCtx(ctx, w, g, dot.Options{AllowLoss: true})
 	}
 	return err
 }
@@ -837,14 +841,15 @@ func Register(reg *perf.Registry) error {
 		pkg   string
 		c     codec
 		extra []string
+		read  []string // more of the read
 	}{
-		{"CSV", "graph/io/csv", codecCSV, nil},
-		{"GraphML", "graph/io/graphml", codecGraphML, []string{"graph/lpg/value"}},
-		{"JSONL", "graph/io/jsonl", codecJSONL, []string{"graph/lpg/value"}},
+		{"CSV", "graph/io/csv", codecCSV, nil, nil},
+		{"GraphML", "graph/io/graphml", codecGraphML, []string{"graph/lpg/value"}, []string{"graph/io/internal/jsontext"}},
+		{"JSONL", "graph/io/jsonl", codecJSONL, []string{"graph/lpg/value"}, []string{"graph/io/internal/jsontext"}},
 	} {
 		errs = append(errs,
 			reg.Register(&perf.TaskType{Name: c.name + "Write", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/kernel", "graph/io/internal/storeio", "graph/codec", "store/record"}, c.extra), New: f.newWrite(c.name+"Write", c.c)}),
-			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/bulk", "graph/io/internal/storeio", "graph/codec"}, c.extra), New: f.newRead(c.name+"Read", c.c)}),
+			reg.Register(&perf.TaskType{Name: c.name + "Read", Unit: "record", Packages: slices.Concat([]string{c.pkg, "store/bulk", "graph/io/internal/storeio", "graph/codec"}, c.extra, c.read), New: f.newRead(c.name+"Read", c.c)}),
 		)
 	}
 	return errors.Join(errs...)
@@ -1005,7 +1010,7 @@ func (f *family) newDOTWrite(perf.Params) (perf.Task, error) {
 		},
 		do: func(ctx context.Context, _ *perf.RunContext, _ perf.Worker) (perf.Result, error) {
 			buf.Reset()
-			if err := dot.WriteStoreCtx(ctx, &buf, s.pg()); err != nil {
+			if err := dot.WriteStoreCtx(ctx, &buf, s.pg(), dot.Options{AllowLoss: true}); err != nil {
 				return perf.Result{}, err
 			}
 			return perf.Result{Count: s.edges}, nil

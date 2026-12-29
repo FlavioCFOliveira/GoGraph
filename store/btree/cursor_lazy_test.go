@@ -53,3 +53,49 @@ func TestCursorLazyLeafRevalidates(t *testing.T) {
 		t.Fatalf("cursor read %v, want %v", got, want)
 	}
 }
+
+// TestSkipLeafOverChangedLeaf_4019: a leaf that splits under a cursor that counts makes it
+// neither lose nor count twice an entry that was there all the time.
+func TestSkipLeafOverChangedLeaf_4019(t *testing.T) {
+	ctx := testCtx(t, 30*time.Second)
+	for change := range 4 { // before the first Next, after it, after a skip, after a skip of a whole leaf copy
+		h := newHarness(t, harnessOpts{sub: deepFixed})
+		tr := h.subtree(ctx, 1)
+		v := make([]byte, 8)
+		var bulk []kv
+		for i := 1; i <= 9; i++ {
+			bulk = append(bulk, kv{k: fixedKey(deepFixed, uint64(10*i)), v: v})
+		}
+		if err := tr.BulkLoad(ctx, entriesOf(bulk, -1, nil)); err != nil { // leaves [10 20 30] [40 50 60] [70 80 90]
+			t.Fatal(err)
+		}
+		split := func(at int) {
+			if at != change {
+				return
+			}
+			for _, k := range []uint64{1, 2, 3, 41, 42, 43} { // each before the place of the cursor, or after 41
+				if err := tr.Insert(ctx, Entry{Key: fixedKey(deepFixed, k), Value: v}, h.leafLogger()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		c := tr.Seek(ctx, fixedKey(deepFixed, 10), fixedKey(deepFixed, 80))
+		n, step := 0, 0
+		split(step)
+		for c.Next() {
+			step++
+			split(step)
+			step++
+			n += 1 + c.SkipLeaf()
+			split(step)
+		}
+		if err := c.Err(); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		// The seven old entries from 10 to 70, and 41 to 43 when the cursor saw them.
+		if n < 7 || n > 10 || change == 0 && n != 10 {
+			t.Errorf("change %d: %d entries counted, want 7 to 10", change, n)
+		}
+	}
+}

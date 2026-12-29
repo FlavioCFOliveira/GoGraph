@@ -18,6 +18,7 @@ import (
 // TestConstraintUnique_RollbackReleasesNothingAndLeaksNothing: a rolled-back
 // transaction frees no value it vacated, and keeps no value it reserved.
 func TestConstraintUnique_RollbackReleasesNothingAndLeaksNothing(t *testing.T) {
+	t.Parallel()
 	straddleWirings(t, func(t *testing.T, walBacked bool) {
 		ctx := context.Background()
 		eng, _, _ := straddleEngine(t, walBacked)

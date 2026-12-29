@@ -88,7 +88,7 @@ func TestQuery_TombstonedNodeExcludedEverywhere(t *testing.T) {
 		}
 	}
 
-	// Label-seeded match (Roaring NodeIndex fast path) must not leak
+	// Label-seeded match (the label index) must not leak
 	// the tombstoned node either, even when the caller did not strip
 	// labels before RemoveNode.
 	labelled := e.Match().Vertex(WithLabel[string, int64]("Person")).Collect()

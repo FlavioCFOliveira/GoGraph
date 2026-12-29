@@ -45,6 +45,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/exprseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 	"github.com/FlavioCFOliveira/GoGraph/internal/scalarseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -82,9 +83,22 @@ type pagedRead struct {
 	ctx context.Context //nolint:containedctx // a per-call value, never stored beyond the call
 }
 
-// pagedReader returns the read of ps under a context that is never cancelled.
+// pagedReader returns the read of ps under the context of [pagedReadContext].
 func pagedReader(ps exec.PagedSource) pagedRead {
-	return pagedRead{ps: ps, ctx: context.Background()}
+	return pagedRead{ps: ps, ctx: pagedReadContext(ps)}
+}
+
+// pagedReadContext returns the context of a read whose caller has none: one that is never
+// cancelled, or, once a read of ps has failed, one that has ended. The statement can then only
+// fail, and an expression may still read thousands of entities before it looks at the context
+// of the statement; none of them waits for a page frame any more (rmp #4065).
+func pagedReadContext(ps exec.PagedSource) context.Context {
+	if v, ok := ps.(pagedViewErr); ok {
+		if err := v.Err(); err != nil {
+			return readfail.Ended(err)
+		}
+	}
+	return context.Background()
 }
 
 // fail records err on the view and returns it.
@@ -254,7 +268,7 @@ func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertySca
 	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
 		return sv, false, exists, err
 	}
-	if sv, ok := inlineScalar(pc); ok {
+	if sv, ok := inlineScalar(pc.Entry()); ok {
 		return sv, true, true, nil
 	}
 	pv, err := pc.Value()
@@ -286,22 +300,22 @@ func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, id uint64, key st
 	return found, true, err
 }
 
-// inlineScalar returns what [lpg.ScalarOf] makes of the value pc is positioned
-// on, decoded in place, when it is an inline int64, float64, bool, string or
-// Date; ok is false for every other value, which the caller reads boxed. Only
-// a string allocates: its bytes alias the cursor and are copied.
-func inlineScalar(pc *kernel.PropertyCursor) (sv lpg.PropertyScalar, ok bool) {
-	switch pc.Kind() {
+// inlineScalar returns what [lpg.ScalarOf] makes of the value of e, decoded in
+// place, when it is an inline int64, float64, bool, string or Date; ok is false
+// for every other value, which the caller reads boxed. Only a string allocates:
+// its bytes alias the entry and are copied.
+func inlineScalar(e record.PropEntry) (sv lpg.PropertyScalar, ok bool) {
+	switch e.Kind {
 	case record.KindInt64:
-		if i, isInt := pc.Int64(); isInt {
+		if i, isInt := e.Int64(); isInt {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropInt64, uint64(i), ""), true
 		}
 	case record.KindFloat64:
-		if f, isFloat := pc.Float64(); isFloat {
+		if f, isFloat := e.Float64(); isFloat {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropFloat64, math.Float64bits(f), ""), true
 		}
 	case record.KindBool:
-		if b, isBool := pc.Bool(); isBool {
+		if b, isBool := e.Bool(); isBool {
 			var n uint64
 			if b {
 				n = 1
@@ -309,11 +323,11 @@ func inlineScalar(pc *kernel.PropertyCursor) (sv lpg.PropertyScalar, ok bool) {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropBool, n, ""), true
 		}
 	case record.KindString:
-		if text, isText := pc.Text(); isText {
+		if text, isText := e.Text(); isText {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropString, 0, string(text)), true
 		}
 	case record.KindTemporal:
-		if days, isDate := pc.DateDays(); isDate {
+		if days, isDate := e.DateDays(); isDate {
 			return scalarseam.MakeScalar[lpg.PropertyKind, lpg.PropertyScalar](lpg.PropTemporal, uint64(days), ""), true
 		}
 	}
@@ -339,6 +353,35 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
 	return exists && has, nil
+}
+
+// nodeHasLabels reports whether node id exists and carries every one of labels. Of a long
+// list it reads the labels of the node once: one read for each took time with the square of
+// their number (rmp #4131).
+func (r pagedRead) nodeHasLabels(id uint64, labels []string) (bool, error) {
+	first := labels[:min(fewLabels, len(labels))] // most nodes lack one of these
+	for _, label := range first {
+		if has, err := r.nodeHasLabel(id, label); err != nil || !has {
+			return false, err
+		}
+	}
+	if len(labels) == len(first) {
+		return true, nil
+	}
+	nv, ok, err := r.node(id, true, propsNone, nil)
+	if err != nil || !ok {
+		return false, err
+	}
+	carried := make(map[string]struct{}, len(nv.Labels))
+	for _, label := range nv.Labels {
+		carried[label] = struct{}{}
+	}
+	for _, label := range labels[len(first):] {
+		if _, ok := carried[label]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // rel reads relationship relID: its stored endpoints and type, and its
@@ -416,8 +459,8 @@ func relPropMode(use *nodeScalarUse) propMode {
 	return propsAll
 }
 
-// pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a value
-// carrying only the id when the node does not exist at the snapshot.
+// pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a deleted
+// node when it does not exist at the snapshot.
 func pagedNodeValue(ps exec.PagedSource, id graph.NodeID) expr.NodeValue {
 	r := pagedReader(ps)
 	nv, ok, err := r.node(uint64(id), true, propsAll, nil)
@@ -426,7 +469,7 @@ func pagedNodeValue(ps exec.PagedSource, id graph.NodeID) expr.NodeValue {
 		return expr.NodeValue{ID: uint64(id)}
 	}
 	if !ok {
-		return expr.NodeValue{ID: uint64(id)}
+		return expr.NodeValue{ID: uint64(id), Deleted: true}
 	}
 	return nv
 }
@@ -496,7 +539,7 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 // a context that is never cancelled as every [pagedRead] does: it runs once
 // per row and bound node (task 3610).
 func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
-	ok, err := ps.PagedKernel().NodeExists(context.Background(), ps.PagedSnapshot(), uint64(id))
+	ok, err := ps.PagedKernel().NodeExists(pagedReadContext(ps), ps.PagedSnapshot(), uint64(id))
 	if err != nil {
 		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err)) // fails the statement
 		return false
@@ -504,7 +547,7 @@ func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
 	return ok
 }
 
-// pagedFillScalarProperty is the paged fillScalarProperty for node id, which
+// pagedFillScalarProperty writes one scalar property of node id, which
 // the caller has not checked: handled is false when id names no node at the
 // snapshot, and the caller then takes its row-at-a-time fallback.
 func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
@@ -523,7 +566,7 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 		return true, nil
 	}
 	// An inline scalar or Date is decoded in place, unboxed (rmp #3596).
-	if sv, ok := inlineScalar(pc); ok {
+	if sv, ok := inlineScalar(pc.Entry()); ok {
 		putScalar(dst, col, sv)
 		return true, nil
 	}
@@ -536,6 +579,57 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 	}
 	dst.PutValue(col, lpgPropToExpr(pv))
 	return true, nil
+}
+
+// keptScalar returns property key of the node in column nodeCol of row row of src as the scan
+// that filled src read it, when that scan read at the snapshot a read would use now and the value
+// is one [inlineScalar] decodes; otherwise its state is [exec.KeptUnknown] and the caller reads
+// the store. A statement that writes moves its snapshot, so it never gets a value from before.
+func keptScalar(ps exec.PagedSource, src *exec.Chunk, row, nodeCol int, key string) (sv lpg.PropertyScalar, st exec.KeptState) {
+	if nodeCol != 0 || !src.KeepsNodeProperties() {
+		return sv, exec.KeptUnknown
+	}
+	e, st := src.KeptNodeProperty(row, key, ps.PagedSnapshot())
+	if st == exec.KeptValue {
+		var ok bool
+		if sv, ok = inlineScalar(e); !ok {
+			st = exec.KeptUnknown
+		}
+	}
+	return sv, st
+}
+
+// fillKeptScalar is [pagedFillScalarProperty] for the node in column nodeCol of row srcRow of src,
+// from what the scan that filled src handed on; it reports false when the store must be read.
+func fillKeptScalar(ps exec.PagedSource, src *exec.Chunk, srcRow, nodeCol int, dst *exec.Chunk, col int, propName string) bool {
+	sv, st := keptScalar(ps, src, srcRow, nodeCol, propName)
+	switch st {
+	case exec.KeptAbsent:
+		dst.PutNull(col)
+	case exec.KeptValue:
+		putScalar(dst, col, sv)
+	default:
+		return false
+	}
+	return true
+}
+
+// keepNodeProperties tells the scan below op which properties of its variable, the one in
+// column 0 of schema, the expressions es read.
+func keepNodeProperties(op exec.Operator, schema map[string]int, es ...ast.Expression) {
+	for _, e := range es {
+		for n := range ast.Walk(e) {
+			p, ok := n.(*ast.Property)
+			if !ok {
+				continue
+			}
+			if v, ok := p.Receiver.(*ast.Variable); ok {
+				if col, bound := schema[v.Name]; bound && col == 0 {
+					exec.KeepNodeProperties(op, p.Key)
+				}
+			}
+		}
+	}
 }
 
 // putScalar writes sv, a value [inlineScalar] decoded, into dst's column col:
@@ -628,11 +722,23 @@ func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
 	return ok
 }
 
+// HasNodeLabels reports whether node id carries every label of labels, which
+// [expr.LazyNodeValue] asks of a resolver that can tell at once.
+func (r pagedNodeResolver) HasNodeLabels(id uint64, labels []string) bool {
+	rd := pagedReader(r.ps)
+	ok, err := rd.nodeHasLabels(id, labels)
+	if err != nil {
+		_ = rd.fail(err) // recorded on the view, which fails the statement
+		return false
+	}
+	return ok
+}
+
 // pagedWalkNodeIDs calls fn with every node visible at ps's current snapshot in
 // ascending id order, through one kernel node scan, until fn returns false. A
 // read failure ends the walk and is recorded on the view.
 func pagedWalkNodeIDs(ps exec.PagedSource, fn func(graph.NodeID) bool) {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	nc := ps.PagedKernel().NodeCursor()
 	defer nc.Close()
 	nc.Scan(ctx, ps.PagedSnapshot(), 0, 0)
@@ -650,7 +756,7 @@ func pagedWalkNodeIDs(ps exec.PagedSource, fn func(graph.NodeID) bool) {
 // snapshot in ascending id order, through the token index (every candidate
 // rechecked, D9a), until fn returns false.
 func pagedWalkLabel(ps exec.PagedSource, label string, fn func(graph.NodeID) bool) {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	tok, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenLabel, label)
 	if err != nil {
 		ps.PagedReadFailed(fmt.Errorf("cypher: resolve label %q: %w", label, err))
@@ -675,43 +781,61 @@ func pagedWalkLabel(ps exec.PagedSource, label string, fn func(graph.NodeID) boo
 // pagedNodeCount returns the number of nodes carrying label ("" for every node)
 // at ps's current snapshot when the durable counter is exact for it, and false
 // when it declines (D24) or the label does not exist yet (then the count is 0
-// and exact).
+// and exact). A failed read declines too and is recorded on the view, which ends
+// the statement ([planReadFailed]).
 func pagedNodeCount(ctx context.Context, ps exec.PagedSource, label string) (int64, bool) {
+	n, exact, err := readNodeCount(ctx, ps, label)
+	if err != nil {
+		planReadFailed(ps, err)
+	}
+	return n, exact
+}
+
+// planReadFailed records err, the failure of a read that decides on a plan, on the view of the
+// statement, which ends with it. The alternative to what could not be read is often a scan of a
+// whole label, and when the read failed for want of a page frame, that scan takes many more of
+// them (rmp #4096).
+func planReadFailed(ps exec.PagedSource, err error) {
+	ps.PagedReadFailed(fmt.Errorf("cypher: choose the plan: %w", err))
+}
+
+// readNodeCount is [pagedNodeCount] for a caller that returns the read failure.
+func readNodeCount(ctx context.Context, ps exec.PagedSource, label string) (int64, bool, error) {
 	tok := count.AnyLabel
 	if label != "" {
 		t, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenLabel, label)
 		if err != nil {
-			return 0, false
+			return 0, false, err
 		}
 		if !ok {
-			return 0, true
+			return 0, true, nil
 		}
 		tok = t
 	}
 	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Nodes(ctx, tok)
 	if err != nil || !exact {
-		return 0, false
+		return 0, false, err
 	}
-	return n, true
+	return n, true, nil
 }
 
 // pagedLabelsCountBound is the label-intersection gate's cardinality on the
 // paged engine: an upper bound of the nodes carrying every label of names,
 // from the token index alone ([kernel.Kernel.LabelsCountBound]). A label never
 // created makes the conjunction empty, (0, true); ok is false when the token
-// lookup or the index read fails, and the planner then keeps its default
-// plan. At most 8 names are read (the gate's own limit); more decline.
-func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
+// lookup or the index read fails, which ends the statement ([planReadFailed]).
+// At most 8 names are read (the gate's own limit); more decline.
+func pagedLabelsCountBound(ctx context.Context, ps exec.PagedSource, names []string) (uint64, bool) {
 	var buf [8]uint32
 	if len(names) > len(buf) {
 		return 0, false
 	}
-	ctx := context.Background()
 	ts := ps.PagedTokens()
 	toks := buf[:0]
 	for _, l := range names {
 		t, ok, err := ts.Lookup(ctx, record.TokenLabel, l)
 		if err != nil {
+			planReadFailed(ps, err)
 			return 0, false
 		}
 		if !ok {
@@ -721,6 +845,7 @@ func pagedLabelsCountBound(ps exec.PagedSource, names []string) (uint64, bool) {
 	}
 	n, err := ps.PagedKernel().LabelsCountBound(ctx, toks)
 	if err != nil {
+		planReadFailed(ps, err)
 		return 0, false
 	}
 	return n, true
@@ -843,10 +968,7 @@ func columnarExpandOf(op exec.Operator) (setDstAdmit func(exec.DstAdmit), col ex
 // behind the overlay and resolves, and re-evaluates, every call on every row,
 // statement constants such as date($ref) included (rmp #3596).
 func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
-	if host, ok := reg.(*nowAwareRegistry); ok {
-		return &statementGraphAwareRegistry{graphAwareRegistry: graphAwareRegistry{delegate: reg, g: v}, host: host}
-	}
-	return newGraphAwareRegistry(reg, v)
+	return new(statementGraphAwareRegistry).bind(reg, v)
 }
 
 // statementGraphAwareRegistry is the [graphAwareRegistry] overlay of one
@@ -866,6 +988,18 @@ func pagedStatementRegistry(reg expr.FunctionRegistry, v *lpg.ReadView[string, f
 type statementGraphAwareRegistry struct {
 	graphAwareRegistry
 	host *nowAwareRegistry
+}
+
+// bind is [pagedStatementRegistry] over storage the caller owns, r's own when
+// reg is a [nowAwareRegistry]. The registry it returns then aliases r, so a
+// caller binds one r once.
+func (r *statementGraphAwareRegistry) bind(reg expr.FunctionRegistry, v *lpg.ReadView[string, float64]) expr.FunctionRegistry {
+	host, ok := reg.(*nowAwareRegistry)
+	if !ok {
+		return newGraphAwareRegistry(reg, v)
+	}
+	r.graphAwareRegistry, r.host = graphAwareRegistry{delegate: reg, g: v}, host
+	return r
 }
 
 // isViewBoundCall reports whether n calls a function the overlay binds to its

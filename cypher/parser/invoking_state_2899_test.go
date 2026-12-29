@@ -23,6 +23,7 @@ package parser
 // Layer: short.
 
 import (
+	"context"
 	"reflect"
 	"testing"
 
@@ -47,7 +48,7 @@ var invokingState2899Queries = []string{
 	"MATCH (a) WITH a MATCH (b) CREATE (c) WITH c RETURN c",
 	"RETURN reduce(acc = 0, x IN [(a)--(b)--(a) | 1] | acc + x) AS r",
 	"RETURN reduce(acc = [(a)--(b)--(a) | 1], x IN [1] | acc) AS r",
-	"RETURN reduce(acc = 0, x IN [1] WHERE x > 0 | acc + size([(a)--(b)--(a) | 1])) AS r",
+	"RETURN reduce(acc = 0, x IN [y IN [1] WHERE y > 0] | acc + size([(a)--(b)--(a) | 1])) AS r",
 	"WITH [1, 2] AS l RETURN reduce(s = 0, x IN l | s + x) AS r",
 }
 
@@ -114,18 +115,15 @@ func (c *invokingStateChecker) EnterEveryRule(ctx antlr.ParserRuleContext) {
 	}()
 }
 
-// checkInvokingStates parses query, prepared as [ParseStatement] prepares it,
+// checkInvokingStates parses query
 // with the default error strategy and the checker attached, and returns the number of contexts it inspected.
 func checkInvokingStates(t *testing.T, query string) int {
 	t.Helper()
-	// The text pipeline of ParseStatement: the shortestPath() rewrite, then
-	// the normalizers.
-	text, _ := rewriteShortestPath(query)
-	stream, lexErrs := lexNormalized(applyNormalizers(text))
+	stream, lexErrs := lexText(query)
 	if len(lexErrs.errs) > 0 {
 		t.Fatalf("%q: lex error: %v", query, lexErrs.errs[0])
 	}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	errs := &errorListener{}
 	p.AddErrorListener(errs)

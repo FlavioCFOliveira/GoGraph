@@ -2,6 +2,7 @@ package cypher_test
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -15,7 +16,15 @@ import (
 // A map of the first node that read the row was checked where the row is not visible,
 // and nothing matched, when the path did not start with the list.
 func TestBoundRelListStarts_3911(t *testing.T) {
-	testfw.Begin(t)
+	env := testfw.Begin(t)
+	env.Parallel()
+	// Every combination runs in the soak layer. The short one takes a random third, in
+	// which every start still meets every position and every clause.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	const setup = "CREATE (a:A {i: 0, j: 0}), (b:B {i: 1, j: 0}), (c:B {i: 2, j: 1})," +
 		" (a)-[:R {i: 1}]->(b), (b)-[:S {i: 2}]->(c), (c)-[:R {i: 3}]->(a), (a)-[:R {i: 4}]->(c), (b)-[:R {i: 5}]->(b)"
 	// Every row has the node a, the lists p and s, and the values v and m.
@@ -66,55 +75,63 @@ func TestBoundRelListStarts_3911(t *testing.T) {
 		{"CALL { WITH ~ MATCH % WHERE $ RETURN y }", "RETURN count(*) AS n, sum(y.i) AS s"},
 	}
 	eng := deletedRelEngine(t, setup)
-	run := func(stmt string) string {
+	run := func(t *testing.T, stmt string) string {
 		got, err := namedRows(eng, stmt, false)
 		if err != nil {
 			t.Errorf("%s\n\terror %v", stmt, err)
 		}
 		return got
 	}
-	matched := 0
-	for _, start := range starts {
+	var matched atomic.Int64
+	t.Cleanup(func() { // after the parallel subtests
+		if matched.Load() == 0 {
+			t.Error("no path matched, so nothing was compared")
+		}
+	})
+	for k, start := range starts {
 		names := "a, e, p, s, v, m" // of the row
 		if _, more, ok := strings.Cut(start[0], " AS "); ok {
 			names += ", " + more
 		} else if start[0] != "" {
 			names += ", n"
 		}
-		for i, position := range positions {
-			for _, bounds := range []string{"*", "*0.."} {
-				for j, clause := range clauses {
-					if bounds != "*" && (i+j)%4 != 0 {
-						continue // the form that may match an empty list: a sample
-					}
-					statement := func(first, cond, p, s string) string {
-						path := first + strings.NewReplacer("@", p+bounds, "#", s+bounds).Replace(position)
-						return row + start[0] + strings.NewReplacer("%", path, "$", cond, "~", names).Replace(clause[0]+" "+clause[1])
-					}
-					stmt := statement(start[1], "true", "p", "s")
-					got := run(stmt)
-					where := start[2]
-					if !strings.HasPrefix(got, "Integer 0|") {
-						matched++
-					}
-					if want := run(statement("(x)", where, "p", "s")); got != want {
-						t.Errorf("%s\n\tgot            %s\n\twith WHERE %s  %s", stmt, got, where, want)
-					}
-					if (i+j)%3 != 0 {
-						continue // a sample
-					}
-					where += " AND p = p2"
-					if strings.Contains(position, "#") {
-						where += " AND s = s2"
-					}
-					if want := run(statement("(x)", where, "p2", "s2")); got != want {
-						t.Errorf("%s\n\tgot            %s\n\twith WHERE %s  %s", stmt, got, where, want)
+		t.Run(start[0]+start[1], func(t *testing.T) {
+			t.Parallel()
+			for i, position := range positions {
+				for _, bounds := range []string{"*", "*0.."} {
+					for j, clause := range clauses {
+						if bounds != "*" && (i+j)%4 != 0 {
+							continue // the form that may match an empty list: a sample
+						}
+						if (i+j+k+shift)%every != 0 {
+							continue
+						}
+						statement := func(first, cond, p, s string) string {
+							path := first + strings.NewReplacer("@", p+bounds, "#", s+bounds).Replace(position)
+							return row + start[0] + strings.NewReplacer("%", path, "$", cond, "~", names).Replace(clause[0]+" "+clause[1])
+						}
+						stmt := statement(start[1], "true", "p", "s")
+						got := run(t, stmt)
+						where := start[2]
+						if !strings.HasPrefix(got, "Integer 0|") {
+							matched.Add(1)
+						}
+						if want := run(t, statement("(x)", where, "p", "s")); got != want {
+							t.Errorf("%s\n\tgot            %s\n\twith WHERE %s  %s", stmt, got, where, want)
+						}
+						if (i+2*j)%3 != 0 {
+							continue // a sample
+						}
+						where += " AND p = p2"
+						if strings.Contains(position, "#") {
+							where += " AND s = s2"
+						}
+						if want := run(t, statement("(x)", where, "p2", "s2")); got != want {
+							t.Errorf("%s\n\tgot            %s\n\twith WHERE %s  %s", stmt, got, where, want)
+						}
 					}
 				}
 			}
-		}
-	}
-	if matched == 0 {
-		t.Error("no path matched, so nothing was compared")
+		})
 	}
 }

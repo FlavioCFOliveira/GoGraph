@@ -17,7 +17,7 @@ import (
 // TestNullEndpoint_3928 runs each statement and checks its error and that it leaves nothing.
 // Neo4j 5.26.35 raises for each of the first seven.
 func TestNullEndpoint_3928(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	run := func(stmt string) (rows int, err error) {
 		res, err := eng.RunInTxAny(t.Context(), stmt, nil)

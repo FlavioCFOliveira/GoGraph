@@ -26,7 +26,7 @@ import (
 // -----------------------------------------------------------------------------
 
 // TestSimDisk_ArmDirSyncFaultForPath_OneShotSelectiveDisarmable pins the arm's
-// contract, mirroring TestSimDisk_ArmParentDirSyncFaultForPath: path-selective,
+// contract: path-selective,
 // one-shot, and disarmed by an empty path.
 func TestSimDisk_ArmDirSyncFaultForPath_OneShotSelectiveDisarmable(t *testing.T) {
 	env := testfw.Begin(t)
@@ -73,6 +73,7 @@ func TestSimDisk_ArmDirSyncFaultForPath_OneShotSelectiveDisarmable(t *testing.T)
 func TestSimDisk_DirSyncFault_MakesNoDirentDurable(t *testing.T) {
 	env := testfw.Begin(t)
 	d := NewDisk(env.Rand().Uint64(), 0)
+	d.SetOutcome(OutcomeNamesSurvive, false)
 	writeFile(t, d, "db/f", []byte("hello"))
 	// One non-matching directory fsync first, so the fire count below can tell
 	// "one fsync faulted" from "one fsync was issued".
@@ -99,6 +100,7 @@ func TestSimDisk_DirSyncFault_MakesNoDirentDurable(t *testing.T) {
 	// keeps the file. Without it, a harness that dropped every file on every
 	// crash would pass the verdict gate.
 	c := NewDisk(env.Rand().Uint64(), 0)
+	c.SetOutcome(OutcomeNamesSurvive, false)
 	writeFile(t, c, "db/f", []byte("hello"))
 	if err := c.DirSync("db"); err != nil {
 		t.Fatalf("control DirSync: %v", err)
@@ -164,6 +166,7 @@ func TestSimDisk_DirSyncFault_LeavesRenameUndoPending(t *testing.T) {
 func TestSimDisk_DirSyncFault_DurableDataUnreachableWithoutName(t *testing.T) {
 	env := testfw.Begin(t)
 	d := NewDisk(env.Rand().Uint64(), 0)
+	d.SetOutcome(OutcomeNamesSurvive, false)
 	writeFile(t, d, "db/f", []byte("payload")) // Write + Sync: the DATA is durable.
 
 	before, ok := d.DurableSize("db/f")

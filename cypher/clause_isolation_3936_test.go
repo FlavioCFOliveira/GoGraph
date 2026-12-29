@@ -20,10 +20,12 @@ import (
 // TestClauseIsolation_3936 runs each statement as it is, and with a collect() that completes
 // the first clauses, where "|" stands, before the next one starts. Both leave one graph.
 func TestClauseIsolation_3936(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (a:A {i: 1, j: 1}), (b:A {i: 1, j: 2}), (c:B {i: 1, j: 3}), (a)-[:S {n: 1}]->(a), (b)-[:S {n: 2}]->(a), (c)-[:S {n: 3}]->(b), (b)-[:S {n: 4}]->(b)"
 	outcome := func(stmt string) string {
-		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
+		part := cypher.NewScope(t)
+		defer part.End()
+		eng := cypher.NewEngine(lpgtest.StringFloat64(part))
 		var out []string
 		for _, s := range []string{setup, stmt, "MATCH (n) RETURN labels(n) AS l, properties(n) AS v", "MATCH ()-[r]->() RETURN 'r' AS l, properties(r) AS v"} {
 			res, err := eng.RunInTxAny(t.Context(), s, nil)

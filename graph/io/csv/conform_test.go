@@ -18,6 +18,7 @@ import (
 func TestConformance(t *testing.T) {
 	testfw.Begin(t)
 	opts := csv.DefaultOptions()
+	opts.AllowLoss = true // the random graphs have isolated nodes
 	ioconf.Run(t, &ioconf.Format{
 		Name: "csv",
 		WriteEdges: func(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64]) error {

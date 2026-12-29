@@ -14,6 +14,7 @@ import (
 )
 
 func TestOrderByPassthroughColumns_1805(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{`CREATE (:N {a:2})`, `CREATE (:N {a:1})`} {

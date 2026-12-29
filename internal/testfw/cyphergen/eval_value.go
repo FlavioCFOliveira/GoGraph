@@ -425,7 +425,7 @@ func writeEquiv(b *strings.Builder, v any) {
 		switch {
 		case math.IsNaN(x):
 			b.WriteString("nan")
-		case x == math.Trunc(x) && math.Abs(x) < 1<<63:
+		case x == math.Trunc(x) && x >= -(1<<63) && x < 1<<63: // -2^63 is an integer, 2^63 is none
 			b.WriteString("n:")
 			b.WriteString(strconv.FormatInt(int64(x), 10))
 		default:

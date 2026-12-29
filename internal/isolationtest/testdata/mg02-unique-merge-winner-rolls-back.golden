@@ -104,7 +104,7 @@ v
 (1 row)
 step s2c: COMMIT
 step s1m: MERGE (p:K {k:'a'}) ON CREATE SET p.v = 's1' RETURN p.v AS v
-ERROR: exec: Merge: ON CREATE SetNodeProperty: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
+ERROR: exec: Merge: ON CREATE: exec: constraint violation: UNIQUE constraint on (K).k: value "a" already exists
 step s1rb: ROLLBACK
 step s1dr: <vacuum drain>
 final final: MATCH (n:K) RETURN n.k AS k, n.v AS v ORDER BY k, v

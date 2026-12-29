@@ -1,6 +1,11 @@
 package pagecache
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
+)
 
 // State-word layout, docs/storage-format-v1.md §16 (frozen):
 //
@@ -156,4 +161,4 @@ var ErrInvalidConfig = errors.New("pagecache: invalid configuration")
 var ErrPageOutOfRange = errors.New("pagecache: page out of range")
 
 // ErrClosed reports an operation on an arena or page table after Close.
-var ErrClosed = errors.New("pagecache: closed")
+var ErrClosed = fmt.Errorf("pagecache: closed: %w", pagefile.ErrStoreClosed)

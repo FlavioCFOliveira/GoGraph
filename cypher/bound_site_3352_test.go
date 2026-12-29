@@ -22,6 +22,7 @@ import (
 )
 
 func TestBoundSite_NoPerRowScan(t *testing.T) {
+	t.Parallel()
 	const rows = 200
 	e := boundExprParse(t, boundExprFilter)
 	for _, gated := range []bool{true, false} {
@@ -43,6 +44,7 @@ func TestBoundSite_NoPerRowScan(t *testing.T) {
 }
 
 func TestBoundSite_FusedItemsScanOncePerItem(t *testing.T) {
+	t.Parallel()
 	const rows = 100
 	rs := newRowSchema(map[string]int{"a": 0, "b": 1, "x": 2, "y": 3})
 	bopts := &buildOpts{scalarCols: map[string]struct{}{"a": {}, "b": {}, "x": {}, "y": {}}}

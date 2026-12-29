@@ -13,7 +13,7 @@ import (
 )
 
 func TestPercentileRanksNaNLast_3796(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	for _, c := range [][2]string{
 		{"UNWIND [0.0/0.0, 1.0] AS x RETURN percentileDisc(x, 0.0), percentileCont(x, 0.0), min(x)", "1|1|1"},

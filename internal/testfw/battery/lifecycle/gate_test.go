@@ -71,16 +71,20 @@ func TestFormatGate(t *testing.T) {
 			}},
 		{name: "legacy-wal-file", prepare: func(_ context.Context, t *testing.T, dir string) {
 			mkdir(t, dir)
-			writeFile(t, walOf(dir), []byte("legacy log"))
+			b, err := os.ReadFile(frozenWAL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, walOf(dir), b)
 		}, refused: func(t *testing.T, _ string, err error) { requireLegacy(t, err, 0) }},
-		{name: "legacy-wal-segments", prepare: func(_ context.Context, t *testing.T, dir string) {
+		{name: "segments-without-control", prepare: func(_ context.Context, t *testing.T, dir string) {
 			mkdir(t, wal.SegmentDir(walOf(dir)))
 			writeFile(t, wal.SegmentPath(walOf(dir), 1), []byte("legacy segment"))
-		}, refused: func(t *testing.T, _ string, err error) { requireLegacy(t, err, 0) }},
+		}, refused: requireLostControl},
 		{name: "data-without-control", prepare: func(ctx context.Context, t *testing.T, dir string) {
 			makePaged(ctx, t, dir)
 			remove(t, wal.ControlPath(walOf(dir)))
-		}, refused: requireUncommitted},
+		}, refused: requireLostControl},
 		{name: "pages-tmp", prepare: func(_ context.Context, t *testing.T, dir string) {
 			mkdir(t, filepath.Join(dir, pagefile.PagesTmpDir))
 		}, refused: requireUncommitted},
@@ -222,11 +226,11 @@ func makePaged(ctx context.Context, t *testing.T, dir string) {
 }
 
 // corruptFirstFrame flips one payload byte of the first frame of the oldest
-// WAL segment that holds one (store/wal FORMAT.md: a 32-byte segment header,
-// a 36-byte frame header).
+// WAL segment that holds one (store/wal FORMAT.md: a 32-byte segment header
+// and a frame header; the byte lies in the payload with the header of either family).
 func corruptFirstFrame(t *testing.T, walPath string) {
 	t.Helper()
-	const segHeader, frameHeader = 32, 36
+	const segHeader, frameHeader = 32, wal.PagedHeaderSize
 	segDir := wal.SegmentDir(walPath)
 	ents, err := os.ReadDir(segDir)
 	if err != nil {
@@ -286,5 +290,14 @@ func remove(t *testing.T, p string) {
 	t.Helper()
 	if err := os.Remove(p); err != nil {
 		t.Fatalf("remove %s: %v", p, err)
+	}
+}
+
+// requireLostControl: a log in segments always had a control file, of whatever version,
+// and a creation that never committed still has its staging directory (rmp #3995).
+func requireLostControl(t *testing.T, _ string, err error) {
+	t.Helper()
+	if !errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrUncommittedStore) || errors.Is(err, store.ErrLegacyFormat) {
+		t.Fatalf("open = %v, want store.ErrCorruption alone", err)
 	}
 }

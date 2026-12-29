@@ -71,8 +71,8 @@ func TestCSRSourceFixed(t *testing.T) {
 }
 
 // TestAssertingCounts: the asserting wrapper counts the Out, In and Has calls
-// and the arcs of a scripted traversal, records a nested start and a stale
-// sequence as misuse, and cancels its context after k arcs.
+// and the arcs of a scripted traversal, records a nested start as
+// misuse, but not a kept sequence, and cancels its context after k arcs.
 func TestAssertingCounts(t *testing.T) {
 	env := testfw.Begin(t)
 	f := fixedFixture(func(s *search.CSRSource[int64], _ *csr.CSR[int64]) search.AdjacencySource[int64] { return s })(t, env)
@@ -99,17 +99,17 @@ func TestAssertingCounts(t *testing.T) {
 		t.Fatalf("misuse recorded on a correct traversal: %v", m)
 	}
 
-	stale := a.Out(ctx, 0)
+	kept := a.Out(ctx, 0)
 	for range a.Out(ctx, 1) {
 		for range a.In(ctx, 2) { // nested start: misuse
 		}
 		break
 	}
-	for range stale { // stale sequence: misuse
+	for range kept { // a sequence belongs to its node: no misuse
 	}
 	m := a.Misuse()
-	if len(m) != 2 || !strings.Contains(m[0], "In(2) started while an iteration is open") || !strings.Contains(m[1], "stale Out(0) sequence") {
-		t.Fatalf("Misuse() = %q, want the nested In(2) and the stale Out(0)", m)
+	if len(m) != 1 || !strings.Contains(m[0], "In(2) started while an iteration is open") {
+		t.Fatalf("Misuse() = %q, want the nested In(2)", m)
 	}
 
 	b := sourceconf.Asserting(f.Source)
@@ -166,12 +166,35 @@ func (s reversedOut) Out(ctx context.Context, n graph.NodeID) iter.Seq[search.Ar
 	return slices.Values(arcs)
 }
 
+// sharesSequence is a CSRSource whose sequences all walk the node of the newest call.
+type sharesSequence struct {
+	*search.CSRSource[int64]
+	newest iter.Seq[search.Arc[int64]]
+}
+
+func (s *sharesSequence) walk(yield func(search.Arc[int64]) bool) { s.newest(yield) }
+
+func (s *sharesSequence) Out(ctx context.Context, n graph.NodeID) iter.Seq[search.Arc[int64]] {
+	s.newest = s.CSRSource.Out(ctx, n)
+	return s.walk
+}
+
+func (s *sharesSequence) In(ctx context.Context, n graph.NodeID) iter.Seq[search.Arc[int64]] {
+	s.newest = s.CSRSource.In(ctx, n)
+	return s.walk
+}
+
 // mutants are deliberately broken sources; each must make the suite fail in
 // a child process with the output TestDetectorsFire lists.
 var mutants = map[string]func(t *testing.T){
 	"ignores-busy": func(t *testing.T) {
 		sourceconf.Run(t, fixedFixture(func(_ *search.CSRSource[int64], fwd *csr.CSR[int64]) search.AdjacencySource[int64] {
 			return ignoresBusy{fwd}
+		}), sourceconf.Caps{})
+	},
+	"shares-sequence": func(t *testing.T) {
+		sourceconf.Run(t, fixedFixture(func(s *search.CSRSource[int64], _ *csr.CSR[int64]) search.AdjacencySource[int64] {
+			return &sharesSequence{CSRSource: s}
 		}), sourceconf.Caps{})
 	},
 	"reversed-order": func(t *testing.T) {
@@ -205,6 +228,7 @@ func TestDetectorsFire(t *testing.T) {
 		want   []string
 	}{
 		{"ignores-busy", []string{"--- FAIL: TestHelperMutant/busy", "a busy source must yield nothing", "want search.ErrSourceBusy"}},
+		{"shares-sequence", []string{"--- FAIL: TestHelperMutant/kept", "want the arcs of its node"}},
 		{"reversed-order", []string{"--- FAIL: TestHelperMutant/arcs", "out of the documented order"}},
 	}
 	if len(cases) != len(mutants) {

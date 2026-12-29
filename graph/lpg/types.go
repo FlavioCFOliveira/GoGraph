@@ -7,6 +7,10 @@ package lpg
 //
 // A view is immutable and safe for concurrent use, on the same terms as the
 // backend view it reads through ([ReadView.Paged]).
+//
+// An id or a handle read through a view is valid in every read through that view. One kept
+// from an earlier view can name another node or relationship: see [Graph.NodeLabelsByID] and
+// [Graph.SetEdgePropertyByHandle].
 type ReadView[N comparable, W any] struct {
 	g    *Graph[N, W]
 	snap *Snapshot
@@ -38,6 +42,11 @@ func (v *ReadView[N, W]) Paged() any { return v.paged }
 // WriteView is the graph's write surface bound to one write transaction
 // ([Graph.Writer]): every mutator writes inside that storage transaction, or
 // as one implicit storage transaction over the zero [WriteTx] (D565).
+//
+// Each write is stored whole or not at all. One that fails before it changed
+// anything leaves the transaction usable; one that fails half-way dooms it: the
+// transaction can only be rolled back, and its end returns the error of that write
+// even when the caller ignored it ([WriteTx.Err]).
 //
 // It is valid only while its transaction is open and must not be retained
 // past it. Two goroutines must not drive one write transaction concurrently.

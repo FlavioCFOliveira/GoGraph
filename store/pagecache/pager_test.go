@@ -162,7 +162,7 @@ func TestFaultCorruptPage(t *testing.T) {
 			if err := pagefile.EncodeHeader(h, img[:]); err != nil {
 				panic(err)
 			}
-			pagefile.SetCRC(img, 5, kNodes)
+			pagefile.SetCRC(img, 5, kNodes, pagefile.SeedOf(0))
 			return img
 		}},
 	}
@@ -342,7 +342,7 @@ func TestWriteBack(t *testing.T) {
 		t.Fatalf("WAL forced to %v before the write, want [123]", walAtWrite)
 	}
 	img := c.file.page(5)
-	if empty, err := pagefile.VerifyCRC(img, 5, kNodes); err != nil || empty {
+	if empty, err := pagefile.VerifyCRC(img, 5, kNodes, pagefile.SeedOf(0)); err != nil || empty {
 		t.Fatalf("written page: empty %v err %v", empty, err)
 	}
 	if h, _ := pagefile.DecodeHeader(img[:]); h.LSN != 123 {
@@ -653,7 +653,7 @@ func TestPagerOnDisk(t *testing.T) {
 	if _, err := osf.ReadAt(img[:], 3*pagefile.PageSize); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pagefile.VerifyCRC(&img, 3, kNodes); err != nil {
+	if _, err := pagefile.VerifyCRC(&img, 3, kNodes, pagefile.SeedOf(0)); err != nil {
 		t.Fatal(err)
 	}
 	if h, _ := pagefile.DecodeHeader(img[:]); h.LSN != 99 {

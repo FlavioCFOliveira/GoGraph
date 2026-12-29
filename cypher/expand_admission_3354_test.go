@@ -42,6 +42,7 @@ var admission3354Queries = []string{
 // TestExpandAdmission3354_DifferentialVsFullScan compares the typed walk, which
 // no longer re-tests a selected slot, with the full scan, which tests every slot.
 func TestExpandAdmission3354_DifferentialVsFullScan(t *testing.T) {
+	t.Parallel()
 	g := typedHubGraph(t)
 	typed := NewEngine(g)
 	scan := NewEngine(g)
@@ -86,6 +87,7 @@ func txRows3354(t *testing.T, tx *ExplicitTx, stmt string) []string {
 // paged stores do not share relationship ids or adjacency order, so the rows
 // carry type(r) and compare as multisets.
 func TestExpandAdmission3354_WriteTransactionPrivatePair(t *testing.T) {
+	t.Parallel()
 	typed := NewEngine(typedHubGraph(t))
 	scan := NewEngine(typedHubGraph(t))
 	scan.disableRelTypeIndexForTest = true
@@ -129,6 +131,7 @@ func TestExpandAdmission3354_WriteTransactionPrivatePair(t *testing.T) {
 // the plan is built, created by an earlier clause of the same statement, is
 // seen by the later traversal.
 func TestExpandAdmission3354_TypeCreatedEarlierInStatement(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(typedHubGraph(t))
 	const q = "MATCH (h:H) CREATE (h)-[:LATE]->(h) WITH h MATCH (h)-[r:LATE]->(x) RETURN h.k, x.k"
 	res, err := e.RunAny(context.Background(), q, nil)

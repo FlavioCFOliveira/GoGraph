@@ -331,7 +331,7 @@ func TestPaths(t *testing.T) {
 		{"ShortestPathStatements", shortestPathStatements}, {"ShortestPathOperators", shortestPathOperators},
 		{"VarLengthStatements", varLengthStatements}, {"VarLengthOperators", varLengthOperators},
 		{"TriangleStatements", triangleStatements}, {"TriangleOperators", triangleOperators},
-		{"MixedPaths", mixedPaths}, {"BoundRelationships", boundRelationships},
+		{"MixedPaths", mixedPaths}, {"ConditionedCycles", conditionedCycles}, {"BoundRelationships", boundRelationships},
 	}
 	graphs := 1
 	if testfw.Layer() >= testfw.Soak {

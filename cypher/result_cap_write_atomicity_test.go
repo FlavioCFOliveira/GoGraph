@@ -65,6 +65,7 @@ func runCappedWrite(t *testing.T, eng *cypher.Engine, query string, wantErr erro
 // must leave ZERO nodes in the live graph — the rows applied before the trip
 // are undone by the storage transaction's rollback, not kept.
 func TestRunInTx_RowCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 3})
 
@@ -81,6 +82,7 @@ func TestRunInTx_RowCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
 // gate for the aggregate-byte budget (MaxResultBytes): both caps share the
 // rowsErr signal, so both must drive the same atomic rollback.
 func TestRunInTx_ByteCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultBytes: 1})
 
@@ -99,6 +101,7 @@ func TestRunInTx_ByteCapTrip_RollsBackAtomically_Storeless(t *testing.T) {
 // recovery must reconstruct only the follow-up node. On the pre-fix code
 // CommitWALOnly fsynced the partial transaction, so recovery found the nodes.
 func TestRunInTx_RowCapTrip_RollsBackAtomically_WALBacked(t *testing.T) {
+	t.Parallel()
 	st := portINewStore(t, store.Options[string, float64]{})
 	g := st.Graph()
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: 3})

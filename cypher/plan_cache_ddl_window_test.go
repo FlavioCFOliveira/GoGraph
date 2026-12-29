@@ -132,6 +132,7 @@ func raceCompileAgainstDDL(t *testing.T, eng *Engine, gate *ddlGate, ddl string)
 }
 
 func TestPlanCache_CompileOverlappingDDLDoesNotPublishStaleEntry(t *testing.T) {
+	t.Parallel()
 	t.Run("CREATE CONSTRAINT", func(t *testing.T) {
 		// Control: the DDL, then the query, with no interleaving.
 		control := ddlWindowEngine(t, nil)

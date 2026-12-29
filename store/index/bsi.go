@@ -136,7 +136,7 @@ type IntAggregate struct {
 func (p *PropIndex) IntAggregate(ctx context.Context, lo, hi int64, s mvcc.Snapshot) (IntAggregate, error) {
 	var agg IntAggregate
 	c := p.cursor(ctx, s)
-	defer c.Close()
+	defer c.release()
 	c.addIntRange(lo, hi)
 	for c.Next() {
 		// Next leaves the full encoding of the admitted value in c.lk.enc.
@@ -164,7 +164,7 @@ func (p *PropIndex) IntAggregate(ctx context.Context, lo, hi int64, s mvcc.Snaps
 // admitted one. Errors are those of the scan.
 func (p *PropIndex) HasNonInt(ctx context.Context, s mvcc.Snapshot) (bool, error) {
 	c := p.cursor(ctx, s)
-	defer c.Close()
+	defer c.release()
 	below := [1]byte{classInt}
 	above := [1]byte{classInt + 1}
 	c.ranges[0] = seekRange{treeHi: c.push(below[:])}

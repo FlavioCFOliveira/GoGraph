@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
@@ -49,6 +50,18 @@ func FailureCode(err error) string {
 	}
 	if errors.Is(err, cypher.ErrInTransactionsNotAutocommit) {
 		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
+	}
+
+	// The writes are stored, or may be: no driver may repeat them, whatever the error
+	// wraps, a transient one included (rmp #4147). Both codes are DatabaseErrors of the
+	// same Status.java (Neo4j 5.26.0): Statement.ExecutionFailed, and
+	// Transaction.TransactionCommitFailed, "The database was unable to commit the
+	// transaction."
+	if errors.Is(err, cypher.ErrCommitted) {
+		return codeStored
+	}
+	if errors.Is(err, cypher.ErrCommitUnknown) {
+		return "Neo.DatabaseError.Transaction.TransactionCommitFailed"
 	}
 
 	// Context errors first — they wrap common sentinel values.
@@ -103,7 +116,10 @@ func FailureCode(err error) string {
 	// client: none is a client fault, so [Session.sanitiseErr] replaces it with
 	// the generic text and the cause, which can name a file or a page, stays in
 	// the server log.
-	if errors.Is(err, store.ErrStoreUnavailable) {
+	//
+	// A store that the host closed under the server is as unavailable as a stopped one
+	// ([lpg.ErrClosed], rmp #4097).
+	if errors.Is(err, store.ErrStoreUnavailable) || errors.Is(err, lpg.ErrClosed) {
 		return "Neo.TransientError.General.DatabaseUnavailable"
 	}
 	if errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrIOFailure) {
@@ -114,6 +130,11 @@ func FailureCode(err error) string {
 		errors.Is(err, undo.ErrUndoSpace) ||
 		errors.Is(err, mvcc.ErrNoUndoStream) {
 		return "Neo.TransientError.Request.ResourceExhaustion"
+	}
+	// Every write slot of the store is held by a transaction that stays open: the
+	// limit of concurrent write transactions, whose Neo4j code this is (rmp #4013).
+	if errors.Is(err, store.ErrNoWriteSlot) {
+		return txQuotaRefusalCode
 	}
 	// A transaction whose undo would exceed its own size bound
 	// ([undo.ErrTxUndoLimit], sprint 382 DECISION 560) is deterministic for
@@ -204,7 +225,8 @@ func FailureCode(err error) string {
 	//     or property key is too long" (Status.java line 471).
 	//   - Any other field — a property value over the snapshot fold cap or the WAL
 	//     prefix ([txn.ErrValueTooLong]), or a per-edge-handle label or property
-	//     count over the snapshot's per-record cap (the umbrella alone) — is
+	//     count over the snapshot's per-record cap (the umbrella alone), or a node
+	//     with more labels than the store can count ([lpg.ErrTooManyLabels]) — is
 	//     Data.DataUnsupportedByStoreFormat, a ClientError described as "some data
 	//     added in this transaction is not supported by the store format of this
 	//     database" (Status.java line 829). Neo4j has no value-length code of its
@@ -216,7 +238,7 @@ func FailureCode(err error) string {
 	if errors.Is(err, txn.ErrTokenTooLong) {
 		return "Neo.ClientError.Schema.TokenLengthError"
 	}
-	if errors.Is(err, txn.ErrFieldTooLong) {
+	if errors.Is(err, txn.ErrFieldTooLong) || errors.Is(err, lpg.ErrTooManyLabels) {
 		return "Neo.ClientError.Data.DataUnsupportedByStoreFormat"
 	}
 
@@ -227,8 +249,7 @@ func FailureCode(err error) string {
 	// closure, so no statement a Bolt client sends can return it. Every field a
 	// commit accepts is already bounded at or below the snapshot's caps by
 	// store/txn (tokens at 65535 against a 1 MiB string-table cap; values at the
-	// same 1 GiB, pinned by TestSnapshotValueCapAgreement_2750; per-record counts
-	// at the same 1 Mi, pinned by TestSnapshotPerRecordCountCapAgreement_2784). If
+	// same 1 GiB; per-record counts at the same 1 Mi). If
 	// it ever did arrive here it would mean the store accepted data it cannot fold
 	// — a server invariant breach, not a client fault — so the DatabaseError
 	// fallback, with the message masked, is the correct answer.
@@ -305,8 +326,8 @@ func FailureCode(err error) string {
 	// enum Transaction: Outdated(TransientError, "Transaction has seen state which
 	// has been invalidated by applied updates while transaction was active.
 	// Transaction may succeed if retried."). Not on the driver's reclassify() list
-	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline,
-	// wrapUndoFailure), hence errors.Is.
+	// (see the conflict arm above). It arrives wrapped (cypher.ErrStatementPipeline),
+	// hence errors.Is.
 	if errors.Is(err, mvcc.ErrSnapshotTooOld) {
 		return "Neo.TransientError.Transaction.Outdated"
 	}
@@ -322,7 +343,7 @@ func FailureCode(err error) string {
 	// enum General: MemoryPoolOutOfMemoryError, TransientError, "The memory pool
 	// limit was exceeded. The corresponding setting can be found in the error
 	// message"). Insight only: Neo4j is GPLv3 and no code is taken.
-	if errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded) {
+	if isMemoryPoolErr(err) {
 		return "Neo.TransientError.General.MemoryPoolOutOfMemoryError"
 	}
 	// One statement over its own memory bound ([cypher.ErrStatementMemoryExceeded],
@@ -357,8 +378,7 @@ func FailureCode(err error) string {
 	// pre-existing data before it registers anything, and its two arms are not
 	// symmetric: the UNIQUE arm returns SeedUniqueValues' *ConstraintViolationError,
 	// which errors.As above already matches, while the NOT NULL arm builds its
-	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone (cypher/api.go,
-	// validatePreExisting). A presence constraint refused over pre-existing null data
+	// refusal with fmt.Errorf around exec.ErrConstraintViolation alone. A presence constraint refused over pre-existing null data
 	// therefore fell through to the server-fault code while the identical uniqueness
 	// refusal explained itself — an asymmetry no client can predict. Matching the
 	// sentinel as well as the type closes it for every wrap shape, and keeps the two
@@ -477,6 +497,10 @@ func messageErrorCode(msg string) string {
 // function, a parameter, or a value no property can hold. ok is false for every other
 // error.
 func statementErrorCode(err error) (code string, ok bool) {
+	// An [*expr.EvalError] too, but a limit of the engine refuses the statement.
+	if errors.Is(err, expr.ErrRegexTooLarge) {
+		return "Neo.ClientError.General.LimitExceeded", true
+	}
 	// Runtime evaluation errors: [*expr.EvalError] reaches the Bolt layer
 	// wrapped by the executor (e.g. "exec: Project item %q eval: %w"). Only the
 	// user-condition families are classified; evaluator-internal failures
@@ -610,6 +634,18 @@ func isClientFaultErr(err error) bool {
 		!strings.HasPrefix(code, "Neo.ClientError.Security.")
 }
 
+// isAuthRefusal reports whether err refuses the credentials, and is not a fault of the
+// [AuthHandler].
+func isAuthRefusal(err error) bool {
+	return errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrSchemeUnknown)
+}
+
+// isMemoryPoolErr reports whether the memory that all statements share did not suffice: the
+// statement pool, or the engine-wide ceiling of result bytes.
+func isMemoryPoolErr(err error) bool {
+	return errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded)
+}
+
 // isResourceLimitErr reports whether err is one of the engine's per-query
 // bounded-resource guards: the result-row cap ([cypher.ErrResultRowsExceeded]),
 // the aggregate-byte budget ([cypher.ErrResultBytesExceeded]), a buffering
@@ -620,7 +656,8 @@ func isClientFaultErr(err error) bool {
 // [exec.ErrEagerMemoryExceeded], [exec.ErrAggMemoryExceeded],
 // [exec.ErrHashJoinMemoryExceeded], [exec.ErrProjectionRowTooLarge]; rmp #3382),
 // or the step cap of a variable-length pattern ([exec.ErrVarLenCapExceeded]).
-// All are tripped while the statement executes, before any surplus rows reach
+// The last one is a result value nested deeper than PackStream carries
+// ([packstream.ErrNestingTooDeep], rmp #4067), met when its row is encoded. All others are tripped while the statement executes, before any surplus rows reach
 // the Bolt stream, so the server rejects the query cleanly rather than letting
 // it exhaust memory.
 //
@@ -640,11 +677,14 @@ func isResourceLimitErr(err error) bool {
 		errors.Is(err, exec.ErrAggMemoryExceeded) ||
 		errors.Is(err, exec.ErrHashJoinMemoryExceeded) ||
 		errors.Is(err, exec.ErrProjectionRowTooLarge) ||
-		errors.Is(err, exec.ErrVarLenCapExceeded)
+		errors.Is(err, exec.ErrVarLenCapExceeded) ||
+		errors.Is(err, packstream.ErrNestingTooDeep)
 }
 
 // txQuotaRefusalCode is the Bolt failure code for a BEGIN refused because the
-// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]).
+// principal is at its open-transaction cap ([Options.MaxOpenTxPerPrincipal]), and
+// for a write refused because every write slot of the store is held
+// ([store.ErrNoWriteSlot]).
 //
 // It is Neo4j's own code for precisely this condition — "unable to start new
 // transaction since the maximum number of concurrently executing transactions is

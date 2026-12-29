@@ -4,7 +4,7 @@ package cypher_test
 //
 // These tests drive write queries end-to-end through the Engine to verify that
 // the IR translation, physical build, and graph mutation are wired together
-// correctly. They also exercise the lpgMutatorAdapter methods indirectly via
+// correctly. They also exercise the mutator methods indirectly via
 // the full pipeline.
 
 import (
@@ -356,6 +356,7 @@ func TestRunInTx_CreateRelationship(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestCreateIndex_HashViaEngine(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -382,6 +383,7 @@ func TestCreateIndex_HashViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_BTreeViaEngine(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -408,6 +410,7 @@ func TestCreateIndex_BTreeViaEngine(t *testing.T) {
 }
 
 func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -435,6 +438,7 @@ func TestCreateIndex_IfNotExists_Idempotent(t *testing.T) {
 }
 
 func TestDropIndex_ViaEngine(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -460,6 +464,7 @@ func TestDropIndex_ViaEngine(t *testing.T) {
 }
 
 func TestDropIndex_IfExists_Idempotent(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -497,6 +502,7 @@ func drainResult(t *testing.T, res *cypher.Result) {
 // "CREATE CONSTRAINT ... IS UNIQUE" is handled by the DDL fast-path and
 // registers a backing index in the manager.
 func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -521,6 +527,7 @@ func TestEngine_CreateConstraint_Unique_DDL(t *testing.T) {
 // TestEngine_CreateConstraint_NotNull_DDL verifies that
 // "CREATE CONSTRAINT ... IS NOT NULL" is handled by the DDL fast-path.
 func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -545,6 +552,7 @@ func TestEngine_CreateConstraint_NotNull_DDL(t *testing.T) {
 // property value after a UNIQUE constraint is created returns an error during
 // iteration (write operators are Volcano-style; errors surface in Next).
 func TestEngine_UniqueConstraint_Violation(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -587,6 +595,7 @@ func TestEngine_UniqueConstraint_Violation(t *testing.T) {
 // TestEngine_NotNullConstraint_Violation verifies that inserting a node whose
 // constrained property is absent (null PropertyValue) returns an error.
 func TestEngine_NotNullConstraint_Violation(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

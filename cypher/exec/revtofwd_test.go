@@ -25,7 +25,7 @@ import (
 // revToFwdByReplay inverts [projectFwdToRevByTranspose] into the reverse→forward form
 // [buildRevToFwd] returns, so the two can be compared entry for entry. It lives
 // in the test rather than in the package because production reads the replay only
-// through [revTypeAdmitSet]; the position mapping stays with the scan, whose
+// through [transposeRevCodes]; the position mapping stays with the scan, whose
 // allocation profile measurement did not justify changing.
 //
 // The inversion needs no [unresolvedFwdPos] entries: a validated replay is a
@@ -46,7 +46,7 @@ func revToFwdByReplay(fwd, rev *biCSR) ([]uint64, bool) {
 
 // TestBuildRevToFwd_TransposeMatchesScan requires the replay and the scan to
 // agree entry for entry on a canonical transpose — the reverse CSR every
-// production query has, since cypher's csrPairFromGraph always derives it via
+// production query has, since it is always derived via
 // BuildReverse.
 func TestBuildRevToFwd_TransposeMatchesScan(t *testing.T) {
 	for _, gc := range biGraphCases(t) {

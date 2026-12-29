@@ -477,7 +477,7 @@ func TestDenseCorruptionDetected(t *testing.T) {
 					what = flipBit(r, p)
 				} else {
 					p[at%pagefile.PageSize] |= 3 // the low two bits of word 0 are the direction code
-					pagefile.SetCRC(p, uint64(pg), pagefile.FileKindDense)
+					pagefile.SetCRC(p, uint64(pg), pagefile.FileKindDense, pagefile.SeedOf(binary.LittleEndian.Uint64(orig[48:])))
 				}
 				env.AddNote(fmt.Sprintf("dense.bin page %d: %s", pg, what))
 			}

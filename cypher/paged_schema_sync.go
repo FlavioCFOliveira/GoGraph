@@ -12,8 +12,9 @@ package cypher
 // definition (paged.Graph.SchemaGeneration); every statement compares it with
 // the generation its engine's catalogue reflects — one atomic load each —
 // and, when they differ, reconciles the catalogue with the committed schema
-// before planning: ONLINE definitions it lacks are registered and entries
-// whose definition is no longer ONLINE are removed. A constraint change clears
+// before planning: ONLINE definitions it lacks are registered, and entries
+// whose definition is no longer ONLINE, or has another shape under the same
+// name, are removed first. A constraint change clears
 // the plan cache; an index change does not, because the cached decisions that
 // depend on the index catalogue are filed under its catalogue epoch and
 // re-derived once it advances (Engine.registerPagedIndexCatalogue).
@@ -26,15 +27,23 @@ package cypher
 // under the schema gate, as a schema statement's do; the wait for it is
 // bounded (pagedSchemaSyncGateWait), and a reconciliation that cannot take it
 // in time is retried by the next statement.
+//
+// A schema statement decides from the catalogue whether a definition exists, so
+// it does not go on with an old one (rmp #4029): once it holds the serialiser it
+// reconciles again, waiting for the gate as long as its context allows
+// (Engine.catchUpPagedSchema).
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
+	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -64,44 +73,91 @@ func (e *Engine) syncPagedSchema(ctx context.Context) {
 		return // one of this engine's schema statements runs; a later statement reconciles
 	}
 	defer func() { <-e.pagedDDL }()
-	if err := e.reconcilePagedSchema(ctx, pg); err != nil {
+	if err := e.reconcilePagedSchema(ctx, pg, pagedSchemaSyncGateWait); err != nil {
 		slog.Default().Warn("cypher: reconciling the planner catalogue with the paged schema failed; retried by the next statement",
 			slog.String("error", err.Error()))
 	}
 }
 
+// catchUpPagedSchema reconciles the catalogue for a schema statement, which holds the
+// schema-statement serialiser. It waits for the schema gate under ctx alone.
+func (e *Engine) catchUpPagedSchema(ctx context.Context, pg *paged.Graph[string, float64]) error {
+	if pg.SchemaGeneration() == e.pagedSchemaSeen.Load() {
+		return nil
+	}
+	if err := e.reconcilePagedSchema(ctx, pg, 0); err != nil {
+		return fmt.Errorf("cypher: read the schema changes of another engine: %w", err)
+	}
+	return nil
+}
+
+// pagedCatalogue is what the committed schema wants in the catalogue of an engine, by
+// name: the shape of each index and of each node constraint.
+type pagedCatalogue struct {
+	indexes     map[string]indexDefEntry
+	constraints map[string]exec.ConstraintInfo
+	online      []record.SchemaDef
+}
+
+// readPagedCatalogue reads the ONLINE definitions. One that has no catalogue entry, or whose
+// entry cannot be derived, is in online only.
+func readPagedCatalogue(ctx context.Context, pg *paged.Graph[string, float64]) (*pagedCatalogue, error) {
+	c := &pagedCatalogue{indexes: map[string]indexDefEntry{}, constraints: map[string]exec.ConstraintInfo{}}
+	for def, err := range pg.Components().Schema.All(ctx) {
+		if err != nil {
+			return nil, err
+		}
+		if def.State == record.SchemaOnline {
+			c.online = append(c.online, def)
+		}
+	}
+	for i := range c.online {
+		def := &c.online[i]
+		token, prop, err := pagedDefNames(ctx, pg.Tokens(), def)
+		if err != nil {
+			return nil, err
+		}
+		if def.Kind == record.SchemaIndex {
+			if p, ok := pagedIndexIR(def, token, prop); ok {
+				c.indexes[def.Name] = indexDefOf(p)
+			}
+			continue
+		}
+		kind, ok := execKindOfPaged(pagedindex.ConstraintKind(def.SubKind))
+		if !ok || def.Entity != record.SchemaNodes {
+			continue
+		}
+		info := exec.ConstraintInfo{Name: def.Name, Label: token, Property: prop, Kind: kind, KindUnique: kind == exec.ConstraintUnique}
+		if t, err := proptype.Parse(def.TypeText); err == nil && kind == exec.ConstraintPropertyType {
+			info.PropertyType = t.String() // as the registry gives it
+		}
+		c.constraints[def.Name] = info
+	}
+	return c, nil
+}
+
 // reconcilePagedSchema runs one reconciliation (see the file comment). The
-// caller holds the schema-statement serialiser.
-func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[string, float64]) error {
+// caller holds the schema-statement serialiser. wait bounds the wait for the schema
+// gate; 0 leaves it to ctx.
+func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[string, float64], wait time.Duration) error {
 	// The generation is read BEFORE the schema: a change committed during the
 	// read leaves the recorded generation behind, and the next statement
 	// reconciles again.
 	gen := pg.SchemaGeneration()
-	var online []record.SchemaDef
-	for def, err := range pg.Components().Schema.All(ctx) {
-		if err != nil {
-			return err
-		}
-		if def.State == record.SchemaOnline {
-			online = append(online, def)
-		}
+	want, err := readPagedCatalogue(ctx, pg)
+	if err != nil {
+		return err
 	}
-	indexes := make(map[string]struct{}, len(online))
-	constraints := make(map[string]struct{}, len(online))
-	for i := range online {
-		if online[i].Kind == record.SchemaIndex {
-			indexes[online[i].Name] = struct{}{}
-		} else {
-			constraints[online[i].Name] = struct{}{}
-		}
+	// Bounded wait of a statement that only plans: a caller may hold the gate
+	// shared on this goroutine (an open streamed Result) while it issues this
+	// statement; an unbounded wait would then last until ctx. Giving up withdraws
+	// the request (mvcc.Gate.StrongLockCtx) and leaves the generation unrecorded,
+	// so the next statement retries.
+	gctx, cancel := ctx, context.CancelFunc(func() {})
+	if wait > 0 {
+		gctx, cancel = context.WithTimeout(ctx, wait)
 	}
-	// Bounded wait: a caller may hold the gate shared on this goroutine (an
-	// open streamed Result) while it issues this statement; an unbounded
-	// wait would then last until ctx. Giving up withdraws the request
-	// (mvcc.Gate.StrongLockCtx) and leaves the generation unrecorded, so the
-	// next statement retries.
-	gctx, cancel := context.WithTimeout(ctx, pagedSchemaSyncGateWait)
-	err := e.lockSchemaForDDL(gctx)
+	err = e.lockSchemaForDDL(gctx)
 	cancel()
 	if err != nil {
 		return err
@@ -111,21 +167,22 @@ func (e *Engine) reconcilePagedSchema(ctx context.Context, pg *paged.Graph[strin
 	// Removals first, so a name dropped and re-created with another shape
 	// is registered afresh.
 	for _, name := range e.indexDefReg.names() {
-		if _, ok := indexes[name]; !ok {
+		have, _ := e.indexDefReg.get(name)
+		if def, ok := want.indexes[name]; !ok || def != have {
 			e.unregisterPagedIndexCatalogue(name, false)
 		}
 	}
-	for _, ci := range e.constraintReg.Constraints() {
-		if _, ok := constraints[ci.Name]; ok {
+	for _, have := range e.constraintReg.Constraints() {
+		if def, ok := want.constraints[have.Name]; ok && def == have {
 			continue
 		}
-		op := exec.NewDropConstraintOp(ci.Name, ci.Label, ci.Property, ci.Kind, true, e.idxMgr, e.constraintReg, e.ClearPlanCache)
+		op := exec.NewDropConstraintOp(have.Name, have.Label, have.Property, have.Kind, true, e.idxMgr, e.constraintReg, e.ClearPlanCache)
 		if err := applyDDLOp(ctx, op); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	for i := range online {
-		def := &online[i]
+	for i := range want.online {
+		def := &want.online[i]
 		if def.Kind == record.SchemaIndex {
 			if _, recorded := e.indexDefReg.get(def.Name); recorded {
 				continue

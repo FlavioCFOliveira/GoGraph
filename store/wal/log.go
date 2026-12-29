@@ -2,12 +2,17 @@ package wal
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
 	"os"
 	"slices"
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // LogFS is the read-only filesystem surface [OpenLogFS] reads a WAL through:
@@ -25,23 +30,25 @@ type LogFS interface {
 }
 
 // osLogFS reads the operating-system filesystem.
-type osLogFS struct{}
+type osLogFS struct{ OSIdentity }
 
 func (osLogFS) Open(path string) (io.ReadCloser, error) {
-	return os.OpenFile(path, os.O_RDONLY|walNoFollow, 0) //nolint:gosec // caller-supplied WAL path is by-design; walNoFollow rejects a symlinked final component (CWE-59)
+	f, err := storefile.OpenFile(path, os.O_RDONLY)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is no nil io.ReadCloser
+	}
+	return f, nil
 }
 
 func (osLogFS) ReadDir(dir string) ([]string, error) { return readDirNames(dir) }
 
+// readDirNames lists the segment directory dir, which may not be a symbolic link.
 func readDirNames(dir string) ([]string, error) {
-	ents, err := os.ReadDir(dir)
+	names, err := storefile.ReadDirNames(dir)
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(ents))
-	for _, e := range ents {
-		names = append(names, e.Name())
-	}
+	slices.Sort(names)
 	return names, nil
 }
 
@@ -51,6 +58,15 @@ type walLogFS struct{ fsys walFS }
 func (a walLogFS) Open(path string) (io.ReadCloser, error) { return a.fsys.OpenFile(path, os.O_RDONLY) }
 
 func (a walLogFS) ReadDir(dir string) ([]string, error) { return a.fsys.ReadDir(dir) }
+
+func (a walLogFS) Identity(path string) (FileIdentity, uint64, error) {
+	if ids, ok := a.fsys.(IdentityFS); ok {
+		return ids.Identity(path)
+	}
+	return FileIdentity{}, 0, errors.ErrUnsupported
+}
+
+func (a walLogFS) SetModTime(string, time.Time) error { return errors.ErrUnsupported } // a log is read only
 
 // FrameSource is what a replay consumes: an iterator over frames, and after it
 // ends the reason it stopped and the end of the last consumed frame. [*Reader]
@@ -90,8 +106,8 @@ type segListing struct {
 	// unfinished are trailing segments with a short or invalid header and no
 	// frames: interrupted spare creations, ignored and deleted by the writer.
 	unfinished []string
-	// leftovers are segments wholly below OR: interrupted unlinks, ignored and
-	// deleted by the writer.
+	// leftovers are segments wholly below OR: interrupted unlinks, ignored, and
+	// deleted by the writer after its first checkpoint.
 	leftovers []string
 	// start indexes segs at the segment that holds OR.
 	start int
@@ -100,7 +116,7 @@ type segListing struct {
 // listSegments enumerates and validates the segments of walPath against the
 // control file c: headers, store id, names and consecutive numbering, and the
 // position of each segment's first frame.
-func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segListing, error) {
+func listSegments(fsys LogFS, walPath string, c Control, fam frameFamily) (segListing, error) { //nolint:gocritic // hugeParam: read once per open
 	var out segListing
 	names, err := fsys.ReadDir(SegmentDir(walPath))
 	if errors.Is(err, os.ErrNotExist) {
@@ -214,13 +230,19 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 		return e, false, fmt.Errorf("wal: open segment %q: %w", path, err)
 	}
 	defer func() { _ = rc.Close() }()
+	if err := checkSegmentLength(rc, path, fam); err != nil {
+		return e, false, err
+	}
 	br := bufio.NewReaderSize(rc, 4096)
 	var hdr [segHeaderSize]byte
 	n, rerr := io.ReadFull(br, hdr[:])
 	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
 		return e, false, fmt.Errorf("wal: read segment %q: %w", path, rerr)
 	}
-	hStore, hNo, herr := decodeSegmentHeader(hdr[:n])
+	hStore, hNo, herr := decodeSegmentHeader(fam, hdr[:n])
+	if errors.Is(herr, pagefile.ErrFormat) {
+		return e, false, fmt.Errorf("%s: %w", path, herr)
+	}
 	if herr != nil {
 		if n < segHeaderSize {
 			return e, false, nil
@@ -272,6 +294,8 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 //
 // A Log is not safe for concurrent use; open one per goroutine.
 type Log struct {
+	hint    int64 // Options.DurableHint
+	hintBy  string
 	fsys    LogFS
 	walPath string
 	ctl     Control
@@ -286,6 +310,14 @@ type Log struct {
 	tailSegOff   int64
 	frames       int
 	iterated     bool
+	// stopSeg and stopOff are the segment and the offset at which a paged log ends.
+	stopSeg   int
+	stopOff   int64
+	discarded *DiscardedRange
+	// proved is the highest position that a frame read proves to be durable, and unproved are
+	// the frames of the last segment that end above it (secure.go).
+	proved   int64
+	unproved []frameSpan
 }
 
 // OpenLog opens the write-ahead log at walPath on the operating-system
@@ -331,17 +363,28 @@ func frameVersionFamily(v uint16) (frameFamily, error) {
 // OpenLogWithOptions is [OpenLogFSWithOptions] on the operating-system
 // filesystem.
 func OpenLogWithOptions(walPath string, opts LogOptions) (*Log, error) {
-	return OpenLogFSWithOptions(osLogFS{}, walPath, opts)
+	return OpenLogCtx(context.Background(), walPath, opts)
+}
+
+// OpenLogCtx is [OpenLogWithOptions] with a context; see [OpenLogFSCtx].
+func OpenLogCtx(ctx context.Context, walPath string, opts LogOptions) (*Log, error) {
+	return OpenLogFSCtx(ctx, osLogFS{}, walPath, opts)
 }
 
 // OpenLogFSWithOptions is [OpenLogFS] with the frame version selected by opts:
 // the paged engine opens its log with [PagedVersion].
 func OpenLogFSWithOptions(fsys LogFS, walPath string, opts LogOptions) (*Log, error) {
+	return OpenLogFSCtx(context.Background(), fsys, walPath, opts)
+}
+
+// OpenLogFSCtx is [OpenLogFSWithOptions] with a context for everything that the Log reads, now and
+// later: every read ends once ctx has ended, and [Log.TailError] then wraps the error of ctx.
+func OpenLogFSCtx(ctx context.Context, fsys LogFS, walPath string, opts LogOptions) (*Log, error) {
 	fam, err := frameVersionFamily(opts.FrameVersion)
 	if err != nil {
 		return nil, err
 	}
-	return openLogFS(fsys, walPath, fam)
+	return openLogFS(withContext(ctx, fsys), walPath, fam)
 }
 
 // openLogFS is the body of [OpenLogFS] and [OpenLogFSWithOptions].
@@ -409,7 +452,12 @@ func (l *Log) Frames() iter.Seq[Frame] {
 			return
 		}
 		l.iterated = true
-		l.streamSegments(yield)
+		if l.streamSegments(yield) {
+			l.checkFloor()
+		}
+		if err := contextErr(l.fsys); err != nil {
+			l.tailErr = err // whatever a read that was cut looked like
+		}
 		// With no frame read — none retained, or the stream stopped at its first
 		// frame (a torn first frame of an empty active segment) — the frame
 		// preceding OR is the one the control file records, so the next frame
@@ -420,9 +468,40 @@ func (l *Log) Frames() iter.Seq[Frame] {
 	}
 }
 
+// checkFloor classifies the end of a paged log whose last segment ended with a frame, or
+// that holds none.
+func (l *Log) checkFloor() {
+	if l.fam != familyPaged || l.tailErr != nil {
+		return
+	}
+	if n := len(l.list.segs); n == 0 {
+		if floor := int64(l.ctl.DurableFloor); floor > l.end { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+			l.tailErr = &LogDamageError{End: l.end, Rule: RuleProved, DurableTo: floor, Witness: "the control file says that the log was durable, and no segment is left"}
+		}
+		return
+	}
+	// No later segment holds a byte, or it would have been streamed.
+	l.tailErr = l.classifyTail(l.stopSeg, l.stopOff, l.end, nil)
+}
+
+// checkLinks refuses a log one of whose segments has more than one link: the writer
+// appends to it in place, and so would the other directory.
+func (l *Log) checkLinks() error {
+	ids, ok := l.fsys.(IdentityFS)
+	if !ok {
+		return nil
+	}
+	for _, s := range l.list.segs {
+		if _, n, err := ids.Identity(s.path); err == nil && n > 1 {
+			return &pagefile.SharedFilesError{Path: s.path, Links: n}
+		}
+	}
+	return nil
+}
+
 // streamSegments is the body of [Log.Frames]: it streams the retained segments
-// and records the tail.
-func (l *Log) streamSegments(yield func(Frame) bool) {
+// and records the tail. It returns whether every frame byte was read.
+func (l *Log) streamSegments(yield func(Frame) bool) bool {
 	segs := l.list.segs
 	// lastFramed is the index of the last segment holding any frame byte.
 	lastFramed := -1
@@ -439,38 +518,67 @@ func (l *Log) streamSegments(yield func(Frame) bool) {
 		if s.firstPos < 0 && !s.partial {
 			if i < lastFramed {
 				l.tailErr = fmt.Errorf("%w: empty segment %d precedes segment frames", ErrSegmentGap, s.no)
-				return
+				return false
 			}
 			continue
 		}
-		if !l.streamSegment(s, i == lastFramed, or, &expected, &passedOR, yield) {
-			return
+		if !l.streamSegment(i, i == lastFramed, or, &expected, &passedOR, yield) {
+			return false
 		}
 	}
 	if expected < 0 {
 		l.end = or
-		return
+		if len(segs) > 0 {
+			l.stopSeg, l.stopOff = l.list.start, segHeaderSize
+		}
+		return true
 	}
 	if !passedOR && expected != or && l.tailErr == nil {
 		l.tailErr = fmt.Errorf("%w: frames end at %d below the oldest retained position %d", ErrFramePosition, expected, or)
 	}
+	return true
 }
 
 // streamSegment yields one segment's frames, validating each. It returns false
 // when iteration must stop (an error, a benign tail, or yield returning false).
-func (l *Log) streamSegment(s segEntry, isLast bool, or int64, expected *int64, passedOR *bool, yield func(Frame) bool) bool {
+func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passedOR *bool, yield func(Frame) bool) bool {
+	s := l.list.segs[i]
 	rc, err := l.fsys.Open(s.path)
 	if err != nil {
 		l.tailErr = fmt.Errorf("wal: open segment %q: %w", s.path, err)
 		return false
 	}
 	defer func() { _ = rc.Close() }()
-	br := bufio.NewReaderSize(rc, 64*1024)
+	dev := &deviceReader{r: rc}
+	br := bufio.NewReaderSize(dev, 64*1024)
+	// A read that the device refuses says nothing about the bytes: it is no damage.
+	refused := func() bool {
+		if dev.err == nil {
+			return false
+		}
+		l.tailErr = fmt.Errorf("wal: read segment %q: %w", s.path, dev.err)
+		return true
+	}
 	if _, err := br.Discard(segHeaderSize); err != nil {
-		l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+		if !refused() {
+			l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+		}
 		return false
 	}
 	off := int64(segHeaderSize)
+	// stop ends the scan at offset off with err. Of a paged log it first decides
+	// whether the rest is an unsynced tail or damage.
+	stop := func(err error) bool {
+		if refused() {
+			return false
+		}
+		if l.fam == familyPaged {
+			err = l.classifyTail(i, off, l.end, err)
+		}
+		l.tailErr = err
+		return false
+	}
+	l.stopSeg, l.stopOff = i, off
 	for {
 		if _, perr := br.Peek(1); perr != nil {
 			if errors.Is(perr, io.EOF) {
@@ -484,58 +592,68 @@ func (l *Log) streamSegment(s segEntry, isLast bool, or int64, expected *int64, 
 			if errors.Is(derr, ErrTornFrame) && !isLast {
 				derr = fmt.Errorf("%w: segment %d", ErrTornSegment, s.no)
 			}
-			l.tailErr = derr
-			return false
+			return stop(derr)
 		}
 		if f.Version < PositionedVersion {
-			l.tailErr = fmt.Errorf("%w: legacy frame in segment %d", ErrUnsupportedVersion, s.no)
-			return false
+			return stop(fmt.Errorf("%w: legacy frame in segment %d", ErrUnsupportedVersion, s.no))
 		}
 		if f.StoreID != l.ctl.StoreID {
-			l.tailErr = fmt.Errorf("%w: frame at segment %d offset %d has store id %016x", ErrForeignStore, s.no, off, f.StoreID)
-			return false
+			return stop(fmt.Errorf("%w: frame at segment %d offset %d has store id %016x", ErrForeignStore, s.no, off, f.StoreID))
 		}
 		pos := int64(f.Pos) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 		if *expected >= 0 && pos != *expected {
-			l.tailErr = fmt.Errorf("%w: frame at segment %d offset %d has position %d, expected %d", ErrFramePosition, s.no, off, pos, *expected)
-			return false
+			return stop(fmt.Errorf("%w: frame at segment %d offset %d has position %d, expected %d", ErrFramePosition, s.no, off, pos, *expected))
 		}
 		// The prev-link: against the predecessor when one was read, against
 		// the control file's record at OR when the first retained frame is.
 		switch {
 		case l.lastFramePos >= 0:
 			if f.PrevLen == 0 || pos-int64(f.PrevLen) != l.lastFramePos {
-				l.tailErr = fmt.Errorf("%w: frame at position %d links to %d, predecessor is at %d", ErrPrevLink, pos, pos-int64(f.PrevLen), l.lastFramePos)
-				return false
+				return stop(fmt.Errorf("%w: frame at position %d links to %d, predecessor is at %d", ErrPrevLink, pos, pos-int64(f.PrevLen), l.lastFramePos))
 			}
 		case pos == or:
 			if !prevLinkMatches(f, l.ctl.PrevFramePosAtOR) {
-				l.tailErr = fmt.Errorf("%w: first retained frame at position %d does not link to %d", ErrPrevLink, pos, l.ctl.PrevFramePosAtOR)
-				return false
+				return stop(fmt.Errorf("%w: first retained frame at position %d does not link to %d", ErrPrevLink, pos, l.ctl.PrevFramePosAtOR))
 			}
 		}
 		if !*passedOR && pos >= or {
 			if pos > or {
-				l.tailErr = fmt.Errorf("%w: no frame starts at the oldest retained position %d (next frame at %d)", ErrFramePosition, or, pos)
-				return false
+				return stop(fmt.Errorf("%w: no frame starts at the oldest retained position %d (next frame at %d)", ErrFramePosition, or, pos))
 			}
 			if l.lastFramePos >= 0 && !prevLinkMatches(f, l.ctl.PrevFramePosAtOR) {
-				l.tailErr = fmt.Errorf("%w: frame at the oldest retained position %d does not link to %d", ErrPrevLink, pos, l.ctl.PrevFramePosAtOR)
-				return false
+				return stop(fmt.Errorf("%w: frame at the oldest retained position %d does not link to %d", ErrPrevLink, pos, l.ctl.PrevFramePosAtOR))
 			}
 			*passedOR = true
 		}
 		size := int64(FrameSize(f))
+		if l.fam == familyPaged {
+			l.noteFrame(pos, size, int64(f.DurablePos), off == segHeaderSize) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+		}
 		off += size
 		*expected = pos + size
 		l.end = *expected
 		l.lastFramePos = pos
 		l.tailSegNo, l.tailSegOff = s.no, off
+		l.stopOff = off
 		l.frames++
 		if !yield(f) {
 			return false
 		}
 	}
+}
+
+// deviceReader keeps the first error of r that is not the end of the file.
+type deviceReader struct {
+	r   io.Reader
+	err error
+}
+
+func (d *deviceReader) Read(p []byte) (int, error) {
+	n, err := d.r.Read(p)
+	if err != nil && d.err == nil && !errors.Is(err, io.EOF) {
+		d.err = err
+	}
+	return n, err
 }
 
 // prevLinkMatches reports whether f's prev-link names prev ([NoFramePos]

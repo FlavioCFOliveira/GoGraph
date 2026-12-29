@@ -80,6 +80,9 @@ func auditIndexPages(ctx context.Context, h *harness, ids []uint32) error {
 		return err
 	}
 	for slot := 7; slot < pagefile.MetaSlots; slot++ {
+		if slot == pagefile.MetaSlotMapGroups {
+			continue
+		}
 		w, _ := pagefile.MetaSlotWord(slot)
 		if v := le.Uint64(meta[8*w:]); v != 0 {
 			return fmt.Errorf("index.bin meta slot %d holds %d", slot, v)
@@ -138,7 +141,7 @@ func TestBulkLoadCutLeavesNoAllocatedPage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("record at %d: %v", f.Pos, err)
 		}
-		lsn := f.Pos + wal.HeaderSizeV2 + uint64(len(f.Payload))
+		lsn := f.Pos + wal.PagedHeaderSize + uint64(len(f.Payload))
 		if err := sh.apply(rv, lsn); err != nil {
 			t.Fatalf("redo of record %d (type %d): %v", records, rv.Type(), err)
 		}

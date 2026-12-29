@@ -144,20 +144,25 @@ a commit while excluding an earlier one.
 so no reader sees T. A rollback calls `Clock.Tick` after it ends
 (`undo.RollbackPool.end`), so the frontier also moves when no commit occurs.
 
-**Read-your-own-writes across transactions.** `Graph.UpdateTS` returns only
-after `Clock.AwaitVisible(c)` (decision D577). `Tx.CommitTS` does not wait;
-a caller that needs its next snapshot to include the commit uses
-`lpg.Session` (`Session.Observe`, `Session.Await`), as the Cypher session
-and each Bolt connection do.
+**An acknowledged commit is in every later snapshot** [rmp #4148]. Let `c` be acknowledged to
+anybody, and a snapshot `s` be asked for afterwards, by the same caller or another one, through any
+way. Then `s.StartTS ≥ c`: snapshot isolation is strict, it respects real time.
 
-A caller that skips this wait and, in its next transaction, writes an item its
-previous commit wrote can be refused with `mvcc.ErrSerializationConflict`: while
-a concurrent writer's earlier commit holds the frontier back, the new snapshot
-precedes the caller's own commit, whose version of the item is then committed
-after the snapshot (first-committer-wins). `TestViewSnapshotIsolation` (task
-3728) met this on the user-key entry (`ID_BY_KEY`, attributed to
-`mvcc.StoreNodeExistence`) of a node the writer had created in its previous
-transaction, and waits with `Graph.AwaitVisible` after each commit.
+* Every commit goes through `Tx.CommitTS` (explicit transactions, and `lpg` write transactions) or
+  `Graph.UpdateTS` (automatic writes, the batches of `CALL { … } IN TRANSACTIONS`, `pagedcommit`,
+  schema changes and index builds, D577). Both return only after `Clock.AwaitVisible(c)`, also with an
+  error or a panic that follows the commit. The frontier never moves back, so every snapshot taken
+  later begins at or above `c`. A reader never waits.
+* The committer has ended its transaction before it waits and holds no snapshot, admission slot,
+  claim, undo stream or latch. The context does not end the wait: its error would say that a
+  committed transaction failed (rmp #4002).
+
+**The wait ends.** It is for the commits with a lower timestamp, a finite number, each between the
+allocation of its timestamp and its end. In that stretch a commit runs no code of a caller, and waits
+for no snapshot, no other transaction and no lock that a reader holds: it logs one record, waits for
+the fsync of its group, publishes. Every way out ends the timestamp: `Clock.PublishCommit` on success,
+also when a schema change behind it fails; `Clock.AbandonCommit` when the record cannot be logged, when
+the fsync fails or the log is closed, when the publication fails, and in `Tx.settlePanickedCommit`.
 
 ## 5. Reading a record — undo-chain reads
 
@@ -258,6 +263,22 @@ does not claim the node header, so a node delete also rules on its dense
 entries (`Claims.CheckDenseDelete`). A relationship record is claimed by its
 writer before its adjacency entries (`record.RelWriter`).
 
+The relationships of one type at one node move from the node record to the
+dense tree once in their life, when they pass the limit of the inline block
+(storage format §8.6). The move is a write of the node record, so it conflicts
+like any other. A transaction that began before the move committed and writes a
+relationship of that type at that node is refused with the serialization
+conflict (`DenseStore.denseHere`, `store/record/denseadj.go`; rmp #4033): the
+entry would go to the tree, while its reads take the form of the adjacency from
+the node version of its snapshot, which is inline. An autocommit statement runs
+again. The write is refused in the same way when the node was deleted after the
+snapshot and created again under its key: it keeps its id and its dense types,
+and the relationship would belong to the new node. The check walks the node's
+versions from the newest to the one the snapshot sees, and after the insert it
+looks at those written meanwhile (`DenseStore.recheckNode`). When the type is
+dense at the snapshot and the node was not deleted, writers of different
+relationships of the node never conflict, whatever else changed the node.
+
 ### 7.3 Doom
 
 The first refusal is stored by CAS (`Claimant.Doom`); every later write of
@@ -296,9 +317,10 @@ otherwise the commit is refused with a serialization conflict.
   detection.
 - **Admission.** Write transactions are bounded by `paged.Graph.admit`
   (`admission.go`); an explicit transaction takes its slot at its first write
-  (`Tx.ensureWriter`, decision D618). Stream acquisition
-  (`CommitStatus.Begin`) waits FIFO, bounded, then returns
-  `ErrNoUndoStream`.
+  (`Tx.ensureWriter`, decision D618). A writer waits FIFO for as long as slots
+  are given back, then gets `ErrNoWriteSlot`. Stream acquisition
+  (`CommitStatus.Begin`) waits FIFO for as long as purge frees entries, then
+  returns `ErrNoUndoStream`.
 
 ### 7.6 Statement-level snapshot (D574)
 
@@ -348,6 +370,17 @@ that part must not commit (rmp #3968).
 - A refused UNIQUE value ends the transaction: the record that holds the value
   is written before its index entry.
 - A transaction doomed by a conflict (§7.3) returns the conflict instead.
+- A write of `lpg.WriteView` can be several writes of `paged.Tx`: `SetNodeLabel`
+  creates the node and labels it, `SetEdgeProperty` writes every relationship of a
+  pair. Each of them ends whole, so `Tx.endWrite` sees no part. `lpg.Graph.bwTx`
+  compares `Writes` around the whole (rmp #4102): after an error, or a panic, that
+  follows a change, every later write is refused, and the end rolls back, with
+  `paged.ErrWriteFailed` wrapping the error of that write. Names, values and the schema validator are
+  checked before the first of the writes, so a refusal by them changes nothing.
+- A statement of Cypher is many writes. One that fails in an explicit transaction
+  poisons it: `ExplicitTx.Commit` rolls back and returns `cypher.ErrTxPoisoned`.
+- `store/txn/pagedcommit` and the importers of `graph/io` roll the whole storage
+  transaction back at the first error.
 
 ## 9. Purge safety
 
@@ -386,10 +419,24 @@ under the page's exclusive latch.
 and a reader stops at that version (§5 step 1) without dereferencing the
 pointer.
 
+**Purge does not repeat over an open.** The walk of T follows links through
+the undo of later transactions, whose pages are freed after T is purged. That
+T is purged is therefore durable before purge takes the next transaction: the
+`PURGE ADVANCE` record moves the stream's head past T, or, when T ends at the
+end of a full page and the head cannot move, clears `HAS_PURGE_WORK` in T's
+TXHDR (`Purger.logPurged`, format §15.6). A T that an older build purged
+without that record is recognised by the first link that leads to no live undo
+record (`Store.ReadLive`).
+
 **Revocable readers** (`graph/mvcc/horizon_revoke.go`,
 `store/undo/retention.go`). When live undo exceeds the retention budget,
 purge revokes the oldest revocable reader (`Horizon.RevokeOldest`);
-`Horizon.Oldest` then skips its slot. Theorem 9.1 no longer covers that
+`Horizon.Oldest` then skips its slot. The choice is made at the end of a pass
+that purged all that its `horizon` allows, and only a reader with
+`StartTS ≤ horizon` is chosen: every version left was committed after that
+reader began, or belongs to a transaction that has not ended. A younger oldest reader (an older one left during the pass, or
+`horizon` was 0 for a reader about to publish its start) waits for the next
+pass, which reads the horizon again (rmp #4122). Theorem 9.1 no longer covers that
 reader: it may observe newer versions (absent stamps resolve visible). Its
 results are discarded by its next revocation check
 (`ReadView.checkRevoked`, which runs before each read operation and after an
@@ -413,7 +460,8 @@ reached through `paged.Tx.InsertUnique` after the entity's record write):
 
 1. Take the undo reservation and WAL credits, holding no latch.
 2. Take the value stripe of the value's folded encoding (equal values,
-   including Int64/Float64 twins, share a stripe).
+   including Int64/Float64 twins and one instant with several offsets, share
+   a stripe).
 3. Resolve every candidate entry at the present state, as the snapshot
    `{StartTS: TxIDBase−1, TxID, AllOwnWrites}` (`Constraints.resolve`,
    `classify`): an own or committed holder is a violation
@@ -426,6 +474,9 @@ reached through `paged.Tx.InsertUnique` after the entity's record write):
 
 Because step 3 reads the present state, not the snapshot, two transactions
 can never both commit one value: write skew on a UNIQUE value is excluded.
+A transaction can see two holders of a UNIQUE value until it ends, when another
+transaction deleted the first holder after its snapshot and it then wrote the
+value itself; the committed state is right.
 
 **Committing holder (D651).** A blocker whose entry is ACTIVE with the
 committing bit (`CommitStatus.Committing`) runs no client code. The
@@ -435,12 +486,14 @@ the value. The waiter publishes a waits-for edge on its stream
 (`CommitStatus.setWaitsFor`); `CommitStatus.waitCycle` refuses a wait that
 would close a cycle of committing transactions (the last to publish sees the
 cycle). A refused, cyclic or timed-out wait (`DefaultWaitBudget`) dooms the
-inserter with a `*mvcc.Conflict`. Callers mark committing before their
-commit-time checks: `cypher/paged_write.go` `runPagedAttempts` and
-`ExplicitTx.commitPaged`, and `Tx.CommitTS` itself. The commit-time checks
-(`pagedCommitChecks`) insert UNIQUE entries for constraints created after the
-transaction began and run `Constraints.CheckEntity` for the other checked
-kinds.
+inserter with a `*mvcc.Conflict`. `Tx.CommitTS` marks the transaction as
+committing and then checks the constraints (`graph/lpg/paged/commitcheck.go`):
+it inserts UNIQUE entries for constraints created after the transaction began
+and runs `Constraints.CheckEntity` for NOT NULL and property types on every node
+and relationship the transaction wrote. Every write path ends in `Tx.CommitTS`:
+Cypher, `lpg.Graph`, `store/txn`, `paged.Graph` and the importers. A constraint
+that comes into force after the check is not missed: its `CREATE` waits for the
+transaction to end and then checks what is stored.
 
 **Any other blocker.** The inserter is doomed; a bounded writer waits it out
 (§7.5) and re-runs.
@@ -513,8 +566,11 @@ Hence: durable before acknowledged, and durable before visible.
   allocation zeroed (rmp #3950); a failure fail-stops the pager (`store/pagecache/pager.go`).
   Uncommitted pages may be written back (steal, D1a); their undo is
   WAL-logged, so recovery can undo them.
-- A COMMIT record larger than half of the WAL buffer is refused before
-  anything is logged: `paged.ErrTxTooLarge`, rollback, store usable (D654).
+- A transaction that changes more than 524 288 distinct counters is refused
+  before anything of its commit is logged: `paged.ErrTxTooLarge`, rollback, store
+  usable (D654, rmp #4060). A COMMIT record above half of the WAL buffer is
+  written whole by its committer; without disk space for it, it is refused with
+  `store.ErrDiskFull`, rollback, store usable.
 
 ### 11.5 Panics and recovery
 
@@ -552,7 +608,7 @@ healthy (§5, §9). Regression tests: `store/record`
 | Concurrent MERGE | `cypher/merge_race_test.go`: `TestMerge_ConcurrentSameKey_Unique`, `TestMerge_ConcurrentSameKey_NoConstraint`, `TestMerge_SerialSameKey` |
 | Writer place and wait budget (3550/3553) | `graph/lpg/paged/handoff_place_test.go`: `TestWokenWriterKeepsItsPlace`, `TestRefusedWriterKeepsItsPlace`, `TestImplicitWriteWaitBudgetExceeded` |
 | Visible on return (D577) | `graph/lpg/paged/visible_d577_test.go` `TestD577SequentialUpdatesSeeEachOther` |
-| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable` |
+| A write that fails half-way (§8.1) | `graph/lpg/paged/partial_write_3968_test.go`: `TestInterruptedWriteNeverCommitsAPart`, `TestPartialWriteRefusedOnEveryWayToCommit`, `TestPanicInAWriteNeverCommitsAPart`, `TestIgnoredUniqueViolationNeverCommits`, `TestWriteRefusedWholeLeavesTheTransactionUsable`; `graph/lpg/half_write_4102_test.go`: `TestInterruptedWriteIsWholeOrNothing_4102`, `TestRefusedWriteChangesNothing_4102`; `cypher/half_statement_4102_test.go`; `store/txn/pagedcommit`: `TestCommitOps_CancelAtEveryPointIsAllOrNothing` |
 | Panic settlement (D653) | `graph/lpg/paged/commit_panic_d653_test.go`: `TestCommitPanicAfterDurablePublishesTheCommit`, `TestCommitPanicBeforeTimestampRollsBack` |
 | Revocation | `store/undo/retention_engine_test.go` `TestRetention_ErrSnapshotTooOldAboveBudget` |
 | Group commit fail-all | `store/wal/syncgroup_test.go` `TestSyncGroup_FailAll` |

@@ -95,7 +95,7 @@ func v5RunAppenders(t *testing.T, goroutines, perG int, reclaim bool) {
 				return
 			}
 			if reclaim {
-				if err := w.MarkCheckpoint(p0); err != nil {
+				if err := w.MarkCheckpoint(p0, p0); err != nil {
 					fail(err)
 					return
 				}
@@ -134,7 +134,7 @@ func v5RunAppenders(t *testing.T, goroutines, perG int, reclaim bool) {
 					lsn, err = w.AppendRecord(rec)
 				case 1:
 					// Credits for part of the frame: the rest comes from the pool.
-					if err = w.AcquireCredits(context.Background(), &c, int64(rng.IntN(HeaderSizeV2+len(rec))+1)); err == nil {
+					if err = w.AcquireCredits(context.Background(), &c, int64(rng.IntN(PagedHeaderSize+len(rec))+1)); err == nil {
 						lsn, err = w.AppendRecordFPIWith(&c, func(int64) ([]byte, error) { return rec, nil })
 						w.ReleaseCredits(&c)
 					}
@@ -304,6 +304,10 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 		writers     = 8
 		advances    = 1000
 		minPerWrite = 100
+		// maxPerAdvance bounds the changes between two redo points, and so the log: with
+		// one processor the writers ran on for gigabytes while the redo points waited for
+		// a turn (rmp #4039).
+		maxPerAdvance = 64
 	)
 	p := v5Path(t)
 	w := v5Open(t, p, Options{SyncLatency: v5Latency()})
@@ -319,13 +323,13 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 		wg       sync.WaitGroup
 	)
 	fail := func(err error) { failure.CompareAndSwap(nil, &err) }
-	var changes atomic.Int64
+	var changes, atAdvance atomic.Int64 // atAdvance: changes at the last redo point
 	wg.Go(func() {
 		defer ckptDone.Store(true)
 		for range advances {
 			// Each advance waits for a change since the previous one, so
 			// every redo point lands among in-flight first modifications.
-			for seen := changes.Load(); changes.Load() == seen && failure.Load() == nil; {
+			for changes.Load() == atAdvance.Load() && failure.Load() == nil {
 				runtime.Gosched()
 			}
 			p0, err := w.BeginCheckpoint()
@@ -334,6 +338,7 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 				return
 			}
 			p0s = append(p0s, p0)
+			atAdvance.Store(changes.Load())
 			runtime.Gosched()
 		}
 	})
@@ -342,12 +347,15 @@ func TestV5Concurrent_FPIInvariantUnderRedoPointAdvance(t *testing.T) {
 			rng := rand.New(rand.NewPCG(uint64(wi), 77)) //nolint:gosec // deterministic workload, not a secret
 			var c Credits
 			for n := 0; n < minPerWrite || !ckptDone.Load(); n++ {
+				for changes.Load() >= atAdvance.Load()+maxPerAdvance && !ckptDone.Load() && failure.Load() == nil {
+					runtime.Gosched()
+				}
 				if failure.Load() != nil {
 					return
 				}
 				credited := rng.IntN(2) == 0
 				if credited {
-					if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+HeaderSizeV2); err != nil {
+					if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+PagedHeaderSize); err != nil {
 						fail(err)
 						return
 					}
@@ -413,7 +421,7 @@ func TestV5Concurrent_CreditsUnderLatchesNoDeadlock(t *testing.T) {
 				wg.Go(func() {
 					var c Credits
 					for it := range iters {
-						if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+HeaderSizeV2); err != nil {
+						if err := w.AcquireCredits(context.Background(), &c, MaxWriteRecordBytes+PagedHeaderSize); err != nil {
 							failure.CompareAndSwap(nil, &err)
 							return
 						}
@@ -531,7 +539,7 @@ func TestV5Concurrent_PoisonReleasesEveryone(t *testing.T) {
 			for seq := uint64(0); seq < 1<<20; seq++ {
 				id := uint64(gi)<<32 | seq
 				rec := v5SysRecord(t, id, 4<<10)
-				if err := w.AcquireCredits(context.Background(), &c, int64(HeaderSizeV2+len(rec))); err != nil {
+				if err := w.AcquireCredits(context.Background(), &c, int64(PagedHeaderSize+len(rec))); err != nil {
 					return
 				}
 				lsn, err := w.AppendRecordFPIWith(&c, func(int64) ([]byte, error) { return rec, nil })

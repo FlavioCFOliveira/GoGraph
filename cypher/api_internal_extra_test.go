@@ -3,7 +3,7 @@ package cypher
 // api_internal_extra_test.go — internal-package tests that target functions
 // not reachable through the public Engine API at sufficient coverage:
 // decodeTemporalString (all tag branches), buildUnwindOperator (nil-ListExpr
-// fallback), and the walMutatorAdapter read-side helpers (HasEdge,
+// fallback), and the read-side helpers of the mutator (HasEdge,
 // DelEdgeProperty, OutDegree, ResolveNodeID, ResolveNodeLabel, WalkNodeIDs).
 // These tests do not exercise WAL persistence — they only exercise the
 // in-memory side of the adapter by attaching the adapter to a transient

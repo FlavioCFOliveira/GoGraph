@@ -30,6 +30,7 @@ func countRows1801(t *testing.T, eng *cypher.Engine, q string) int {
 }
 
 func TestOrderByLimitZero_1801(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{`CREATE (:N {a:1})`, `CREATE (:N {a:2})`, `CREATE (:N {a:3})`} {

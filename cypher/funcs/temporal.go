@@ -1204,7 +1204,7 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		if !ok {
 			return nil, &TypeError{Function: "duration.inDays", ArgIndex: 0, Got: args[0].Kind(), Want: "Duration"}
 		}
-		totalDays := d.Days + (d.Seconds / 86400)
+		totalDays := d.Days + wholeDays(d.Seconds, d.Nanos)
 		return expr.NewDuration(0, totalDays, 0, 0), nil
 	case 2:
 		if expr.IsNull(args[0]) || expr.IsNull(args[1]) {
@@ -1213,14 +1213,23 @@ func fnDurationInDays(args []expr.Value) (expr.Value, error) {
 		if days, ok := zonedCalendarDays(args[0], args[1]); ok {
 			return expr.NewDuration(0, days, 0, 0), nil
 		}
-		secs, _, ok := elapsedSecsAndNanos(args[0], args[1])
+		secs, nanos, ok := elapsedSecsAndNanos(args[0], args[1])
 		if !ok {
 			return nil, nonTemporalError("duration.inDays", args)
 		}
-		return expr.NewDuration(0, secs/86_400, 0, 0), nil
+		return expr.NewDuration(0, wholeDays(secs, nanos), 0, 0), nil
 	default:
 		return nil, &ArityError{Function: "duration.inDays", Got: len(args), Want: "1..2"}
 	}
+}
+
+// wholeDays returns the days of 24 hours in secs seconds and nanos nanoseconds, nanos in
+// [0, 1e9), rounded towards zero: half a second less than a day back is no day.
+func wholeDays(secs int64, nanos int32) int64 {
+	if secs < 0 && nanos > 0 {
+		secs++ // secs is rounded down
+	}
+	return secs / 86_400
 }
 
 // zonedCalendarDays counts the whole days from a to b, two values with a date of
@@ -1394,9 +1403,8 @@ func projectLocalIntoZone(local expr.Value, anchor expr.DateTimeValue) (time.Tim
 //
 // Dispatch order: time-only paths via the nanos-of-day axis (small
 // magnitudes, no overflow risk); DST-aware projection for zoned+local
-// date-bearing pairs; both-local date-bearing via a time.Time.Sub fast
-// path when the year delta is moderate, falling through to the
-// Julian-Day-Number arithmetic in [subSecsAndNanos] for extreme spans.
+// date-bearing pairs; the wall clocks of two local values. Both of the
+// last end in [subSecsAndNanos].
 func elapsedSecsAndNanos(a, b expr.Value) (int64, int32, bool) {
 	if _, aTO := isTimeOnly(a); aTO {
 		ns, ok := elapsedNanosTimeOnly(a, b)
@@ -1445,51 +1453,17 @@ func secsNanosFromNanos(ns int64) (int64, int32) {
 	return s, int32(n)
 }
 
-// subSecsAndNanos computes (b - a) as (seconds, residual-nanos)
-// without losing precision when the span exceeds time.Duration's
-// ±292-year cap. For inputs within ±200 years of each other the
-// time.Time.Sub fast path is used (saturation cannot occur there);
-// for wider spans the day count is taken from the Julian Day Number
-// formula on the calendar dates and the time-of-day diff is added
-// separately.
+// subSecsAndNanos computes (b - a) as (seconds, residual nanoseconds in [0, 1e9)). It
+// subtracts the instants, each with its offset, for any span: years of ±10^9 are 3.2e16
+// seconds from 1970, and time.Time.Sub ends at ±292 years.
 func subSecsAndNanos(a, b time.Time) (int64, int32) {
-	const nsPerSec = int64(1_000_000_000)
-	if d := int64(b.Year()) - int64(a.Year()); d > -200 && d < 200 {
-		ns := b.Sub(a).Nanoseconds()
-		return secsNanosFromNanos(ns)
-	}
-	days := julianDayGregorian(b.Year(), int(b.Month()), b.Day()) -
-		julianDayGregorian(a.Year(), int(a.Month()), a.Day())
-	secs := days * 86_400
-	todA := int64(a.Hour())*3600 + int64(a.Minute())*60 + int64(a.Second())
-	todB := int64(b.Hour())*3600 + int64(b.Minute())*60 + int64(b.Second())
-	secs += todB - todA
-	nanos := int64(b.Nanosecond()) - int64(a.Nanosecond())
+	secs := b.Unix() - a.Unix()
+	nanos := b.Nanosecond() - a.Nanosecond()
 	if nanos < 0 {
-		nanos += nsPerSec
+		nanos += 1_000_000_000
 		secs--
 	}
 	return secs, int32(nanos)
-}
-
-// julianDayGregorian returns the Julian Day Number for the given
-// proleptic Gregorian date. Uses the Fliegel–Van Flandern formula
-// with int64 arithmetic throughout so years on the order of ±10^9
-// are representable without overflow (largest intermediate, 365*y, is
-// ~3.65e11 — comfortably within int64).
-//
-// The formula assumes integer division truncates toward zero. The
-// initial year shift (y = year + 4800 - a) keeps y comfortably
-// positive for all astronomically-relevant inputs (a is 0 or 1, so y
-// is at least year + 4799), but for the openCypher extreme of
-// year=-999999999 the shifted y still lands at -999995200 — a
-// negative value cleanly divisible by 4, 100 and 400, so truncation
-// and flooring coincide. No additional bias is required.
-func julianDayGregorian(year, month, day int) int64 {
-	a := int64((14 - month) / 12)
-	y := int64(year) + 4800 - a
-	m := int64(month) + 12*a - 3
-	return int64(day) + (153*m+2)/5 + 365*y + y/4 - y/100 + y/400 - 32045
 }
 
 // isTimeOnly reports whether v is a LocalTimeValue or TimeValue.

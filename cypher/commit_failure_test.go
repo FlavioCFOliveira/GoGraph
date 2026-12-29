@@ -22,6 +22,7 @@ import (
 // The two controls prove each failure fires on its own in this setup, so the
 // combined case is a real tie that precedence decides.
 func TestCommitFailure_ConflictOutranksNotNullEndToEnd(t *testing.T) {
+	t.Parallel()
 	const (
 		constraint = `CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`
 		seed       = `CREATE (n:Acct:Extra {k:'n1', email:'x'})`

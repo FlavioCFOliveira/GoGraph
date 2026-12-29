@@ -128,6 +128,7 @@ func buildRelTypeShapeFixture(t *testing.T) *cypher.Engine {
 // TestRelTypeShapes_CrossVersionDigest renders the whole battery and logs one
 // digest per family plus a total. Compare the logged digests across trees.
 func TestRelTypeShapes_CrossVersionDigest(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := buildRelTypeShapeFixture(t)
 

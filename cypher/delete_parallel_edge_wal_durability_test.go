@@ -6,9 +6,9 @@ package cypher_test
 // Whereas the crash-injection proof (store/recovery) drives the low-level
 // txn.Store API, this drives the PUBLIC Cypher engine end-to-end: a
 // `MATCH ... DELETE r` on a specifically-bound parallel instance must emit a
-// durable OpRemoveEdgeByHandle frame (walMutatorAdapter → Tx), so a pure WAL
+// durable OpRemoveEdgeByHandle frame, so a pure WAL
 // replay across a store reopen leaves exactly that instance gone and the
-// sibling intact. It reuses deleteWALEngineRun / deleteWALRecOpts from
+// sibling intact. It reuses deleteWALEngineRun from
 // delete_wal_durability_test.go.
 //
 // Pre-fix: no such op kind existed and the removal targeted the first-match

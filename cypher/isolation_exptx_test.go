@@ -331,6 +331,7 @@ func TestExplicitTx_Isolation_ReadCommitted(t *testing.T) {
 // transaction terminated. The create,delete,create shape is covered too: the
 // still-uncommitted resurrected node must be equally invisible.
 func TestExplicitTx_InTxCreateThenDeleteInvisibleToConcurrentReader(t *testing.T) {
+	t.Parallel()
 	countAll := func(t *testing.T, eng *cypher.Engine) int64 {
 		t.Helper()
 		res, err := eng.Run(context.Background(), `MATCH (n) RETURN count(n) AS c`, nil)
@@ -622,6 +623,7 @@ func TestExplicitTx_DeleteVsPendingWriteConflicts(t *testing.T) {
 // direction — the graph is directed) must be refused. The broken build let an
 // edge commit onto a concurrently deleted endpoint.
 func TestExplicitTx_EdgeVsPendingNodeDelete(t *testing.T) {
+	t.Parallel()
 	seed := func(t *testing.T) *cypher.Engine {
 		t.Helper()
 		g := lpgtest.StringFloat64(t)
@@ -776,6 +778,7 @@ func TestExplicitTx_DoomedCreateLeavesNoOrphanSlot(t *testing.T) {
 // relationship permanent: count 2 where 1 is right. The relationship-property
 // write now claims a, so T2 is refused and the arc never leaves T1.
 func TestExplicitTx_StackedRelationshipWriteCannotCommitARolledBackRelationship(t *testing.T) {
+	t.Parallel()
 	for _, doomed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("doomed=%v", doomed), func(t *testing.T) {
 			g := lpgtest.StringFloat64(t)

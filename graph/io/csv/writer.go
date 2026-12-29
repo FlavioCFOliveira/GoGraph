@@ -166,9 +166,16 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 				dstCell = sanitizeFormulaCell(dstCell)
 				weightCell = sanitizeFormulaCell(weightCell)
 			}
+			if err := opts.checkRecord(srcCell, dstCell, weightCell); err != nil {
+				cw.Flush()
+				_ = bw.Flush() // best effort, as for the other refusals: the refusal is the result
+				metrics.IncCounter("graph.io.csv.WriteCtx.errors", 1)
+				return written, err
+			}
 			if startsWithRune(srcCell, opts.Comment) ||
 				startsWithRune(dstCell, opts.Comment) ||
-				startsWithRune(weightCell, opts.Comment) {
+				startsWithRune(weightCell, opts.Comment) ||
+				(written == 0 && strings.HasPrefix(srcCell, bom)) {
 				// encoding/csv.Writer quotes a field only on a delimiter, quote,
 				// CR/LF, or leading space — never on a leading comment rune — so
 				// a cell that merely begins with it would be written bare. On
@@ -208,6 +215,10 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 	}
 	return written, nil
 }
+
+// bom is the UTF-8 byte order mark. The readers skip one at the start of the
+// input, so a first cell that starts with it is written quoted.
+const bom = "\uFEFF"
 
 // startsWithRune reports whether s begins with the rune r: a cheap first-byte
 // test for an ASCII r (the common case) and a full rune decode otherwise. An

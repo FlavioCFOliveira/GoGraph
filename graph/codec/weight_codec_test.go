@@ -189,8 +189,8 @@ func TestWeightCodec_BinaryMarshaler_DecodeShort(t *testing.T) {
 }
 
 // TestWeightCodec_AppendSemantics asserts the same prefix-preserving
-// contract as the N-side TestCodec_AppendSemantics, since the same
-// encodeOpTyped scratch-buffer reuse pattern applies on the W side.
+// contract as the N-side TestCodec_AppendSemantics, since callers
+// reuse a scratch buffer on the W side too.
 func TestWeightCodec_AppendSemantics(t *testing.T) {
 	t.Parallel()
 	codec := Float64Weight()

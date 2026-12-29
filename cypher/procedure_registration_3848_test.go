@@ -44,7 +44,7 @@ func run3848(e *Engine, q string) error {
 }
 
 func TestProcedureRegistrationRecompiles_3848(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const q = "CALL p.q() YIELD x MATCH (x) RETURN count(*)"
 	e := NewEngine(lpgtest.StringFloat64(t))
 	if err := run3848(e, q); err == nil || !strings.Contains(err.Error(), "procedure not found") {
@@ -60,7 +60,7 @@ func TestProcedureRegistrationRecompiles_3848(t *testing.T) {
 }
 
 func TestProcedureRegistrationDuringCompilation_3848(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const q = "CALL p.q() YIELD x MATCH (x), (n:L) WHERE n.k = $v RETURN count(*)"
 	e := NewEngine(lpgtest.StringFloat64(t))
 	registered := false

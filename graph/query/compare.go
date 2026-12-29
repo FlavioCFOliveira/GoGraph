@@ -53,9 +53,8 @@ func (p withRange[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 //     float64, so 4611686018427387905 and 4611686018427387900 stay distinct
 //     even though both round to the same float64 (2^62).
 //   - TEMPORAL against TEMPORAL of the same kind: [lpg.CompareTemporal] —
-//     Date by day, LocalTime by time of day, Time and DateTime by instant (then
-//     offset and zone, so only an identical value compares equal), LocalDateTime
-//     by wall clock. A Duration is not ordered (rmp #3186).
+//     Date by day, LocalTime by time of day, Time and DateTime by instant,
+//     whatever the offset and the zone, LocalDateTime by wall clock.
 //   - Every other pair — a number against a string, a temporal against a string
 //     or another temporal kind, or either side a stored [lpg.PropBool],
 //     [lpg.PropBytes], [lpg.PropTime] or [lpg.PropList] — is not comparable,
@@ -64,6 +63,13 @@ func (p withRange[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 // A NaN operand makes every comparison FALSE (never null), which is the
 // IEEE-754 outcome openCypher adopts: a NaN property value never matches, and a
 // NaN bound matches nothing.
+//
+// # Bounds without an order
+//
+// Boolean, byte-array, list, point, duration, [lpg.PropTime] and null values have no
+// order here, so a range with such a bound could match nothing. [StorePattern.Vertex]
+// refuses it: [StorePattern.Err] returns [ErrUnorderedBound]. A Match of the predicate
+// alone, which has no error to return, reports false.
 //
 // # Index acceleration
 //
@@ -74,6 +80,19 @@ func (p withRange[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 // identical to the answer the same query returns with no index present.
 func WithRange[N comparable, W any](key string, lo, hi lpg.PropertyValue) Predicate[N, W] {
 	return withRange[N, W]{key: key, lo: lo, hi: hi}
+}
+
+// ordered reports whether [WithRange] orders values of the kind of v: whether v compares
+// with a value of its own kind. NaN is a number, and is ordered in this sense.
+func ordered(v lpg.PropertyValue) bool {
+	switch v.Kind() {
+	case lpg.PropInt64, lpg.PropFloat64, lpg.PropString:
+		return true
+	case lpg.PropTemporal:
+		t, _ := v.Temporal()
+		return t.Kind != lpg.TemporalDuration
+	}
+	return false
 }
 
 // valueInRange reports whether v satisfies both bound tests of [WithRange]:

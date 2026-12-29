@@ -190,6 +190,7 @@ func (op *CountRows) drain() error {
 // column-major.
 func (op *CountRows) drainChunk(cp ChunkProducer) error {
 	dst := cp.NewOutputChunk(DefaultChunkCapacity)
+	dst.dropKept() // no property is read of the counted rows
 	// dst never leaves this drain and no producer retains it past FillChunk, so
 	// it is recycled for the next statement (rmp #3114).
 	defer releaseChunk(dst)
@@ -203,7 +204,7 @@ func (op *CountRows) drainChunk(cp ChunkProducer) error {
 		if err != nil {
 			return err
 		}
-		if n < DefaultChunkCapacity {
+		if partial := dst.TakePartial(); n < DefaultChunkCapacity && !partial {
 			return nil // child exhausted (short fill)
 		}
 	}

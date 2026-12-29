@@ -18,7 +18,7 @@ package cypher_test
 // # The defect
 //
 // Transaction B is DOOMED — by a write-write conflict on some other node — and
-// then deletes node X. [lpg.Graph.removeNodeInfo] refuses the death claim,
+// then deletes node X. The graph refuses the death claim,
 // strictly BEFORE any mutation (rmp #2444), so B changes nothing; that half was
 // always correct. B's adapter could not see the refusal, because RemoveNode was
 // void, so it recorded an undo inverse anyway. Then:
@@ -92,6 +92,7 @@ import (
 // must restore X whole, label and property included, or the fix has traded this
 // defect for its mirror (a legitimate inverse skipped).
 func TestMVCCDeleteNodeRollback_DoesNotResurrectPeerDeletedNode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, aCommits := range []bool{false, true} {
 		for _, bCommits := range []bool{false, true} {

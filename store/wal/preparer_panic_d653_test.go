@@ -13,10 +13,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-// preparerPanicBackend panics once, while armed, on store.wal.segment.created
+// preparerPanicBackend panics, or ends the goroutine, once, while armed, on store.wal.segment.created
 // reported from the segment preparer goroutine, and records every counter.
 type preparerPanicBackend struct {
 	armed, fired atomic.Bool
+	exit         bool // runtime.Goexit instead of a panic
 	mu           sync.Mutex
 	counts       map[string]uint64
 }
@@ -30,6 +31,9 @@ func (b *preparerPanicBackend) IncCounter(name string, delta uint64) {
 	}
 	buf := make([]byte, 64<<10)
 	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), "startPreparer") && b.fired.CompareAndSwap(false, true) {
+		if b.exit {
+			runtime.Goexit()
+		}
 		panic("injected preparer panic (D653)")
 	}
 }
@@ -37,12 +41,17 @@ func (*preparerPanicBackend) ObserveLatency(string, time.Duration) {}
 func (*preparerPanicBackend) SetGauge(string, float64)             {}
 
 // TestPreparerPanicIsContained: a panic raised by the metrics backend on the
-// WAL's segment-preparer goroutine (a goroutine the library owns) is
-// contained — logged and counted — instead of crashing the process; the
+// WAL's segment-preparer goroutine (a goroutine the library owns),
+// or its end by runtime.Goexit (rmp #4150), is contained — logged and counted — instead of crashing the process; the
 // rollovers that follow create their segments synchronously and every commit
 // succeeds. Not parallel: it installs the process-wide metrics backend.
 func TestPreparerPanicIsContained(t *testing.T) {
-	b := &preparerPanicBackend{counts: map[string]uint64{}}
+	t.Run("panic", func(t *testing.T) { preparerEnds(t, false) })
+	t.Run("Goexit", func(t *testing.T) { preparerEnds(t, true) })
+}
+
+func preparerEnds(t *testing.T, exit bool) {
+	b := &preparerPanicBackend{exit: exit, counts: map[string]uint64{}}
 	b.armed.Store(true)
 	metrics.SetBackend(b)
 	t.Cleanup(func() { metrics.SetBackend(nil) })

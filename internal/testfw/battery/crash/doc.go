@@ -16,8 +16,12 @@
 //     operation count fails, as after a kill -9, or, under the
 //     gograph_testpoint build tag, every operation after a drawn named test
 //     point of store/wal, store/checkpoint or store/undo; the store is then
-//     crashed (process kill, power loss, power loss with torn pages), and,
-//     in half of the crashes, crashed again a drawn number of operations into
+//     crashed (process kill, power loss, power loss with torn pages). On the
+//     simulated disk a third of the crashes begin with a failed fsync of a file
+//     or a directory, which loses what it should have written: the process dies
+//     in it, a little later, or not at all, and the next one may read the lost
+//     pages from the cache or find them gone. In half of the crashes the store is
+//     crashed again a drawn number of operations into
 //     the recovery that follows. After the final recovery and the rollback of
 //     its losers the store must equal the last acknowledged model version, or
 //     that version plus the one transaction in flight (never a part of it);
@@ -30,7 +34,11 @@
 //     the id of every acknowledged commit; the parent sends SIGKILL after a
 //     drawn delay, reopens the store, requires every acknowledged commit and
 //     no partial transaction, and checks the store with storecheck at
-//     level 3.
+//     level 3;
+//   - kills beside schema changes (TestKillBesideSchemaChanges): the child also
+//     builds and drops indexes and a UNIQUE constraint, rolls back, and moves
+//     the relationships of nodes to the dense tree; the parent kills it again
+//     and again on one store and compares reads by an index with scans.
 //
 // It holds test files only (and this documentation): no exported API.
 // The named-crashpoint battery of internal/crashinject (make

@@ -9,6 +9,8 @@ import (
 
 	"go.uber.org/goleak"
 	"pgregory.net/rapid"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -24,8 +26,9 @@ func begin(t *testing.T, p *Pool, reserve int64, wait time.Duration, stmtLimit i
 }
 
 // TestLocal_SlackThenChunks pins the draw schedule: nothing is reported below
-// LocalSlack, the first draw covers what is held with a MinChunk grant, and
-// later grants double up to MaxChunk.
+// LocalSlack, the first draw is what is held, and every later one is as much as the
+// grant so far, up to MaxChunk. An operator that holds little is not granted more
+// (rmp #4008).
 func TestLocal_SlackThenChunks(t *testing.T) {
 	p := NewPool(0)
 	_, s := begin(t, p, 0, 0, 0)
@@ -41,11 +44,11 @@ func TestLocal_SlackThenChunks(t *testing.T) {
 	if err := l.Grow(1); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Used(); got != MinChunk {
-		t.Fatalf("first grant = %d, want %d", got, MinChunk)
+	want := LocalSlack + 1
+	if got := s.Used(); got != want {
+		t.Fatalf("first grant = %d, want %d", got, want)
 	}
-	want := MinChunk
-	for next := 2 * MinChunk; ; next = min(next*2, MaxChunk) {
+	for next := want; ; next = min(next*2, MaxChunk) {
 		if err := l.Grow(l.granted - l.used + 1); err != nil {
 			t.Fatal(err)
 		}
@@ -76,6 +79,7 @@ func TestLocal_SlackThenChunks(t *testing.T) {
 // TestStmt_Refusals covers both refusals, their precedence, and the fall-back
 // from a chunk to the exact need near a bound.
 func TestStmt_Refusals(t *testing.T) {
+	const limit = 256 << 10
 	for _, tc := range []struct {
 		name      string
 		poolLimit int64
@@ -83,9 +87,9 @@ func TestStmt_Refusals(t *testing.T) {
 		grow      int64
 		want      error
 	}{
-		{"statement limit", 0, MinChunk, MinChunk + 1, ErrStatementExceeded},
-		{"pool limit", MinChunk, 0, MinChunk + 1, ErrPoolExhausted},
-		{"statement limit is the tighter", MinChunk, MinChunk / 2, MinChunk / 2 * 3, ErrStatementExceeded},
+		{"statement limit", 0, limit, limit + 1, ErrStatementExceeded},
+		{"pool limit", limit, 0, limit + 1, ErrPoolExhausted},
+		{"statement limit is the tighter", limit, limit / 2, limit / 2 * 3, ErrStatementExceeded},
 		{"exact need fits under a chunk-sized bound", 0, LocalSlack + 100, LocalSlack + 100, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -399,4 +403,20 @@ func TestProperty_UsedReturnsToZero(t *testing.T) {
 			rt.Fatalf("pool used after closing everything = %d, want 0", got)
 		}
 	})
+}
+
+// TestStmt_ManySmallLocals: operators that hold little share the limit of their
+// statement by what they hold (rmp #4008).
+func TestStmt_ManySmallLocals(t *testing.T) {
+	testfw.Begin(t)
+	const locals, held = 1000, LocalSlack + 1
+	_, s := begin(t, NewPool(0), 0, 0, locals*held)
+	defer s.Close()
+	ls := make([]Local, locals)
+	for i := range ls {
+		ls[i].Bind(s)
+		if err := ls[i].Grow(held); err != nil {
+			t.Fatalf("operator %d of %d: %v, with %d bytes granted of %d", i, locals, err, s.Used(), locals*held)
+		}
+	}
 }

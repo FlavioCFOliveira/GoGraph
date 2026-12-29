@@ -90,6 +90,9 @@ type DynStore struct {
 	// called at each [step]. Nil in production: one atomic load.
 	onStep atomic.Pointer[func(at step, id uint64)]
 	homes  [pagefile.MaxUndoStreams]atomic.Uint64
+	// purgeLimits lowers what one purge record frees ([SlotPurger.oneRecord]): chain
+	// pages and space-map pages. Set by tests only.
+	purgeLimits atomic.Pointer[[2]int]
 }
 
 // step names a point of [DynStore.onStep]; the id it is called with is the node
@@ -108,6 +111,10 @@ const (
 	// stepChain: a read of an overflow chain, before its first page or head
 	// run; the id is the chain's owner.
 	stepChain
+	// stepRetire and stepFree: one record of the first and the last step of a large
+	// version's purge (recpurge.go), before its latch; the id is 0.
+	stepRetire
+	stepFree
 )
 
 // at calls the test seam onStep, if set.
@@ -340,6 +347,12 @@ func (s *DynStore) adopt(ctx context.Context, sp *runSpace) (bool, error) {
 	start := s.scan.Load() % ext
 	g := start / pagefile.SpaceMapGroupPages
 	base := g * pagefile.SpaceMapGroupPages
+	next := base + pagefile.SpaceMapGroupPages
+	if g >= s.alloc.MapGroups() {
+		// The group has no space map yet: nothing to adopt.
+		s.scan.Store(next)
+		return false, nil
+	}
 	mapPage := pagefile.SpaceMapPageOf(g)
 	img, _ := s.images.Get().(*[pageWords]uint64)
 	if img == nil {
@@ -349,11 +362,8 @@ func (s *DynStore) adopt(ctx context.Context, sp *runSpace) (bool, error) {
 	if err := s.io.pager.ReadPage(ctx, pagefile.FileKindProps, mapPage, img); err != nil {
 		return false, err
 	}
-	next := base + pagefile.SpaceMapGroupPages
 	if t := pagefile.HeaderFromWords([4]uint64(img[:4])).Type; t != pagefile.PageTypeSpaceMap {
-		// An all-zero map page marks every page FREE: nothing to adopt.
-		s.scan.Store(next)
-		return false, nil
+		return false, dynCorrupt(mapPage, "space-map page has another page type")
 	}
 	limit := min(pagefile.SpaceMapGroupPages, ext-base)
 	probes := 0
@@ -441,13 +451,19 @@ func (s *DynStore) latchPlace(ctx context.Context, sp *runSpace) (uint32, dynHea
 	if err != nil {
 		return pagecache.UnmappedFrame, dynHead{}, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.io.frames.ExclusiveRelease(f)
+		}
+	}()
 	var head [dynHeadWords]uint64
 	s.io.arena.CopyWords(f, 0, head[:])
 	dh, err := decodeDynHead(&head, sp.page, false)
 	if err != nil || !dh.bm.spanIs(sp.first, sp.units, false) {
-		s.io.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, dynHead{}, errSpaceLost
 	}
+	ok = true
 	return f, dh, nil
 }
 
@@ -466,6 +482,12 @@ func (s *DynStore) latchRun(ctx context.Context, ref PagePtr, owner uint64, kind
 	if err != nil {
 		return pagecache.UnmappedFrame, dynHead{}, runHeader{}, err
 	}
+	held := false
+	defer func() {
+		if !held {
+			s.io.frames.ExclusiveRelease(f)
+		}
+	}()
 	var head [dynHeadWords]uint64
 	var rw [2]uint64
 	s.io.arena.CopyWords(f, 0, head[:])
@@ -475,9 +497,9 @@ func (s *DynStore) latchRun(ctx context.Context, ref PagePtr, owner uint64, kind
 		err = dynCorrupt(page, "run does not belong to the record that references it")
 	}
 	if err != nil {
-		s.io.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, dynHead{}, runHeader{}, err
 	}
+	held = true
 	return f, dh, h, nil
 }
 
@@ -624,8 +646,7 @@ func (s *DynStore) classOf(ctx context.Context, page uint64) (pagefile.SpaceCode
 // allocated in this record: its field must then be FREE; otherwise it must be
 // OPEN or ALLOCATED, and FREE is corruption. When the field already holds want
 // it releases the latch and returns changed = false. Otherwise it calls
-// BeginChange on the map frame, stores the code (and the map page header when
-// the page is still all zero, so its first change is logged as an image),
+// BeginChange on the map frame, stores the code,
 // appends MAP_SET to ops, and returns the map frame with its latch held: the
 // caller adds it to its WAL record and releases it after logging.
 func (s *DynStore) SetSpaceClass(ctx context.Context, page uint64, want pagefile.SpaceCode, fresh bool, ops *wal.OpBuffer) (uint32, bool, error) {
@@ -641,29 +662,29 @@ func (s *DynStore) SetSpaceClass(ctx context.Context, page uint64, want pagefile
 	if err != nil {
 		return pagecache.UnmappedFrame, false, err
 	}
+	held := false
+	defer func() {
+		if !held {
+			s.io.frames.ExclusiveRelease(mf)
+		}
+	}()
 	mw := s.io.arena.Words(mf)
+	if err := checkMapPage(mw, pagefile.FileKindProps, mapPage, g); err != nil {
+		s.io.frames.ExclusiveRelease(mf)
+		return pagecache.UnmappedFrame, false, err
+	}
 	cur := pagefile.SpaceCodeAt(atomic.LoadUint64(&mw[word]), shift)
 	switch {
 	case fresh && cur != pagefile.SpaceFree:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, dynCorrupt(mapPage, "allocated dynamic page is not FREE in the space map")
 	case !fresh && cur == pagefile.SpaceFree:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, dynCorrupt(mapPage, "dynamic page with runs is FREE in the space map")
 	case cur == want:
-		s.io.frames.ExclusiveRelease(mf)
 		return pagecache.UnmappedFrame, false, nil
 	}
 	s.logger.BeginChange(mf)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&mw[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(g).Words()
-		s.io.arena.StoreWords(mf, 1, h[1:])
-	}
 	atomic.StoreUint64(&mw[word], pagefile.WithSpaceCode(atomic.LoadUint64(&mw[word]), shift, want))
 	ops.MapSet(idx, uint8(want))
+	held = true
 	return mf, true, nil
 }

@@ -24,6 +24,10 @@ const maxParseErrors = 5
 type errorListener struct {
 	*antlr.DefaultErrorListener
 	errs []*ParseError
+	// stop ends the parse at the first error, with a [parseAbort], for a caller that
+	// reports no other one. Reading on costs time, and the memory of a tree nobody walks
+	// with the states of the prediction every error keeps.
+	stop bool
 }
 
 // SyntaxError implements antlr.ErrorListener. It enriches the raw ANTLR message
@@ -99,6 +103,9 @@ func (l *errorListener) SyntaxError(
 		return
 	}
 	l.errs = append(l.errs, pe)
+	if l.stop {
+		panic(parseAbort{err: pe})
+	}
 }
 
 // errCallInTransactionsForm is the message of the error an `IN TRANSACTIONS`
@@ -213,31 +220,6 @@ func tokenName(t int, litNames, symNames []string) string {
 	return ""
 }
 
-// applyNormalizers applies the full text-rewriting pipeline to query before
-// lexing. Both [Parse] and [ParseStrict] call this helper so that neither
-// diverges from the other on valid input.
-//
-// The pipeline order is load-bearing: each rewrite produces output that
-// subsequent rewrites consume. Do not reorder without verifying the TCK suite.
-func applyNormalizers(query string) string {
-	query = normalizeSingleQuotes(query)
-	query = normalizeDoubleNot(query)
-	query = normalizeCallNoParen(query)
-	query = normalizeNegHexOct(query)
-	query = normalizeFloatExpZeroPad(query)
-	query = normalizeArithmeticMinus(query)
-	// normalizeVarlenDotDot is intentionally NOT applied here: openCypher
-	// requires a leading `*` on every variable-length relationship pattern
-	// (`-[*]-`, `-[*..n]-`, `-[*n..m]-`), and the TCK Match4 [9] gates
-	// against accepting `-[:T..]-` without the star. Keeping the helper
-	// defined and unit-tested in this package documents the rewrite that
-	// used to run but is no longer in the pipeline.
-	query = normalizeVarlenBounds(query)
-	query = normalizeZeroDotFloat(query)
-	query = normalizeLeadingDotFloat(query)
-	return query
-}
-
 // collectErrCharErrors appends a [ParseError] to l for every ERRCHAR token in
 // stream, honouring the same [maxParseErrors] cap the ANTLR listener applies.
 // stream must already be filled.
@@ -266,18 +248,9 @@ func applyNormalizers(query string) string {
 // documents. Reporting from the token stream is behaviourally equivalent for
 // every input — ERRCHAR matches exactly the characters the grammar does not
 // know — at no cost to the accepting path.
-//
-// The single exception is the `~` of the openCypher regex-match operator `=~`,
-// which the grammar has no token for and which [comparisonOp] recovers by
-// peeking past the ASSIGN token. That `~` is a legitimate part of a valid
-// query, so it is exempted here. See [isRegexCombiner].
 func collectErrCharErrors(l *errorListener, stream *antlr.CommonTokenStream) {
-	toks := stream.GetAllTokens()
-	for i, tok := range toks {
+	for _, tok := range stream.GetAllTokens() {
 		if tok.GetTokenType() != gen.CypherLexerERRCHAR {
-			continue
-		}
-		if isRegexCombiner(toks, i) {
 			continue
 		}
 		if len(l.errs) >= maxParseErrors {
@@ -299,29 +272,6 @@ func collectErrCharErrors(l *errorListener, stream *antlr.CommonTokenStream) {
 	}
 }
 
-// isRegexCombiner reports whether toks[i] is the `~` that completes the
-// openCypher regex-match operator `=~`, i.e. an ERRCHAR `~` immediately
-// preceded, with no intervening character, by an ASSIGN token.
-//
-// The vendored grammar has no REGMATCH token, so `=~` lexes as ASSIGN followed
-// by a hidden ERRCHAR `~`, and [comparisonOp] reconstructs the operator by
-// peeking the character after the `=`. This predicate is the exact mirror of
-// that peek, applied from the token side: it exempts precisely the `~` that
-// [isRegexMatchAssign] will go on to claim, so a valid `=~` query is accepted
-// while a stray `~` anywhere else is reported. Adjacency is checked on
-// character offsets, so `= ~` — which is not the operator — is still an error.
-//
-// Replacing both halves with a real REGMATCH lexer rule remains the clean fix
-// and is gated on regenerating the ANTLR ATN.
-func isRegexCombiner(toks []antlr.Token, i int) bool {
-	if toks[i].GetText() != "~" || i == 0 {
-		return false
-	}
-	prev := toks[i-1]
-	return prev.GetTokenType() == gen.CypherLexerASSIGN &&
-		prev.GetStop()+1 == toks[i].GetStart()
-}
-
 // recoverParseScript calls p.Script() and converts any runtime panic into a
 // *ParseError. antlr4-go v4.13.1 asserts, unchecked, that the invoking state
 // of every rule context starts with a RuleTransition, both in full-context
@@ -331,13 +281,12 @@ func isRegexCombiner(toks []antlr.Token, i int) bool {
 // process. The guard stays so that any remaining runtime panic in the
 // generated parser is reported as a *ParseError instead.
 //
-// A [ctxAbort] raised by [ctxTokenStream] is the one panic it does not convert:
-// it returns the context's error, because the parse stopped on the caller's
-// request, not on a defect.
+// A [parseAbort] is the one panic it does not convert: it returns the error in it,
+// because the parse stopped on purpose, not on a defect.
 func recoverParseScript(p *gen.CypherParser) (tree gen.IScriptContext, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			if a, ok := r.(ctxAbort); ok {
+			if a, ok := r.(parseAbort); ok {
 				tree, err = nil, a.err
 				return
 			}
@@ -347,60 +296,12 @@ func recoverParseScript(p *gen.CypherParser) (tree gen.IScriptContext, err error
 	return p.Script(), nil
 }
 
-// ctxAbort is the panic value [ctxTokenStream] raises to unwind a parse whose
-// context is done. The generated parser has no cancellation hook and no
+// parseAbort is the panic value that unwinds a parse nobody needs any more: one whose
+// context is done ([predictStream]), or that met its first error ([errorListener],
+// [bailErrorStrategy]). The generated parser has no cancellation hook and no
 // exception mechanism of its own, so a panic recovered by [recoverParseScript]
 // is the only way out of an in-progress rule.
-type ctxAbort struct{ err error }
-
-// ctxCheckMask sets how often [ctxTokenStream] reads its context: once every
-// ctxCheckMask+1 stream operations.
-const ctxCheckMask = 63
-
-// ctxTokenStream is the parser's token stream with a cancellation check (rmp
-// #3205). Every token the parser consumes and every rewind adaptive prediction
-// performs passes through Consume or Seek, so a done context is noticed within
-// ctxCheckMask+1 of them, and the parse unwinds with a [ctxAbort] panic.
-// The check reads ctx.Err() on a counter, so a parse under a live context pays
-// one increment per operation and one Err call per 64.
-//
-// It is used only for a context that can be done (ctx.Done() != nil); a parse
-// under context.Background takes the plain stream and pays nothing.
-type ctxTokenStream struct {
-	*antlr.CommonTokenStream
-	ctx context.Context //nolint:containedctx // the stream is the only object the generated parser calls back into on every token
-	n   uint32
-}
-
-func (s *ctxTokenStream) check() {
-	s.n++
-	if s.n&ctxCheckMask == 0 {
-		if err := s.ctx.Err(); err != nil {
-			panic(ctxAbort{err: err})
-		}
-	}
-}
-
-// Consume checks the context, then consumes the current token.
-func (s *ctxTokenStream) Consume() {
-	s.check()
-	s.CommonTokenStream.Consume()
-}
-
-// Seek checks the context, then moves the cursor to index.
-func (s *ctxTokenStream) Seek(index int) {
-	s.check()
-	s.CommonTokenStream.Seek(index)
-}
-
-// parserStream returns the token stream a parser over stream must read: stream
-// itself when ctx can never be done, else stream wrapped in a [ctxTokenStream].
-func parserStream(ctx context.Context, stream *antlr.CommonTokenStream) antlr.TokenStream {
-	if ctx.Done() == nil {
-		return stream
-	}
-	return &ctxTokenStream{CommonTokenStream: stream, ctx: ctx}
-}
+type parseAbort struct{ err error }
 
 // ---------------------------------------------------------------------------
 // Two-stage parsing (rmp #2850)
@@ -419,11 +320,11 @@ func parserStream(ctx context.Context, stream *antlr.CommonTokenStream) antlr.To
 // examples corpus that is the whole of the −6.46% this change buys
 // (docs/benchmarks/cypher-parse-lab-2026-09-16-spike2846/sll.benchstat.txt).
 //
-// The prediction mode is deliberately NOT changed. [antlr.PredictionModeSLL]
-// was measured in the same spike at −0.49% (p=0.529, n=10), below the 1.05%
-// noise floor, and was refuted: LL is full-power prediction, so the second
-// stage below only ever has to reproduce a MESSAGE, never to rescue a valid
-// statement the first stage wrongly rejected.
+// The first stage runs with [antlr.PredictionModeSLL], the second with
+// [antlr.PredictionModeLL], which also accepts what SLL refuses wrongly. No statement of
+// the TCK, of the documentation or of the generators of the tests is such a one. SLL saves
+// nothing on an ordinary statement (−0.49%, p=0.529, n=10, in the same spike); on nested
+// comprehensions, which are ambiguous, LL took 30 times as long (rmp #4043).
 //
 // # What "bail" means in antlr4-go v4.13.1, and why bailed is a field
 //
@@ -431,11 +332,10 @@ func parserStream(ctx context.Context, stream *antlr.CommonTokenStream) antlr.To
 // [antlr.BailErrorStrategy.Recover] only records a
 // [antlr.ParseCancellationException] with SetError, and the generated rule's
 // errorExit clears it on the very next line (`p.SetError(nil)`,
-// cypher/parser/gen/cypher_parser.go). The first stage therefore returns to its
-// caller and parses on to EOF, with no recovery and no further reporting.
+// cypher/parser/gen/cypher_parser.go). Left alone, the first stage would parse on to
+// EOF, with no recovery and no further reporting; here it ends with a [parseAbort].
 //
-// That is why the abort has to be latched here rather than read back from the
-// parser, and why it is latched in THREE methods: ReportError, Recover and
+// The abort is latched and raised in THREE methods: ReportError, Recover and
 // RecoverInline are the only entry points a parse can reach once it has left
 // the accepting path. Sync is the fourth such entry point in the default
 // strategy — it reports an unwanted token directly, touching none of the other
@@ -457,17 +357,6 @@ func parserStream(ctx context.Context, stream *antlr.CommonTokenStream) antlr.To
 // overridden to record the abort and return. Nothing is lost: the first stage's
 // diagnostics are discarded in every case, because they are not the ones
 // [ParseStatement] reports — the second stage's are.
-//
-// # What the bail gives up
-//
-// [antlr.DefaultErrorStrategy] carries a failsafe that guarantees at least one
-// token is consumed between two errors, which bounds recovery on malformed
-// input. BailErrorStrategy has none, so nothing bounds the first stage's
-// iteration on malformed input except [guardInput], which caps the input's
-// length and nesting depth before any of this runs. No unbounded input has been
-// observed — the corpus, every one-byte prefix of it, the TCK and FuzzParse all
-// terminate — but the guarantee itself is gone, and that is a property of
-// ANTLR's strategy, not of this file.
 type bailErrorStrategy struct {
 	*antlr.BailErrorStrategy
 
@@ -480,36 +369,85 @@ type bailErrorStrategy struct {
 // antlr.ErrorStrategy carries an unexported method, so bailErrorStrategy can
 // only satisfy it by promotion from the embedded runtime type. Assert it where
 // the embed is written rather than leaving SetErrorHandler to discover it.
-var _ antlr.ErrorStrategy = (*bailErrorStrategy)(nil)
+var (
+	_ antlr.ErrorStrategy = (*bailErrorStrategy)(nil)
+	_ gen.EagerKeywords   = (*bailErrorStrategy)(nil)
+	_ gen.EagerKeywords   = (*eagerStrategy)(nil)
+)
+
+// EagerKeywords makes the first stage read CASE, NOT and `all(x IN` as the grammar uses
+// them, not as names (rmp #4007). A statement that uses one as a name fails the first
+// stage, and the second one accepts it.
+func (b *bailErrorStrategy) EagerKeywords() bool { return true }
+
+// maxPredictedKeywords is the most words among CASE, NOT, ALL, ANY, NONE and SINGLE a
+// statement may have for the second stage to predict whether each is a name. The
+// prediction of one reads to the end of what it opens, so the time grows with the cube of
+// their nesting: some 100 ms for 32.
+const maxPredictedKeywords = 32
+
+// eagerStrategy is the default error strategy of a statement with more than
+// maxPredictedKeywords: one of these words needs backticks there to be a name.
+type eagerStrategy struct{ *antlr.DefaultErrorStrategy }
+
+func (*eagerStrategy) EagerKeywords() bool { return true }
+
+// limitPrediction gives p, a parser over stream with the default error strategy, the
+// strategy the keywords of the statement need.
+func limitPrediction(p *gen.CypherParser, stream *antlr.CommonTokenStream) {
+	n := 0
+	for _, tok := range stream.GetAllTokens() {
+		switch tok.GetTokenType() {
+		case gen.CypherParserCASE, gen.CypherParserNOT, gen.CypherParserALL, gen.CypherParserANY, gen.CypherParserNONE, gen.CypherParserSINGLE:
+			n++
+		}
+	}
+	if n > maxPredictedKeywords {
+		p.SetErrorHandler(&eagerStrategy{antlr.NewDefaultErrorStrategy()})
+	}
+}
 
 // ReportError records the abort and reports nothing. See [bailErrorStrategy].
 func (b *bailErrorStrategy) ReportError(_ antlr.Parser, _ antlr.RecognitionException) {
-	b.bailed = true
+	b.bail()
 }
 
-// Recover records the abort, then delegates to [antlr.BailErrorStrategy].
-func (b *bailErrorStrategy) Recover(recognizer antlr.Parser, e antlr.RecognitionException) {
+// bail records the abort and ends the parse: what follows the first error is of no use,
+// and the parser would keep a tree of it.
+func (b *bailErrorStrategy) bail() {
 	b.bailed = true
-	b.BailErrorStrategy.Recover(recognizer, e)
+	panic(parseAbort{err: errParserBailed})
 }
 
-// RecoverInline records the abort, then delegates to [antlr.BailErrorStrategy].
-// The embedded method calls the embedded Recover, not this type's, which is why
-// the flag is set here as well.
-func (b *bailErrorStrategy) RecoverInline(recognizer antlr.Parser) antlr.Token {
-	b.bailed = true
-	return b.BailErrorStrategy.RecoverInline(recognizer)
+// Recover records the abort and ends the parse.
+func (b *bailErrorStrategy) Recover(_ antlr.Parser, _ antlr.RecognitionException) {
+	b.bail()
 }
 
-// lexNormalized lexes already-normalized text into a filled token stream and
+// RecoverInline records the abort and ends the parse.
+func (b *bailErrorStrategy) RecoverInline(_ antlr.Parser) antlr.Token {
+	b.bail()
+	return nil // not reached
+}
+
+// lexText lexes the text of a statement into a filled token stream and
 // returns the lexical diagnostics, ERRCHAR promotions included.
 //
 // It is the lexing block of [ParseStatement] verbatim, factored out so that the
 // two stages below run identical code and differ in exactly one input: the
 // parser's error strategy.
-func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener) {
+func lexText(text string) (*antlr.CommonTokenStream, *errorListener) {
+	return lexTextContext(context.Background(), text)
+}
+
+// lexStep is the number of tokens after which the lexer looks at its context.
+const lexStep = 4096
+
+// lexTextContext is [lexText] that stops when ctx is done. The stream then
+// ends early, and the caller, which looks at ctx, drops it.
+func lexTextContext(ctx context.Context, text string) (*antlr.CommonTokenStream, *errorListener) {
 	lexErrListener := &errorListener{}
-	input := antlr.NewInputStream(normalized)
+	input := antlr.NewInputStream(text)
 	lexer := gen.NewCypherLexer(input)
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(lexErrListener)
@@ -522,7 +460,12 @@ func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener)
 	// query consumes every token regardless: this fetches them eagerly rather
 	// than adding work. Fill leaves the read index on the first
 	// default-channel token, which is exactly where the parser expects it.
-	stream.Fill()
+	for i := 0; stream.Sync(i); i += lexStep {
+		if ctx.Err() != nil {
+			return stream, lexErrListener
+		}
+	}
+	stream.Fill() // it is full: this sets the read index
 	collectErrCharErrors(lexErrListener, stream)
 	return stream, lexErrListener
 }
@@ -533,7 +476,7 @@ func lexNormalized(normalized string) (*antlr.CommonTokenStream, *errorListener)
 // caller sees.
 var errParserBailed = errors.New("parser: first stage did not accept")
 
-// parseAccepting is the FIRST stage: it lexes normalized and parses it under
+// parseAccepting is the FIRST stage: it lexes text and parses it under
 // [bailErrorStrategy].
 //
 // It returns the parse tree when the statement parsed with no diagnostic at all
@@ -545,8 +488,8 @@ var errParserBailed = errors.New("parser: first stage did not accept")
 //
 // A parse that did not accept returns no tree. It leaves one, with exceptions
 // stamped on its contexts, and it is never walked.
-func parseAccepting(normalized string) (gen.IScriptContext, error) {
-	tree, _, err := parseAcceptingStream(normalized)
+func parseAccepting(text string) (gen.IScriptContext, error) {
+	tree, _, err := parseAcceptingStream(text)
 	return tree, err
 }
 
@@ -554,22 +497,40 @@ func parseAccepting(normalized string) (gen.IScriptContext, error) {
 // stream, so that [ParseStatement] can hand it to [parseDiagnostic] when the
 // first stage bails. The stream is non-nil exactly when err is
 // [errParserBailed].
-func parseAcceptingStream(normalized string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	return parseAcceptingStreamContext(context.Background(), normalized)
+func parseAcceptingStream(text string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
+	return parseAcceptingStreamContext(context.Background(), text, Limits{})
 }
 
-// parseAcceptingStreamContext is [parseAcceptingStream] under ctx: a done
+// parseAcceptingStreamContext is [parseAcceptingStream] under ctx and l: a done
 // context stops the parse and returns ctx.Err(), with a nil stream.
-func parseAcceptingStreamContext(ctx context.Context, normalized string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	stream, lexErrListener := lexNormalized(normalized)
+func parseAcceptingStreamContext(ctx context.Context, text string, l Limits) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
+	stream, lexErrListener := lexTextContext(ctx, text)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if len(lexErrListener.errs) > 0 {
 		return nil, nil, lexErrListener.errs[0]
+	}
+	if err := guardTokens(stream, l); err != nil {
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	tree, err := acceptTokens(ctx, stream)
+	if errors.Is(err, errParserBailed) {
+		return nil, stream, err
+	}
+	return tree, nil, err
+}
 
-	p := gen.NewCypherParser(parserStream(ctx, stream))
+// acceptTokens is the first stage over a filled stream without lexical errors: it returns
+// the tree, [errParserBailed], an error that wraps [ErrTooComplex], or ctx.Err().
+func acceptTokens(ctx context.Context, stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
+	// Prediction without the rules around a decision (SLL) is what the tables remember. It
+	// gives the tree full prediction (LL) gives, or an error, which sends the statement to
+	// the second stage and its full prediction.
+	p, reads := newParser(ctx, stream, antlr.PredictionModeSLL)
 	// No parse-error listener is attached: the first stage's diagnostics are
 	// discarded in every case, and RemoveErrorListeners is still required to
 	// drop the runtime's own console listener.
@@ -579,20 +540,24 @@ func parseAcceptingStreamContext(ctx context.Context, normalized string) (gen.IS
 	handler := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
 	p.SetErrorHandler(handler)
 
-	// The recovered panic VALUE is deliberately discarded: its text cannot tell
-	// an antlr abort from a genuine antlr4-go v4.13.1 panic (see
-	// [bailErrorStrategy]), and the first stage does not need to know. Both mean
-	// the same thing and take the same action — [parseDiagnostic] reproduces
+	// The recovered panic VALUE is deliberately discarded, but for the two errors that end
+	// the parse for good: its text cannot tell an antlr abort from a genuine antlr4-go
+	// v4.13.1 panic (see [bailErrorStrategy]), and the first stage does not need to know.
+	// Both mean the same thing and take the same action — [parseDiagnostic] reproduces
 	// whichever it was, because it is the unchanged pre-change parse running over
 	// the same tokens.
 	tree, panicErr := recoverParseScript(p)
+	reads.done()
 	if ctxErr := ctx.Err(); ctxErr != nil && (panicErr == nil || errors.Is(panicErr, ctxErr)) {
-		return nil, nil, ctxErr
+		return nil, ctxErr
+	}
+	if errors.Is(panicErr, ErrTooComplex) {
+		return nil, panicErr
 	}
 	if panicErr != nil || handler.bailed {
-		return nil, stream, errParserBailed
+		return nil, errParserBailed
 	}
-	return tree, nil, nil
+	return tree, nil
 }
 
 // parseDiagnostic is the SECOND stage: the parse exactly as it stood before
@@ -630,15 +595,8 @@ func parseDiagnostic(stream *antlr.CommonTokenStream) (gen.IScriptContext, error
 // parseDiagnosticContext is [parseDiagnostic] under ctx: a done context stops
 // the parse and returns ctx.Err().
 func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
-	stream.Seek(0)
-
-	parseErrListener := &errorListener{}
-	p := gen.NewCypherParser(parserStream(ctx, stream))
-	p.RemoveErrorListeners()
-	p.AddErrorListener(parseErrListener)
-	p.BuildParseTrees = true
-
-	tree, panicErr := recoverParseScript(p)
+	parseErrListener := &errorListener{stop: true}
+	tree, panicErr := diagnoseTokens(ctx, stream, parseErrListener)
 	if panicErr != nil {
 		return nil, panicErr
 	}
@@ -649,6 +607,30 @@ func parseDiagnosticContext(ctx context.Context, stream *antlr.CommonTokenStream
 		return nil, parseErrListener.errs[0]
 	}
 	return tree, nil
+}
+
+// diagnoseTokens reads the tokens of stream from the first one, with full prediction and
+// the error strategy that reports to listener.
+//
+// Full prediction remembers nothing, so all it reads ahead counts, and a long statement can
+// have too much of it for an error at its end. Such a statement is read once more with the
+// prediction of the first stage, which finds that error.
+func diagnoseTokens(ctx context.Context, stream *antlr.CommonTokenStream, listener *errorListener) (tree gen.IScriptContext, err error) {
+	for _, mode := range []int{antlr.PredictionModeLL, antlr.PredictionModeSLL} {
+		stream.Seek(0)
+		listener.errs = nil
+		p, reads := newParser(ctx, stream, mode)
+		limitPrediction(p, stream)
+		p.RemoveErrorListeners()
+		p.AddErrorListener(listener)
+		p.BuildParseTrees = true
+		tree, err = recoverParseScript(p)
+		reads.done()
+		if !errors.Is(err, ErrTooComplex) {
+			break
+		}
+	}
+	return tree, err
 }
 
 // Parse lexes and parses a Cypher query string and converts the resulting
@@ -683,13 +665,13 @@ func Parse(query string) (ast.Query, error) {
 //
 // Errors: as [Parse].
 func ParseStatement(query string) (ast.Query, PlanMode, error) {
-	return parseStatement(context.Background(), query, false)
+	return parseStatement(context.Background(), query, Options{})
 }
 
 // ParseStatementContext is [ParseStatement] that stops when ctx is done.
 //
-// The parse checks ctx before it starts, between its stages (input guards and
-// normalisation, lexing, each of the two parse passes, the tree walk), and
+// The parse checks ctx before it starts, between its stages (input guards,
+// lexing, each of the two parse passes, the tree walk), and
 // inside each parse pass at least once every 64 tokens consumed or rewound. A
 // done context makes it return ctx.Err() — [context.Canceled] or
 // [context.DeadlineExceeded], unwrapped, so errors.Is applies — and no AST.
@@ -700,18 +682,39 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 // builds its own lexer, parser and listeners. ctx is read, never retained after
 // the call returns.
 func ParseStatementContext(ctx context.Context, query string) (ast.Query, PlanMode, error) {
-	return parseStatement(ctx, query, false)
+	return parseStatement(ctx, query, Options{})
 }
 
 // ParseStatementHostExists is [ParseStatementContext] for a registry that replaces the
 // openCypher function exists(): a call of it stays an [ast.FunctionInvocation], with any
 // arguments, instead of becoming the null test or the subquery the function stands for.
 func ParseStatementHostExists(ctx context.Context, query string) (ast.Query, PlanMode, error) {
-	return parseStatement(ctx, query, true)
+	return parseStatement(ctx, query, Options{HostExists: true})
 }
 
-// parseStatement is the body of [ParseStatement] and [ParseStatementContext].
-func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Query, PlanMode, error) {
+// Options changes how [ParseStatementOptions] parses. The zero value is
+// [ParseStatementContext].
+type Options struct {
+	// Limits bounds the shape of the statement.
+	Limits Limits
+	// HostExists keeps a call of exists() a function call: see
+	// [ParseStatementHostExists].
+	HostExists bool
+	// Reserve, when it is set, is called once, before the parse takes the memory it
+	// needs, with the most bytes it will hold at a time. The estimate reads the tokens of
+	// the text one more time. An error of Reserve ends the parse, which returns it. The
+	// memory is free when the parse has returned and its result is not used any more.
+	Reserve func(ctx context.Context, bytes int64) error
+}
+
+// ParseStatementOptions is [ParseStatementContext] under opts. A statement over a limit
+// of opts is a [*ParseError] that wraps [ErrTooComplex].
+func ParseStatementOptions(ctx context.Context, query string, opts Options) (ast.Query, PlanMode, error) {
+	return parseStatement(ctx, query, opts)
+}
+
+// parseStatement is the body of [ParseStatement] and its variants.
+func parseStatement(ctx context.Context, query string, opts Options) (ast.Query, PlanMode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
@@ -724,27 +727,20 @@ func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Que
 		return nil, PlanModeNone, err
 	}
 
-	// Validate string-literal escape sequences before any rewriting so that
-	// `normalizeSingleQuotes` does not silently hide a malformed `\u…`
-	// escape under a benign-looking double-quoted form.
-	if err := validateUnicodeEscapes(query); err != nil {
+	// A wrong escape is reported with its place; the lexer would report the
+	// literal that has it as one that does not end.
+	if err := validateEscapes(query); err != nil {
 		return nil, PlanModeNone, err
 	}
 
-	// The text as written, before any rewrite below: an unaliased projection
-	// item is named by it (see [sourceMap]).
-	original := query
-
-	// Strip shortestPath()/allShortestPaths() wrappers from named MATCH path
-	// bindings into the plain patterns they wrap, recording each as a marker to
-	// stamp back onto the AST after the build (rmp #1690). Runs before the other
-	// normalizers so the unwrapped inner pattern's variable-length bounds are
-	// normalized as usual. A query with no such wrapper is returned untouched.
-	query, spMarkers := rewriteShortestPath(query)
-
-	query = applyNormalizers(query)
-	if err := ctx.Err(); err != nil {
-		return nil, PlanModeNone, err
+	if opts.Reserve != nil {
+		bytes, err := estimateParse(ctx, query, opts.Limits)
+		if err != nil {
+			return nil, PlanModeNone, err
+		}
+		if err := opts.Reserve(ctx, bytes); err != nil {
+			return nil, PlanModeNone, err
+		}
 	}
 
 	// Two-stage parse. The first stage bails at the first sign of trouble and
@@ -752,7 +748,7 @@ func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Que
 	// needs; the second reproduces every diagnostic by re-parsing the same,
 	// rewound token stream under the default strategy. See [bailErrorStrategy], [parseAccepting] and
 	// [parseDiagnostic].
-	tree, stream, err := parseAcceptingStreamContext(ctx, query)
+	tree, stream, err := parseAcceptingStreamContext(ctx, query, opts.Limits)
 	if errors.Is(err, errParserBailed) {
 		// The first stage rejected the statement but says nothing about why.
 		// Everything the caller sees from here — including the case where the
@@ -765,29 +761,25 @@ func parseStatement(ctx context.Context, query string, hostExists bool) (ast.Que
 	}
 
 	// Walk the parse tree.
-	v := newVisitor()
-	v.hostExists = hostExists
-	v.src = newSourceMap(original, query)
+	v := newVisitor(opts.Limits)
+	v.ctx = ctx
+	v.hostExists = opts.HostExists
 	result := v.visit(tree)
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
 
+	if v.tooComplex != nil {
+		return nil, PlanModeNone, v.tooComplex
+	}
 	if se, ok := result.(*SemaError); ok {
 		return nil, PlanModeNone, se
 	}
 
-	// The arithmetic visitors (VisitAddSubExpression / VisitMultDivExpression
-	// / VisitPowerExpression) lift list/string predicates (IN, CONTAINS,
-	// STARTS WITH, ENDS WITH) above each arithmetic level as the tree is
-	// built, so no post-pass is required here. See cypher/parser/rebalance.go
-	// for the rationale.
 	if q, ok := result.(ast.Query); ok {
-		applyShortestMarkers(q, spMarkers)
 		return q, v.planMode, nil
 	}
 	if sq, ok := result.(*ast.SingleQuery); ok {
-		applyShortestMarkers(sq, spMarkers)
 		return sq, v.planMode, nil
 	}
 
@@ -812,15 +804,9 @@ func ParseStrict(query string) (ast.Query, []error) {
 		return nil, []error{err}
 	}
 
-	if err := validateUnicodeEscapes(query); err != nil {
+	if err := validateEscapes(query); err != nil {
 		return nil, []error{err}
 	}
-
-	// As in [ParseStatement]: the text as written names the unaliased items, and a
-	// shortestPath() wrapper is read as the pattern it holds.
-	original := query
-	query, spMarkers := rewriteShortestPath(query)
-	query = applyNormalizers(query)
 
 	// Lex.
 	lexErrListener := &errorListener{}
@@ -833,28 +819,27 @@ func ParseStrict(query string) (ast.Query, []error) {
 	parseErrListener := &errorListener{}
 	stream := antlr.NewCommonTokenStream(lexer, antlr.TokenDefaultChannel)
 
-	// ParseStrict keeps the DefaultErrorStrategy unconditionally, and does NOT
-	// use the two-stage path [ParseStatement] takes. Its contract is the FULL
-	// error set: a bailing first stage stops at the first diagnostic, so every
-	// input with more than one error would have to be parsed twice to satisfy
-	// it, and every input with none is already served by [ParseStatement]. The
-	// bail would therefore cost on the multi-error path and save on no path
-	// this function is called for — it is tooling, not the execution path.
-	//
 	// See [Parse] for why the stream is filled before parsing. ParseStrict
 	// reports the full error set, so parsing continues after an ERRCHAR has
 	// been recorded rather than short-circuiting on the first one.
 	stream.Fill()
 	collectErrCharErrors(lexErrListener, stream)
+	if err := guardTokens(stream, Limits{}); err != nil {
+		return nil, []error{err}
+	}
 
-	p := gen.NewCypherParser(stream)
-	p.RemoveErrorListeners()
-	p.AddErrorListener(parseErrListener)
-	p.BuildParseTrees = true
-
-	tree, panicErr := recoverParseScript(p)
-	if panicErr != nil {
-		return nil, []error{panicErr}
+	// The first stage is that of [ParseStatement], so that both accept the same
+	// statements: full prediction reads more tokens ahead, and would refuse some of them
+	// as too complex. What it does not accept is read again for the full set of errors.
+	tree, err := gen.IScriptContext(nil), errParserBailed
+	if len(lexErrListener.errs) == 0 {
+		tree, err = acceptTokens(context.Background(), stream)
+	}
+	if errors.Is(err, errParserBailed) {
+		tree, err = diagnoseTokens(context.Background(), stream, parseErrListener)
+	}
+	if err != nil {
+		return nil, []error{err}
 	}
 
 	// Collect all errors: lex errors first, then parse errors. Each listener
@@ -882,21 +867,21 @@ func ParseStrict(query string) (ast.Query, []error) {
 	}
 
 	// Walk the parse tree.
-	v := newVisitor()
-	v.src = newSourceMap(original, query)
+	v := newVisitor(Limits{})
 	result := v.visit(tree)
 
+	if v.tooComplex != nil {
+		return nil, []error{v.tooComplex}
+	}
 	if se, ok := result.(*SemaError); ok {
 		return nil, []error{se}
 	}
 
 	if q, ok := result.(ast.Query); ok {
-		applyShortestMarkers(q, spMarkers)
 		return q, nil
 	}
 
-	err := &ParseError{Message: "visitor produced no AST node"}
-	return nil, []error{err}
+	return nil, []error{&ParseError{Message: "visitor produced no AST node"}}
 }
 
 // AsParseErrors returns all [*ParseError] values from an error slice produced

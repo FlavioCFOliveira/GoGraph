@@ -242,10 +242,10 @@ func TestStatementGrants(t *testing.T) {
 	r := env.Rand()
 	ctx := ctxFor(t)
 	for range testfw.AtLeast(r, 40) {
-		limit := int64(testfw.IntBetween(r, int(memtrack.MinChunk), 64<<20))
+		limit := int64(testfw.IntBetween(r, int(8*memtrack.LocalSlack), 64<<20))
 		stmtLimit := int64(0)
 		if r.IntN(2) == 0 {
-			stmtLimit = int64(testfw.IntBetween(r, int(memtrack.MinChunk), 128<<20))
+			stmtLimit = int64(testfw.IntBetween(r, int(8*memtrack.LocalSlack), 128<<20))
 		}
 		pool := memtrack.NewPool(limit)
 		_, stmt, err := pool.Begin(ctx, 0, -1, stmtLimit)

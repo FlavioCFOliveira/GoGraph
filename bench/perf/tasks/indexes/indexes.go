@@ -15,13 +15,15 @@
 // populated graph: paged.Graph.CreateIndex registers the definition and
 // populates it online (scan, sort, bulk tree build) before it returns.
 // IndexedWrite measures a property write with an index on the written
-// property against the same write without one, as an in-script A/B. The
-// Cypher planner's use of the indexes belongs to the Cypher families.
+// property against the same write without one, as an in-script A/B. BSIBuild
+// and BSIAggregate (bsi.go) measure the bit-sliced index, which only a Cypher
+// statement creates and reads; the Cypher planner's use of the other indexes
+// belongs to the Cypher families.
 //
 // Concurrency: task instances are per worker (perf.Task). The run state is
 // safe for concurrent use: the paged graph is, the query tables are read-only
-// after IndexOpen, and the index-presence flags are atomic; IndexBuild and the
-// IndexedWrite setup change the schema and must not overlap another task of
+// after IndexOpen, and the index-presence flags are atomic; IndexBuild,
+// BSIBuild and the IndexedWrite setup change the schema and must not overlap another task of
 // the family (the scripts run them serially).
 package indexes
 
@@ -36,6 +38,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
@@ -146,6 +149,10 @@ type state struct {
 	itemSum uint64
 	countQ  []countQuery
 
+	eng    *cypher.Engine // over fx's graph, which owns the store (bsi.go)
+	expBSI [queryTable]bsiAnswer
+	bsi    atomic.Bool // the bit-sliced index exists
+
 	ids [3]atomic.Uint32 // schema id of nameNode, nameRel, nameWrite; 0 when absent
 	mu  sync.Mutex       // serialises schema changes
 }
@@ -193,7 +200,7 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.fx, s.pg = fx, fixture.PagedOf(fx.Graph())
+	s.fx, s.pg, s.eng = fx, fixture.PagedOf(fx.Graph()), cypher.NewEngine(fx.Graph())
 	if err := s.tokens(ctx); err != nil {
 		return nil, errors.Join(err, fx.Close())
 	}
@@ -234,6 +241,7 @@ func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
 		wl := r.Int64N(maxW)
 		s.wRange[q] = rng{wl, min(wl+r.Int64N(10), maxW-1)}
 	}
+	s.bsiAnswers()
 	for i, v := range s.v {
 		if !s.item[i] {
 			continue
@@ -490,6 +498,8 @@ func Register(reg *perf.Registry) error {
 			New:    f.newIndexedWrite,
 		}),
 		reg.Register(&perf.TaskType{Name: "IndexVerify", Unit: "check", Packages: indexPackages, New: f.newVerify}),
+		reg.Register(&perf.TaskType{Name: "BSIBuild", Unit: "entry", Packages: bsiPackages, New: f.newBSIBuild}),
+		reg.Register(&perf.TaskType{Name: "BSIAggregate", Unit: "query", Packages: bsiPackages, New: f.newBSIAggregate}),
 	)
 }
 

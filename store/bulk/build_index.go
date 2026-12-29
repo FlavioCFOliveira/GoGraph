@@ -98,7 +98,7 @@ func (b *builder) triplesAndSample(ctx context.Context) error {
 			}
 			t := binary.BigEndian.Uint32(run[8:])
 			a := binary.BigEndian.Uint32(run[12:])
-			for _, l := range n.labels {
+			for _, l := range count.Narrow(n.labels) {
 				b.agg.add(count.TripleKey(a, t, l), times)
 				b.agg.add(count.TripleKey(a, count.AnyType, l), times)
 			}

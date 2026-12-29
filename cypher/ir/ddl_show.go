@@ -7,7 +7,7 @@ package ir
 // no state and emit a result set (named columns and rows). They are handled on
 // the same hand-written DDL path as the other schema statements (ir.IsDDL /
 // ir.ParseDDL) so the ANTLR grammar is untouched, but the engine executes them
-// as reads — see cypher.runShowConstraints / cypher.runShowIndexes.
+// as reads — see runShowPagedConstraints and runShowPagedIndexes in package cypher.
 //
 // # YIELD / WHERE / RETURN (#2044)
 //
@@ -22,7 +22,7 @@ package ir
 import "github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 
 // ShowConstraintColumns is the ordered SHOW CONSTRAINTS output schema. It is the
-// single source of truth shared by the executor (cypher.runShowConstraints, which
+// single source of truth shared by the executor (cypher's runShowPagedConstraints, which
 // builds rows in this order) and the parser (parseShow, which validates YIELD
 // item names against it).
 var ShowConstraintColumns = []string{"name", "type", "entityType", "labelsOrTypes", "properties", "propertyType"}

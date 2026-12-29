@@ -177,6 +177,7 @@ func TestParallelScanYieldsToIndexSeek(t *testing.T) {
 // instead of probing again: the recorded seek is the one later adopted, so the
 // seek is still built once per execution (rmp #3096, #3327).
 func TestParallelScanReusesPendingSeekVerdict(t *testing.T) {
+	t.Parallel()
 	e := seekProbeRig(t, 200)
 	ctx := context.Background()
 	entry, _, err := e.parseAndAnalyse("MATCH (n:Account {name: $p}) RETURN n.balance AS b")

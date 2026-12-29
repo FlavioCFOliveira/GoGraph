@@ -277,9 +277,9 @@ func TestSchemaOf(t *testing.T) {
 		Labels:   []string{"A", "B"},
 		RelTypes: []string{"T"},
 		PropKeys: []PropKey{
-			{Name: "w", Kinds: []value.PropertyKind{value.PropBool}},
-			{Name: "x", Kinds: []value.PropertyKind{value.PropInt64, value.PropFloat64}},
-			{Name: "y", Kinds: []value.PropertyKind{value.PropString}},
+			{Name: "w", Kinds: []value.PropertyKind{value.PropBool}, Samples: []value.PropertyValue{value.BoolValue(true)}},
+			{Name: "x", Kinds: []value.PropertyKind{value.PropInt64, value.PropFloat64}, Samples: []value.PropertyValue{value.Int64Value(1), value.Float64Value(1.5)}},
+			{Name: "y", Kinds: []value.PropertyKind{value.PropString}, Samples: []value.PropertyValue{value.StringValue("s")}},
 		},
 		Indexes: []paged.IndexSpec{ix},
 	}

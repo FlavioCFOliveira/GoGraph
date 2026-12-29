@@ -64,6 +64,7 @@ func runVarlenFromV0(t *testing.T, eng *cypher.Engine, minHops, maxHops int) []s
 }
 
 func TestVarlenPath_1to1(t *testing.T) {
+	t.Parallel()
 	_, eng := buildPath(t, 6)
 	got := runVarlenFromV0(t, eng, 1, 1)
 	want := []string{"v1"}
@@ -76,6 +77,7 @@ func TestVarlenPath_1to1(t *testing.T) {
 }
 
 func TestVarlenPath_1to2(t *testing.T) {
+	t.Parallel()
 	_, eng := buildPath(t, 6)
 	got := runVarlenFromV0(t, eng, 1, 2)
 	want := []string{"v1", "v2"}
@@ -90,6 +92,7 @@ func TestVarlenPath_1to2(t *testing.T) {
 }
 
 func TestVarlenPath_1to3(t *testing.T) {
+	t.Parallel()
 	_, eng := buildPath(t, 6)
 	got := runVarlenFromV0(t, eng, 1, 3)
 	want := []string{"v1", "v2", "v3"}
@@ -104,6 +107,7 @@ func TestVarlenPath_1to3(t *testing.T) {
 }
 
 func TestVarlenPath_1to6(t *testing.T) {
+	t.Parallel()
 	// P6 has 5 edges; [*1..6] from v0 reaches at most v5.
 	_, eng := buildPath(t, 6)
 	got := runVarlenFromV0(t, eng, 1, 6)
@@ -119,6 +123,7 @@ func TestVarlenPath_1to6(t *testing.T) {
 }
 
 func TestVarlenPath_2to4(t *testing.T) {
+	t.Parallel()
 	_, eng := buildPath(t, 6)
 	got := runVarlenFromV0(t, eng, 2, 4)
 	want := []string{"v2", "v3", "v4"}

@@ -138,6 +138,7 @@ func commitStatePrefixVsScan(t *testing.T, eng *Engine, value string) (seek, sca
 // Before the fix the label add read the open transaction's uncommitted value,
 // so the node was indexed under 'polluted' and not under 's33', permanently.
 func TestIndexCommitState_PeerRollbackDoesNotPolluteIndex(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		ddl     string
 		compare func(*testing.T, *Engine, string) (int64, int64)

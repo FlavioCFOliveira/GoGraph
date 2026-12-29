@@ -151,6 +151,7 @@ func ddlGateSchema(eng *cypher.Engine) []string {
 const ddlGateBackstop = 10 * time.Second
 
 func TestDDL_HonoursDeadlineBehindInFlightWrite(t *testing.T) {
+	t.Parallel()
 	for _, wiring := range []string{"memory", "wal"} {
 		for i, k := range ddlGateKinds {
 			entry := ddlGateEntries[i%len(ddlGateEntries)]

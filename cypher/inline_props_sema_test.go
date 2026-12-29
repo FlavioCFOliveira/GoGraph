@@ -32,6 +32,7 @@ import (
 )
 
 func TestBuildPropertySelection_ParameterIsRejectedBySema(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"alice", "bob", "carol"} {
 		if err := g.AddNode(n); err != nil {

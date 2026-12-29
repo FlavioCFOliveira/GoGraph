@@ -12,19 +12,26 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // portDOptions is the codec pair of every [string, float64] paged store these
-// tests open.
+// tests open, and the small page cache and log buffer of [lpgtest.New]: the
+// default ones are 64 MiB and 16 MiB a store.
 func portDOptions() store.Options[string, float64] {
 	return store.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
+		Codec:          txn.NewStringCodec(),
+		WeightCodec:    txn.NewFloat64WeightCodec(),
+		PageCacheBytes: lpgtest.PageCacheBytes,
+		WALBufferBytes: wal.MinBufferBytes,
 	}
 }
 
@@ -70,7 +77,10 @@ func portDCloser(tb testing.TB, o *store.Opened[string, float64], eng *cypher.En
 			}
 		})
 	}
-	tb.Cleanup(closeFn)
+	tb.Cleanup(func() {
+		closeFn()
+		lpgtest.ForgetCleanups(tb)
+	})
 	return closeFn
 }
 
@@ -148,7 +158,8 @@ func portDBulkStore(tb testing.TB, nodes []portDBulkNode, rels []portDBulkRel) *
 	}
 	dir := filepath.Join(tb.TempDir(), "store")
 	if _, err := bulk.Build(context.Background(), dir, in, bulk.BuildOptions{
-		Weight: enc, MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes,
+		Weight: enc, Codecs: pagefile.CodecNames{Key: codec.Name(keys), Weight: codec.Name(weights)},
+		MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes,
 	}); err != nil {
 		tb.Fatalf("bulk.Build: %v", err)
 	}

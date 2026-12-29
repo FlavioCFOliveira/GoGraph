@@ -27,7 +27,7 @@ import (
 )
 
 // inMemParallelEdgeEngine builds a store-less (in-memory) engine over a fresh
-// directed multigraph, exercising the lpgMutatorAdapter write path.
+// directed multigraph, exercising the Cypher write path.
 func inMemParallelEdgeEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64]) {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -171,6 +171,7 @@ func TestByHandle_RollbackRevertsByHandle(t *testing.T) {
 // statement that already removed a by-handle property on an earlier instance
 // must restore it.
 func TestByHandle_RollbackRevertsByHandle_Remove(t *testing.T) {
+	t.Parallel()
 	eng, g, _ := walEngineWithGraph(t)
 
 	mustRunWrite(t, eng, `CREATE (a:N {key:'x'})`)

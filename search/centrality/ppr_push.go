@@ -335,6 +335,28 @@ func PersonalisedPushPageRankSource[W any](ctx context.Context, s search.Adjacen
 	return rank, err
 }
 
+// outArcs names the out-arcs of one node of s, for the loops of pprSourceCore,
+// which range over each. A sequence that Out returns through the interface is an
+// allocation for every node; one of the two sources of package search, called on
+// its own type, is inlined and costs none.
+type outArcs[W any] struct {
+	s    search.AdjacencySource[W]
+	ctx  context.Context //nolint:containedctx // the arguments of one Out call, used by the statement that builds it
+	node graph.NodeID
+}
+
+// each yields the arcs, as ranging over s.Out does.
+func (a outArcs[W]) each(yield func(search.Arc[W]) bool) {
+	switch s := a.s.(type) {
+	case *search.CSRSource[W]:
+		s.Out(a.ctx, a.node)(yield)
+	case *search.CursorSource[W]:
+		s.Out(a.ctx, a.node)(yield)
+	default:
+		s.Out(a.ctx, a.node)(yield)
+	}
+}
+
 // pprSourceCore is the body of [PersonalisedPushPageRankSource]. On
 // [ErrMaxStepsExceeded] it returns the partial rank with the error, as the
 // CSR variant does.
@@ -379,7 +401,7 @@ func pprSourceCore[W any](ctx context.Context, s search.AdjacencySource[W], src 
 			return st.deg, nil
 		}
 		var n uint64
-		for range s.Out(ctx, id) {
+		for range (outArcs[W]{s: s, ctx: ctx, node: id}).each {
 			n++
 		}
 		if err := s.Err(); err != nil {
@@ -467,7 +489,7 @@ func pprSourceCore[W any](ctx context.Context, s search.AdjacencySource[W], src 
 		// through s, which holds one iteration at a time.
 		buf = buf[:0]
 		var gerr error
-		for a := range s.Out(ctx, v) {
+		for a := range (outArcs[W]{s: s, ctx: ctx, node: v}).each {
 			if gerr = admit(len(buf)+1, &peakBuf, unitN); gerr != nil {
 				break
 			}

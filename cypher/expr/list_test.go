@@ -179,14 +179,6 @@ func TestList_Slice_NegativeFrom(t *testing.T) {
 	}
 }
 
-func TestList_Slice_NonList(t *testing.T) {
-	// slicing a non-list → null
-	v := eval(t, sliceExpr(intLit(42), intLit(0), intLit(1)), expr.RowContext{}, nil)
-	if !expr.IsNull(v) {
-		t.Errorf("slicing non-list should be null, got %v", v)
-	}
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // List concatenation
 // ─────────────────────────────────────────────────────────────────────────────

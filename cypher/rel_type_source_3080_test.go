@@ -25,6 +25,7 @@ import (
 )
 
 func TestRelTypeSource3080(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		build func(t *testing.T, g *lpg.Graph[string, float64], eng *Engine)

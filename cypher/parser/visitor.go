@@ -1,9 +1,9 @@
 package parser
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,17 +29,23 @@ type visitor struct {
 	// node below is identical whether the prefix was written or not, which is
 	// exactly what makes the prefix free of semantic side effects.
 	planMode PlanMode
-	// src maps the parsed (normalised) text back to the query as written, so an
-	// unaliased projection item can carry its source text
-	// ([ast.ProjectionItem.Text]). nil when the caller has no original text;
-	// the item's Text is then left empty.
-	src *sourceMap
 	// hostExists makes exists() a call like any other ([ParseStatementHostExists]).
 	hostExists bool
+	// limits bounds the statement. Building a node from its children does not recurse
+	// into them; a walk of what was built does, so it runs only on a query within
+	// limits. tooComplex is the refusal of [visitor.VisitScript].
+	limits     Limits
+	tooComplex error
+	// ctx ends the walk when it is done; nil never does. visits counts the nodes.
+	ctx    context.Context //nolint:containedctx // the generated Accept methods pass only the visitor on
+	visits uint32
 }
 
-// newVisitor allocates a zero-value visitor ready to use.
-func newVisitor() *visitor { return &visitor{} }
+// visitStep is the number of nodes after which the visitor looks at its context.
+const visitStep = 1024
+
+// newVisitor returns a visitor of a statement bounded by limits.
+func newVisitor(limits Limits) *visitor { return &visitor{limits: limits} }
 
 // positionOf extracts the start source position from any parse-tree node.
 func positionOf(ctx antlr.ParserRuleContext) ast.Position {
@@ -82,6 +88,11 @@ func endPositionOf(ctx antlr.ParserRuleContext) ast.Position {
 func (v *visitor) visit(tree antlr.ParseTree) interface{} {
 	if tree == nil {
 		return nil
+	}
+	v.visits++
+	if v.visits%visitStep == 0 && v.ctx != nil && v.ctx.Err() != nil {
+		// Every caller passes an error up; [parseStatement] returns that of the context.
+		return &SemaError{Rule: "script", Message: "the context is done"}
 	}
 	return tree.Accept(v)
 }
@@ -152,6 +163,9 @@ func (v *visitor) VisitScript(ctx *gen.ScriptContext) interface{} {
 	}
 	q := v.visit(ctx.Query())
 	if aq, ok := q.(ast.Query); ok {
+		if v.tooComplex = v.limits.check(aq); v.tooComplex != nil {
+			return nil
+		}
 		if err := checkInTransactionsPlacement(aq); err != nil {
 			return &SemaError{Rule: "callSubquery", Pos: positionOf(ctx), Message: err.Error()}
 		}
@@ -224,9 +238,10 @@ func (v *visitor) VisitQuery(ctx *gen.QueryContext) interface{} {
 // VisitRegularQuery handles UNION of singleQuery.
 func (v *visitor) VisitRegularQuery(ctx *gen.RegularQueryContext) interface{} {
 	sq := ctx.SingleQuery()
-	first, ok := v.visit(sq).(*ast.SingleQuery)
+	result := v.visit(sq)
+	first, ok := result.(*ast.SingleQuery)
 	if !ok {
-		return v.visit(sq)
+		return result // an error; a second visit at each level of subqueries is exponential
 	}
 
 	unions := ctx.AllUnionSt()
@@ -937,6 +952,9 @@ func (v *visitor) VisitCreateSt(ctx *gen.CreateStContext) interface{} {
 	if err != nil {
 		return err
 	}
+	if err := refuseShortestPath("CREATE", pat.Paths...); err != nil {
+		return err
+	}
 	return &ast.Create{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Pattern: pat}
 }
 
@@ -944,6 +962,9 @@ func (v *visitor) VisitCreateSt(ctx *gen.CreateStContext) interface{} {
 func (v *visitor) VisitMergeSt(ctx *gen.MergeStContext) interface{} {
 	pp, err := v.visitPatternPart(ctx.PatternPart())
 	if err != nil {
+		return err
+	}
+	if err := refuseShortestPath("MERGE", pp); err != nil {
 		return err
 	}
 	m := &ast.Merge{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Pattern: pp}
@@ -992,9 +1013,11 @@ func (v *visitor) VisitSetSt(ctx *gen.SetStContext) interface{} {
 		if err := firstError(siResult); err != nil {
 			return err
 		}
-		if item, ok := siResult.(*ast.SetItem); ok {
-			set.Items = append(set.Items, item)
+		item, ok := siResult.(*ast.SetItem)
+		if !ok {
+			return unsupported(ctx, "setSt", "unrecognised item")
 		}
+		set.Items = append(set.Items, item)
 	}
 	return set
 }
@@ -1094,9 +1117,11 @@ func (v *visitor) VisitRemoveSt(ctx *gen.RemoveStContext) interface{} {
 		if err := firstError(riResult); err != nil {
 			return err
 		}
-		if item, ok := riResult.(*ast.RemoveItem); ok {
-			rem.Items = append(rem.Items, item)
+		item, ok := riResult.(*ast.RemoveItem)
+		if !ok {
+			return unsupported(ctx, "removeSt", "unrecognised item")
 		}
+		rem.Items = append(rem.Items, item)
 	}
 	return rem
 }
@@ -1341,12 +1366,20 @@ func (v *visitor) VisitProjectionItem(ctx *gen.ProjectionItemContext) interface{
 	if symCtx := ctx.Symbol(); symCtx != nil {
 		s := symbolText(symCtx)
 		item.Alias = &s
-	} else if v.src != nil {
-		if e := ctx.Expression(); e != nil && e.GetStart() != nil && e.GetStop() != nil {
-			item.Text = v.src.text(e.GetStart().GetStart(), e.GetStop().GetStop())
-		}
+	} else {
+		item.Text = sourceText(ctx.Expression())
 	}
 	return item
+}
+
+// sourceText returns the text of ctx as the statement has it: it names an unaliased item
+// (openCypher TCK Return4 [4]–[6], Return6 [6], Graph5 [5]; rmp #3213).
+func sourceText(ctx antlr.ParserRuleContext) string {
+	from, to := ctx.GetStart(), ctx.GetStop()
+	if from == nil || to == nil || to.GetStop() < from.GetStart() {
+		return ""
+	}
+	return from.GetInputStream().GetText(from.GetStart(), to.GetStop())
 }
 
 // VisitOrderSt handles ORDER BY items.
@@ -1468,14 +1501,22 @@ func (v *visitor) visitPattern(ctx gen.IPatternContext) (*ast.Pattern, error) {
 	return nil, fmt.Errorf("expected *ast.Pattern, got %T", r)
 }
 
-// VisitPatternPart handles [variable =] patternElem.
+// VisitPatternPart handles [variable =] (patternElem | shortestPathPattern).
 func (v *visitor) VisitPatternPart(ctx *gen.PatternPartContext) interface{} {
 	pp := &ast.PathPattern{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 	if sym := ctx.Symbol(); sym != nil {
 		s := symbolText(sym)
 		pp.Variable = &s
 	}
-	r := v.visit(ctx.PatternElem())
+	elem := ctx.PatternElem()
+	if sp := ctx.ShortestPathPattern(); sp != nil {
+		pp.Shortest = ast.ShortestSingle
+		if sp.ALLSHORTESTPATHS() != nil {
+			pp.Shortest = ast.ShortestAll
+		}
+		elem = sp.PatternElem()
+	}
+	r := v.visit(elem)
 	if err := firstError(r); err != nil {
 		return err
 	}
@@ -1483,6 +1524,17 @@ func (v *visitor) VisitPatternPart(ctx *gen.PatternPartContext) interface{} {
 		pp.Head = head
 	}
 	return pp
+}
+
+// refuseShortestPath returns the error of a shortestPath() or allShortestPaths() in paths,
+// those of a clause that makes what its pattern describes, and nil when there is none.
+func refuseShortestPath(clause string, paths ...*ast.PathPattern) *SemaError {
+	for _, pp := range paths {
+		if pp.Shortest != ast.ShortestNone {
+			return &SemaError{Rule: "patternPart", Pos: pp.Pos, Message: "shortestPath() and allShortestPaths() are not allowed in " + clause}
+		}
+	}
+	return nil
 }
 
 func (v *visitor) visitPatternPart(ctx gen.IPatternPartContext) (*ast.PathPattern, error) {
@@ -1688,63 +1740,32 @@ func (v *visitor) VisitRangeLit(ctx *gen.RangeLitContext) interface{} {
 	return rq
 }
 
+// visitRangeLit reads * | *n | *[min]..[max], each a number of relationships.
 func (v *visitor) visitRangeLit(ctx gen.IRangeLitContext) (*ast.RangeQuantifier, error) {
 	if ctx == nil {
 		return nil, nil
 	}
 	rq := &ast.RangeQuantifier{Pos: positionOf(ctx), EndPos: endPositionOf(ctx)}
 
-	// normalizeVarlenBounds pre-processes unsigned integer bounds to their
-	// negated form (e.g. "*1..3" → "*-1..-3") so that the lexer emits DIGIT
-	// tokens instead of ID tokens. ctx.GetText() therefore returns strings like
-	// "*-2", "*-1..-3", "*..-3", "*-1..", "*.." — always starting with "*".
-	// We parse bounds from the raw text and take abs() to recover the original
-	// positive hop count.
-	text := ctx.GetText() // e.g. "*-2", "*-1..-3", "*..-3", "*-1..", "*.."
-	inner := strings.TrimPrefix(text, "*")
-
-	hasRange := strings.Contains(inner, "..")
-	if !hasRange {
-		// *n  — fixed length or bare *.
-		if inner == "" {
-			// bare *  — unbounded in both directions
-			return rq, nil
+	var ranged bool
+	for _, child := range ctx.GetChildren() {
+		switch c := child.(type) {
+		case antlr.TerminalNode:
+			ranged = ranged || c.GetSymbol().GetTokenType() == gen.CypherParserRANGE
+		case gen.INumLitContext:
+			n, err := strconv.ParseInt(c.GetText(), 10, 64)
+			if err != nil {
+				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range bound: " + c.GetText()}
+			}
+			if ranged {
+				rq.Max = &n
+			} else {
+				rq.Min = &n
+			}
 		}
-		n, err := strconv.ParseInt(inner, 10, 64)
-		if err != nil {
-			return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range bound: " + inner}
-		}
-		if n < 0 {
-			n = -n
-		}
-		rq.Min = &n
-		rq.Max = &n
-		return rq, nil
 	}
-
-	// *min?..max?
-	parts := strings.SplitN(inner, "..", 2)
-	if len(parts) == 2 {
-		if parts[0] != "" {
-			n, err := strconv.ParseInt(parts[0], 10, 64)
-			if err != nil {
-				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range min: " + parts[0]}
-			}
-			if n < 0 {
-				n = -n
-			}
-			rq.Min = &n
-		}
-		if parts[1] != "" {
-			n, err := strconv.ParseInt(parts[1], 10, 64)
-			if err != nil {
-				return nil, &SemaError{Rule: "rangeLit", Pos: rq.Pos, Message: "invalid range max: " + parts[1]}
-			}
-			if n < 0 {
-				n = -n
-			}
-			rq.Max = &n
-		}
+	if !ranged {
+		rq.Max = rq.Min // *n is *n..n, and * has no bound
 	}
 	return rq, nil
 }
@@ -1819,13 +1840,13 @@ func (v *visitor) VisitNotExpression(ctx *gen.NotExpressionContext) interface{} 
 	if err != nil {
 		return &SemaError{Rule: "notExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if ctx.NOT() != nil {
-		return &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: "NOT", Operand: inner}
+	for _, not := range slices.Backward(ctx.AllNOT()) {
+		inner = &ast.UnaryOp{Pos: positionOfToken(not.GetSymbol()), EndPos: endPositionOf(ctx), Operator: "NOT", Operand: inner}
 	}
 	return inner
 }
 
-// VisitComparisonExpression handles addSub (cmpSign addSub)*.
+// VisitComparisonExpression handles predicateExpr (cmpSign predicateExpr)*.
 //
 // Multiple chained comparison operators (`a < b < c`) lower to the
 // AND-joined pairwise comparisons (`a < b AND b < c`), matching the
@@ -1834,14 +1855,14 @@ func (v *visitor) VisitNotExpression(ctx *gen.NotExpressionContext) interface{} 
 // (variables, properties) which is the only legal shape for chained
 // comparisons per the spec.
 func (v *visitor) VisitComparisonExpression(ctx *gen.ComparisonExpressionContext) interface{} {
-	adds := ctx.AllAddSubExpression()
+	terms := ctx.AllPredicateExpression()
 	cmps := ctx.AllComparisonSigns()
-	if len(adds) == 0 {
+	if len(terms) == 0 {
 		return unsupported(ctx, "comparisonExpression", "empty")
 	}
-	operands := make([]ast.Expression, len(adds))
-	for i, add := range adds {
-		e, err := asExpr(v.visit(add))
+	operands := make([]ast.Expression, len(terms))
+	for i, term := range terms {
+		e, err := asExpr(v.visit(term))
 		if err != nil {
 			return &SemaError{Rule: "comparisonExpression", Pos: positionOf(ctx), Message: err.Error()}
 		}
@@ -1919,8 +1940,7 @@ func (v *visitor) VisitAddSubExpression(ctx *gen.AddSubExpressionContext) interf
 			op = operators[opIdx]
 		}
 		opIdx++
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: op, Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(mults[i]), Left: left, Operator: op, Right: right}
 	}
 	return left
 }
@@ -1945,8 +1965,7 @@ func (v *visitor) VisitMultDivExpression(ctx *gen.MultDivExpressionContext) inte
 		if i-1 < len(operators) {
 			op = operators[i-1]
 		}
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: op, Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(powers[i]), Left: left, Operator: op, Right: right}
 	}
 	return left
 }
@@ -1966,97 +1985,110 @@ func (v *visitor) VisitPowerExpression(ctx *gen.PowerExpressionContext) interfac
 		if err != nil {
 			return &SemaError{Rule: "powerExpression", Pos: positionOf(ctx), Message: err.Error()}
 		}
-		bo := &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: left, Operator: "^", Right: right}
-		left = liftListPredicate(bo)
+		left = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(unaries[i]), Left: left, Operator: "^", Right: right}
 	}
 	return left
 }
 
-// VisitUnaryAddSubExpression handles [+-] atomicExpression.
+// VisitUnaryAddSubExpression handles [+-]* propertyOrLabelExpression.
+//
+// A minus before a number is part of it: the least integer has no positive counterpart, so
+// it can be read only with its sign. What stands between the two makes no difference.
 func (v *visitor) VisitUnaryAddSubExpression(ctx *gen.UnaryAddSubExpressionContext) interface{} {
-	inner, err := asExpr(v.visit(ctx.AtomicExpression()))
+	operand := ctx.PropertyOrLabelExpression()
+	var signs []antlr.Token
+	for _, child := range ctx.GetChildren() {
+		if t, ok := child.(antlr.TerminalNode); ok {
+			signs = append(signs, t.GetSymbol())
+		}
+	}
+	var inner ast.Expression
+	var err error
+	if n := len(signs) - 1; n >= 0 && signs[n].GetTokenType() == gen.CypherParserSUB && isNumber(operand) {
+		inner, err = numberLiteral("-"+operand.GetText(), positionOfToken(signs[n]), endPositionOf(ctx))
+		signs = signs[:n]
+	} else {
+		inner, err = asExpr(v.visit(operand))
+	}
 	if err != nil {
 		return &SemaError{Rule: "unaryAddSubExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if ctx.SUB() != nil {
-		return &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: "-", Operand: inner}
+	for _, sign := range slices.Backward(signs) {
+		op := "-"
+		if sign.GetTokenType() == gen.CypherParserPLUS {
+			switch e := inner.(type) {
+			case *ast.IntLiteral, *ast.FloatLiteral:
+				continue
+			case *ast.UnaryOp:
+				if e.Operator == "-" || e.Operator == "+" {
+					continue // it refuses what is not a number
+				}
+			}
+			op = "+" // changes no number, and refuses anything else (rmp #4120)
+		}
+		inner = &ast.UnaryOp{Pos: positionOfToken(sign), EndPos: endPositionOf(ctx), Operator: op, Operand: inner}
 	}
-	// Unary + is a no-op; omit the wrapper.
 	return inner
 }
 
-// VisitAtomicExpression handles propertyOrLabelExpr (stringExpr | listExpr | nullExpr)*.
-func (v *visitor) VisitAtomicExpression(ctx *gen.AtomicExpressionContext) interface{} {
-	base, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
-	if err != nil {
-		return &SemaError{Rule: "atomicExpression", Pos: positionOf(ctx), Message: err.Error()}
-	}
-
-	// Apply postfix string predicates (STARTS WITH, ENDS WITH, CONTAINS).
-	for _, se := range ctx.AllStringExpression() {
-		r := v.visit(se)
-		if err := firstError(r); err != nil {
-			return err
-		}
-		// stringExpression returns a partial BinaryOp with nil Left; fill it in.
-		if partial, ok := r.(*ast.BinaryOp); ok {
-			partial.Left = base
-			base = partial
-		}
-	}
-
-	// Apply IN. Subscripts and slices are postfix operators of the operand
-	// (propertyOrLabelExpression, rmp #2918), so `3 IN list[0]` already
-	// reaches here as `3 IN (list[0])`: list operators bind tighter than
-	// the IN comparison, as openCypher requires.
-	for _, le := range ctx.AllListExpression() {
-		r := v.visit(le)
-		if err := firstError(r); err != nil {
-			return err
-		}
-		if in, ok := r.(*listInExpr); ok {
-			base = &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Left: base, Operator: "IN", Right: in.list}
-		}
-	}
-
-	// Apply IS NULL / IS NOT NULL.
-	for _, ne := range ctx.AllNullExpression() {
-		r := v.visit(ne)
-		if err := firstError(r); err != nil {
-			return err
-		}
-		if op, ok := r.(string); ok {
-			base = &ast.UnaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: op, Operand: base}
-		}
-	}
-
-	return base
+// isNumber reports whether ctx, an operand, is a number and nothing more.
+func isNumber(ctx antlr.ParserRuleContext) bool {
+	t := ctx.GetStart()
+	return t == ctx.GetStop() && (t.GetTokenType() == gen.CypherParserDIGIT || t.GetTokenType() == gen.CypherParserFLOAT)
 }
 
-// VisitListExpression handles IN propertyOrLabelExpression.
+// VisitPredicateExpression handles addSub (stringExpr | listExpr | nullExpr)*, openCypher's
+// StringListNullPredicateExpression. The predicates chain from left to right: each one takes
+// all that stands before it for its left operand.
+func (v *visitor) VisitPredicateExpression(ctx *gen.PredicateExpressionContext) interface{} {
+	left, err := asExpr(v.visit(ctx.AddSubExpression()))
+	if err != nil {
+		return &SemaError{Rule: "predicateExpression", Pos: positionOf(ctx), Message: err.Error()}
+	}
+	pos := positionOf(ctx)
+	for _, child := range ctx.GetChildren()[1:] {
+		tree, ok := child.(antlr.ParseTree)
+		if !ok {
+			return unsupported(ctx, "predicateExpression", "unknown predicate")
+		}
+		switch p := v.visit(tree).(type) {
+		case *SemaError:
+			return p
+		case *ast.BinaryOp:
+			p.Pos, p.Left = pos, left
+			left = p
+		case *ast.UnaryOp:
+			p.Pos, p.Operand = pos, left
+			left = p
+		default:
+			return unsupported(ctx, "predicateExpression", "unknown predicate")
+		}
+	}
+	return left
+}
+
+// VisitListExpression handles IN addSubExpression. The parent sets Pos and Left of the
+// *ast.BinaryOp it returns.
 func (v *visitor) VisitListExpression(ctx *gen.ListExpressionContext) interface{} {
-	right, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+	right, err := asExpr(v.visit(ctx.AddSubExpression()))
 	if err != nil {
 		return &SemaError{Rule: "listExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	return &listInExpr{list: right}
+	return &ast.BinaryOp{EndPos: endPositionOf(ctx), Operator: "IN", Right: right}
 }
 
-// listInExpr is an internal transfer type for the IN rhs.
-type listInExpr struct{ list ast.Expression }
-
-// VisitStringExpression returns a partial *BinaryOp with nil Left (filled by parent).
+// VisitStringExpression handles stringExpPrefix addSubExpression. The parent sets Pos and
+// Left of the *ast.BinaryOp it returns.
 func (v *visitor) VisitStringExpression(ctx *gen.StringExpressionContext) interface{} {
 	pfx := ctx.StringExpPrefix()
 	if pfx == nil {
 		return unsupported(ctx, "stringExpression", "missing prefix")
 	}
-	op := stringPrefixOp(pfx)
-	right, err := asExpr(v.visit(ctx.PropertyOrLabelExpression()))
+	right, err := asExpr(v.visit(ctx.AddSubExpression()))
 	if err != nil {
 		return &SemaError{Rule: "stringExpression", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	return &ast.BinaryOp{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Operator: op, Right: right}
+	return &ast.BinaryOp{EndPos: endPositionOf(ctx), Operator: stringPrefixOp(pfx), Right: right}
 }
 
 // VisitStringExpPrefix returns the operator string.
@@ -2064,12 +2096,14 @@ func (v *visitor) VisitStringExpPrefix(ctx *gen.StringExpPrefixContext) interfac
 	return stringPrefixOp(ctx)
 }
 
-// VisitNullExpression returns "IS NULL" or "IS NOT NULL".
+// VisitNullExpression handles IS NOT? NULL. The parent sets Pos and Operand of the
+// *ast.UnaryOp it returns.
 func (v *visitor) VisitNullExpression(ctx *gen.NullExpressionContext) interface{} {
+	op := "IS NULL"
 	if ctx.NOT() != nil {
-		return "IS NOT NULL"
+		op = "IS NOT NULL"
 	}
-	return "IS NULL"
+	return &ast.UnaryOp{EndPos: endPositionOf(ctx), Operator: op}
 }
 
 // VisitPropertyOrLabelExpression handles
@@ -2164,6 +2198,11 @@ func (v *visitor) applyPostfixOperators(ctx *gen.PropertyOrLabelExpressionContex
 	return base, nil
 }
 
+// positionOfToken is positionOf for a single token.
+func positionOfToken(tok antlr.Token) ast.Position {
+	return ast.Position{Line: uint32(tok.GetLine()), Column: uint32(tok.GetColumn()), Offset: uint32(tok.GetStart())}
+}
+
 // endPositionOfToken is endPositionOf for a single token: the first byte past
 // its text.
 func endPositionOfToken(tok antlr.Token) ast.Position {
@@ -2187,86 +2226,11 @@ func (v *visitor) visitPropertyExpression(ctx gen.IPropertyExpressionContext) (a
 		return nil, err
 	}
 
-	// Chain of .name accessors.
-	names := ctx.AllName()
-
-	// Special case (T937): ANTLR's lexer tokenises a float literal such as
-	// `1.0` as the three tokens `1`, `.`, `0` because the DIGIT terminal
-	// matches the integer `1` greedily and the trailing `.0` falls into the
-	// propertyExpression chain as a property access. The visitor sees
-	// Atom=IntLiteral{1} + AllName=["0"] and would otherwise emit
-	// Property{Receiver: IntLiteral{1}, Key: "0"} — a runtime null on any
-	// evaluation path. Property keys in openCypher cannot start with a
-	// digit (unless explicitly back-quoted), so a single accessor whose key
-	// is all digits unambiguously reconstructs the float literal.
-	if len(names) == 1 {
-		key := nameText(names[0])
-		// The fractional-part token may carry an exponent suffix too
-		// (e.g. `1.0e9` lexes as 1 + . + 0e9), so accept either a
-		// pure-digit key or a digit-run-with-exponent shape.
-		isFracKey := isAllDigits(key) || looksLikeExponentFloat(key)
-		if isFracKey {
-			if intLit, ok := base.(*ast.IntLiteral); ok {
-				// Recover a leading sign that was absorbed into the integer
-				// token: int64 cannot represent -0, so an input like
-				// `-0.001` reaches this branch as IntLit{Value: 0} and the
-				// sign is lost when we format the float string. When the
-				// integer's source text starts with '-' we re-add the sign so
-				// ParseFloat produces the value the literal denotes — for an
-				// all-zero fraction (`-0.0`) IEEE-754 negative zero, as
-				// Neo4j's literal interpreter yields (rmp #3735). The
-				// non-zero-integer branch keeps its sign in intLit.Value
-				// already.
-				sign := ""
-				if intLit.Value == 0 && ctx.Atom() != nil &&
-					strings.HasPrefix(ctx.Atom().GetText(), "-") {
-					sign = "-"
-				}
-				f, ferr := strconv.ParseFloat(fmt.Sprintf("%s%d.%s", sign, intLit.Value, key), 64)
-				if ferr == nil {
-					return &ast.FloatLiteral{Pos: intLit.Pos, EndPos: endPositionOf(ctx), Value: f}, nil
-				}
-			}
-			// When the integer part overflows int64, VisitNumLit returns an
-			// OverflowIntLit sentinel. The subsequent `.0` (or `.0e9`)
-			// accessor is the fractional part of a long float literal —
-			// reconstruct the float64 by parsing the full "NNN.frac" form.
-			if ovfLit, ok := base.(*ast.OverflowIntLit); ok {
-				f, ferr := strconv.ParseFloat(ovfLit.Text+"."+key, 64)
-				if ferr == nil {
-					return &ast.FloatLiteral{Pos: ovfLit.Pos, EndPos: endPositionOf(ctx), Value: f}, nil
-				}
-			}
-		}
-	}
-
-	// An OverflowIntLit that was NOT consumed by the float-reconstruction
-	// block above is a pure integer literal whose value exceeds int64 range.
-	// Surface it as an IntegerOverflow compile error per openCypher.
-	if ovf, ok := base.(*ast.OverflowIntLit); ok {
-		return nil, &SemaError{Rule: "numLit", Pos: ovf.Pos,
-			Message: "integer literal out of range: " + ovf.Text}
-	}
-
-	for _, n := range names {
+	for _, n := range ctx.AllName() {
 		key := nameText(n)
 		base = &ast.Property{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Receiver: base, Key: key}
 	}
 	return base, nil
-}
-
-// isAllDigits reports whether s consists exclusively of ASCII decimal
-// digits. An empty string returns false.
-func isAllDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // VisitPropertyExpression is the Visit method required by the interface.
@@ -2324,79 +2288,10 @@ func (v *visitor) VisitAtom(ctx *gen.AtomContext) interface{} {
 	}
 	if sym := ctx.Symbol(); sym != nil {
 		name := symbolText(sym)
-		// A backtick-quoted symbol is always a variable: openCypher's
-		// EscapedSymbolicName admits any character, a leading digit included
-		// (openCypher 9, tag 1.0.0-M23, grammar/basic-grammar.xml lines
-		// 730-733 and 773-780). The numeric-literal reinterpretations below
-		// apply only to the unquoted ID token the lexer hands over for a
-		// digit-led word (rmp #3182).
-		if isEscapedSymbol(sym.GetText()) {
-			return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
-		}
-		// A digit-led word that carries an openCypher digit separator or an
-		// approximate-number suffix (`1_000`, `0x1_F`, `1e3d`) is a numeric
-		// literal; the lexer hands it over as ID (rmp #3204).
-		if lit, ok, err := separatedNumericLiteral(name); ok {
-			if err != nil {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: err.Error()}
-			}
-			return literalWithPos(lit, positionOf(ctx), endPositionOf(ctx))
-		}
-		// Detect hex (0x…/0X…) and octal (0o…/0O…) integer literals that overflow
-		// int64. The ANTLR lexer tokenises these as ID rather than DIGIT, so they
-		// reach VisitAtom as symbol tokens. When the literal is valid and fits in
-		// int64, return an IntLiteral; when it overflows, return a SemaError so
-		// that the caller reports a compile-time IntegerOverflow.
-		if strings.HasPrefix(name, "0x") || strings.HasPrefix(name, "0X") ||
-			strings.HasPrefix(name, "0o") || strings.HasPrefix(name, "0O") {
-			n, err := parseInt(name)
-			if err != nil {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "integer literal out of range: " + name}
-			}
-			return &ast.IntLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: n}
-		}
-		// Detect scientific-notation float literals such as `1e9`, `1E9`,
-		// `1e-3`, `2E+10`. The ANTLR lexer's FLOAT rule accepts
-		// `Digits ExponentPart` but in practice ANTLR's DIGIT/Symbol
-		// dispatch tokenises these as ID for Symbol-position atoms
-		// (e.g. RETURN 1e9 AS x), so they arrive here as a symbol that
-		// begins with a digit and matches the exponent shape.
-		// openCypher identifiers cannot begin with a digit, so the
-		// reinterpretation is unambiguous.
-		if name != "" && name[0] >= '0' && name[0] <= '9' && looksLikeExponentFloat(name) {
-			f, ferr := strconv.ParseFloat(name, 64)
-			if ferr == nil {
-				return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
-			}
-			// ErrRange means the literal is a well-formed exponent float that
-			// overflows IEEE-754 double precision. Surface a FloatingPointOverflow
-			// compile-time error per the openCypher TCK (Literals5 [27]).
-			// Falling through to the Variable branch would turn "1e309" into a
-			// variable named "1e309", which is both wrong and deceptive.
-			if errors.Is(ferr, strconv.ErrRange) {
-				return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + name}
-			}
-		}
-
-		// Detect malformed decimal integer literals that the ANTLR lexer
-		// accepts as ID tokens because the LetterOrDigit class is broader than
-		// the openCypher integer-literal grammar. A token that begins with a
-		// decimal digit ([1-9]) but contains a non-numeric, non-float-suffix
-		// letter (anything outside e/E/f/F/d/D) is not a valid identifier
-		// (Cypher identifiers must begin with a letter or underscore) and is
-		// not a valid numeric literal. The openCypher TCK expects such input
-		// to raise an InvalidNumberLiteral compile-time error.
-		if name != "" && name[0] >= '1' && name[0] <= '9' && hasInvalidNumericChar(name) {
-			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
-		}
-		// Every valid digit-led literal has been recognised above. What remains
-		// is a word such as `1f`, `1d` or `1e` that is neither a numeric literal
-		// — openCypher 677cbafa (grammar/openCypher.bnf) admits the F/D suffix
-		// only on a decimal with a fraction or an exponent (<approximate numeric
-		// literal>) — nor a name, because an unquoted identifier starts with an
-		// XID_START character (<identifier start>), never a digit. It used to
-		// become a variable and fail later as an undefined one (rmp #3219).
-		if name != "" && name[0] >= '0' && name[0] <= '9' {
+		// A word that begins with a digit and is no number, such as `1a`, `1f` or `0x`, is no
+		// name either: openCypher's <identifier start> is never a digit (677cbafa,
+		// grammar/openCypher.bnf; rmp #3219). In backticks it is one (rmp #3182).
+		if name != "" && name[0] >= '0' && name[0] <= '9' && !isEscapedSymbol(sym.GetText()) {
 			return &SemaError{Rule: "atom", Pos: positionOf(ctx), Message: "invalid number literal: " + name}
 		}
 		return &ast.Variable{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Name: name}
@@ -2440,7 +2335,7 @@ func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
 		return unsupported(ctx, "atom", "unrecognised COLLECT subquery body")
 	}
 	for _, b := range ast.QueryBranches(body) {
-		if err := subqueryUpdateError("COLLECT", b); err != nil {
+		if err := v.subqueryUpdateError("COLLECT", b); err != nil {
 			return &SemaError{Rule: "collectSubquery", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		if b.Return == nil || b.Return.Projection == nil || b.Return.Projection.All || len(b.Return.Projection.Items) != 1 {
@@ -2455,8 +2350,12 @@ func (v *visitor) visitCollectSubquery(ctx *gen.AtomContext) interface{} {
 }
 
 // queryHasWriteClause reports whether q writes to the graph anywhere, including
-// inside a nested CALL { … } body or a nested subquery expression.
-func queryHasWriteClause(q ast.Query) bool {
+// inside a nested CALL { … } body or a nested subquery expression. It does not look into
+// a query over the limits: [visitor.VisitScript] refuses the statement that holds it.
+func (v *visitor) queryHasWriteClause(q ast.Query) bool {
+	if v.limits.check(q) != nil {
+		return false
+	}
 	for n := range ast.Walk(q) {
 		switch n.(type) {
 		case *ast.Create, *ast.Merge, *ast.Set, *ast.Remove, *ast.Delete, *ast.DetachDelete, *ast.Foreach:
@@ -2477,11 +2376,8 @@ func (v *visitor) VisitLhs(ctx *gen.LhsContext) interface{} {
 	return ""
 }
 
-// VisitParenthesizedExpression returns the inner expression (no wrapper node).
-// When the inner expression is a list/string predicate BinaryOp (IN, CONTAINS,
-// STARTS WITH, ENDS WITH) the Parenthesized flag is set so that
-// [liftListPredicate] does not lift that predicate out of an enclosing
-// arithmetic chain.
+// VisitParenthesizedExpression returns the inner expression (no wrapper node), with
+// [ast.BinaryOp.Parenthesized] set on the operators its documentation names.
 func (v *visitor) VisitParenthesizedExpression(ctx *gen.ParenthesizedExpressionContext) interface{} {
 	inner := v.visit(ctx.Expression())
 	if bo, ok := inner.(*ast.BinaryOp); ok {
@@ -2608,7 +2504,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 		// EXISTS { fullQuery } — convert to ExistsSubquery with Query field.
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
-			if err := existsSubqueryHasUpdateClause(q); err != nil {
+			if err := v.existsSubqueryHasUpdateClause(q); err != nil {
 				return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 			}
 			return &ast.ExistsSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2618,7 +2514,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 			// [subqueryBody].
 			if len(q.Parts) > 0 {
 				for _, part := range q.Parts {
-					if err := existsSubqueryHasUpdateClause(part); err != nil {
+					if err := v.existsSubqueryHasUpdateClause(part); err != nil {
 						return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 					}
 				}
@@ -2649,7 +2545,7 @@ func (v *visitor) VisitSubqueryExist(ctx *gen.SubqueryExistContext) interface{} 
 		if serr != nil {
 			return serr
 		}
-		if err := existsSubqueryHasUpdateClause(q); err != nil {
+		if err := v.existsSubqueryHasUpdateClause(q); err != nil {
 			return &SemaError{Rule: "subqueryExist", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.ExistsSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2685,8 +2581,8 @@ func (v *visitor) visitSubqueryReadingBlock(ctx antlr.ParserRuleContext, rss []g
 // existsSubqueryHasUpdateClause reports whether sq writes to the graph.
 // EXISTS { … } is a read-only existence check, so any embedded update is
 // rejected at compile time per openCypher 9 §3.4.7 (InvalidClauseComposition).
-func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
-	return subqueryUpdateError("EXISTS", sq)
+func (v *visitor) existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
+	return v.subqueryUpdateError("EXISTS", sq)
 }
 
 // subqueryUpdateError returns the InvalidClauseComposition error for a
@@ -2696,8 +2592,8 @@ func existsSubqueryHasUpdateClause(sq *ast.SingleQuery) error {
 // inside a nested CALL { … } body: an expression subquery is read-only, and a
 // write nested in a CALL inside it was otherwise executed by the planner's
 // SemiApply lowering of a WHERE EXISTS (rmp #2046).
-func subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
-	if sq == nil || !queryHasWriteClause(sq) {
+func (v *visitor) subqueryUpdateError(kind string, sq *ast.SingleQuery) error {
+	if sq == nil || !v.queryHasWriteClause(sq) {
 		return nil
 	}
 	return fmt.Errorf("InvalidClauseComposition: %s subquery cannot contain update clauses", kind)
@@ -2716,7 +2612,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		}
 		switch q := qr.(type) {
 		case *ast.SingleQuery:
-			if err := subqueryUpdateError("COUNT", q); err != nil {
+			if err := v.subqueryUpdateError("COUNT", q); err != nil {
 				return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 			}
 			return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2725,7 +2621,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 			// sibling so the two cannot drift (rmp #2627). See [subqueryBody].
 			if len(q.Parts) > 0 {
 				for _, part := range q.Parts {
-					if err := subqueryUpdateError("COUNT", part); err != nil {
+					if err := v.subqueryUpdateError("COUNT", part); err != nil {
 						return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 					}
 				}
@@ -2753,7 +2649,7 @@ func (v *visitor) VisitSubqueryCount(ctx *gen.SubqueryCountContext) interface{} 
 		if serr != nil {
 			return serr
 		}
-		if err := subqueryUpdateError("COUNT", q); err != nil {
+		if err := v.subqueryUpdateError("COUNT", q); err != nil {
 			return &SemaError{Rule: "subqueryCount", Pos: positionOf(ctx), Message: err.Error()}
 		}
 		return &ast.CountSubquery{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Query: q}
@@ -2918,6 +2814,7 @@ func (v *visitor) VisitFilterWith(ctx *gen.FilterWithContext) interface{} {
 	// Reconstruct as: funcName(var IN src WHERE pred)
 	// We represent this as a FunctionInvocation whose sole arg is a
 	// ListComprehension with no projection (consistent with Cypher semantics).
+	// Quantifier tells it from a call that the text wrote with a comprehension.
 	lc := &ast.ListComprehension{
 		Pos:       positionOf(ctx),
 		EndPos:    endPositionOf(ctx),
@@ -2926,14 +2823,17 @@ func (v *visitor) VisitFilterWith(ctx *gen.FilterWithContext) interface{} {
 		Predicate: pred,
 	}
 	return &ast.FunctionInvocation{
-		Pos:    positionOf(ctx),
-		EndPos: endPositionOf(ctx),
-		Name:   funcName,
-		Args:   []ast.Expression{lc},
+		Pos:        positionOf(ctx),
+		EndPos:     endPositionOf(ctx),
+		Name:       funcName,
+		Args:       []ast.Expression{lc},
+		Quantifier: true,
 	}
 }
 
-// VisitReduceExpression handles reduce(acc = init, x IN list | expr).
+// VisitReduceExpression handles reduce(acc = init, x IN list | expr). The grammar rule it
+// shares with the quantifiers admits a WHERE, which openCypher does not have here: it is
+// refused, not dropped (rmp #4106).
 func (v *visitor) VisitReduceExpression(ctx *gen.ReduceExpressionContext) interface{} {
 	sym := ctx.Symbol()
 	if sym == nil {
@@ -2953,6 +2853,12 @@ func (v *visitor) VisitReduceExpression(ctx *gen.ReduceExpressionContext) interf
 	fe := ctx.FilterExpression()
 	if fe == nil {
 		return unsupported(ctx, "reduceExpression", "missing filterExpression")
+	}
+	if wh := fe.Where(); wh != nil {
+		return &SemaError{
+			Rule: "reduceExpression", Pos: positionOf(wh),
+			Message: "reduce() has no WHERE; filter the list first: reduce(s = 0, x IN [x IN list WHERE x > 1] | s + x)",
+		}
 	}
 	elemVar, src, _, ferr := v.visitFilterExpression(fe)
 	if ferr != nil {
@@ -3101,82 +3007,51 @@ func (v *visitor) VisitBoolLit(ctx *gen.BoolLitContext) interface{} {
 	return &ast.BoolLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: ctx.TRUE() != nil}
 }
 
-// VisitNumLit handles integer and float literals.
-//
-// Positive integers are tokenised as ID rather than DIGIT due to lexer-rule
-// ordering (ID : LetterOrDigit+ appears before DIGIT : SUB? ... in the grammar).
-// The parser's numeric-ID fixes ensure that purely-numeric ID tokens reach this
-// visitor via the numLit rule; ctx.GetText() is used instead of
-// ctx.DIGIT().GetText() to support both token types transparently.
+// VisitNumLit handles integer and float literals. They have no sign: see
+// [visitor.VisitUnaryAddSubExpression].
 func (v *visitor) VisitNumLit(ctx *gen.NumLitContext) interface{} {
-	text := ctx.GetText()
-	if text == "" {
-		// Fallback: try the DIGIT terminal if GetText is somehow empty.
-		if d := ctx.DIGIT(); d != nil {
-			text = d.GetText()
-		}
+	n, err := numberLiteral(ctx.GetText(), positionOf(ctx), endPositionOf(ctx))
+	if err != nil {
+		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: err.Error()}
 	}
-	if text == "" {
-		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "empty number literal"}
-	}
-	// openCypher digit separators (`1_000.000_1`) are dropped before parsing;
-	// the lexer admits `_` only between two digits (rmp #3204).
-	text = strings.ReplaceAll(text, "_", "")
-	// Try float first (handles scientific notation / decimals in the DIGIT token).
-	if !isHexOrOctalText(text) && strings.ContainsAny(text, ".eEfFdD") {
-		f, err := strconv.ParseFloat(trimApproximateSuffix(text), 64)
-		if err != nil {
-			// Distinguish overflow (FloatingPointOverflow per openCypher TCK
-			// Literals5 [27]) from a malformed literal (generic SemaError).
-			if errors.Is(err, strconv.ErrRange) {
-				return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "floating-point literal out of range: " + text}
-			}
-			return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "invalid number: " + text}
-		}
-		// `-0.0` keeps its sign: IEEE-754 negative zero, as Neo4j's literal
-		// interpreter yields (rmp #3735), so `1.0 / -0.0` is -Infinity. TCK
-		// Literals5 [9], [10] expect `0.0` for it, which -0.0 equals.
-		return &ast.FloatLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: f}
-	}
-	// Hex / octal / decimal integer.
-	n, intErr := parseInt(text)
-	if intErr != nil {
-		// Integer literals that overflow int64 are a compile-time IntegerOverflow
-		// error per the openCypher TCK.  However, very long decimal literals
-		// (more than 19 ASCII digits, optionally preceded by '-') are a special
-		// case: the ANTLR DIGIT rule tokenises the integer part of a long float
-		// literal such as "126354…09218.0" as a standalone token, leaving ".0"
-		// as a separate DOT+ID pair.  The openCypher TCK expects these long-float
-		// queries to succeed, producing a rounded IEEE-754 double.  We fall back
-		// to float64 only for this case: when the digit run exceeds 19 characters
-		// (longer than any valid int64).  Exactly-19-digit overflowing integers
-		// (e.g. 9223372036854775808) are an error.
-		digitLen := len(text)
-		if text != "" && (text[0] == '-' || text[0] == '+') {
-			digitLen = len(text) - 1
-		}
-		if digitLen > 19 {
-			// Return a sentinel so visitPropertyExpression can reconstruct a
-			// float literal when a fractional accessor follows (e.g. NNN.0).
-			// In every other context the sentinel surfaces as IntegerOverflow.
-			return &ast.OverflowIntLit{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Text: text}
-		}
-		return &SemaError{Rule: "numLit", Pos: positionOf(ctx), Message: "integer literal out of range: " + text}
-	}
-	return &ast.IntLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: n}
+	return n
 }
 
-// VisitStringLit handles "string" or 'string' tokens.
+// numberLiteral returns the literal of text, which is a DIGIT or FLOAT token, with a minus
+// before it when the literal has one.
+func numberLiteral(text string, pos, end ast.Position) (ast.Expression, error) {
+	digits := strings.ReplaceAll(text, "_", "") // openCypher's digit separator (rmp #3204)
+	if !isHexOrOctalText(strings.TrimPrefix(digits, "-")) && strings.ContainsAny(digits, ".eE") {
+		// `-0.0` keeps its sign, as in Neo4j (rmp #3735), so `1.0 / -0.0` is -Infinity.
+		// TCK Literals5 [9], [10] expect `0.0` for it, which -0.0 equals.
+		f, err := strconv.ParseFloat(trimApproximateSuffix(digits), 64)
+		if err != nil {
+			return nil, fmt.Errorf("floating-point literal out of range: %s", text)
+		}
+		return &ast.FloatLiteral{Pos: pos, EndPos: end, Value: f}, nil
+	}
+	n, err := parseInt(digits)
+	if err != nil {
+		return nil, fmt.Errorf("integer literal out of range: %s", text)
+	}
+	return &ast.IntLiteral{Pos: pos, EndPos: end, Value: n}, nil
+}
+
+// VisitStringLit handles strings in double quotes.
 func (v *visitor) VisitStringLit(ctx *gen.StringLitContext) interface{} {
-	raw := ctx.STRING_LITERAL().GetText()
-	s := unquoteString(raw)
+	s, err := unquoteString(ctx.STRING_LITERAL().GetText())
+	if err != nil {
+		return &SemaError{Rule: "stringLit", Pos: positionOf(ctx), Message: err.Error()}
+	}
 	return &ast.StringLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: s}
 }
 
-// VisitCharLit handles char literals (treated as strings in Cypher).
+// VisitCharLit handles strings in single quotes.
 func (v *visitor) VisitCharLit(ctx *gen.CharLitContext) interface{} {
-	raw := ctx.CHAR_LITERAL().GetText()
-	s := unquoteString(raw)
+	s, err := unquoteString(ctx.CHAR_LITERAL().GetText())
+	if err != nil {
+		return &SemaError{Rule: "charLit", Pos: positionOf(ctx), Message: err.Error()}
+	}
 	return &ast.StringLiteral{Pos: positionOf(ctx), EndPos: endPositionOf(ctx), Value: s}
 }
 
@@ -3559,34 +3434,8 @@ func relationshipTypes(ctx gen.IRelationshipTypesContext) []string {
 }
 
 // comparisonOp returns the operator string for a ComparisonSigns node.
-//
-// The vendored ANTLR grammar (cypher/parser/gen) recognises the comparison
-// signs ASSIGN | LE | GE | GT | LT | NOT_EQUAL; it has no dedicated token for
-// the openCypher regex-match operator `=~`. Regenerating the grammar to add a
-// proper REGMATCH token requires the ANTLR tool (a JDK + the ANTLR jar), which
-// is not available in this environment, so we cannot edit cypher/parser/gen.
-//
-// In practice the lexer routes the trailing `~` to the catch-all ERRCHAR rule
-// on the hidden channel, so `'abc' =~ '[a-z]+'` reaches the parser as an ASSIGN
-// sign sitting between the two operands. We disambiguate `=~` from a plain `=`
-// here by peeking the source character immediately after the `=` token: when it
-// is a contiguous `~` we emit the dedicated "=~" operator (handled downstream in
-// cypher/ir/translator.go, cypher/sema/types.go, and cypher/expr/eval.go);
-// otherwise it is an ordinary equality. A plain `=` is always followed by
-// whitespace or the right operand, never by `~`, so this peek never
-// misclassifies it.
-//
-// Residual: an ERRCHAR token is a syntax error since rmp #2167 — it was
-// silently discarding unrecognised characters and returning wrong answers — so
-// this `~` is exempted explicitly. [isRegexCombiner] in cypher/parser/parse.go
-// is the exact mirror of the peek below and must stay in step with it. The clean
-// fix (a real REGMATCH lexer rule) is a future enhancement gated on grammar
-// regeneration.
 func comparisonOp(ctx gen.IComparisonSignsContext) string {
 	if ctx.ASSIGN() != nil {
-		if isRegexMatchAssign(ctx.ASSIGN()) {
-			return "=~"
-		}
 		return "="
 	}
 	if ctx.LE() != nil {
@@ -3607,31 +3456,6 @@ func comparisonOp(ctx gen.IComparisonSignsContext) string {
 	return "="
 }
 
-// isRegexMatchAssign reports whether the source character immediately following
-// the given ASSIGN token is a contiguous `~`, i.e. the two characters spell the
-// openCypher regex-match operator `=~`.
-//
-// It reads from the token's underlying CharStream at position GetStop()+1
-// (GetStop is the char index of the `=`). CharStream.GetText is bounds-safe:
-// when the index is past end-of-input it returns the empty string rather than
-// panicking, so a trailing `=` at the very end of the query is handled
-// gracefully. A nil token or stream yields false.
-func isRegexMatchAssign(assign antlr.TerminalNode) bool {
-	if assign == nil {
-		return false
-	}
-	tok := assign.GetSymbol()
-	if tok == nil {
-		return false
-	}
-	stream := tok.GetInputStream()
-	if stream == nil {
-		return false
-	}
-	next := tok.GetStop() + 1
-	return stream.GetText(next, next) == "~"
-}
-
 // stringPrefixOp maps StringExpPrefix alternatives to Cypher operators.
 func stringPrefixOp(ctx gen.IStringExpPrefixContext) string {
 	if ctx.STARTS() != nil {
@@ -3642,6 +3466,9 @@ func stringPrefixOp(ctx gen.IStringExpPrefixContext) string {
 	}
 	if ctx.CONTAINS() != nil {
 		return "CONTAINS"
+	}
+	if ctx.REGEX_MATCH() != nil {
+		return "=~"
 	}
 	return "STARTS WITH"
 }
@@ -3685,18 +3512,9 @@ func multDivOperators(ctx *gen.MultDivExpressionContext) []string {
 	return ops
 }
 
-// parseInt parses decimal, hex (0x…/0X…), and octal (0o…/0O…) integer strings.
-//
-// For hexadecimal literals, it first tries signed parsing (base 16, 64-bit);
-// if that overflows, it retries with unsigned 64-bit parsing and reinterprets
-// the bits as a signed int64.  This handles the two's-complement minimum value
-// 0x8000000000000000 (= INT64_MIN = -9223372036854775808) which cannot be
-// represented as a signed positive hex literal but is valid when negated.
+// parseInt parses a decimal, hexadecimal (0x…) or octal (0o…) integer, with or without a
+// minus. -0x8000000000000000 is the least integer.
 func parseInt(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	// A negative hexadecimal or octal literal reaches here whole since rmp
-	// #3206 made DIGIT accept `-0x…`: parse the magnitude and negate it, so
-	// -0x8000000000000000 is INT64_MIN.
 	if rest, neg := strings.CutPrefix(s, "-"); neg && isHexOrOctalText(rest) {
 		base := 16
 		if rest[1] == 'o' || rest[1] == 'O' {
@@ -3737,211 +3555,6 @@ func trimApproximateSuffix(s string) string {
 		}
 	}
 	return s
-}
-
-// separatedLiteralRE matches the openCypher numeric literals that carry a digit
-// separator or an approximate-number suffix, which the lexer tokenises as ID:
-// <unsigned decimal integer>, <unsigned hexadecimal integer> and <unsigned
-// octal integer> with `_` between digits, and a decimal in scientific notation
-// with an optional F/D suffix (opencypher/openCypher 677cbafa,
-// grammar/openCypher.bnf, <unsigned numeric literal>).
-var separatedLiteralRE = regexp.MustCompile(`(?i)^(?:` +
-	`0x(?:_?[0-9a-f])+|0o(?:_?[0-7])+|` +
-	`[0-9](?:_?[0-9])*(?:e[+-]?[0-9](?:_?[0-9])*)?[fd]?` +
-	`)$`)
-
-// separatedNumericLiteral parses name as an openCypher numeric literal when it
-// carries a digit separator or an approximate-number suffix. ok is false for
-// any other word, which the caller then treats as before. An integer suffixed
-// with F or D is not an openCypher literal (a suffix needs a mantissa with a
-// fraction or an exponent), so it is left to the caller.
-func separatedNumericLiteral(name string) (lit ast.Expression, ok bool, err error) {
-	if name == "" || name[0] < '0' || name[0] > '9' || !separatedLiteralRE.MatchString(name) {
-		return nil, false, nil
-	}
-	hasSep := strings.Contains(name, "_")
-	suffix := trimApproximateSuffix(name) != name && !isHexOrOctalText(name)
-	if !hasSep && !suffix {
-		return nil, false, nil
-	}
-	text := strings.ReplaceAll(name, "_", "")
-	isFloat := !isHexOrOctalText(text) && strings.ContainsAny(text, "eE")
-	if suffix && !isFloat {
-		return nil, false, nil
-	}
-	if isFloat {
-		f, perr := strconv.ParseFloat(trimApproximateSuffix(text), 64)
-		if perr != nil {
-			return nil, true, fmt.Errorf("floating-point literal out of range: %s", name)
-		}
-		return &ast.FloatLiteral{Value: f}, true, nil
-	}
-	n, perr := parseInt(text)
-	if perr != nil {
-		return nil, true, fmt.Errorf("integer literal out of range: %s", name)
-	}
-	return &ast.IntLiteral{Value: n}, true, nil
-}
-
-// literalWithPos stamps a literal built by [separatedNumericLiteral] with its
-// source span.
-func literalWithPos(lit ast.Expression, pos, end ast.Position) ast.Expression {
-	switch l := lit.(type) {
-	case *ast.FloatLiteral:
-		l.Pos, l.EndPos = pos, end
-	case *ast.IntLiteral:
-		l.Pos, l.EndPos = pos, end
-	}
-	return lit
-}
-
-// looksLikeExponentFloat reports whether s has the textual shape of a
-// scientific-notation float literal: a leading digit run followed by an
-// exponent marker (e/E), an optional sign, and a trailing digit run.
-// The string is permitted to carry the optional `f`/`d` type suffix
-// declared by the openCypher FLOAT lexer rule but no other characters.
-// Examples: "1e9", "1E9", "2e-3", "10E+05".
-func looksLikeExponentFloat(s string) bool {
-	if s == "" {
-		return false
-	}
-	i := skipDigitRun(s, 0)
-	if i == 0 {
-		return false
-	}
-	if i >= len(s) || (s[i] != 'e' && s[i] != 'E') {
-		return false
-	}
-	i++
-	if i < len(s) && (s[i] == '+' || s[i] == '-') {
-		i++
-	}
-	start := i
-	i = skipDigitRun(s, i)
-	if i == start {
-		return false
-	}
-	if i < len(s) {
-		switch s[i] {
-		case 'f', 'F', 'd', 'D':
-			i++
-		}
-	}
-	return i == len(s)
-}
-
-// skipDigitRun advances past consecutive ASCII decimal digits starting
-// at position i and returns the new index.
-func skipDigitRun(s string, i int) int {
-	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-		i++
-	}
-	return i
-}
-
-// hasInvalidNumericChar reports whether s contains any character that is
-// not a decimal digit and not a recognised float-literal suffix character
-// (e, E, f, F, d, D — exponent marker or type suffix). It is the inner
-// check for the digit-prefixed-but-malformed integer rejection in
-// VisitAtom: a token starting with [1-9] that contains any other letter
-// (such as `h` in "9223372h54775808") is neither a valid identifier nor a
-// valid numeric literal.
-func hasInvalidNumericChar(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= '0' && c <= '9' {
-			continue
-		}
-		switch c {
-		case 'e', 'E', 'f', 'F', 'd', 'D', '+', '-':
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// unquoteString strips surrounding quotes from a string/char literal token
-// and processes the openCypher 9 §6.3.3 escape sequences:
-//
-//	\\ \' \" \b \f \n \r \t \uXXXX
-//
-// A backslash followed by any other character is preserved verbatim
-// (matches the ANTLR grammar that accepts e.g. `\\u41` as the two
-// literal characters `\` and `u41` once the leading `\\` is decoded).
-// The grammar already rejects malformed \u escapes at parse time
-// (`\u`, `\uH`, `\u00ZZ`, …) so the 4-hex-digit case is safe here.
-//
-// Implementation note: chained strings.ReplaceAll cannot be used —
-// it would mis-decode patterns like `\\'` (literal backslash followed
-// by an end-of-string quote) because the `\\'` substring would match
-// the `\'` rule before the `\\` rule. A single left-to-right walk
-// over the runes is the only correct decoding.
-func unquoteString(raw string) string {
-	if len(raw) < 2 {
-		return raw
-	}
-	q := raw[0]
-	if q != '\'' && q != '"' {
-		return raw
-	}
-	inner := raw[1 : len(raw)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c != '\\' || i+1 >= len(inner) {
-			b.WriteByte(c)
-			continue
-		}
-		next := inner[i+1]
-		switch next {
-		case '\\':
-			b.WriteByte('\\')
-			i++
-		case '\'':
-			b.WriteByte('\'')
-			i++
-		case '"':
-			b.WriteByte('"')
-			i++
-		case 'n':
-			b.WriteByte('\n')
-			i++
-		case 't':
-			b.WriteByte('\t')
-			i++
-		case 'r':
-			b.WriteByte('\r')
-			i++
-		case 'b':
-			b.WriteByte('\b')
-			i++
-		case 'f':
-			b.WriteByte('\f')
-			i++
-		case 'u':
-			// Walk past any additional `u` characters (the grammar
-			// accepts `\uuu...XXXX` where the trailing 4 hex digits
-			// define the codepoint). Decode the 4 hex digits if they
-			// are present; otherwise emit the raw backslash and let
-			// the unconsumed text follow.
-			j := i + 2
-			for j < len(inner) && inner[j] == 'u' {
-				j++
-			}
-			if j+4 <= len(inner) && isHex(inner[j]) && isHex(inner[j+1]) && isHex(inner[j+2]) && isHex(inner[j+3]) {
-				cp, _ := strconv.ParseUint(inner[j:j+4], 16, 32)
-				b.WriteRune(rune(cp))
-				i = j + 3
-			} else {
-				b.WriteByte('\\')
-			}
-		default:
-			b.WriteByte('\\')
-		}
-	}
-	return b.String()
 }
 
 // isHex reports whether b is an ASCII hexadecimal digit.

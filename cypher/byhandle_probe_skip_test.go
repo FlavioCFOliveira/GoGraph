@@ -10,8 +10,8 @@ package cypher_test
 // Since rmp #3137 a relationship's properties are its own slot's cells, which
 // every edge-property writer fills, so the latch is set by a Go-API build too
 // and no longer routes the read. These tests still pin the property that
-// matters: the routing decision buildEdgeProps
-// makes must stay congruent across ALL THREE consumers of it — the value map,
+// matters: the routing decision
+// must stay congruent across ALL THREE consumers of it — the value map,
 // keys(r), and the r.k IS [NOT] NULL presence test — on BOTH sides of the
 // latch. Each test also asserts the latch's state, so a test cannot pass by
 // silently failing to exercise the path it claims to (the probe skip must
@@ -96,6 +96,7 @@ func renderExpr(v any) string {
 // false — so the probe is skipped — and all three consumers must still report
 // the per-pair property.
 func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b"} {
 		if err := g.AddNode(n); err != nil {
@@ -147,6 +148,7 @@ func TestByHandleProbeSkip_GoAPIGraph_AllThreeConsumersAgree(t *testing.T) {
 // by-handle properties the probe must still run, and each parallel instance
 // must report its OWN property (rmp #1684) across all three consumers.
 func TestByHandleProbeSkip_ByHandleGraph_PerInstanceStillHolds(t *testing.T) {
+	t.Parallel()
 	eng, g := inMemParallelEdgeEngine(t)
 
 	seed := []string{
@@ -190,9 +192,10 @@ func TestByHandleProbeSkip_ByHandleGraph_PerInstanceStillHolds(t *testing.T) {
 // the latch's global scope creates: once ANY by-handle property exists the
 // probe runs for every relationship, including ones that have no by-handle
 // entry. Those must keep falling back to the per-pair store — the fallback
-// ladder buildEdgeProps documents — so a latched graph and an unlatched one
+// ladder — so a latched graph and an unlatched one
 // answer identically for a Go-API-built edge.
 func TestByHandleProbeSkip_LatchedGraphKeepsPerPairEdgesCorrect(t *testing.T) {
+	t.Parallel()
 	eng, g := inMemParallelEdgeEngine(t)
 
 	// A Cypher-created relationship latches the graph.

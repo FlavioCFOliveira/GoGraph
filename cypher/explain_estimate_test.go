@@ -65,6 +65,7 @@ func sortedBag(rows []string) []string {
 // TestExplainEstimate_LabelScanExact asserts a NodeByLabelScan carries the exact
 // live-node count for its label (estExact, from the label index).
 func TestExplainEstimate_LabelScanExact(t *testing.T) {
+	t.Parallel()
 	const n = 25
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 
@@ -82,6 +83,7 @@ func TestExplainEstimate_LabelScanExact(t *testing.T) {
 // TestExplainEstimate_AllNodesScanExact asserts an AllNodesScan carries the exact
 // total live-node count (estExact, from LiveOrder).
 func TestExplainEstimate_AllNodesScanExact(t *testing.T) {
+	t.Parallel()
 	const n = 17
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 
@@ -101,6 +103,7 @@ func TestExplainEstimate_AllNodesScanExact(t *testing.T) {
 // non-tracked value renders the 1/NDV heuristic — the provenance tags let a
 // reader trust-rank them.
 func TestExplainEstimate_EqualityHeavyHitterVsNonHitter(t *testing.T) {
+	t.Parallel()
 	const n = 3000
 	e, heavyCount, _ := seedPersonGraph(t, n, 0.40)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -137,6 +140,7 @@ func TestExplainEstimate_EqualityHeavyHitterVsNonHitter(t *testing.T) {
 // renders the equi-depth histogram estimate tagged stats, with its certified
 // absolute error term.
 func TestExplainEstimate_RangeStatsWithError(t *testing.T) {
+	t.Parallel()
 	const n = 5000
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -163,6 +167,7 @@ func TestExplainEstimate_RangeStatsWithError(t *testing.T) {
 // store is maintained. The assertion is robust to the anchor-swap peephole:
 // D(Person,KNOWS,Out) == D(Person,KNOWS,In) == 3 for this symmetric fixture.
 func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ctx := context.Background()
@@ -188,6 +193,7 @@ func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
 // selectivity) so the peephole
 // fires and the leaf is rendered.
 func TestExplainEstimate_RangeSeekLeafExact(t *testing.T) {
+	t.Parallel()
 	const n = 1100
 	g := lpgtest.StringFloat64(t)
 	for i := 0; i < n; i++ {
@@ -229,6 +235,7 @@ func TestExplainEstimate_RangeSeekLeafExact(t *testing.T) {
 // plan SHAPE (annotations stripped) are identical whether or not statistics are
 // populated — while the annotations themselves do appear once statistics exist.
 func TestExplainEstimate_DisplayOnly(t *testing.T) {
+	t.Parallel()
 	const n = 500
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	ctx := context.Background()
@@ -287,6 +294,7 @@ func TestExplainEstimate_DisplayOnly(t *testing.T) {
 // on the absent collector. The first RefreshStatistics then lazily installs the
 // collector, after which the same EXPLAIN gains its stats annotation.
 func TestExplainEstimate_LazyCollectorNilUntilRefresh(t *testing.T) {
+	t.Parallel()
 	const n = 300
 	e, _, _ := seedPersonGraph(t, n, 0.30) // deliberately NO RefreshStatistics yet
 
@@ -335,6 +343,7 @@ func TestExplainEstimate_LazyCollectorNilUntilRefresh(t *testing.T) {
 // statistic is estFallback → omitted), while the label scan below it still shows
 // its genuinely-exact live count.
 func TestExplainEstimate_AbsentStatFallback(t *testing.T) {
+	t.Parallel()
 	const n = 200
 	e, _, _ := seedPersonGraph(t, n, 0.30) // deliberately NO RefreshStatistics
 
@@ -358,6 +367,7 @@ func TestExplainEstimate_AbsentStatFallback(t *testing.T) {
 // demotes to NO annotation — never a fabricated exact — while the label scan's
 // exact live count stays correct.
 func TestExplainEstimate_StaleStatFallback(t *testing.T) {
+	t.Parallel()
 	const n = 400
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	ctx := context.Background()

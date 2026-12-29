@@ -94,7 +94,7 @@ func TestBuildTemporalYearRange_3767(t *testing.T) {
 		if keep {
 			ctx = temporalbound.KeepStored(ctx)
 		}
-		_, err := bulk.Build(ctx, dir, rangeInput3767(t, v, onNode), bulk.BuildOptions{Weight: enc})
+		_, err := bulk.Build(ctx, dir, rangeInput3767(t, v, onNode), bulk.BuildOptions{Codecs: stringKeys, Weight: enc})
 		return dir, err
 	}
 	readBack := func(dir string, want lpg.PropertyValue, onNode bool) {

@@ -53,7 +53,7 @@ const (
 // freeIDRecordCredits bounds one single-block SYS or PURGE record of a
 // free-id leaf: a full-page image or an op stream of at most one page, its
 // block reference, the record header, a short main data and the frame header.
-const freeIDRecordCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 16 + wal.HeaderSizeV2
+const freeIDRecordCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 16 + wal.PagedHeaderSize
 
 // ErrFreeIDState reports a free-id change that contradicts the tree: a bit
 // set for an id that is already free, or cleared for one that is not. It
@@ -458,22 +458,10 @@ type IDLogConfig struct {
 // raises serialise on the meta page's exclusive latch, free-id changes on
 // their entry's stripe ([FreeIDs]).
 type IDLog struct {
-	io     frameIO
-	logger *pagecache.PageLogger
-	wal    *wal.Writer
-	free   *FreeIDs
-	pool   sync.Pool // *metaScratch
+	init *PageInit
+	free *FreeIDs
 
 	raises atomic.Uint64
-}
-
-// metaScratch is the per-call memory of one META_SET record.
-type metaScratch struct {
-	log     pagecache.LogBuffer
-	ops     wal.OpBuffer
-	main    []byte
-	credits wal.Credits
-	changes [1]pagecache.PageChange
 }
 
 // NewIDLog returns the id log over cfg. It fails with an error wrapping
@@ -485,70 +473,20 @@ func NewIDLog(cfg IDLogConfig) (*IDLog, error) {
 	if cfg.Arena.PageSize() != pagefile.PageSize {
 		return nil, fmt.Errorf("%w: arena page size %d is not %d", ErrInvalidConfig, cfg.Arena.PageSize(), pagefile.PageSize)
 	}
-	l := &IDLog{
-		io:     frameIO{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena},
-		logger: cfg.Logger,
-		wal:    cfg.WAL,
-		free:   cfg.Free,
+	pi, err := NewPageInit(PageInitConfig{Pager: cfg.Pager, Frames: cfg.Frames, Arena: cfg.Arena, Logger: cfg.Logger, WAL: cfg.WAL})
+	if err != nil {
+		return nil, err
 	}
-	l.pool.New = func() any { return new(metaScratch) }
-	return l, nil
+	return &IDLog{init: pi, free: cfg.Free}, nil
 }
 
-// RaiseHighWater implements [pagefile.IDLog]: meta slot idHighWater of kind's
-// file becomes max(slot, hw) in one SYS META_SET record, under the meta
-// page's exclusive latch. No record is appended when the slot is already at
-// or above hw.
+// RaiseHighWater implements [pagefile.IDLog]; see [PageInit.RaiseHighWater].
 func (l *IDLog) RaiseHighWater(ctx context.Context, kind pagefile.IDKind, hw uint64) error {
 	if !kind.Valid() {
 		return fmt.Errorf("%w: id kind %d", ErrInvalidConfig, kind)
 	}
-	word, ok := pagefile.MetaSlotWord(pagefile.MetaSlotIDHighWater)
-	if !ok {
-		return fmt.Errorf("%w: meta slot %d", ErrInvalidConfig, pagefile.MetaSlotIDHighWater)
-	}
-	sc, _ := l.pool.Get().(*metaScratch)
-	if sc == nil {
-		sc = new(metaScratch)
-	}
-	defer l.pool.Put(sc)
-	if err := l.wal.AcquireCredits(ctx, &sc.credits, freeIDRecordCredits); err != nil {
-		return fmt.Errorf("record: high-water record credits: %w", err)
-	}
-	defer l.wal.ReleaseCredits(&sc.credits)
-
-	fk := kind.FileKind()
-	f, err := l.io.latchX(ctx, fk, pagefile.MetaPageNo)
-	if err != nil {
+	if err := l.init.RaiseHighWater(ctx, kind, hw); err != nil {
 		return err
-	}
-	defer l.io.frames.ExclusiveRelease(f)
-	w := l.io.arena.Words(f)
-	var hw4 [4]uint64
-	for i := range hw4 {
-		hw4[i] = atomic.LoadUint64(&w[i])
-	}
-	if h := pagefile.HeaderFromWords(hw4); h.Type != pagefile.PageTypeMeta {
-		return &pagefile.CorruptError{File: fk, Page: pagefile.MetaPageNo, Reason: "meta page has another page type"}
-	}
-	if atomic.LoadUint64(&w[word]) >= hw {
-		return nil
-	}
-	l.logger.BeginChange(f)
-	atomic.StoreUint64(&w[word], hw)
-	sc.ops.Reset()
-	sc.ops.MetaSet(pagefile.MetaSlotIDHighWater, hw)
-	ops, err := sc.ops.Bytes()
-	if err != nil {
-		return err
-	}
-	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysMetaSet, nil)
-	sc.changes[0] = pagecache.PageChange{Frame: f, Ops: ops}
-	rec := pagecache.PageRecord{Type: wal.RecSys, Main: sc.main, Changes: sc.changes[:]}
-	if _, err := l.logger.LogWith(&sc.credits, &sc.log, &rec); err != nil {
-		// The frame holds a change the log does not: fail-stop, as
-		// pagecache.PageLogger.Log requires.
-		return fmt.Errorf("record: log %s high-water %d: %w", kind, hw, err)
 	}
 	l.raises.Add(1)
 	return nil

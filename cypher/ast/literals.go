@@ -88,11 +88,8 @@ func (n *BoolLiteral) String() string {
 	return "false"
 }
 
-// OverflowIntLit is a sentinel for decimal integer tokens that exceed the
-// int64 range. In most expression contexts it becomes an IntegerOverflow
-// compile error; in the special case where a fractional accessor follows
-// (e.g. NNN.0 lexed as NNN + . + 0), visitPropertyExpression promotes it to
-// a FloatLiteral instead.
+// OverflowIntLit is a decimal integer that exceeds the int64 range. The parser
+// makes none: such a literal is an error where it is read (rmp #4109).
 type OverflowIntLit struct {
 	// Text holds the raw decimal digits including any leading sign character.
 	Text   string

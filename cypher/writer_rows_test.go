@@ -52,6 +52,7 @@ func writeScalar(t *testing.T, eng *cypher.Engine, q string) int64 {
 // within-a-statement half. Each case is a shape whose correct answer depends on
 // a later row seeing what an earlier row of the SAME statement did.
 func TestWriteRows_LaterRowsObserveEarlierRows(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup []string
@@ -116,8 +117,7 @@ func TestWriteRows_LaterRowsObserveEarlierRows(t *testing.T) {
 
 // TestWriteRows_LaterStatementsObserveEarlierStatements is criterion 3's
 // across-a-transaction half. Every statement of one explicit write transaction
-// shares one stamp window and therefore one transaction id (lpg.Graph.LockBarrier
-// opens it, UnlockBarrier closes it), so statement N must see statements 1..N-1
+// has one transaction id, so statement N must see statements 1..N-1
 // even though none of them has committed.
 func TestWriteRows_LaterStatementsObserveEarlierStatements(t *testing.T) {
 	t.Parallel()
@@ -244,6 +244,7 @@ func TestWriteRows_LaterStatementsObserveEarlierStatements(t *testing.T) {
 // scenarios composing an updating clause with a later reading clause and neither
 // covers relationships, so the relationship half is gated here.
 func TestWriteRows_LaterClauseObservesEarlierStructuralChanges(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		setup  string

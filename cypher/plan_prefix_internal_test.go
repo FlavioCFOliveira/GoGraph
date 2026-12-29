@@ -72,8 +72,15 @@ func TestPlanLineDepth_ReconstructsTheWalksOwnNesting(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseAndAnalyse: %v", err)
 			}
-			wantLines := strings.Split(strings.TrimRight(eng.explainLogical(entry, nil), "\n"), "\n")
-			node := eng.logicalPlanNode(entry, nil)
+			want, err := eng.explainLogical(entry, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantLines := strings.Split(strings.TrimRight(want, "\n"), "\n")
+			node, err := eng.logicalPlanNode(entry, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			gotLines := strings.Split(exec.RenderPlanNode(&node), "\n")
 
 			if len(gotLines) != len(wantLines) {

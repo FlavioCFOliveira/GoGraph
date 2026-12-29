@@ -2,6 +2,7 @@ package paged
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -58,7 +59,7 @@ import (
 // indexEntity maintains the property indexes after a version of entity id
 // of kind e was written carrying tokens (labels, or the one relationship
 // type) and holding props (sorted by key, one entry per key: encodeProps's
-// output). It inserts, as writes of t, the entry of every value an index on
+// output; one of a zero value is a property removed). It inserts, as writes of t, the entry of every value an index on
 // one of tokens covers.
 func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, tokens []uint32, props []record.Prop) error {
 	if len(props) == 0 {
@@ -77,7 +78,7 @@ func (t *Tx[N, W]) indexEntity(ctx context.Context, e index.Entity, id uint64, t
 				}
 				return 0
 			})
-			if !found {
+			if !found || props[i].Value.Kind() == 0 {
 				continue
 			}
 			if err := t.insertEntry(ctx, p, props[i].Value, id); err != nil {
@@ -144,9 +145,14 @@ func (t *Tx[N, W]) indexLabelAdded(ctx context.Context, id uint64, label uint32)
 // tokens is covered by a registered property index, or by one whose build has
 // begun and that is not yet registered ([Graph.PopulateIndex]'s building
 // set): a version that replaces or removes the property leaves an entry purge
-// must remove, so it is written with undo.FlagPurgeAction. One registry load
-// per token and one load of the building set, no allocation.
+// must remove, so it is written with undo.FlagPurgeAction. One load of the
+// building set and one registry load per token, no allocation.
+//
+// The building set is loaded first. A build registers its index and then takes
+// it out of the set, so an index that is not in the set any more is found in the
+// registry; in the other order it could be missed in both.
 func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool {
+	b := t.g.building.Load()
 	x := t.g.c.Indexes
 	for _, tok := range tokens {
 		for _, p := range x.Indexed(e, tok) {
@@ -155,7 +161,7 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 			}
 		}
 	}
-	if b := t.g.building.Load(); b != nil {
+	if b != nil {
 		for _, d := range *b {
 			if d.Entity == e && d.PropKey == key && slices.Contains(tokens, d.Token) {
 				return true
@@ -165,11 +171,42 @@ func (t *Tx[N, W]) keyIndexed(e index.Entity, tokens []uint32, key uint32) bool 
 	return false
 }
 
-// buildEntry is [Tx.insertEntry] as a write of its own: an index build inserts
-// the entry of a record written long before.
-func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (err error) {
+// editIndexed is [Tx.keyIndexed] for the keys of an edit that replaced or removed values:
+// those of list, or key without one. For an edit that removes what it does not name it
+// reports true: purge then looks for entries.
+func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, list *propsEdit) bool {
+	if list == nil {
+		return t.keyIndexed(e, tokens, key)
+	}
+	return list.replace && list.removed > 0 ||
+		slices.ContainsFunc(list.set, func(p record.Prop) bool { return t.keyIndexed(e, tokens, p.Key) })
+}
+
+// buildEntry is [Tx.insertEntry] as a write of its own for an index build, which adds
+// the entry of a version another transaction wrote. settled is false, and nothing is
+// written, when the entry is there but a transaction in flight may still take it away
+// ([index.ErrEntryUnsettled]): it is to be added again once that transaction has ended.
+//
+// The entry is looked for before t becomes a writer: the bulk phase of the build has written
+// nearly all of them, and a batch that adds none has nothing to log or to sync (rmp #4019). A
+// UNIQUE constraint has no bulk phase, and its insert looks for more than the entry.
+func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.PropertyValue, id uint64) (settled bool, err error) {
 	defer t.endWrite(&err)
-	return t.insertEntry(ctx, p, v, id)
+	t.iw.Build = true
+	defer func() { t.iw.Build = false }()
+	if err := t.checkUsable(ctx); err != nil {
+		return false, err
+	}
+	if _, unique := t.g.c.Constraints.UniqueByTree(p.Def().TreeID); !unique {
+		settled, err = p.Present(ctx, &t.iw, v, id)
+	}
+	if err == nil && !settled {
+		err = t.insertEntry(ctx, p, v, id)
+	}
+	if errors.Is(err, index.ErrEntryUnsettled) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // insertEntry inserts (v, id) into p as a write of t: through the UNIQUE
@@ -181,7 +218,7 @@ func (t *Tx[N, W]) insertEntry(ctx context.Context, p *index.PropIndex, v value.
 	}
 	c := t.g.c
 	if k, ok := c.Constraints.UniqueByTree(p.Def().TreeID); ok {
-		return c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id)
+		return t.withKeys(ctx, c.Constraints.InsertUnique(ctx, k, &t.iw, &t.claimant, v, id))
 	}
 	return p.Insert(ctx, &t.iw, v, id)
 }

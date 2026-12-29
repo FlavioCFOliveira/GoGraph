@@ -18,6 +18,8 @@ import (
 //
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error; it reports false with any error.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted bool, err error) {
 
 	wt := w
@@ -33,6 +35,9 @@ func (g *Graph[N, W]) AddEdgeHIfAbsent(src, dst N, w W, handle uint64) (inserted
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil (see the
 // package documentation).
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) EdgeLabelsByHandleID(srcID, dstID graph.NodeID, handle uint64) []string {
 
 	rel, _, found := g.bRel(nil, nil, srcID, dstID, handle, false)
@@ -44,6 +49,9 @@ func (g *Graph[N, W]) EdgeLabelsByHandleID(srcID, dstID graph.NodeID, handle uin
 // reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil.
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) EdgeLabelsByHandleIDAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) []string {
 
 	rel, _, found := g.bRel(snap, nil, srcID, dstID, handle, false)
@@ -56,6 +64,9 @@ func (g *Graph[N, W]) EdgeLabelsByHandleIDAsOf(srcID, dstID graph.NodeID, handle
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil (see the
 // package documentation).
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, handle uint64) map[string]PropertyValue {
 
 	_, props, _ := g.bRel(nil, nil, srcID, dstID, handle, true)
@@ -67,6 +78,9 @@ func (g *Graph[N, W]) EdgePropertiesByHandleID(srcID, dstID graph.NodeID, handle
 // nil snap reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil.
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) EdgePropertiesByHandleIDAsOf(srcID, dstID graph.NodeID, handle uint64, snap *Snapshot) map[string]PropertyValue {
 
 	_, props, _ := g.bRel(snap, nil, srcID, dstID, handle, true)
@@ -82,6 +96,9 @@ func (g *Graph[N, W]) EdgePropertiesByHandleIDAsOf(srcID, dstID graph.NodeID, ha
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as not set (see
 // the package documentation).
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, handle uint64, key string, snap *Snapshot) (PropertyValue, bool) {
 
 	_, props, _ := g.bRel(snap, nil, srcID, dstID, handle, true)
@@ -99,6 +116,9 @@ func (g *Graph[N, W]) EdgePropertyByHandleIDAsOf(srcID, dstID graph.NodeID, hand
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error. SetEdgeLabelByHandleID is safe for concurrent
 // use.
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) SetEdgeLabelByHandleID(srcID, dstID graph.NodeID, handle uint64, name string) error {
 
 	return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
@@ -121,6 +141,9 @@ func (g *Graph[N, W]) SetEdgeLabelByHandleID(srcID, dstID graph.NodeID, handle u
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error. SetEdgePropertyByHandleID is safe for
 // concurrent use.
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) SetEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string, value PropertyValue) error {
 
 	return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {
@@ -141,6 +164,9 @@ func (g *Graph[N, W]) SetEdgePropertyByHandleID(srcID, dstID graph.NodeID, handl
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error. DelEdgePropertyByHandleID is safe for
 // concurrent use.
+//
+// The ids and the handle are valid only while their nodes and the relationship exist: see
+// [Graph.NodeLabelsByID] and [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) DelEdgePropertyByHandleID(srcID, dstID graph.NodeID, handle uint64, key string) error {
 
 	return g.bw(func(ctx context.Context, w BackendWriter[N, W]) error {

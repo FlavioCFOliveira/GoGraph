@@ -81,7 +81,7 @@ import (
 // profileCorpusNodes is above the hash join's size floor, so the disconnected
 // equi-join shapes really do plan as joins rather than as products — a corpus that
 // silently fell back would cover fewer operators while still passing.
-const profileCorpusNodes = 420
+const profileCorpusNodes = 210
 
 // profileCorpusGraph builds the corpus fixture: labelled nodes carrying one
 // property of each kind the access paths discriminate on, and a :K adjacency
@@ -184,6 +184,7 @@ func profilePagedArm(t *testing.T) (*Engine, *lpg.Graph[string, float64]) {
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close paged store: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	eng := NewEngineWithOpened(o)
 	n := profileCorpusNodes
@@ -271,6 +272,7 @@ var profileCorpus = []string{
 	"MATCH (n:P) RETURN count(*)",
 	"MATCH (n:P) RETURN count(n)",
 	"MATCH (n) RETURN count(*)",
+	"MATCH ()-[r:K]->() RETURN count(r)",
 	"MATCH (n:P) RETURN n.age, count(*)",
 	"MATCH (n:P) RETURN sum(n.age)",
 	"MATCH (n:P) RETURN n.age, sum(n.big)",
@@ -381,6 +383,7 @@ func TestProfile_DerivedCorpusShapeCardinalityAndCompleteness(t *testing.T) {
 	g := profileCorpusGraph(t)
 	for _, arm := range profileCorpusArms(t, g) {
 		t.Run(arm.name, func(t *testing.T) {
+			t.Parallel()
 			for _, q := range profileCorpus {
 				t.Run(q, func(t *testing.T) {
 					explained := stripAnnotations(explainOK(t, arm.eng, q))
@@ -446,12 +449,14 @@ var profileCorpusExcluded = map[string]string{
 	"Foreach":            "write operator; outside the read corpus, gated by profile_write_test.go",
 	"Merge":              "write operator; outside the read corpus, gated by profile_write_test.go",
 	"MergePattern":       "write operator; outside the read corpus, gated by profile_write_test.go",
+	"MergeActions":       "write operator; outside the read corpus, gated by profile_write_test.go",
 	"MergeRelationship":  "write operator; outside the read corpus, gated by profile_write_test.go",
 	"RemoveLabels":       "write operator; outside the read corpus, gated by profile_write_test.go",
 	"RemoveProperty":     "write operator; outside the read corpus, gated by profile_write_test.go",
 	"SetAllProperties":   "write operator; outside the read corpus, gated by profile_write_test.go",
 	"SetLabels":          "write operator; outside the read corpus, gated by profile_write_test.go",
 	"SetProperty":        "write operator; outside the read corpus, gated by profile_write_test.go",
+	"WriteList":          "write operator; outside the read corpus, gated by profile_write_test.go",
 	"Eager":              "built only by the write planner (cypher/ir/writes.go) to break a read-write dependency",
 
 	// DDL is planned and executed outside the physical read plan: Engine.Profile
@@ -463,10 +468,13 @@ var profileCorpusExcluded = map[string]string{
 	"StaticRows":         "built only by the SHOW surface (cypher/show.go), which drives exec.Run directly and has no plan tree",
 
 	// Not plan nodes.
-	"ResultSet":        "the result driver, not an operator inside a plan tree",
-	"profiledOp":       "the profiling wrapper itself; PlanTree renders the operator it measures",
-	"profiledChunkOp":  "profiling wrapper variant for a ChunkProducer; PlanTree renders the operator it measures",
-	"profiledNodeIDOp": "profiling wrapper variant for a NodeIDColumnProducer; PlanTree renders the operator it measures",
+	"ResultSet":             "the result driver, not an operator inside a plan tree",
+	"profiledOp":            "the profiling wrapper itself; PlanTree renders the operator it measures",
+	"profiledChunkOp":       "profiling wrapper variant for a ChunkProducer; PlanTree renders the operator it measures",
+	"profiledNodeIDOp":      "profiling wrapper variant for a NodeIDColumnProducer; PlanTree renders the operator it measures",
+	"profiledWidthOp":       "profiledOp with the row width check of the gograph_invariants build (rmp #4023)",
+	"profiledWidthChunkOp":  "profiledChunkOp with the row width check of the gograph_invariants build",
+	"profiledWidthNodeIDOp": "profiledNodeIDOp with the row width check of the gograph_invariants build",
 
 	// Reachable in principle, unreached in practice — recorded rather than hidden.
 	"OptionalExpand": "no OPTIONAL MATCH form reached it: every shape tried lowers to OptionalApply over a plain Expand (rmp #2665 report). Candidate dead operator; if it becomes reachable this gate fails and the corpus must cover it",

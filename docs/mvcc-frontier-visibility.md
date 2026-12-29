@@ -1,5 +1,12 @@
 # The contiguous frontier and cross-statement visibility (rmp #2369 RETRACTED, #2368 open)
 
+**SUPERSEDED on 2026-12-29 by rmp #4148.** The declared divergence below is gone: no
+commit is acknowledged before it is visible, explicit transactions included
+([isolation-design.md §4](isolation-design.md)); automatic writes had waited since D577. A load audit had
+found that a `DELETE` that began right after the acknowledged `COMMIT` of a `CREATE` matched nothing and was
+answered with a success. The rest of this document is the record of how the question was
+judged before.
+
 **Status: RETRACTED as a defect, and `Session`'s guarantee is now MEASURED as delivered.**
 The mechanism below is real and correctly described; the "defect" framing was wrong and
 is corrected here.

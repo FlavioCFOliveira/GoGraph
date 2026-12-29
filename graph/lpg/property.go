@@ -63,6 +63,8 @@ func (g *Graph[N, W]) NodeProperties(n N) map[string]PropertyValue {
 // callers that already hold the id (the Cypher result-materialisation path).
 //
 // It is lossy: a storage failure reads as nil (see the package documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertiesByID(id graph.NodeID) map[string]PropertyValue {
 
 	return g.bPropsByID(nil, nil, id)
@@ -76,6 +78,8 @@ func (g *Graph[N, W]) NodePropertiesByID(id graph.NodeID) map[string]PropertyVal
 //
 // It is lossy: a storage failure visits nothing (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name string, pv PropertyValue)) {
 
 	bVisitProps(g.bPropsByID(nil, nil, id), visit)
@@ -86,6 +90,8 @@ func (g *Graph[N, W]) NodePropertiesByIDFunc(id graph.NodeID, visit func(name st
 // snap reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertiesByIDFuncAsOf(id graph.NodeID, snap *Snapshot, visit func(name string, pv PropertyValue)) {
 
 	bVisitProps(g.bPropsByID(snap, nil, id), visit)
@@ -100,6 +106,8 @@ func (g *Graph[N, W]) NodePropertiesByIDFuncAsOf(id graph.NodeID, snap *Snapshot
 //
 // It is lossy: a storage failure reads as not set (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertyByID(id graph.NodeID, key string) (PropertyValue, bool) {
 
 	return g.bPropByID(nil, nil, id, key)

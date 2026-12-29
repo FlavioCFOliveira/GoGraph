@@ -66,6 +66,7 @@ func seedPersonGraph(t *testing.T, n int, heavyFrac float64) (e *Engine, heavyCo
 }
 
 func TestStats_MCVExactAndNDVHeuristic(t *testing.T) {
+	t.Parallel()
 	const n = 3000
 	e, heavyCount, _ := seedPersonGraph(t, n, 0.40)
 	src := statsTestSource(t, e)
@@ -112,6 +113,7 @@ func TestStats_MCVExactAndNDVHeuristic(t *testing.T) {
 }
 
 func TestStats_RangeEstimateAndCertifiedError(t *testing.T) {
+	t.Parallel()
 	const n = 5000
 	e, _, ltHeavy := seedPersonGraph(t, n, 0.30)
 	src := statsTestSource(t, e)
@@ -170,6 +172,7 @@ func TestStats_RangeEstimateAndCertifiedError(t *testing.T) {
 // but round to the same float64, and the histogram boundary comparison must honour
 // the exact order.
 func TestStats_IntFloatLargeMagnitudeBoundary(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	const big = int64(1) << 53
 	// 200 nodes at 2^53, 200 at 2^53+1.
@@ -211,6 +214,7 @@ func TestStats_IntFloatLargeMagnitudeBoundary(t *testing.T) {
 // histogram's in-domain total, so a range estimate is a fraction of the non-NaN
 // rows (a range predicate yields null on NaN).
 func TestStats_NaNExcludedFromNumerator(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	// 100 finite values in [0,100), plus 50 NaN.
 	for i := 0; i < 150; i++ {
@@ -256,6 +260,7 @@ func TestStats_NaNExcludedFromNumerator(t *testing.T) {
 // crosses the b − 1/B threshold and demotes the range estimate from estStats to
 // estFallback — the full write-path → staleness → veto wiring.
 func TestStats_StalenessDemotionEndToEnd(t *testing.T) {
+	t.Parallel()
 	const n = 400
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	src := statsTestSource(t, e)
@@ -300,6 +305,7 @@ func TestStats_StalenessDemotionEndToEnd(t *testing.T) {
 // TestStats_ShipInert proves the statistics change no query result: the same query
 // returns identical rows before and after a rebuild (no consumer reads them yet).
 func TestStats_ShipInert(t *testing.T) {
+	t.Parallel()
 	const n = 500
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	ctx := context.Background()
@@ -324,6 +330,7 @@ func TestStats_ShipInert(t *testing.T) {
 // TestStats_RefreshCancellation confirms the scan honours context cancellation
 // without publishing a partial snapshot.
 func TestStats_RefreshCancellation(t *testing.T) {
+	t.Parallel()
 	e, _, _ := seedPersonGraph(t, 100, 0.3)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

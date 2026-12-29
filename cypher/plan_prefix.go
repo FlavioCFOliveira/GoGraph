@@ -149,7 +149,10 @@ func (e *Engine) runExplainPrefixed(
 	// the plan the cache holds (entry.containsWrite), not by re-scanning the query
 	// text, so the answer is the structural one.
 	if entry.containsWrite {
-		node := e.logicalPlanNode(entry, params)
+		node, err := e.logicalPlanNode(entry, params)
+		if err != nil {
+			return nil, err
+		}
 		return newPlanResult(planColumns(entry.plan), &node, parser.PlanModeExplain), nil
 	}
 
@@ -233,7 +236,7 @@ func (e *Engine) runProfilePrefixed(
 // does NOT re-derive the plan from the IR: a second derivation is exactly the
 // class of defect rmp #2222 removed, where a rendered plan named an access path
 // the engine did not take.
-func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.Value) exec.PlanNode {
+func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.Value) (exec.PlanNode, error) {
 	var (
 		root  exec.PlanNode
 		have  bool
@@ -263,9 +266,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 		stack = append(stack[:d], child)
 	}, params)
 	if !have {
-		return exec.PlanNode{Name: "(empty)"}
+		root.Name = "(empty)"
 	}
-	return root
+	return root, in.readErr()
 }
 
 // depth reports how deep in the plan tree the line sits, with the root at 0.
@@ -276,7 +279,7 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 // ("   " or "│  ") at every other level, and gives the root — and only the
 // root — an empty connector. So a line with an empty connector is the root, and
 // any other line sits one level below the number of three-rune groups its
-// prefix carries.
+// prefix carries, unless it is too deep to be indented and carries its level.
 //
 // Deriving it keeps the walk untouched: the tree and table renderers are
 // unaffected by this file existing.
@@ -287,6 +290,9 @@ func (e *Engine) logicalPlanNode(entry *planCacheEntry, params map[string]expr.V
 func (l *planLine) depth() int {
 	if l.connector == "" {
 		return 0
+	}
+	if l.level > 0 {
+		return l.level
 	}
 	return utf8.RuneCountInString(l.prefix)/3 + 1
 }

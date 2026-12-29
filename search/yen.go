@@ -639,7 +639,7 @@ func yenSourceCore[W Weight](ctx context.Context, s AdjacencySource[W], src, dst
 func minHopWeightSource[W Weight](ctx context.Context, s AdjacencySource[W], from, to graph.NodeID) (W, error) {
 	var best W
 	seen := false
-	for a := range s.Out(ctx, from) {
+	for a := range (nodeArcs[W]{s: s, ctx: ctx, node: from}).each {
 		if a.To == to && (!seen || a.Weight < best) {
 			best, seen = a.Weight, true
 		}

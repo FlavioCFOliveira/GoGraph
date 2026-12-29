@@ -332,7 +332,18 @@ func TestConstraintChecks(t *testing.T) {
 		t.Fatalf("CheckSet refused null under PROPERTY TYPE: %v", err)
 	}
 	ids := map[string]uint64{}
-	update(ctx, t, g, func(tx *paged.Tx[int, float64]) error {
+	// The checks run in the transaction, on its own view, as its commit does: that would
+	// refuse these nodes (rmp #4080).
+	tx, err := g.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Errorf("Rollback: %v", err)
+		}
+	}()
+	if err := func() error {
 		mk := func(name string, labels []string, props []paged.Property) error {
 			id, err := tx.CreateNode(ctx, labels, props)
 			ids[name] = id
@@ -356,9 +367,10 @@ func TestConstraintChecks(t *testing.T) {
 			}
 		}
 		return nil
-	})
-	s, done := newestSnapshot(ctx, t, g)
-	defer done()
+	}(); err != nil {
+		t.Fatal(err)
+	}
+	s := tx.Snapshot()
 	tests := []struct {
 		name string
 		want index.ViolationReason // 0: conforms

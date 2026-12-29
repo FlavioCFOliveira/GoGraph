@@ -16,6 +16,7 @@ import (
 )
 
 func TestCompoundGroupingKey_1803(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{`CREATE (:N {a:1})`, `CREATE (:N {a:1})`, `CREATE (:N {a:2})`} {

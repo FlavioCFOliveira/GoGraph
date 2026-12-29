@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -70,7 +73,9 @@ import (
 // wal.control into the store directory. Until it is durable the directory
 // holds data files without a control file — an uncommitted creation that the
 // open gate (§3.3) refuses — so a crash at any step leaves an unopenable
-// directory, never a half-built store. A failed build removes everything it
+// directory, never a half-built store. The staging directory tells the gate that
+// a creation has not committed, so it is durable before the first data file is
+// named and is the last thing removed. A failed build removes everything it
 // created.
 //
 // # Resources
@@ -81,8 +86,8 @@ import (
 // fails with an error wrapping [ErrBuildBudget] (D11a/D14a): the page cache's
 // bookkeeping and the fixed reservations of the sorts, the count aggregation
 // and the node adjacency buffer are checked together before step 1 reads any
-// input; only the input-driven token dictionary can exhaust the budget
-// later. Scratch files
+// input; only the token dictionary and the page table, which grow with the
+// input, can exhaust the budget later. Scratch files
 // (sort runs, the node spool) live under the target directory and are removed
 // on success and on failure. ctx is honoured between records, rounds and
 // steps.
@@ -132,8 +137,11 @@ const (
 // Errors of the bulk builder.
 var (
 	// ErrTargetNotEmpty reports a target that exists and is not an empty
-	// directory (a symbolic link included). Nothing was written.
+	// directory, or a symbolic link to one. Nothing was written.
 	ErrTargetNotEmpty = errors.New("bulk: build target is not an empty directory")
+	// ErrDataBeside is store.ErrDataBeside: the target holds no store, but the data of one
+	// stands beside it, left by a migration or a restore that was interrupted. Nothing was written.
+	ErrDataBeside = claimdir.ErrDataBeside
 	// ErrBuildBudget reports a memory budget too small for the build: the
 	// page cache, a sort buffer, the token dictionary or a single record does
 	// not fit (D11a/D14a). It wraps memtrack.ErrPoolExhausted.
@@ -143,6 +151,11 @@ var (
 	// node, a duplicate property key, an invalid token, value or weight, or
 	// an invalid index or constraint definition.
 	ErrInvalidInput = errors.New("bulk: invalid build input")
+	// ErrUnnamedCodec reports a build without the name of a codec: a store that the
+	// codec, which has a name, could not open afterwards. Pass the names in
+	// BuildOptions.Codecs, or set BuildOptions.UnnamedCodecs. It is reported before
+	// anything is read or written.
+	ErrUnnamedCodec = errors.New("bulk: codec without a name")
 	// ErrDuplicateKey reports two nodes with the same user key. It wraps
 	// ErrInvalidInput.
 	ErrDuplicateKey = fmt.Errorf("%w: duplicate user key", ErrInvalidInput)
@@ -322,6 +335,15 @@ type BuildOptions struct {
 	Statistics StatsBuilder
 	// Weight is the store's weight encoding (§9.2), fixed at creation.
 	Weight pagefile.WeightEncoding
+	// Codecs are the names of the codecs that encoded the node keys and the weights of
+	// the input (codec.Name), fixed at creation: the store opens only with codecs of
+	// these names, and the built-in codecs have one. Build fails with ErrUnnamedCodec
+	// when Key is empty, or Weight in a store with weights, unless UnnamedCodecs is set.
+	Codecs pagefile.CodecNames
+	// UnnamedCodecs states that a codec whose name is empty in Codecs has none. The
+	// store then opens only with a codec without a name, which nothing can tell from
+	// another one: the wrong codec reads the keys as other values, without an error.
+	UnnamedCodecs bool
 	// MemoryBytes bounds the build's memory: page cache, sort buffers and
 	// dictionaries; 0 selects DefaultBuildMemoryBytes.
 	MemoryBytes int64
@@ -329,11 +351,15 @@ type BuildOptions struct {
 	// pagefile.PageSize of at least MinBuildPageCacheBytes; 0 selects half
 	// of MemoryBytes.
 	PageCacheBytes int64
+	// WALBufferBytes is the buffer of the build's WAL, outside MemoryBytes, in
+	// [wal.MinBufferBytes, wal.MaxBufferBytes]; 0 selects wal.DefaultBufferBytes.
+	WALBufferBytes int64
 	// StatsSampleNodes is the size of the statistics sample; 0 selects
 	// DefaultStatsSampleNodes.
 	StatsSampleNodes int
 	// PreserveIDs keeps Node.ID and Rel.ID (migration, D5b, D6b) instead of
-	// assigning ids in stream order.
+	// assigning ids in stream order. A gap in the ids costs disk space: one page of 16 KiB
+	// for every 127 node ids or 255 relationship ids, used or not.
 	PreserveIDs bool
 	// FS is the filesystem of the target directory, the data files and the
 	// build's staging and scratch files; nil selects the operating system
@@ -367,12 +393,19 @@ type BuildStats struct {
 }
 
 // Build creates a paged store in dir from in. dir must be absent (it is
-// created, mode 0700, its parent must exist) or an empty directory. On
+// created, mode 0700, its parent must exist), an empty directory, or a
+// symbolic link to one. The root of a file system that holds lost+found is
+// not empty. On
 // success dir holds a committed paged store with an empty redo tail; on error
-// nothing Build created remains. See the file comment for the steps,
-// atomicity and resource rules.
+// nothing Build created remains, unless the clean-up fails too: the error then
+// says so, and an open refuses dir as an uncommitted creation. See the file
+// comment for the steps, atomicity and resource rules.
 //
-// Errors: ErrTargetNotEmpty, ErrInvalidInput (and ErrDuplicateKey), a
+// Build holds the lock of the store directory while it runs: a build into a
+// directory where another build runs, or whose store is open, fails with
+// wal.ErrWALLocked and changes nothing.
+//
+// Errors: wal.ErrWALLocked, ErrTargetNotEmpty, ErrDataBeside, ErrUnnamedCodec, ErrInvalidInput (and ErrDuplicateKey), a
 // *ConstraintViolationError, ErrBuildBudget, the input streams' errors, ctx's
 // error, and the data-file, page-cache, B+tree and WAL errors of the store
 // packages.
@@ -385,14 +418,15 @@ func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*Buil
 	if err != nil {
 		return nil, err
 	}
-	created, err := cfg.fs.prepareTarget(dir)
+	tgt, err := cfg.fs.prepareTarget(dir)
 	if err != nil {
 		return nil, err
 	}
-	b := &builder{dir: dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
+	defer tgt.lock.Unlock()
+	b := &builder{dir: tgt.dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
 	stats, err := b.run(ctx)
 	if err != nil {
-		if cerr := b.discard(created); cerr != nil {
+		if cerr := b.discard(&tgt); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 		return nil, err
@@ -407,8 +441,10 @@ type buildConfig struct {
 	logger      *slog.Logger
 	statistics  StatsBuilder
 	weight      pagefile.WeightEncoding
+	codecs      pagefile.CodecNames
 	memory      int64
 	cache       int64
+	walBuffer   int64
 	sortChunk   int
 	aggEntries  int
 	adjEntries  int
@@ -419,9 +455,9 @@ type buildConfig struct {
 // resolveOptions validates opts and applies the defaults.
 func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c := &buildConfig{
-		logger: opts.Logger, statistics: opts.Statistics, weight: opts.Weight,
+		logger: opts.Logger, statistics: opts.Statistics, weight: opts.Weight, codecs: opts.Codecs,
 		memory: opts.MemoryBytes, cache: opts.PageCacheBytes, sample: opts.StatsSampleNodes,
-		preserveIDs: opts.PreserveIDs,
+		preserveIDs: opts.PreserveIDs, walBuffer: opts.WALBufferBytes,
 	}
 	if c.logger == nil {
 		c.logger = slog.New(slog.DiscardHandler)
@@ -433,6 +469,17 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	c.fs = fsys
 	if !c.weight.Valid() {
 		return nil, fmt.Errorf("%w: invalid weight encoding", ErrInvalidInput)
+	}
+	if err := c.codecs.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+	if !opts.UnnamedCodecs {
+		switch {
+		case c.codecs.Key == "":
+			return nil, fmt.Errorf("%w: BuildOptions.Codecs.Key is empty (codec.Name gives it)", ErrUnnamedCodec)
+		case c.codecs.Weight == "" && c.weight.Kind != pagefile.WeightNone:
+			return nil, fmt.Errorf("%w: BuildOptions.Codecs.Weight is empty, and the store has weights (codec.Name gives it)", ErrUnnamedCodec)
+		}
 	}
 	if c.memory == 0 {
 		c.memory = DefaultBuildMemoryBytes
@@ -474,7 +521,7 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 // build's WAL until the commit rename and its scratch files. A target that
 // holds it without a WAL control file is a creation that never committed: the
 // store open refuses it (store.ErrUncommittedStore, sprint decision D572).
-const StagingDirName = ".bulk-build"
+const StagingDirName = pagefile.StagingDir
 
 // Names inside the target directory.
 const (
@@ -560,6 +607,7 @@ func (b *builder) publish() error {
 	if err := b.fs.syncWALDir(b.dir); err != nil {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
+	b.published = true // also when the rename fails: it may have been made all the same
 	if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(finalWAL)); err != nil {
 		return fmt.Errorf("bulk: publish WAL control file: %w", err)
 	}
@@ -567,26 +615,80 @@ func (b *builder) publish() error {
 		return fmt.Errorf("bulk: publish: sync store directory: %w", err)
 	}
 	// Committed. The staging directory holds only the lock file and empty
-	// scratch space now; failing to remove it leaves a harmless leftover.
+	// scratch space now. When it stays, the next open removes it.
 	if err := b.fs.dirs.RemoveAll(b.staging); err != nil {
 		b.log.Warn("bulk build: staging directory not removed", slog.String("dir", b.staging), slog.Any("error", err))
 	}
 	return nil
 }
 
-// discard removes everything the failed build created in b.dir, and b.dir
-// itself when the build created it.
-func (b *builder) discard(created bool) error {
-	if created {
-		return b.fs.dirs.RemoveAll(b.dir)
+// discardLost ends [builder.discard] when the name of the directory may be lost: the name must
+// be made anew before a store is acknowledged under it. A directory that the build has made
+// goes away with its mark, and the next creation makes another. Any other one is not the
+// build's to remove, so its mark stays, and the opens refuse it as an uncommitted creation.
+func (b *builder) discardLost(tgt *target, errs []error) error {
+	names, err := b.fs.dirs.ReadDir(b.dir)
+	others := slices.ContainsFunc(names, func(n string) bool {
+		return n != stagingDirName && n != filepath.Base(wal.LockPath(walBaseName))
+	})
+	if err == nil && tgt.created && len(errs) == 0 && !others {
+		err = claimdir.RemoveAside(b.fs.data, b.fs.dirs, b.dir)
 	}
+	return errors.Join(append(errs, err)...)
+}
+
+// discard removes everything the failed build created in b.dir, and b.dir
+// itself when the build created it and nobody else has put anything there. When something
+// cannot be removed, the staging directory stays too, and the store opens refuse the
+// directory as an uncommitted creation. When the control file cannot be taken back, or that not be
+// made durable, all files stay: the store is whole. The build
+// still holds the lock, and the directory was empty when it took it.
+func (b *builder) discard(tgt *target) error {
 	walPath := filepath.Join(b.dir, walBaseName)
 	var errs []error
-	for _, path := range []string{filepath.Join(b.dir, stagingDirName), filepath.Join(b.dir, pagefile.PagesDir),
-		filepath.Join(b.dir, pagefile.PagesTmpDir), wal.SegmentDir(walPath), wal.ControlPath(walPath)} {
-		if err := b.fs.dirs.RemoveAll(path); err != nil {
+	keep := func(err error) {
+		if err != nil {
 			errs = append(errs, err)
 		}
+	}
+	// A crash may cut this short, and an open must then still see a creation that never
+	// committed (§3.3). So the staging directory, which says so, goes last, when the rest is
+	// durably gone; and a control file that was already moved out goes back into it first
+	// (rmp #4044).
+	if b.published {
+		err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(filepath.Join(b.staging, walBaseName)))
+		if err != nil {
+			err = b.fs.dirs.RemoveAll(wal.ControlPath(walPath)) // the build has failed: the store must not open
+		}
+		if err == nil {
+			err = b.fs.syncWALDir(b.dir)
+		}
+		// While the control file is there, or a power failure could bring it back, nothing else
+		// goes, or an open would report a damaged store (rmp #4150).
+		if err != nil {
+			return fmt.Errorf("bulk: remove the failed build: its files stay in %s: %w", b.dir, err)
+		}
+	}
+	for _, path := range []string{wal.SegmentDir(walPath), filepath.Join(b.dir, pagefile.PagesDir), filepath.Join(b.dir, pagefile.PagesTmpDir)} {
+		keep(b.fs.dirs.RemoveAll(path))
+	}
+	keep(b.fs.data.SyncDir(b.dir))
+	if b.nameLost {
+		return b.discardLost(tgt, errs)
+	}
+	if len(errs) == 0 {
+		keep(b.fs.dirs.RemoveAll(b.staging))
+	}
+	if tgt.madeLock {
+		if err := b.fs.data.Remove(wal.LockPath(walPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if tgt.created && len(errs) == 0 {
+		if names, err := b.fs.dirs.ReadDir(b.dir); err != nil || len(names) != 0 {
+			return err
+		}
+		return b.fs.data.Remove(b.dir)
 	}
 	return errors.Join(errs...)
 }

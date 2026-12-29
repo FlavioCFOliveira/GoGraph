@@ -8,6 +8,7 @@ package snapstream
 // Layer: short.
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -36,7 +37,7 @@ func TestRegisterAndOpen(t *testing.T) {
 	errSentinel := errors.New("sentinel")
 	var gotFS any
 	var gotDir string
-	Register(func(fsys any, dir string) (Source, error) {
+	Register(func(_ context.Context, fsys any, dir string) (Source, error) {
 		gotFS, gotDir = fsys, dir
 		return nil, errSentinel
 	})
@@ -63,6 +64,6 @@ func TestRegisterAndOpen(t *testing.T) {
 	}
 
 	mustPanic("second Register", "called twice", func() {
-		Register(func(any, string) (Source, error) { return nil, nil })
+		Register(func(context.Context, any, string) (Source, error) { return nil, nil })
 	})
 }

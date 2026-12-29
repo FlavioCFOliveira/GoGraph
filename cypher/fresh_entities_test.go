@@ -11,7 +11,7 @@ import (
 // TestWrittenEntities_Recorded checks who pays: a statement that only creates with
 // CREATE records nothing, so its values are never compared. A read-only one has no reader at all.
 func TestWrittenEntities_Recorded(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := carrierEngine(t)
 	for _, c := range []struct {
 		query string

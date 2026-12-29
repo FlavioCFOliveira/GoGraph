@@ -22,9 +22,9 @@
 // expand are switched by cypher.EngineOptions.
 //
 // What openCypher does not settle is not judged by the reference: a shortest path
-// from a node to itself (its operators are only compared with each other). A
-// lower bound above 1 is refused by the front end. The package holds test files
-// only: no exported API.
+// from a node to itself without a condition (its operators are only compared with
+// each other; one with a condition is judged, rmp #4137). A lower bound above 1 is
+// refused by the front end. The package holds test files only: no exported API.
 //
 // # Concurrency contract
 //

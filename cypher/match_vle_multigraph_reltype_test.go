@@ -69,6 +69,7 @@ func collectSingleHopVLE(t *testing.T, eng *cypher.Engine, query string) []relRo
 // parallel edge is a distinct relationship under relationship-uniqueness, so the
 // VLE yields one path per edge.
 func TestVLE_ParallelEdges_ReverseHop_PerInstanceType(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -112,6 +113,7 @@ func TestVLE_ParallelEdges_ReverseHop_PerInstanceType(t *testing.T) {
 // property on a reverse / undirected variable-length hop. A coalesced bug would
 // give both paths the same merged w.
 func TestVLE_ParallelEdges_PerInstanceProperty(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -149,6 +151,7 @@ func TestVLE_ParallelEdges_PerInstanceProperty(t *testing.T) {
 // undirected variable-length hop. A 2-edge test could pass under a first/last
 // rule; a 3-edge test cannot.
 func TestVLE_ParallelEdges_ThreeWayParallel_ReverseHop(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,

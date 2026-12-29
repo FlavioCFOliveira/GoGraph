@@ -25,6 +25,12 @@ package paged
 // #3752 DECISION). The drop writes one SCHEMA version per definition, so its
 // undo and WAL are bounded by the schema's size.
 //
+// A CREATE that fails while the store is open drops its definition itself. When that
+// drop fails too, for example because an open snapshot keeps the commit-status rings
+// full, the definition joins the list, and every later schema statement drops the
+// list first (rmp #4038). Until then writers maintain its index, and a constraint
+// stays in force. These drops are not refused for undo space.
+//
 // Prior art: Neo4j re-populates an index interrupted by a crash and keeps a
 // failed population as a FAILED index until dropped; there CREATE INDEX is
 // acknowledged when its schema transaction commits and the population is
@@ -35,6 +41,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -50,7 +57,12 @@ const PlannerStatsAccountName = "planner-statistics"
 // metricResumeDropped counts the unacknowledged definitions an open dropped.
 const metricResumeDropped = "paged.schema.resume.dropped"
 
-// populatingDef is one definition [Components.Start] loaded POPULATING.
+// metricLeftoverFailures counts the failed attempts of a schema statement to drop the
+// definitions of earlier CREATEs that failed.
+const metricLeftoverFailures = "paged.schema.leftover.drop_failures"
+
+// populatingDef is one definition [Components.Start] loaded POPULATING, or that a failed
+// CREATE left so.
 type populatingDef struct {
 	id uint32
 }
@@ -79,13 +91,22 @@ func (g *Graph[N, W]) PlannerStatsAccount() (*memtrack.Account, error) {
 	return g.statsAcct, g.statsAcctErr
 }
 
+// unackedCount returns the number of listed definitions.
+func (g *Graph[N, W]) unackedCount() int {
+	g.unackedMu.Lock()
+	defer g.unackedMu.Unlock()
+	return len(g.unacked)
+}
+
 // DropUnacknowledgedSchema drops, in one write transaction, every schema
-// definition [Components.Start] found POPULATING (see the file comment) and
-// returns once that transaction is committed and visible, so no later
+// definition [Components.Start] found POPULATING, or that a failed CREATE could not
+// drop (see the file comment), and returns once that transaction is committed and visible, so no later
 // snapshot lists them. The store opens call it before they return the store
 // to their caller ([OpenInMemory], OpenInMemoryDir, store.OpenPagedCtx); a
 // caller that builds the graph itself with [New] calls it before it serves
-// any statement. With nothing to drop it returns after one length check.
+// any statement. [Graph.CreateIndex] and [Graph.CreateConstraint] call it first, and
+// so does a Cypher schema statement. With nothing to drop it returns after one length
+// check.
 //
 // An error leaves every listed definition POPULATING on disk, for the next
 // open to drop, and the open must fail: the store would otherwise list the
@@ -96,15 +117,25 @@ func (g *Graph[N, W]) PlannerStatsAccount() (*memtrack.Account, error) {
 // (rmp #3752 F5). Safe for concurrent use; after a success later calls do
 // nothing.
 func (g *Graph[N, W]) DropUnacknowledgedSchema(ctx context.Context) error {
+	if g.unackedCount() == 0 {
+		return nil
+	}
+	select {
+	case g.unackedTurn <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("paged: drop unacknowledged schema definitions: %w", ctx.Err())
+	}
+	defer func() { <-g.unackedTurn }()
 	g.unackedMu.Lock()
-	defer g.unackedMu.Unlock()
-	defs := g.unacked
+	defs := slices.Clone(g.unacked) // another failed CREATE may append meanwhile
+	g.unackedMu.Unlock()
 	if len(defs) == 0 {
 		return nil
 	}
 	var dropped uint64
 	drop := func(tx *Tx[N, W]) error {
 		dropped = 0
+		tx.pastLimit = true
 		for _, d := range defs {
 			def, ok, err := g.c.Schema.Committed(ctx, d.id)
 			if err != nil {
@@ -134,7 +165,9 @@ func (g *Graph[N, W]) DropUnacknowledgedSchema(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("paged: drop %d unacknowledged schema definitions: %w", len(defs), err)
 	}
-	g.unacked = nil
+	g.unackedMu.Lock()
+	g.unacked = g.unacked[len(defs):]
+	g.unackedMu.Unlock()
 	if dropped > 0 {
 		cmetrics.IncCounter(metricResumeDropped, dropped)
 	}

@@ -90,14 +90,6 @@ func readDirPage(ctx context.Context, read pageReader, page uint64, img *[pagefi
 		return fmt.Errorf("recovery: read undo directory page %d: %w", page, err)
 	}
 	hw := [4]uint64{img[0], img[1], img[2], img[3]}
-	if hw == ([4]uint64{}) {
-		for _, w := range img[4:] {
-			if w != 0 {
-				return fmt.Errorf("%w: undo directory page %d holds entries without a header", ErrPagedCorrupt, page)
-			}
-		}
-		return nil
-	}
 	if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != page-undo.DirFirstPage {
 		return fmt.Errorf("%w: undo directory page %d has a wrong type or owner", ErrPagedCorrupt, page)
 	}

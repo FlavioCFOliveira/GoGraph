@@ -26,6 +26,7 @@ const q055Filter3352 = "(c2.signingDate > c1.signingDate OR (c2.signingDate = c1
 // TestRowTypedPredicate_OrNotInChunkGrammar pins that the chunk evaluator,
 // whose verdict does not carry NULL, never parses the row-only shapes.
 func TestRowTypedPredicate_OrNotInChunkGrammar(t *testing.T) {
+	t.Parallel()
 	schema := map[string]int{"n": 0, "m": 1}
 	for _, src := range []string{"n.k = 1 OR n.k = 2", "n.k > m.k", "n.d = m.d"} {
 		if _, ok := parseTypedPredicate(wherePredicate(t, src), schema, nil, funcs.DefaultRegistry, &buildOpts{}, true, false); ok {

@@ -26,6 +26,7 @@ import (
 // the exact failure mode the AC describes (an unbounded MATCH on a large graph),
 // reproduced at small scale via the public knob.
 func TestEngine_ResultRowCap_TripsBoundedError(t *testing.T) {
+	t.Parallel()
 	const (
 		nodes = 20
 		cap   = 5
@@ -58,6 +59,7 @@ func TestEngine_ResultRowCap_TripsBoundedError(t *testing.T) {
 // MATCH over a handful of nodes returns every row with no error. This is the
 // guard that the default is high enough for the TCK and the examples.
 func TestEngine_ResultRowCap_DefaultAllowsSmallResult(t *testing.T) {
+	t.Parallel()
 	const nodes = 7
 	g := newGraph(t, nodes)
 	eng := cypher.NewEngine(g) // default cap
@@ -86,6 +88,7 @@ func TestEngine_ResultRowCap_DefaultAllowsSmallResult(t *testing.T) {
 // error. Without the opt-out the same node count under a low cap errors (see
 // TestEngine_ResultRowCap_TripsBoundedError); here the sentinel removes it.
 func TestEngine_ResultRowCap_UnlimitedOptOut(t *testing.T) {
+	t.Parallel()
 	const nodes = 50
 	g := newGraph(t, nodes)
 	eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{

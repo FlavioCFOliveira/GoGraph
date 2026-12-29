@@ -330,25 +330,10 @@ func fnNodes(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
-	switch v := args[0].(type) {
-	case expr.PathValue:
-		result := make(expr.ListValue, len(v.Nodes))
-		for i, n := range v.Nodes {
-			result[i] = n
-		}
-		return result, nil
-	case expr.ListValue:
-		// VarLengthExpand encodes named paths as a flat alternating
-		// list [node, rel, node, rel, ..., node]. Extract every even
-		// index. A purely-edge or purely-node list still works:
-		// elements that are not NodeValue are silently skipped.
-		result := make(expr.ListValue, 0, (len(v)+1)/2)
-		for i, e := range v {
-			if i%2 == 0 {
-				if _, ok := e.(expr.NodeValue); ok {
-					result = append(result, e)
-				}
-			}
+	if p, ok := args[0].(expr.PathValue); ok {
+		result := make(expr.ListValue, len(p.Nodes))
+		for i, x := range p.Nodes {
+			result[i] = x
 		}
 		return result, nil
 	}
@@ -362,24 +347,10 @@ func fnRelationships(args []expr.Value) (expr.Value, error) {
 	if expr.IsNull(args[0]) {
 		return expr.Null, nil
 	}
-	switch v := args[0].(type) {
-	case expr.PathValue:
-		result := make(expr.ListValue, len(v.Relationships))
-		for i, r := range v.Relationships {
-			result[i] = r
-		}
-		return result, nil
-	case expr.ListValue:
-		// VarLengthExpand encodes named paths as a flat alternating
-		// list [node, rel, node, rel, ..., node]. Extract every odd
-		// index that is a relationship.
-		result := make(expr.ListValue, 0, len(v)/2)
-		for i, e := range v {
-			if i%2 == 1 {
-				if _, ok := e.(expr.RelationshipValue); ok {
-					result = append(result, e)
-				}
-			}
+	if p, ok := args[0].(expr.PathValue); ok {
+		result := make(expr.ListValue, len(p.Relationships))
+		for i, x := range p.Relationships {
+			result[i] = x
 		}
 		return result, nil
 	}
@@ -927,7 +898,7 @@ func fnTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "trim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimSpace(string(sv))), nil
+	return partOf(sv, strings.TrimSpace(string(sv))), nil
 }
 
 func fnLTrim(args []expr.Value) (expr.Value, error) {
@@ -941,7 +912,7 @@ func fnLTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "ltrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
+	return partOf(sv, strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnRTrim(args []expr.Value) (expr.Value, error) {
@@ -955,7 +926,7 @@ func fnRTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "rtrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
+	return partOf(sv, strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnToUpper(args []expr.Value) (expr.Value, error) {
@@ -1067,6 +1038,17 @@ func fnReplace(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(strings.ReplaceAll(original, search, replace)), nil
 }
 
+// partOf returns part, a substring of whole, as a value. It copies a part that is much
+// shorter: a substring keeps the memory of the whole string, and the accounts of memory
+// count a value with its own length (rmp #4123).
+func partOf(whole expr.StringValue, part string) expr.StringValue {
+	const slack = 32 // bytes that a part may keep without being counted
+	if len(whole)-len(part) > slack {
+		part = strings.Clone(part)
+	}
+	return expr.StringValue(part)
+}
+
 // checkReplaceBudget bounds the worst-case output of strings.ReplaceAll BEFORE
 // it allocates, returning a typed [expr.EvalError] (NumberOutOfRange) when the
 // output would exceed maxReplaceOutputBytes. All arithmetic is overflow-safe
@@ -1127,7 +1109,7 @@ func fnSplit(args []expr.Value) (expr.Value, error) {
 	parts := strings.Split(original, delim)
 	result := make(expr.ListValue, len(parts))
 	for i, p := range parts {
-		result[i] = expr.StringValue(p)
+		result[i] = partOf(expr.StringValue(original), p)
 	}
 	return result, nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,13 @@ type WALGate interface {
 	EnsureDurable(lsn uint64) error
 }
 
+// durableLog is implemented by a [WALGate] that knows how far the log is durable
+// (*wal.Writer). The Pager then refuses a page that is newer than the log.
+type durableLog interface {
+	// DurablePos is the durable end of the log, one atomic load.
+	DurablePos() int64
+}
+
 // DefaultMaxConcurrentIO is the default bound on concurrent data-file reads
 // and writes of a Pager: the queue depth measured on Darwin with F_NOCACHE
 // (8 workers, 22 125 IOPS cold vs 2 372 at QD1; task 3384 FINDING 4197).
@@ -75,6 +83,8 @@ var ErrFailed = fmt.Errorf("pagecache: page I/O failed; store stopped: %w", page
 //
 // A PagerConfig is a plain value; NewPager does not retain it.
 type PagerConfig struct {
+	// StoreID is the id of the store; page checksums start from it.
+	StoreID uint64
 	// Arena is the frame memory; its page size must equal pagefile.PageSize.
 	Arena *Arena
 	// Frames is the frame metadata of Arena (same frame count).
@@ -107,7 +117,9 @@ type PagerConfig struct {
 //     (3390 C8). No other latch is held across the read.
 //   - every read is verified under the filling exclusive latch: an all-zero
 //     page is a valid empty page; otherwise CRC32C and §4.4 structure, and a
-//     failure fail-stops the Pager ([ErrFailed]) (3392 R8);
+//     failure fail-stops the Pager ([ErrFailed]) (3392 R8). So does a page
+//     whose LSN is past the durable end of the log, which write-back never
+//     leaves (rmp #3992);
 //   - [Pager.NewPage] binds a zeroed frame without reading the file and
 //     returns it exclusively latched (PostgreSQL RBM_ZERO_AND_LOCK,
 //     xlogutils.c:388-400, REL_18_7): the page allocator and redo of full-page
@@ -148,7 +160,12 @@ type Pager struct {
 	pages  *PageTable
 	files  [pagefile.FileKindUndo + 1]pagefile.File
 	source FrameSource
+	seed   pagefile.Seed
+	// bounds holds, per file kind, the meta slot that says which pages must have been
+	// written (pagefile.MustBeWritten). It is 0 until redo has run, and only grows.
+	bounds [pagefile.FileKindUndo + 1]atomic.Uint64
 	wal    WALGate
+	log    durableLog // wal, when it implements it; nil otherwise
 
 	scratch *Arena      // one page per I/O slot
 	slots   chan uint32 // I/O admission limiter: free scratch slots
@@ -158,6 +175,7 @@ type Pager struct {
 	acctBytes int64
 
 	failed atomic.Pointer[error]
+	closed atomic.Bool
 
 	stats pagerCounters
 	hits  stripedCounter
@@ -218,8 +236,11 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		pages:  cfg.Pages,
 		source: cfg.Source,
 		wal:    cfg.WAL,
+		seed:   pagefile.SeedOf(cfg.StoreID),
 		acct:   cfg.Acct,
 	}
+	p.log, _ = cfg.WAL.(durableLog) // nil without the position
+	cfg.Frames.arena = cfg.Arena
 	for k, f := range cfg.Files {
 		if !k.Valid() || f == nil {
 			return nil, fmt.Errorf("%w: data file %s", ErrInvalidConfig, k)
@@ -250,17 +271,26 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 	return p, nil
 }
 
-// Close releases the scratch buffers and their budget reservation. It is
-// idempotent. The caller guarantees no other Pager method runs during or
-// after Close.
+// Close ends the pager and returns its budget reservation. It is idempotent. A
+// goroutine that did not end in time may still be inside a method: its scratch
+// buffer stays valid (see [Arena.Close]), and a read or a write that fails because
+// the files were closed after the pager reports [ErrClosed], not a failure of the
+// store.
 func (p *Pager) Close() error {
-	if p.scratch == nil {
+	if p.closed.Swap(true) {
 		return nil
 	}
-	err := p.scratch.Close()
-	p.scratch = nil
 	p.releaseAcct()
-	return err
+	return p.scratch.Close()
+}
+
+// closedErr returns an error wrapping [ErrClosed] when err is that of a file which
+// was closed with the pager, and nil otherwise.
+func (p *Pager) closedErr(err error) error {
+	if p.closed.Load() && errors.Is(err, os.ErrClosed) {
+		return fmt.Errorf("%w: %w", ErrClosed, err)
+	}
+	return nil
 }
 
 func (p *Pager) releaseAcct() {
@@ -288,6 +318,9 @@ func (p *Pager) Fail(cause error) error { return p.fail(cause) }
 
 // fail records the first fail-stop cause and returns the Pager's error.
 func (p *Pager) fail(cause error) error {
+	if err := p.closedErr(cause); err != nil {
+		return err
+	}
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
 	p.failed.CompareAndSwap(nil, &e)
 	return p.Err()
@@ -302,7 +335,35 @@ func (p *Pager) file(k pagefile.FileKind, page uint64) (pagefile.File, Binding, 
 	if page > MaxPageNo {
 		return nil, Unbound, fmt.Errorf("%w: %s page %d", ErrPageOutOfRange, k, page)
 	}
+	if page >= nearPages && !p.pages.covers(uint8(k), page) {
+		if err := p.checkFar(k, page); err != nil {
+			return nil, Unbound, err
+		}
+	}
 	return p.files[k], MakeBinding(uint8(k), page), nil
+}
+
+// nearPages is the number of pages of a data file that may be asked for whatever the size of
+// the file: 256 GiB, whose page-table directory takes 32 KiB.
+const nearPages = 1 << 24
+
+// checkFar refuses a page far past the end of data file k. A page number comes from another
+// page, whose checksum does not prove that this store wrote it, and the directory of the
+// page table grows with the highest page asked for: one crafted number would take up to
+// 1 TiB (rmp #4052). The file may be behind the pages of a running store, which grow it as
+// they are written, but not by several times its size.
+func (p *Pager) checkFar(k pagefile.FileKind, page uint64) error {
+	fi, err := p.files[k].Stat()
+	if err != nil {
+		if cerr := p.closedErr(err); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("pagecache: size of %s: %w: %w", k, pagefile.ErrIOFailure, err)
+	}
+	if page/4 < nearPages/4+uint64(max(fi.Size(), 0))/pagefile.PageSize {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrPageOutOfRange, &pagefile.CorruptError{File: k, Page: page, Reason: "page number far past the end of the file"})
 }
 
 // acquireSlot takes an I/O slot, waiting while every slot is in use.
@@ -458,6 +519,9 @@ func (p *Pager) ReadResident(k pagefile.FileKind, page uint64, head []uint64, fi
 // held: the wait never lands on a frame eviction gave to another page (sprint
 // 382 task 3436, FINDING 4651). Under a [TryOnly] context a held latch fails
 // with [ErrWouldBlock]. Errors are those of [Pager.Fault] and ctx's.
+//
+// A method of ctx may panic here, and the caller may hold other latches: a
+// section that holds a latch releases it in a deferred call (rmp #3969).
 func (p *Pager) LatchExclusive(ctx context.Context, k pagefile.FileKind, page uint64) (uint32, error) {
 	// Checked once per call: the fault below does not check ctx on a hit, and
 	// write loops (chain writes, tree retirement, page reclamation) observe
@@ -521,42 +585,65 @@ func (p *Pager) fault(ctx context.Context, k pagefile.FileKind, page uint64, r *
 		if err := ctx.Err(); err != nil {
 			return UnmappedFrame, err
 		}
-		f, slot, err := p.acquire(ctx, r)
+		f, filled, err := p.faultMiss(ctx, file, k, page, b, r)
 		if err != nil {
 			return UnmappedFrame, err
 		}
-		// FILLING before the page-table entry is visible: a concurrent
-		// faulter that finds the entry waits for this fill
-		// ([FrameTable.Holds]) instead of spinning on a FREE frame.
-		p.frames.SetFrameState(f, FrameFilling)
-		got, installed, err := p.pages.Bind(fileIdx, page, f)
-		if err != nil {
-			p.drop(f, r, slot)
-			return UnmappedFrame, err
-		}
-		if !installed {
+		if !filled {
 			// A concurrent fault of the same page won: share its read.
-			p.drop(f, r, slot)
-			if err := p.frames.WaitUnlockedBound(ctx, got, b); err != nil {
+			if err := p.frames.WaitUnlockedBound(ctx, f, b); err != nil {
 				return UnmappedFrame, err
 			}
 			continue
 		}
-		if err := p.fill(ctx, f, file, k, page); err != nil {
-			p.pages.Unbind(fileIdx, page, f)
-			p.drop(f, r, slot)
-			return UnmappedFrame, err
-		}
-		p.frames.Bind(f, b)
-		p.frames.SetFrameState(f, FrameBound)
-		p.touch(f, r)
-		p.frames.ExclusiveRelease(f)
-		p.stats.faults.Add(1)
-		if r != nil {
-			r.put(slot, f, b)
-		}
 		return f, nil
 	}
+}
+
+// faultMiss reads page of data file k, not resident, into a frame of ring r or
+// of the default strategy, and returns the frame. filled is false when a
+// concurrent fault installed the page first: f is then that fault's frame. The
+// frame taken for the read goes back on every other outcome, a panic of ctx
+// included.
+func (p *Pager) faultMiss(ctx context.Context, file pagefile.File, k pagefile.FileKind, page uint64, b Binding, r *Ring) (f uint32, filled bool, err error) {
+	f, slot, err := p.acquire(ctx, r)
+	if err != nil {
+		return UnmappedFrame, false, err
+	}
+	fileIdx := uint8(k)
+	bound := false
+	defer func(mine uint32) {
+		if filled {
+			return
+		}
+		if bound {
+			p.pages.Unbind(fileIdx, page, mine)
+		}
+		p.drop(mine, r, slot)
+	}(f)
+	// FILLING before the page-table entry is visible: a concurrent
+	// faulter that finds the entry waits for this fill
+	// ([FrameTable.Holds]) instead of spinning on a FREE frame.
+	p.frames.SetFrameState(f, FrameFilling)
+	got, bound, err := p.pages.Bind(fileIdx, page, f)
+	if err != nil {
+		return UnmappedFrame, false, err
+	}
+	if !bound {
+		return got, false, nil
+	}
+	if err := p.fill(ctx, f, file, k, page); err != nil {
+		return UnmappedFrame, false, err
+	}
+	p.frames.Bind(f, b)
+	p.frames.SetFrameState(f, FrameBound)
+	p.touch(f, r)
+	p.frames.ExclusiveRelease(f)
+	p.stats.faults.Add(1)
+	if r != nil {
+		r.put(slot, f, b)
+	}
+	return f, true, nil
 }
 
 // fill reads page of file k into frame f, which the caller holds exclusively
@@ -579,6 +666,9 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	}
 	n, err := file.ReadAt(dst, int64(page)*pagefile.PageSize) //nolint:gosec // G115: page <= MaxPageNo (2^48-1), so the offset is below 2^62.
 	if err != nil && !errors.Is(err, io.EOF) {
+		if cerr := p.closedErr(err); cerr != nil {
+			return cerr
+		}
 		return fmt.Errorf("pagecache: read %s page %d: %w: %w", k, page, pagefile.ErrIOFailure, err)
 	}
 	p.stats.pagesRead.Add(1)
@@ -586,10 +676,16 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	// a torn extension is then caught by its checksum.
 	clear(dst[n:])
 	img := (*[pagefile.PageSize]byte)(dst)
-	empty, err := pagefile.VerifyCRC(img, page, k)
+	empty, err := pagefile.VerifyCRC(img, page, k, p.seed)
 	if err != nil {
 		p.stats.checksumFailures.Add(1)
 		return p.fail(err)
+	}
+	if bound := p.bounds[k].Load(); empty && bound != 0 && pagefile.MustBeWritten(k, page, bound) {
+		// The page was initialised in the record that raised the bound, and no write-back
+		// of it can hold zeros (§1.8).
+		p.stats.checksumFailures.Add(1)
+		return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is all-zero, but it was written: the file has lost it"})
 	}
 	if !empty {
 		h, err := pagefile.DecodeHeader(img[:])
@@ -600,11 +696,34 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 			p.stats.checksumFailures.Add(1)
 			return p.fail(err)
 		}
+		// Write-back forces the log up to the page's LSN first, so a page on disk is
+		// never newer than the durable log, unless the log lost its end (rmp #3992).
+		// Its changes could then belong to a transaction nothing else knows.
+		if p.log != nil && h.LSN > uint64(p.log.DurablePos()) { //nolint:gosec // G115: log positions are non-negative
+			return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is newer than the end of the write-ahead log: the log has lost its last records"})
+		}
 	}
 	if raceBuild {
 		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
 	}
 	return nil
+}
+
+// Bound returns the value given to [Pager.RaiseBound] for data file k.
+func (p *Pager) Bound(k pagefile.FileKind) uint64 { return p.bounds[k].Load() }
+
+// RaiseBound tells the Pager that the meta slot pagefile.BoundSlot(k) of data file k holds
+// v. From then on a page that the slot covers and that reads as zeros is corruption. The
+// caller has logged the record that raised the slot and initialised the pages, or redo has
+// run. The bound never goes down.
+func (p *Pager) RaiseBound(k pagefile.FileKind, v uint64) {
+	b := &p.bounds[k]
+	for {
+		cur := b.Load()
+		if v <= cur || b.CompareAndSwap(cur, v) {
+			return
+		}
+	}
 }
 
 // NewPage binds page of data file k to a zeroed frame without reading the
@@ -778,7 +897,7 @@ func (p *Pager) writeBack(ctx context.Context, f uint32, wait bool) error {
 	}
 	img := (*[pagefile.PageSize]byte)(p.scratch.Frame(slot))
 	if !pagefile.IsZeroPage(img) { // an empty page carries no checksum (§1.8)
-		pagefile.SetCRC(img, page, k)
+		pagefile.SetCRC(img, page, k, p.seed)
 	}
 	wrote, err := p.writeOrdered(f, ticket, file, img, k, page)
 	if err != nil || !wrote {

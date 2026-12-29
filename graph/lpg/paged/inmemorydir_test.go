@@ -16,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -47,6 +48,7 @@ func bulkIntStore(t *testing.T, dir string, n int) {
 		},
 	}
 	if _, err := bulk.Build(context.Background(), dir, in, bulk.BuildOptions{
+		Codecs: pagefile.CodecNames{Key: "gograph/varint", Weight: "gograph/varint"},
 		Weight: weight, MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes,
 	}); err != nil {
 		t.Fatalf("bulk.Build: %v", err)

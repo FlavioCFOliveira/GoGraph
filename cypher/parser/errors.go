@@ -22,8 +22,16 @@ type SemaError struct {
 	Pos ast.Position
 }
 
+// maxSemaMessage is the length of Message from which Error adds nothing to it. The visitor
+// puts the error of a rule into the message of the rule around it, some 15 times for each
+// bracket, so the error of a deep statement would be copied as often as it is long.
+const maxSemaMessage = 4 << 10
+
 // Error implements the error interface.
 func (e *SemaError) Error() string {
+	if len(e.Message) > maxSemaMessage {
+		return e.Message
+	}
 	return fmt.Sprintf("sema error at %s in rule %q: %s", e.Pos, e.Rule, e.Message)
 }
 
@@ -41,7 +49,12 @@ type ParseError struct {
 	// Line and Column of the first problematic token (1-based line, 0-based column).
 	Line   int
 	Column int
+
+	cause error // what Unwrap returns: nil, or ErrTooComplex
 }
+
+// Unwrap returns [ErrTooComplex] for a statement over a limit and nil for a syntax error.
+func (e *ParseError) Unwrap() error { return e.cause }
 
 // Error returns a human-readable description of the syntax error.
 //

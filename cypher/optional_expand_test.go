@@ -35,6 +35,7 @@ func buildIsolated(tb testing.TB, names ...string) (*lpg.Graph[string, float64],
 // TestOptionalExpand_AllIsolated verifies that OPTIONAL MATCH over a graph with
 // no edges emits one NULL-extended row per node.
 func TestOptionalExpand_AllIsolated(t *testing.T) {
+	t.Parallel()
 	_, eng := buildIsolated(t, "a", "b", "c")
 	ctx := context.Background()
 
@@ -69,6 +70,7 @@ func TestOptionalExpand_AllIsolated(t *testing.T) {
 // TestOptionalExpand_MixedConnectivity verifies mixed null / non-null semantics:
 // "a"→"b" exist, "c" is isolated.
 func TestOptionalExpand_MixedConnectivity(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	for _, n := range []string{"a", "b", "c"} {
 		if err := g.AddNode(n); err != nil {

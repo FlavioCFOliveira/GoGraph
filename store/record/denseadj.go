@@ -19,17 +19,13 @@ import (
 const (
 	// denseRecordCredits is the WAL credit of one dense WRITE record (leaf
 	// page and undo tail), taken holding no latch (§15.1, 3390 C8).
-	denseRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+	denseRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 	// denseCreateAttempts bounds the sub-tree creations an insert retries
 	// when purge drops an empty sub-tree under it.
 	denseCreateAttempts = 3
 	// adjWriteAttempts bounds the restarts of an adjacency write whose type
 	// became dense between the placement read and the node write.
 	adjWriteAttempts = 4
-	// denseWalkMax bounds the versions of one in-flight writer an inserter
-	// steps over to find the committed node version; past it the insert is
-	// refused as a conflict, which a retry resolves.
-	denseWalkMax = 4096
 	// maxMovedEntries bounds the inline entries one node write moves dense:
 	// every entry of a body of MaxNodeBodyBytes.
 	maxMovedEntries = MaxNodeBodyBytes / InlineEntryBytes
@@ -128,7 +124,7 @@ func (l *denseLog) LogLeaf(c pagecache.PageChange) error {
 }
 
 // AdjWrite is the per-transaction working memory of the adjacency writes of
-// [DenseStore]: the node write, the undo read buffer, the moved entries and
+// [DenseStore]: the node write, the moved entries and
 // the WAL credits. It is about 120 KiB; a transaction keeps one and reuses it.
 //
 // An AdjWrite is owned by the goroutine of its transaction; it is not safe for
@@ -140,12 +136,18 @@ type AdjWrite struct {
 	Claim NodeClaim
 	// Degrees receives the dense degree counter changes; required.
 	Degrees DegreeDeltas
+	// StartTS is the snapshot the transaction reads at, the one Claim rules against.
+	StartTS uint64
 	// CID is the write sequence of this write inside the transaction; every
 	// record of one adjacency write carries it.
 	CID uint32
+	// Seen is what the transaction has learnt about the nodes it writes to; nil keeps nothing.
+	Seen *DenseSeen
+	// Bufs lends the buffer a walk of the versions of a node needs; nil allocates one.
+	Bufs VisBuffers
 
 	node       NodeWrite
-	undoBuf    undo.ReadBuffer
+	placed     versionID // see denseHere
 	credits    wal.Credits
 	log        denseLog
 	adjAlt     []byte
@@ -158,6 +160,11 @@ type AdjWrite struct {
 	img        [8]byte
 	blockStamp uint64
 	newInline  bool
+}
+
+// snapshot returns the snapshot of the transaction, with every write of its own.
+func (w *AdjWrite) snapshot() mvcc.Snapshot {
+	return mvcc.Snapshot{StartTS: w.StartTS, TxID: w.Tx.TxID(), CID: mvcc.AllOwnWrites}
 }
 
 // check validates the caller-set fields.
@@ -223,92 +230,190 @@ func (s *DenseStore) copyStamp(node, stamp, own uint64) (uint64, error) {
 	return 0, fmt.Errorf("%w: node %d", mvcc.NewConflict(mvcc.StoreAdjacency, stamp, 0, own), node)
 }
 
-// denseHere reports whether type t of node is dense for w's transaction: t is
-// dense in the newest version and that version is committed or the
-// transaction's own, or t is dense in the committed version an in-flight
-// writer replaced (dense never reverts to sparse, so committed-dense is
-// permanent). The node's newest record must be read into w.node.cur. A type
-// dense only in another transaction's in-flight version is a conflict. It
-// returns errRetry when the in-flight write may have been rolled back while the
-// run of the version it replaced was read ([NodeStore.VersionBody]).
+// VisBuffers lends version buffers for one walk each. Return takes back what Lend gave. It
+// is safe for concurrent use.
+type VisBuffers interface {
+	Lend() (b *VisBuffer, charged bool)
+	Return(b *VisBuffer, charged bool)
+}
+
+// DenseSeen is what one transaction has learnt about the dense types it wrote to: for a type
+// at a node, the node version down from which the walk of [DenseStore.denseHere] was good. A
+// later write walks the versions above it only, so each is read once, however many
+// relationships the transaction adds to a node that others keep changing. The zero value is
+// empty.
+//
+// A DenseSeen belongs to its transaction, and is not safe for concurrent use.
+type DenseSeen struct {
+	// most is the largest number of entries at has held.
+	most int
+	at   map[denseSeenKey]versionID
+}
+
+type denseSeenKey struct {
+	node uint64
+	t    uint32
+}
+
+// versionID names one version of a node newer than the snapshot of the transaction that
+// keeps it. The zero value names none.
+//
+// The undo pointer alone names a version that was committed: the horizon retains its undo
+// record until the transaction ends. The undo page of a version that was in flight can be
+// used again after its rollback, so its writer's stamp belongs to the name. Txids are never
+// used again, and a transaction in flight takes no write back but by its rollback, so it
+// never uses an undo pointer twice. Several writes of one statement can share a version and
+// its pointer, but never a delete stamp, which has an undo record of its own
+// ([NodeStore] merges none).
+type versionID struct {
+	ptr   undo.Ptr
+	stamp uint64 // the raw stamp of a version in flight, 0 for a committed one
+}
+
+// is reports whether h is the header of the version v names. A version that was in flight
+// and whose stamp was rewritten since is not recognised.
+func (v versionID) is(h Header) bool {
+	return !v.ptr.IsNull() && h.UndoPtr == v.ptr && (v.stamp == 0 || h.Stamp == v.stamp)
+}
+
+const (
+	// maxDenseSeen bounds a [DenseSeen], some 150 KiB; past it the transaction forgets and walks again.
+	maxDenseSeen = 2048
+	// keptDenseSeen is the number of entries, some 4 KiB, up to which Reset keeps the memory.
+	keptDenseSeen = 64
+)
+
+// Reset empties d for another transaction, and gives back what a large one has used.
+func (d *DenseSeen) Reset() {
+	if d.most > keptDenseSeen {
+		d.at = nil
+	}
+	clear(d.at)
+	d.most = 0
+}
+
+func (d *DenseSeen) get(node uint64, t uint32) versionID {
+	if d == nil {
+		return versionID{}
+	}
+	return d.at[denseSeenKey{node, t}]
+}
+
+func (d *DenseSeen) put(node uint64, t uint32, v versionID) {
+	if d == nil || v.ptr.IsNull() {
+		return
+	}
+	if d.at == nil {
+		d.at = make(map[denseSeenKey]versionID)
+	} else if len(d.at) >= maxDenseSeen {
+		clear(d.at)
+	}
+	d.at[denseSeenKey{node, t}] = v
+	d.most = max(d.most, len(d.at))
+}
+
+// denseHere reports whether type t of node is dense for w's transaction. It is when the newest
+// version of the node, which rec and body are, lists it, the version the transaction's
+// snapshot sees lists it too, and no version between the two is a delete stamp.
+//
+// Dense never reverts to sparse, so what the snapshot sees as dense stays dense under every
+// later version, one in flight included. The other two are serialization conflicts, which a
+// dense entry would not meet by itself because it claims no node (rmp #4033):
+//
+//   - A type that became dense after the snapshot. Every other commit to an inline group is
+//     a conflict, through the claim of the node record. The transaction would not find its
+//     write again: a reader takes the form of the adjacency from the version of its
+//     snapshot, which is inline and has no such entry. It happens once in the life of a
+//     type at a node.
+//   - A node deleted after the snapshot and created again under its key, which keeps its id
+//     and its dense types. The entry would belong to the new node.
+//
+// On a type that is dense at the snapshot, two writers of different relationships never
+// conflict, whatever else changed the node record.
+//
+// The common cases, an inline type and a newest version the snapshot sees, are decided from
+// what the caller has read. It leaves in w.placed the version down from which the walk was
+// good, as in [DenseSeen], or none ([DenseStore.recheckNode]).
 func (s *DenseStore) denseHere(ctx context.Context, w *AdjWrite, rec *NodeRecord, body *NodeBody, t uint32) (bool, error) {
+	w.placed = versionID{}
 	if !body.IsDenseType(t) {
 		return false, nil
 	}
-	h := rec.Slot.Header
-	ok, err := s.settled(h.Stamp, w.Tx.TxID())
-	if err != nil || ok {
-		return ok, err
+	sees, err := s.vis.Sees(rec.Slot.Header, w.snapshot())
+	if err != nil {
+		return false, err
 	}
-	// Step over the in-flight writer's versions to the committed one.
-	node, stamp, ptr := rec.ID, h.Stamp, h.UndoPtr
-	for range denseWalkMax {
-		if ptr.IsNull() {
-			return false, blockedBy(w, node, stamp) // the node was created in flight
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		u, err := s.undo.Read(ctx, ptr, undo.Expect{TxID: stamp, TargetID: node, Kind: undo.KindUpdate, TargetKind: undo.TargetNode}, &w.undoBuf)
+	if !sees {
+		good, from, err := s.unbroken(ctx, w, rec, t, w.Seen.get(rec.ID, t))
 		if err != nil {
 			return false, err
 		}
-		if u.Flags&undo.FlagInserted != 0 {
-			return false, blockedBy(w, node, stamp)
+		if !good {
+			return false, refused(w, rec)
 		}
-		prev := HeaderFromWords(u.PrevHeader)
-		if prev.Stamp == stamp {
-			ptr = prev.UndoPtr
-			continue
-		}
-		img, err := DecodeNodeImage(prev, u.Image)
-		if err != nil {
-			return false, err
-		}
-		if !img.Slot.Header.InUse() {
-			return false, blockedBy(w, node, stamp)
-		}
-		b, berr := s.nodes.VersionBody(ctx, node, &img, &w.node.cur)
-		if !img.HasBody {
-			stands, err := s.nodes.headStampedBy(ctx, node, stamp)
-			if err != nil {
-				return false, err
-			}
-			if !stands {
-				return false, errRetry
-			}
-		}
-		if berr != nil {
-			return false, berr
-		}
-		pb, err := ParseNodeBody(img.Slot.Desc, b, s.nodes.EntryBytes(), node)
-		if err != nil {
-			return false, err
-		}
-		if !pb.IsDenseType(t) {
-			return false, blockedBy(w, node, stamp)
-		}
-		return true, nil
+		w.Seen.put(rec.ID, t, from)
+		w.placed = from
 	}
-	return false, blockedBy(w, node, stamp)
+	return true, nil
+}
+
+// unbroken walks the versions of the node from its newest, rec, which the snapshot of w does
+// not see, down to the one it sees, or to known, which an earlier walk found good. It
+// reports whether none of them is a delete stamp and type t is dense in the version the
+// snapshot sees, and returns the name of the newest one.
+func (s *DenseStore) unbroken(ctx context.Context, w *AdjWrite, rec *NodeRecord, t uint32, known versionID) (good bool, from versionID, err error) {
+	vb, charged := (*VisBuffer)(nil), false
+	if w.Bufs != nil {
+		vb, charged = w.Bufs.Lend()
+		defer func() { w.Bufs.Return(vb, charged) }()
+	} else {
+		vb = new(VisBuffer)
+	}
+	var (
+		deleted   bool
+		statusErr error
+	)
+	node, exists, err := s.vis.nodeVersion(ctx, rec, w.snapshot(), vb, func(h Header) bool {
+		if deleted = h.Has(FlagDeleted); deleted {
+			return false
+		}
+		if from.ptr.IsNull() {
+			var committed bool
+			if committed, statusErr = s.settled(h.Stamp, w.Tx.TxID()); statusErr != nil {
+				return false
+			}
+			if from = (versionID{ptr: h.UndoPtr}); !committed {
+				from.stamp = h.Stamp
+			}
+		}
+		return !known.is(h)
+	})
+	switch {
+	case statusErr != nil:
+		return false, versionID{}, statusErr
+	case errors.Is(err, errVisited):
+		return !deleted, from, nil
+	case err != nil || !exists:
+		return false, versionID{}, err
+	}
+	seen, err := node.Parse(s.nodes.EntryBytes())
+	return err == nil && seen.IsDenseType(t), from, err
+}
+
+// refused returns the serialization conflict of w's transaction with the newest version of a
+// node, rec, and dooms the transaction ([NodeClaim]).
+func refused(w *AdjWrite, rec *NodeRecord) error {
+	if err := w.Claim(rec); err != nil {
+		return err
+	}
+	return conflict(rec.ID) // the claim has no snapshot, or the version was rolled back meanwhile
 }
 
 // placement reads node's newest version into w.node.cur and reports whether
 // type t is dense for w's transaction ([DenseStore.denseHere]). forAdd
 // refuses a node that is free or delete-stamped (a delete stamp of another
-// in-flight writer is a conflict).
+// transaction the snapshot does not see is a conflict).
 func (s *DenseStore) placement(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
-	for {
-		dense, err := s.placementOnce(ctx, w, node, t, forAdd)
-		if !errors.Is(err, errRetry) {
-			return dense, err
-		}
-	}
-}
-
-// placementOnce is one attempt of [DenseStore.placement]; errRetry when the
-// node changed under it.
-func (s *DenseStore) placementOnce(ctx context.Context, w *AdjWrite, node uint64, t uint32, forAdd bool) (bool, error) {
 	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
 	if err != nil {
 		return false, err
@@ -317,14 +422,7 @@ func (s *DenseStore) placementOnce(ctx context.Context, w *AdjWrite, node uint64
 		return false, fmt.Errorf("%w: node %d does not exist", ErrInvalidNode, node)
 	}
 	if forAdd && rec.Slot.Header.Has(FlagDeleted) {
-		ok, err := s.settled(rec.Slot.Header.Stamp, w.Tx.TxID())
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, blockedBy(w, node, rec.Slot.Header.Stamp)
-		}
-		// A settled delete committed after the writer's snapshot is a
+		// A delete in flight, or committed after the writer's snapshot, is a
 		// write-write conflict on a node the snapshot sees; the claim refuses
 		// it. Only a delete the claim accepts is a missing endpoint (3476
 		// FINDING: CREATE of a relationship to a node a concurrent transaction
@@ -685,10 +783,10 @@ func (s *DenseStore) planAdd(w *AdjWrite, cur *NodeRecord, next *NodeUpdate, t u
 // to a commit timestamp, and the new entry with the txid. Readers at earlier
 // snapshots read the inline block from the node's undo before-image.
 //
-// t is dense for the transaction when the newest node version lists it and is
-// committed or the transaction's own, or when the committed version an
-// in-flight writer replaced lists it; a type dense only in another in-flight
-// version is a conflict ([mvcc.ErrSerializationConflict]).
+// t is dense for the transaction when the newest node version lists it and so does
+// the version its snapshot sees; a type that became dense after the snapshot, or is
+// dense only in another in-flight version, is a conflict
+// ([mvcc.ErrSerializationConflict]), and so is a node deleted and created again after it.
 //
 // It fails with w.Claim's error unchanged, [ErrInvalidNode] for a free or
 // deleted node or a bad entry, [ErrDuplicateEntry], a conflict, and the
@@ -719,7 +817,7 @@ func (s *DenseStore) AddAdj(ctx context.Context, w *AdjWrite, node uint64, t uin
 			// The dense insert does not claim the node header: re-read it
 			// after the entry is in, so a node delete and this insert are
 			// write-then-check on both sides (3426 FINDING 4614).
-			return s.recheckNode(ctx, w, node)
+			return s.recheckNode(ctx, w, node, t)
 		}
 		_, err = s.nodes.Write(ctx, &w.node, node, func(cur *NodeRecord, next *NodeUpdate) error {
 			return s.planAdd(w, cur, next, t, d, e)
@@ -773,20 +871,21 @@ func (s *DenseStore) finishMove(ctx context.Context, w *AdjWrite, node uint64, k
 	}
 	if !w.newInline {
 		w.Degrees.AddDegree(node, k.Type, k.Dir, 1)
-		return s.recheckNode(ctx, w, node)
+		return s.recheckNode(ctx, w, node, k.Type)
 	}
 	return nil
 }
 
-// recheckNode re-reads node's newest header after a dense entry of w's
+// recheckNode re-reads node's newest version after a dense entry of type t of w's
 // transaction was inserted (3426 FINDING 4614, NOTE 4615). A delete stamp of
 // another transaction — in flight, or committed since the placement read saw
-// the node live — is a conflict: the transaction must roll back, and its
+// the node live — is a conflict, also when the node was created again under it
+// (rmp #4033): the transaction must roll back, and its
 // entry with it. Paired with the node delete's check of the sub-tree made
 // after its stamp is written (Claims.CheckDenseDelete), at least one of a
 // racing delete and insert sees the other. A delete stamp of w's own
 // transaction is [ErrInvalidNode].
-func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64) error {
+func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64, t uint32) error {
 	rec, err := s.nodes.Read(ctx, node, &w.node.cur)
 	if err != nil {
 		return err
@@ -795,13 +894,26 @@ func (s *DenseStore) recheckNode(ctx context.Context, w *AdjWrite, node uint64) 
 	if !rec.InUse() {
 		return corrupt("node freed under a dense entry of an in-flight insert")
 	}
-	if !h.Has(FlagDeleted) {
+	sees, err := s.vis.Sees(h, w.snapshot())
+	if err != nil {
+		return err
+	}
+	if sees {
+		if h.Has(FlagDeleted) {
+			return fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
+		}
 		return nil
 	}
-	if h.Stamp == w.Tx.TxID() {
-		return fmt.Errorf("%w: node %d is deleted", ErrInvalidNode, node)
+	if !h.Has(FlagDeleted) {
+		if w.placed.is(h) {
+			return nil // as the placement read it
+		}
+		good, _, err := s.unbroken(ctx, w, rec, t, w.placed)
+		if err != nil || good {
+			return err
+		}
 	}
-	return blockedBy(w, node, h.Stamp)
+	return refused(w, rec)
 }
 
 // planInline is the node plan of a change of one inline entry: claim, then

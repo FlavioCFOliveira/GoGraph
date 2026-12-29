@@ -22,6 +22,7 @@ import (
 // predicate is one pointer per plan. It runs three times the memo's ceiling so an
 // unstable predicate would show one miss per execution.
 func TestMinLabelResidualIsStableAcrossExecutions(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	seed := NewEngine(g)
 	runWrite(t, seed, `CREATE (:Person:Admin {name:'a', age: 30}), (:Person {name:'b', age: 31})`)
@@ -79,6 +80,7 @@ func accessMemoVerdict(t *testing.T, e *Engine, q string) *uncoveredVerdict {
 // same graph, so the plan cache of the engine under test is not cleared and only
 // the catalog epoch can invalidate its memo.
 func TestAccessPathMemo_IndexChangesBetweenCachedExecutions(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	e.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
@@ -130,6 +132,7 @@ func TestAccessPathMemo_IndexChangesBetweenCachedExecutions(t *testing.T) {
 // execution must return the full answer; under -race it also proves the memo's
 // concurrent reads and writes are safe.
 func TestAccessPathMemo_ConcurrentCatalogChurn(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ddl := NewEngine(g)
@@ -178,6 +181,7 @@ func TestAccessPathMemo_ConcurrentCatalogChurn(t *testing.T) {
 // covered Selection to its builders: the seek still fires and the answer is the
 // scan's.
 func TestAccessPathMemo_StaysCoveredForIndexedSelection(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `UNWIND range(1, 2000) AS i CREATE (:P {name: 'n-' + toString(i % 500), age: i})`)

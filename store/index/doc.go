@@ -82,7 +82,10 @@
 // head down to the purged version and removes only entries none of them
 // justifies. So either purge's walk sees the writer's version, or the
 // writer's add runs after the removal and re-creates the entry: no live
-// version is ever left without its entries. The stripe index follows the
+// version is ever left without its entries. Purge does not read a version again
+// that an earlier walk read: it keeps which entries the committed versions hold,
+// and reads the ones written since and those of a writer in flight. history.go
+// states the condition for a removal and proves it. The stripe index follows the
 // token bitset (64 ids) and the per-stream id extents, so concurrent writers
 // of distinct extents rarely share a stripe.
 //
@@ -112,8 +115,8 @@
 // Every key and value read from a tree, an undo record or a record version is
 // checked before use; a failed check is a corruption error wrapping
 // store/record.ErrCorrupt (and so pagefile.ErrCorrupt). Seeks hold at most two
-// key ranges; the purge walk is bounded by store/record.MaxSupersedeWalk
-// versions; pooled scratch larger than 64 KiB is released after use. Values of
+// key ranges; the purge walk is bounded by the records undo.bin
+// has room for; pooled scratch larger than 64 KiB is released after use. Values of
 // any size are accepted: an encoding longer than [MaxInlineValueBytes] is
 // stored in the D21 form and its candidates are confirmed on the full value.
 package index

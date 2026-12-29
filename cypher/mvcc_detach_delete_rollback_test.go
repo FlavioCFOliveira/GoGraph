@@ -108,6 +108,7 @@ func detachRollbackName(g *lpg.Graph[string, float64], id graph.NodeID) string {
 // refused, because a DETACH DELETE that silently did nothing and reported
 // success would be a lost update.
 func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerArc(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, aCommits := range []bool{false, true} {
 		for _, bCommits := range []bool{false, true} {

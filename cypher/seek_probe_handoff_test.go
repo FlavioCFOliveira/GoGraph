@@ -63,7 +63,7 @@ func firstSelection(plan ir.LogicalPlan) *ir.Selection {
 
 // treeContains reports whether want is an operator of the tree rooted at op.
 func treeContains(op, want exec.Operator) bool {
-	if op == want {
+	if exec.UnwrapProfiled(op) == want {
 		return true
 	}
 	if pc, ok := op.(exec.PlanChildren); ok {
@@ -84,6 +84,7 @@ func treeContains(op, want exec.Operator) bool {
 // tree — the seek is built once per execution, not twice — and the schema the
 // adoption leaves is the one a fresh build writes.
 func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
+	t.Parallel()
 	e := seekProbeRig(t, 200)
 	ctx := context.Background()
 	cases := []struct {
@@ -170,6 +171,7 @@ func TestSeekProbe_BuiltOncePerExecution(t *testing.T) {
 // TestSeekProbe_EndToEndResults runs both seek kinds through Engine.Run and checks
 // every answer, so an adopted operator that is mis-wired fails here.
 func TestSeekProbe_EndToEndResults(t *testing.T) {
+	t.Parallel()
 	e := seekProbeRig(t, 200)
 	ctx := context.Background()
 	for i := 0; i < 200; i += 37 {

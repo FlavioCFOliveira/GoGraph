@@ -27,6 +27,7 @@ package snapshot
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -56,8 +57,8 @@ const cursorMinBuffer = 16
 // init registers the streaming opener with internal/snapstream, the
 // module-private route by which the migration tool reaches it (rmp #3463).
 func init() {
-	snapstream.Register(func(fsys any, dir string) (snapstream.Source, error) {
-		s, err := openStreamSource(seamFS(fsys), dir)
+	snapstream.Register(func(ctx context.Context, fsys any, dir string) (snapstream.Source, error) {
+		s, err := openStreamSource(withContext(ctx, seamFS(fsys)), dir)
 		if err != nil {
 			return nil, err
 		}

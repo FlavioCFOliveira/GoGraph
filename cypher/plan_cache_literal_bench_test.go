@@ -176,6 +176,7 @@ func BenchmarkPlanCacheMiss_InlinedLiteralNoComment(b *testing.B) {
 // asserted in package cypher (TestPlanCacheLiteralMissArmSharesOneEntry), which
 // can see the cache.
 func TestPlanCacheLiteralArmsAreValid(t *testing.T) {
+	t.Parallel()
 	// 1. Keyed on raw text, the miss arm must cycle MORE distinct texts than the
 	//    cache can hold, or its lookups would hit.
 	texts := planCacheLiteralTexts()

@@ -79,6 +79,7 @@ func degreeCapFixture(t *testing.T, dead, live int) *lpg.Graph[string, float64] 
 // shape the evaluator produces against the fixture's hand-counted degrees
 // {h: 3, allDead: 0, clean: 3}.
 func TestDegreeRewrite_CappedCountIsCorrectOverLeadingTombstones(t *testing.T) {
+	t.Parallel()
 	eng := NewEngine(degreeCapFixture(t, 5, 3))
 
 	cases := []struct {
@@ -146,6 +147,7 @@ func TestDegreeRewrite_CappedCountIsCorrectOverLeadingTombstones(t *testing.T) {
 // follow from `live` alone: the tombstoned prefix is invisible to the answer, and
 // only its COST was ever supposed to change.
 func TestDegreeRewrite_CapAgreesWithUncappedAcrossShapes(t *testing.T) {
+	t.Parallel()
 	for _, dead := range []int{0, 1, 6} {
 		for _, live := range []int{0, 1, 4} {
 			t.Run(fmt.Sprintf("dead=%d/live=%d", dead, live), func(t *testing.T) {
@@ -232,6 +234,7 @@ func TestDegreeRewrite_WhichShapesReachTheDegreePath(t *testing.T) {
 // TestDegreeCeiling pins the cap-to-limit conversion, including the clamp that
 // keeps a cap wider than an int from wrapping.
 func TestDegreeCeiling(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		limit int64

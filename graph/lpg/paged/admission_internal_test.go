@@ -5,7 +5,10 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // queued returns the number of waiters of a.
@@ -144,4 +147,92 @@ func TestAdmissionCancelRacingRelease(t *testing.T) {
 			t.Fatalf("held %d queued %d, want 0 and 0", got, q)
 		}
 	}
+}
+
+// panickingDone is a context whose Done panics.
+type panickingDone struct{ context.Context } //nolint:containedctx // it is a context
+
+func (panickingDone) Done() <-chan struct{} { panic("context panic") }
+
+// TestAdmissionContextPanic: a writer whose context panics while it would wait
+// leaves no waiter behind; the next slot would go to it and be lost (rmp #3969).
+func TestAdmissionContextPanic(t *testing.T) {
+	testfw.Begin(t)
+	a := newAdmission(1)
+	if err := a.acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("no panic: the writer did not wait")
+			}
+		}()
+		_ = a.acquire(panickingDone{t.Context()})
+	}()
+	a.release()
+	if h, q := a.held(), a.queued(); h != 0 || q != 0 {
+		t.Errorf("held %d queued %d after the release, want 0 and 0", h, q)
+	}
+}
+
+// TestAdmissionRefusesWhenNothingEnds: a writer waits for as long as slots are given
+// back, and is refused once none has been for the bound; the queue goes on without it
+// (rmp #4013). Before, it waited until its context ended.
+func TestAdmissionRefusesWhenNothingEnds(t *testing.T) {
+	testfw.Begin(t)
+	synctest.Test(t, func(t *testing.T) {
+		const waiters = 3
+		a := newAdmission(1)
+		if err := a.acquire(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		type result struct {
+			n     int
+			err   error
+			after time.Duration
+		}
+		start := time.Now()
+		results := make(chan result, waiters)
+		for n := range waiters {
+			go func() {
+				err := a.acquire(context.Background())
+				results <- result{n, err, time.Since(start)}
+			}()
+			synctest.Wait() // one after the other: the queue is in order
+		}
+		// The holder ends a little before the bound, and the first waiter after it.
+		const step = DefaultAdmissionWait - time.Second
+		time.Sleep(step)
+		a.release()
+		if r := <-results; r.n != 0 || r.err != nil {
+			t.Fatalf("first grant: %+v, want the oldest waiter", r)
+		}
+		if a.refusing() {
+			t.Error("refusing while transactions end")
+		}
+		time.Sleep(step)
+		a.release()
+		if r := <-results; r.n != 1 || r.err != nil {
+			t.Fatalf("second grant: %+v, want the next waiter", r)
+		}
+		// Nothing ends any more: the last waiter is refused, within twice the bound.
+		r := <-results
+		if !errors.Is(r.err, ErrNoWriteSlot) {
+			t.Fatalf("last waiter: %+v, want ErrNoWriteSlot", r)
+		}
+		if waited := r.after - 2*step; waited < 0 || waited > 2*DefaultAdmissionWait {
+			t.Errorf("refused %v after the last transaction ended, want at most %v", waited, 2*DefaultAdmissionWait)
+		}
+		if !a.refusing() || a.held() != 1 || a.queued() != 0 {
+			t.Errorf("after the refusal: refusing %t, held %d, queued %d; want true, 1, 0", a.refusing(), a.held(), a.queued())
+		}
+		a.release()
+		if a.refusing() {
+			t.Error("still refusing with a free slot")
+		}
+		if err := a.acquire(context.Background()); err != nil {
+			t.Errorf("acquire after the release: %v", err)
+		}
+	})
 }

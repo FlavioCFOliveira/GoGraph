@@ -823,6 +823,12 @@ func (e *scopeEval) binary(x *xBin, r row) (any, error) {
 		if errors.Is(err, errScopeFails) && b == decides || errors.Is(errRight, errScopeFails) && a == decides {
 			return nil, fmt.Errorf("%w: a type error that need not be reached", ErrUnsupported)
 		}
+		// An operand without an answer, as the id of a created node, may be the one that decides.
+		for _, open := range []error{err, errRight} {
+			if errors.Is(open, ErrUnsupported) {
+				return nil, open
+			}
+		}
 	}
 	if err := cmp.Or(err, errRight); err != nil {
 		return nil, err

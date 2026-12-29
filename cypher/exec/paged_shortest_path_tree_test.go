@@ -113,9 +113,9 @@ func refPlain(t *testing.T, ps PagedSource, c treeConfig, src, dst uint64) expr.
 	case s.minHops == 0:
 		v, found = expr.ListValue{expr.IntegerValue(int64(src))}, true
 	case s.undirected:
-		v, found, err = s.cycleBranch(src)
+		v, found, err = s.cycleBranch(src, false)
 	default:
-		v, found, err = s.cycleDirected(src)
+		v, found, err = s.cycleDirected(src, false)
 	}
 	if err != nil {
 		t.Fatalf("reference search (%d, %d): %v", src, dst, err)
@@ -183,7 +183,7 @@ func TestPagedShortestPathTree_EqualsPerRowBFS(t *testing.T) {
 	configs := make([]treeConfig, 0, 3*5*6)
 	for _, dir := range []Direction{DirOut, DirIn, DirBoth} {
 		for _, ty := range [][]string{nil, {"A"}, {"A", "C"}, {"Z"}, {"B", "Z"}} {
-			for _, b := range [][2]int{{1, 0}, {0, 0}, {1, 1}, {1, 2}, {0, 3}, {2, 4}} {
+			for _, b := range [][2]int{{1, shortestNoMaxHops}, {0, shortestNoMaxHops}, {0, 0}, {1, 0}, {1, 1}, {1, 2}, {0, 3}, {2, 4}} {
 				configs = append(configs, treeConfig{dir: dir, types: ty, minHops: b[0], maxHops: b[1]})
 			}
 		}
@@ -263,7 +263,7 @@ func TestPagedShortestPathTree_OneBFSPerSource(t *testing.T) {
 		rows = append(rows, pairRow(chain[0], chain[i]))
 	}
 	for _, dir := range []Direction{DirOut, DirBoth} {
-		c := treeConfig{dir: dir, minHops: 1}
+		c := treeConfig{dir: dir, minHops: 1, maxHops: shortestNoMaxHops}
 		paths, reads := runTreeOp(t, tg.ps, c, rows)
 		for i, p := range paths {
 			if p == expr.Null {
@@ -271,13 +271,14 @@ func TestPagedShortestPathTree_OneBFSPerSource(t *testing.T) {
 			}
 		}
 		// Each node is expanded once; undirected, each relationship is read
-		// from both of its endpoints.
-		limit := int64(n - 1)
+		// from both of its endpoints. The first row is a search of its own, from both ends
+		// (rmp #4019), before the operator knows that the source repeats.
+		limit := int64(2 * (n - 1))
 		if dir == DirBoth {
-			limit = 2 * int64(n-1)
+			limit *= 2
 		}
 		if reads > limit {
-			t.Fatalf("dir %d: %d relationships read for %d rows sharing a source, want <= %d (one BFS)", dir, reads, len(rows), limit)
+			t.Fatalf("dir %d: %d relationships read for %d rows sharing a source, want <= %d (one BFS after the first row)", dir, reads, len(rows), limit)
 		}
 	}
 }

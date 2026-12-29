@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +20,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/hash"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -130,12 +128,6 @@ var mutants = map[string]func(t *testing.T){
 			return ignoresScope{label.NewNodeIndex()}
 		}, serializable())
 	},
-	// Seeks drop self-loop instances.
-	"relprop/drops-self-loops": func(t *testing.T) {
-		indexconf.RunRelProp(t, relprop.KindLookup, func(k relprop.Kind, b relprop.Binding) indexconf.RelPropIndex {
-			return dropsSelfLoops{relprop.New(k, b)}
-		})
-	},
 	// Sum truncates the high word of its 128-bit parts.
 	"bsi/wrong-overflow": func(t *testing.T) {
 		indexconf.RunBSI(t, func(b bsi.Binding) (indexconf.BSIIndex, error) {
@@ -224,7 +216,6 @@ func TestDetectorsFire(t *testing.T) {
 		{"btree/off-by-one-range", []string{"Range(", "missing ["}, false},
 		{"btree/accepts-unsorted", []string{"--- FAIL: TestHelperMutant/bulk-load", "BulkLoadSorted of descending values: error <nil>, want btree: values must be in ascending order"}, false},
 		{"label/ignores-scope", []string{"--- FAIL: TestHelperMutant/scope", "node-scoped label index after change"}, false},
-		{"relprop/drops-self-loops", []string{"SeekType(", "want ["}, false},
 		{"bsi/wrong-overflow", []string{"--- FAIL: TestHelperMutant/overflow/high-word", "Sum(all) = {Pos"}, false},
 		{"count/lost-delta", []string{"indexconf: Count(", "want"}, false},
 		{"countstore/drops-decrements", []string{"count.Store after transaction", "want"}, false},
@@ -430,13 +421,6 @@ func (s ignoresScope) Apply(c index.Change) {
 		c.Op = index.OpRemoveNodeLabel
 	}
 	s.Index.Apply(c)
-}
-
-// dropsSelfLoops removes self-loop instances from type seeks.
-type dropsSelfLoops struct{ *relprop.Index }
-
-func (d dropsSelfLoops) SeekType(t string, dst []relprop.Hit) []relprop.Hit {
-	return slices.DeleteFunc(d.Index.SeekType(t, dst), func(h relprop.Hit) bool { return h.Start == h.End })
 }
 
 // wrongOverflow truncates the high words of the sum.

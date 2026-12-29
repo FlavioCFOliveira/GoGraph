@@ -1,9 +1,13 @@
 package wal
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // WALFile is the minimal open-handle interface that [Writer] requires of its
@@ -35,6 +39,32 @@ type WALFile interface {
 	Close() error
 }
 
+// Preallocator is implemented by a [WALFile] that can allocate disk space ahead of a
+// write. Preallocate allocates the n bytes from offset off on without changing the size
+// or the content of the file, and fails with an error that wraps syscall.ENOSPC when the
+// disk is full. An *os.File needs no implementation; a wrapper of one has to pass the
+// call on with [PreallocateFile]. The writer calls it from one goroutine at a time, so an
+// implementation need not be safe for concurrent use.
+type Preallocator interface {
+	Preallocate(off, n int64) error
+}
+
+// PreallocateFile allocates disk space in f as [Preallocator] states, where the system
+// can do it without changing the size of the file (Linux, macOS), and returns an error
+// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use.
+func PreallocateFile(f *os.File, off, n int64) error { return osPreallocate(f, off, n) }
+
+// preallocate allocates disk space in f when f can.
+func preallocate(f WALFile, off, n int64) error {
+	switch f := f.(type) {
+	case Preallocator:
+		return f.Preallocate(off, n)
+	case *os.File:
+		return PreallocateFile(f, off, n)
+	}
+	return errors.ErrUnsupported
+}
+
 // walFS is the path-based filesystem surface a segmented [Writer] works
 // through: opening files by path (with os.O_EXCL for a new segment), renaming
 // and removing them, listing and creating the segment directory, and fsyncing
@@ -63,16 +93,18 @@ type walFS interface {
 }
 
 // osWALFS is the production WAL filesystem backend over the os package.
-type osWALFS struct{}
+type osWALFS struct{ OSIdentity }
 
 var _ walFS = osWALFS{}
 
 // OpenFile opens path with the os flags the caller passes, at mode 0o600, so a
 // WAL file is never world-readable.
 func (osWALFS) OpenFile(path string, flag int) (WALFile, error) {
-	// walNoFollow refuses a symlinked final component (ELOOP) instead of
-	// truncating or overwriting an arbitrary process-writable file (CWE-59).
-	return os.OpenFile(path, flag|walNoFollow, 0o600) //nolint:gosec // caller-supplied WAL path is by-design
+	f, err := storefile.OpenFile(path, flag)
+	if err != nil {
+		return nil, err // not f: a nil *os.File is no nil WALFile
+	}
+	return f, nil
 }
 
 func (osWALFS) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
@@ -103,7 +135,12 @@ func OpenFS(fsys walFS, walPath string) (*Writer, error) {
 // than in a background goroutine, so the backend sees a deterministic sequence
 // of operations. Directory fsyncs go through fsys.ParentDirSync, delayed by
 // opts.SyncLatency when set.
-func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error) {
+func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: published signature, once per open
+	return OpenFSCtx(context.Background(), fsys, walPath, opts)
+}
+
+// OpenFSCtx is [OpenFSWithOptions] with a context for the scan of the log, as [OpenCtx].
+func OpenFSCtx(ctx context.Context, fsys walFS, walPath string, opts Options) (*Writer, error) { //nolint:gocritic // hugeParam: as [OpenFSWithOptions]
 	if fsys == nil {
 		return nil, fmt.Errorf("wal: OpenFS: nil filesystem")
 	}
@@ -133,7 +170,7 @@ func OpenFSWithOptions(fsys walFS, walPath string, opts Options) (*Writer, error
 	if err != nil {
 		return nil, err
 	}
-	w, err := openSegmented(walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, opts.RefuseUncleanTail)
+	w, err := openSegmented(ctx, walPath, fsys, dirFsync, opts.SyncLatency, segSize, false, version, bufBytes, storeID, &opts)
 	if err != nil {
 		return nil, fmt.Errorf("wal: OpenFS %q: %w", walPath, err)
 	}

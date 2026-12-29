@@ -49,6 +49,7 @@ import (
 // inside it, and writes nothing, so the only effect it has on the run is the slot
 // it publishes.
 func TestWritePath_OneStatementLandsOnOneCommitRecord(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 

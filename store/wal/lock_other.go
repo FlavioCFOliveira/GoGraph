@@ -5,6 +5,8 @@ package wal
 import (
 	"fmt"
 	"os"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // acquireLock creates a LOCK file at path using O_CREATE|O_EXCL as a
@@ -22,8 +24,7 @@ import (
 //
 // A future version may upgrade to LockFileEx on Windows.
 func acquireLock(path string) (*os.File, error) {
-	//nolint:gosec // caller-supplied WAL directory path
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := storefile.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 	if err != nil {
 		if os.IsExist(err) {
 			return nil, ErrWALLocked
@@ -39,4 +40,13 @@ func releaseLock(f *os.File) {
 	name := f.Name()
 	_ = f.Close()
 	_ = os.Remove(name)
+}
+
+// lockForReading is the lock for a caller that only reads the store. Here the lock file is the
+// lock: it exists as long as somebody has the store open.
+func lockForReading(path string) (*os.File, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	return nil, ErrWALLocked
 }

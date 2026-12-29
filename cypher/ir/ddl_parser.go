@@ -7,17 +7,17 @@ package ir
 // provides a hand-written parser for the DDL subset so that the Engine
 // can handle DDL queries without going through the ANTLR pipeline.
 //
-// Supported syntax:
-//
-//   CREATE INDEX [name] FOR (n:Label) ON (n.prop) [OPTIONS {indexType: 'hash'|'btree'}]
-//   CREATE INDEX IF NOT EXISTS [name] FOR (n:Label) ON (n.prop) [OPTIONS {…}]
-//   DROP INDEX name [IF EXISTS]
+// The parsers accept the forms that their comments show and nothing else: a form that is not
+// understood is a syntax error that names its place, never a schema object that the text does not
+// describe (rmp #4083).
 //
 // IsDDL reports whether a query string is a DDL statement so that the caller
 // can bypass the ANTLR parser. The check reads the first two or three words.
 
 import (
+	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -154,9 +154,12 @@ func startsComment(s string) bool {
 // skipBlank returns s from its first character that is neither whitespace nor in a
 // comment (`//` to the end of the line, `/* … */`). A block comment that does not end
 // is left in place, for the caller to refuse.
-func skipBlank(s string) string {
+func skipBlank(s string) string { return skipBlankOf(s, unicode.IsSpace) }
+
+// skipBlankOf is [skipBlank] with isSpace to tell what is whitespace.
+func skipBlankOf(s string, isSpace func(rune) bool) string {
 	for {
-		s = strings.TrimLeftFunc(s, unicode.IsSpace)
+		s = strings.TrimLeftFunc(s, isSpace)
 		if !startsComment(s) {
 			return s
 		}
@@ -206,16 +209,29 @@ func IsShow(query string) bool {
 // recognise and for one followed by text that belongs to no clause of it, the plan is
 // nil. One ';' may end the statement, as in the query grammar.
 func ParseDDL(query string) (LogicalPlan, error) {
+	return ParseDDLReserved(context.Background(), query, nil)
+}
+
+// ddlTextBytes is more memory than a CREATE or DROP statement takes for each byte of its text. The
+// tokens are parts of the text; only a name in backticks, a generated name and a type are copied.
+const ddlTextBytes = 64
+
+// ParseDDLReserved is [ParseDDL] that calls reserve once, when it is not nil, before it
+// takes the memory it needs, as [parser.Options] describes. ctx ends the parse of a
+// SHOW statement.
+func ParseDDLReserved(ctx context.Context, query string, reserve func(ctx context.Context, bytes int64) error) (LogicalPlan, error) {
 	kind, rest := classifyDDL(query)
-	r := &tokenReader{kind: kind}
-	if kind != ddlShow {
-		r.tokens = tokenise(rest)
+	if kind != ddlShow && reserve != nil {
+		if err := reserve(ctx, ddlTextBytes*int64(len(rest))); err != nil {
+			return nil, err
+		}
 	}
+	r := newTokenReader(kind, query, rest)
 	var plan LogicalPlan
 	var err error
 	switch kind {
 	case ddlShow:
-		return parseShow(rest)
+		return parseShow(ctx, rest, reserve)
 	case ddlCreateIndex:
 		plan, err = parseCreateIndex(r)
 	case ddlCreateLookupIndex:
@@ -258,7 +274,7 @@ func ParseDDL(query string) (LogicalPlan, error) {
 // suffixes — and any other unrecognised trailing clause — are rejected with a
 // specific error rather than silently ignored. The parser is case-insensitive on
 // keywords, matching the rest of the DDL parser.
-func parseShow(query string) (LogicalPlan, error) {
+func parseShow(ctx context.Context, query string, reserve func(context.Context, int64) error) (LogicalPlan, error) {
 	target, tail := ddlWord(query)
 	isConstraints := foldsTo(target, "CONSTRAINT") || foldsTo(target, "CONSTRAINTS")
 	columns := ShowIndexColumns
@@ -280,7 +296,7 @@ func parseShow(query string) (LogicalPlan, error) {
 	var proj *ShowProjection
 	if tail != "" {
 		var err error
-		if proj, err = parseShowProjection(tail, columns); err != nil {
+		if proj, err = parseShowProjection(ctx, tail, columns, reserve); err != nil {
 			return nil, err
 		}
 	}
@@ -298,13 +314,13 @@ func parseShow(query string) (LogicalPlan, error) {
 // The tail is re-parsed with the existing ANTLR expression grammar WITHOUT
 // modifying that grammar: it is spliced onto a synthetic "CALL __g.s() …" clause
 // — whose "CALL proc() YIELD items [WHERE pred] [RETURN …]" shape the grammar
-// already accepts — and parsed with [parser.Parse]. The unknown procedure name
+// already accepts — and parsed with [parser.ParseStatementOptions]. The unknown procedure name
 // never fails at parse time (procedure resolution is a later engine step this
 // path does not reach), so the parse yields exactly the YIELD items, the WHERE
 // predicate, and the RETURN projection. The WHERE-without-YIELD form is
 // normalised by injecting an explicit YIELD of every default column, so its
 // scope is the full column set and the shared extraction path handles it too.
-func parseShowProjection(tail string, columns []string) (*ShowProjection, error) {
+func parseShowProjection(ctx context.Context, tail string, columns []string, reserve func(context.Context, int64) error) (*ShowProjection, error) {
 	clause, _ := ddlWord(tail)
 	var synthetic string
 	explicitYield := false
@@ -322,7 +338,7 @@ func parseShowProjection(tail string, columns []string) (*ShowProjection, error)
 			"(BRIEF and VERBOSE are not supported)", firstToken(tail))
 	}
 
-	q, perr := parser.Parse(synthetic)
+	q, _, perr := parser.ParseStatementOptions(ctx, synthetic, parser.Options{Reserve: reserve})
 	if perr != nil {
 		return nil, fmt.Errorf("ir: SHOW: unsupported YIELD form: %w", perr)
 	}
@@ -565,125 +581,388 @@ func containsString(list []string, s string) bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CREATE INDEX parser
+// Tokens of the CREATE and DROP statements
 // ─────────────────────────────────────────────────────────────────────────────
 
-// tokenReader is a simple cursor over a token slice used by the DDL parsers.
+// ddlTokenKind tells what a [ddlToken] is.
+type ddlTokenKind uint8
+
+const (
+	ddlEnd    ddlTokenKind = iota // the end of the statement text
+	ddlName                       // a name or keyword, as written
+	ddlQuoted                     // a name in backticks
+	ddlString                     // a string in ' or "
+	ddlOther                      // any other character, alone
+)
+
+// ddlToken is one token of a schema statement. text is the source text, quotes included.
+type ddlToken struct {
+	kind ddlTokenKind
+	text string
+	off  int // byte offset in the statement
+}
+
+// is reports whether t is the single character c.
+func (t ddlToken) is(c string) bool { return t.kind == ddlOther && t.text == c }
+
+// word reports whether t is the keyword kw. A name in backticks is no keyword.
+func (t ddlToken) word(kw string) bool { return t.kind == ddlName && foldsTo(t.text, kw) }
+
+func (t ddlToken) String() string {
+	if t.kind == ddlEnd {
+		return "end of input"
+	}
+	return strconv.Quote(t.text)
+}
+
+// tokenReader reads the tokens of a schema statement, one ahead. It takes no memory of its own,
+// and a copy of it is a second reader at the same place.
 type tokenReader struct {
-	kind   string // the statement, for error messages
-	tokens []string
-	pos    int
+	kind string // the statement, for error messages
+	src  string // the whole text
+	pos  int    // where the text after tok begins
+	tok  ddlToken
+	err  error // the first text that is no token; every parser fails on the token beside it
+}
+
+// newTokenReader returns the reader of rest, the text of query after the words that name kind.
+func newTokenReader(kind, query, rest string) *tokenReader {
+	r := &tokenReader{kind: kind, src: query, pos: len(query) - len(rest)}
+	r.advance()
+	return r
+}
+
+// advance reads the next token into r.tok.
+//
+// A name is what the lexer of the queries reads as ID (letters, digits, '_' and every character
+// beyond ASCII) or as ESC_LITERAL, so a statement can name only what a query names with the same
+// text (rmp #4083). Whitespace beyond ASCII is refused outside quotes: it would be part of a name
+// there. So is text that is not UTF-8, which a query would store as another text.
+func (r *tokenReader) advance() {
+	s := skipBlankOf(r.src[r.pos:], func(c rune) bool { return strings.ContainsRune(" \t\r\n\f", c) })
+	off := len(r.src) - len(s)
+	t := ddlToken{off: off}
+	if s != "" {
+		c, size := utf8.DecodeRuneInString(s)
+		switch {
+		case c == '`':
+			t.kind, size = ddlQuoted, quotedNameLen(s)
+			if size == 0 {
+				size = len(s)
+				r.fail(off, "a backtick-quoted name that does not end")
+			}
+		case c == '\'' || c == '"':
+			t.kind, size = ddlString, stringLen(s)
+			if size == 0 {
+				size = len(s)
+				r.fail(off, "a string that does not end")
+			}
+		case unicode.IsSpace(c):
+			t.kind = ddlOther
+			r.fail(off, "whitespace that Cypher does not know")
+		case isNameRune(c):
+			t.kind, size = ddlName, len(s)
+			if i := strings.IndexFunc(s, func(c rune) bool { return !isNameRune(c) || unicode.IsSpace(c) }); i > 0 {
+				size = i
+			}
+		default:
+			t.kind = ddlOther
+			if startsComment(s) {
+				r.fail(off, "a comment that does not end")
+			}
+		}
+		t.text = s[:size]
+		if !utf8.ValidString(t.text) {
+			r.fail(off, "text that is not UTF-8")
+		}
+	}
+	r.tok, r.pos = t, off+len(t.text)
+}
+
+// isNameRune reports whether c belongs to an unquoted name.
+func isNameRune(c rune) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= utf8.RuneSelf && c != utf8.RuneError
+}
+
+// quotedNameLen returns the length of the backtick-quoted name s begins with, in which a doubled
+// backtick stands for one, or 0 when it does not end.
+func quotedNameLen(s string) int {
+	for i := 1; i < len(s); i++ {
+		if s[i] == '`' {
+			if i+1 == len(s) || s[i+1] != '`' {
+				return i + 1
+			}
+			i++
+		}
+	}
+	return 0
+}
+
+// stringLen returns the length of the string literal s begins with, or 0 when it does not end. A
+// backslash escapes the next character.
+func stringLen(s string) int {
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case s[0]:
+			return i + 1
+		}
+	}
+	return 0
+}
+
+// fail records the first text that is no token.
+func (r *tokenReader) fail(off int, what string) {
+	if r.err == nil {
+		r.err = fmt.Errorf("ir: %s: %s at %s", r.kind, what, r.at(off))
+	}
+}
+
+// at returns the place of byte offset off as line:column, as the query parser counts them: lines
+// from 1, and characters from 0.
+func (r *tokenReader) at(off int) string {
+	before := r.src[:off]
+	line := strings.Count(before, "\n")
+	return fmt.Sprintf("%d:%d", line+1, utf8.RuneCountInString(before[strings.LastIndexByte(before, '\n')+1:]))
+}
+
+// unexpected is the syntax error at the current token, where want was expected.
+func (r *tokenReader) unexpected(want string) error {
+	if r.err != nil {
+		return r.err
+	}
+	return fmt.Errorf("ir: %s: expected %s, got %v at %s", r.kind, want, r.tok, r.at(r.tok.off))
+}
+
+// refuse is the error for a form that the statement does not support, at the current token.
+func (r *tokenReader) refuse(why string) error {
+	if r.err != nil {
+		return r.err
+	}
+	return fmt.Errorf("ir: %s: %s, got %v at %s", r.kind, why, r.tok, r.at(r.tok.off))
 }
 
 // end reports an error unless nothing but an optional ';' is left.
 func (r *tokenReader) end() error {
-	if r.peek() == ";" {
-		r.pos++
+	if r.tok.is(";") {
+		r.advance()
 	}
-	if r.pos < len(r.tokens) {
-		return fmt.Errorf("ir: %s: unexpected %q after the end of the statement", r.kind, r.tokens[r.pos])
+	if r.err != nil {
+		return r.err
+	}
+	if r.tok.kind != ddlEnd {
+		return fmt.Errorf("ir: %s: unexpected %v at %s, after the end of the statement", r.kind, r.tok, r.at(r.tok.off))
+	}
+	return nil
+}
+
+// next returns a second reader that stands at the token after the current one.
+func (r *tokenReader) next() *tokenReader {
+	n := *r
+	n.advance()
+	return &n
+}
+
+// char reads the character c.
+func (r *tokenReader) char(c string) error {
+	if !r.tok.is(c) {
+		return r.unexpected(strconv.Quote(c))
+	}
+	r.advance()
+	return nil
+}
+
+// keywords reads the keywords kws.
+func (r *tokenReader) keywords(kws ...string) error {
+	for _, kw := range kws {
+		if !r.tok.word(kw) {
+			return r.unexpected(kw)
+		}
+		r.advance()
 	}
 	return nil
 }
 
-func (r *tokenReader) peek() string {
-	if r.pos >= len(r.tokens) {
-		return ""
+// name reads a name, and returns it without its quotes; what says what it names.
+func (r *tokenReader) name(what string) (string, error) {
+	if r.err != nil {
+		return "", r.err
 	}
-	return r.tokens[r.pos]
+	id := r.tok.text
+	switch r.tok.kind {
+	case ddlName:
+	case ddlQuoted:
+		if id = strings.ReplaceAll(id[1:len(id)-1], "``", "`"); id == "" {
+			return "", r.refuse(what + " must not be empty")
+		}
+	default:
+		return "", r.unexpected(what)
+	}
+	if err := checkSchemaIdentifier(r.kind, what, id); err != nil {
+		return "", err
+	}
+	r.advance()
+	return id, nil
 }
 
-func (r *tokenReader) peekUpper() string { return strings.ToUpper(r.peek()) }
-
-func (r *tokenReader) consume() string {
-	if r.pos >= len(r.tokens) {
-		return ""
+// flag reads the clause IF NOT EXISTS, or IF EXISTS, when it is there, and reports whether it is.
+func (r *tokenReader) flag(kws ...string) (bool, error) {
+	if !r.tok.word("IF") {
+		return false, nil
 	}
-	t := r.tokens[r.pos]
-	r.pos++
-	return t
+	return true, r.keywords(kws...)
 }
 
-func (r *tokenReader) expectU(want string) error {
-	tok := strings.ToUpper(r.consume())
-	if tok != want {
-		return fmt.Errorf("ir: %s: expected %q, got %q", r.kind, want, tok)
+func parseIfNotExists(r *tokenReader) (bool, error) { return r.flag("IF", "NOT", "EXISTS") }
+
+func parseIfExists(r *tokenReader) (bool, error) { return r.flag("IF", "EXISTS") }
+
+// property reads `variable.key`, where variable is the one that the pattern declares, and returns
+// the key.
+func (r *tokenReader) property(variable string) (string, error) {
+	start := r.tok
+	if err := r.use(variable); err != nil {
+		return "", err
+	}
+	if err := r.char("."); err != nil {
+		return "", err
+	}
+	// The queries read `.5` as a number.
+	if r.tok.kind == ddlName && r.tok.text[0] >= '0' && r.tok.text[0] <= '9' {
+		return "", r.unexpected("a property key, in backticks when it begins with a digit")
+	}
+	key, err := r.name("property")
+	if err != nil {
+		return "", err
+	}
+	if r.tok.is(".") {
+		return "", fmt.Errorf("ir: %s: expected one property of the variable, as in n.prop, got a longer path at %s", r.kind, r.at(start.off))
+	}
+	return key, nil
+}
+
+// use reads the variable that the pattern declares.
+func (r *tokenReader) use(variable string) error {
+	at := r.tok.off
+	got, err := r.name("variable")
+	if err != nil {
+		return err
+	}
+	if got != variable {
+		return fmt.Errorf("ir: %s: variable %q at %s is not declared; the pattern declares %q", r.kind, got, r.at(at), variable)
 	}
 	return nil
+}
+
+// soleProperty reads `n.prop` or `(n.prop)`; what is what several properties would be.
+func (r *tokenReader) soleProperty(variable, what string) (string, error) {
+	paren := r.tok.is("(")
+	if paren {
+		r.advance()
+	}
+	key, err := r.property(variable)
+	if err != nil {
+		return "", err
+	}
+	if r.tok.is(",") {
+		return "", r.refuse(what + " (multiple properties) are not supported; name a single property")
+	}
+	if paren {
+		err = r.char(")")
+	}
+	return key, err
+}
+
+// parseNodePattern reads `(n:Label)` and returns the variable and the label.
+func parseNodePattern(r *tokenReader) (variable, label string, err error) {
+	if err := r.char("("); err != nil {
+		return "", "", err
+	}
+	if variable, err = r.name("variable"); err != nil {
+		return "", "", err
+	}
+	if !r.tok.is(":") {
+		return "", "", r.unexpected("a label, as in (n:Label)")
+	}
+	r.advance()
+	if label, err = r.name("label"); err != nil {
+		return "", "", err
+	}
+	if !r.tok.is(")") {
+		return "", "", r.refuse("expected ')' after the label, for a schema statement is about one label, without an expression or properties")
+	}
+	r.advance()
+	return variable, label, nil
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CREATE INDEX parser
+// ─────────────────────────────────────────────────────────────────────────────
+
+// parseIndexHead reads `[name] [IF NOT EXISTS] FOR`. IF NOT EXISTS may also stand before the name,
+// the order of earlier versions of GoGraph (audit 2026-07-13 #1982).
+func parseIndexHead(r *tokenReader) (name string, ifNotExists bool, err error) {
+	if ifNotExists, err = parseIfNotExists(r); err != nil {
+		return "", false, err
+	}
+	if !r.tok.word("FOR") && !r.tok.word("IF") {
+		if name, err = r.name("name"); err != nil {
+			return "", false, err
+		}
+		// A user index name may not carry a reserved internal namespace: the numeric-companion
+		// suffix (#F-CY5) — a btree CREATE INDEX registers an internal "<label>_<prop>_btree_num"
+		// companion that db.indexes() hides by that suffix — nor the "__uniq__" prefix of an index
+		// behind a UNIQUE constraint (#1912). Generated names never do.
+		if err := checkReservedIndexName(r.kind, name); err != nil {
+			return "", false, err
+		}
+	}
+	if !ifNotExists {
+		if ifNotExists, err = parseIfNotExists(r); err != nil {
+			return "", false, err
+		}
+	}
+	return name, ifNotExists, r.keywords("FOR")
 }
 
 // parseCreateIndex parses:
 //
-//	CREATE INDEX [IF NOT EXISTS] [name] FOR (n:Label) ON (n.prop) [OPTIONS {indexType:'hash'|'btree'}]
+//	CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.prop) [OPTIONS {indexType:'hash'|'btree'|'bsi'}]
+//	CREATE INDEX [name] [IF NOT EXISTS] FOR ()-[r:TYPE]-() ON (r.prop) [OPTIONS {indexType:'hash'|'btree'}]
 func parseCreateIndex(r *tokenReader) (*CreateIndex, error) {
-	// Accept BOTH clause orders around the optional name:
-	//   CREATE INDEX [name] [IF NOT EXISTS] FOR …   (Neo4j / openCypher order)
-	//   CREATE INDEX [IF NOT EXISTS] [name] FOR …   (legacy GoGraph order)
-	// Neo4j places the name before IF NOT EXISTS; the parser historically only
-	// accepted the reverse, rejecting the common migration idiom
-	// `CREATE INDEX myidx IF NOT EXISTS FOR …` (audit 2026-07-13 #1982). Parse
-	// IF NOT EXISTS on either side of the name.
-	ifNotExists, err := parseIfNotExists(r)
+	name, ifNotExists, err := parseIndexHead(r)
 	if err != nil {
-		return nil, err
-	}
-
-	name := ""
-	if kw := r.peekUpper(); kw != "FOR" && kw != "IF" {
-		var err error
-		if name, err = unquoteIdent(r.consume()); err != nil {
-			return nil, err
-		}
-		// A user index name may not carry a reserved internal namespace: the
-		// numeric-companion suffix (#F-CY5) — a btree CREATE INDEX registers an
-		// internal "<label>_<prop>_btree_num" companion that db.indexes() hides
-		// by that suffix — nor the "__uniq__" UNIQUE-constraint-backing prefix
-		// (#1912). Auto-generated names end in "_hash"/"_btree" and never trip
-		// these.
-		if err := checkReservedIndexName("CREATE INDEX", name); err != nil {
-			return nil, err
-		}
-	}
-
-	// Neo4j order: IF NOT EXISTS may follow the name. Only look again when it was
-	// not already consumed before the name.
-	if !ifNotExists {
-		ifNotExists, err = parseIfNotExists(r)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if err := r.expectU("FOR"); err != nil {
 		return nil, err
 	}
 
 	// FOR ()-[r:TYPE]-() (rmp #2166) or FOR (n:Label).
 	entity := EntityNode
-	var label string
+	var variable, label string
 	if isRelPatternStart(r) {
 		entity = EntityRelationship
-		if label, err = parseRelPattern(r, true); err != nil {
-			return nil, fmt.Errorf("ir: CREATE INDEX %q: %w", name, err)
+		variable, label, err = parseRelPattern(r, true)
+	} else {
+		variable, label, err = parseNodePattern(r)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := r.keywords("ON"); err != nil {
+		return nil, err
+	}
+	propKey, err := r.soleProperty(variable, "composite indexes")
+	if err != nil {
+		return nil, err
+	}
+
+	idxType := IndexTypeHash
+	if r.tok.word("OPTIONS") {
+		r.advance()
+		if idxType, err = parseIndexOptions(r); err != nil {
+			return nil, err
 		}
-	} else if label, err = parseNodePattern(r.tokens, &r.pos); err != nil {
-		return nil, fmt.Errorf("ir: CREATE INDEX %q: %w", name, err)
 	}
-
-	if err := r.expectU("ON"); err != nil {
-		return nil, err
-	}
-
-	propKey, err := parsePropAccess(r.tokens, &r.pos)
-	if err != nil {
-		return nil, fmt.Errorf("ir: CREATE INDEX %q: %w", name, err)
-	}
-
-	idxType, err := parseOptionalIndexOptions(r, name)
-	if err != nil {
-		return nil, err
-	}
-
 	if idxType == IndexTypeBSI && entity == EntityRelationship {
 		return nil, fmt.Errorf("ir: CREATE INDEX %q: indexType 'bsi' is supported for node indexes only", name)
 	}
@@ -700,12 +979,7 @@ func parseCreateIndex(r *tokenReader) (*CreateIndex, error) {
 			suffix = "rel_" + suffix
 		}
 		name = strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_" + suffix
-	}
-
-	for _, f := range [...]struct{ what, val string }{
-		{"name", name}, {"label", label}, {"property", propKey},
-	} {
-		if err := checkSchemaIdentifier("CREATE INDEX", f.what, f.val); err != nil {
+		if err := checkSchemaIdentifier("CREATE INDEX", "name", name); err != nil {
 			return nil, err
 		}
 	}
@@ -717,90 +991,62 @@ func parseCreateIndex(r *tokenReader) (*CreateIndex, error) {
 
 // isRelPatternStart reports whether the reader is at "()" — the anonymous start
 // node of a relationship pattern ()-[r:T]-().
-func isRelPatternStart(r *tokenReader) bool {
-	t0, ok0 := tokAt(r.tokens, r.pos)
-	t1, ok1 := tokAt(r.tokens, r.pos+1)
-	return ok0 && ok1 && t0 == "(" && t1 == ")"
-}
+func isRelPatternStart(r *tokenReader) bool { return r.tok.is("(") && r.next().tok.is(")") }
 
-// parseRelPattern parses the relationship pattern of an index DDL:
+// parseRelPattern parses the relationship pattern of an index DDL, and returns its variable and
+// its type:
 //
 //	()-[r:TYPE]-()   ()-[r:TYPE]->()   ()<-[r:TYPE]-()      (typed)
 //	()-[r]-()        ()-[r]->()        ()<-[r]-()           (untyped, lookup)
 //
-// up to (excluding) the ON keyword, and returns the type ("" when untyped).
-// Direction is accepted and ignored, as Neo4j does. The tokenizer does not
-// split '[', ']', '-', '<' or '>', so the pattern's tokens are re-joined and
-// walked here; a backtick-quoted type keeps its quotes until [unquoteIdent].
-func parseRelPattern(r *tokenReader, typed bool) (string, error) {
-	var b strings.Builder
-	for {
-		t, ok := tokAt(r.tokens, r.pos)
-		if !ok {
-			return "", fmt.Errorf("expected ON after the relationship pattern")
+// Direction is accepted and ignored, as Neo4j does.
+func parseRelPattern(r *tokenReader, typed bool) (variable, relType string, err error) {
+	chars := func(cs string) error {
+		for i := range len(cs) {
+			if err := r.char(cs[i : i+1]); err != nil {
+				return err
+			}
 		}
-		if strings.EqualFold(t, "ON") {
-			break
-		}
-		b.WriteString(t)
-		r.pos++
+		return nil
 	}
-	pat := b.String()
-	rest, ok := strings.CutPrefix(pat, "()")
-	if !ok {
-		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
+	if err := chars("()"); err != nil {
+		return "", "", err
+	}
+	left := r.tok.is("<")
+	if left {
+		r.advance()
+	}
+	if err := chars("-["); err != nil {
+		return "", "", err
+	}
+	if variable, err = r.name("variable"); err != nil {
+		return "", "", err
 	}
 	switch {
-	case strings.HasPrefix(rest, "<-["):
-		rest = rest[3:]
-	case strings.HasPrefix(rest, "-["):
-		rest = rest[2:]
-	default:
-		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
-	}
-	var tail string
-	switch {
-	case strings.HasSuffix(rest, "]->()"):
-		rest, tail = rest[:len(rest)-5], "]->()"
-	case strings.HasSuffix(rest, "]-()"):
-		rest, tail = rest[:len(rest)-4], "]-()"
-	default:
-		return "", fmt.Errorf("expected relationship pattern ()-[r:TYPE]-(), got %q", pat)
-	}
-	if tail == "]->()" && strings.HasPrefix(pat, "()<-") {
-		return "", fmt.Errorf("a relationship pattern cannot point both ways: %q", pat)
-	}
-	variable, relType, hasType := cutUnquoted(rest, ':')
-	if variable == "" {
-		return "", fmt.Errorf("the relationship pattern needs a variable, got %q", pat)
-	}
-	if !typed {
-		if hasType {
-			return "", fmt.Errorf("a LOOKUP index covers every relationship type; write ()-[r]-(), got %q", pat)
+	case typed:
+		if !r.tok.is(":") {
+			return "", "", r.unexpected("a relationship type, as in ()-[r:TYPE]-()")
 		}
-		return "", nil
-	}
-	if !hasType || relType == "" {
-		return "", fmt.Errorf("expected a relationship type in ()-[r:TYPE]-(), got %q", pat)
-	}
-	if strings.ContainsAny(relType, "|:&") && !strings.ContainsRune(relType, '`') {
-		return "", fmt.Errorf("an index covers one relationship type, got %q", relType)
-	}
-	return unquoteIdent(relType)
-}
-
-// cutUnquoted is strings.Cut on the first sep outside a backtick-quoted run.
-func cutUnquoted(s string, sep byte) (before, after string, found bool) {
-	inQuote := false
-	for i := 0; i < len(s); i++ {
-		switch {
-		case s[i] == '`':
-			inQuote = !inQuote
-		case s[i] == sep && !inQuote:
-			return s[:i], s[i+1:], true
+		r.advance()
+		if relType, err = r.name("relationship type"); err != nil {
+			return "", "", err
 		}
+		if !r.tok.is("]") {
+			return "", "", r.refuse("expected ']' after the relationship type, for an index covers one relationship type, without an expression or properties")
+		}
+	case r.tok.is(":"):
+		return "", "", r.refuse("a LOOKUP index covers every relationship type; write ()-[r]-()")
 	}
-	return s, "", false
+	if err := chars("]-"); err != nil {
+		return "", "", err
+	}
+	if r.tok.is(">") {
+		if left {
+			return "", "", r.refuse("a relationship pattern cannot point both ways")
+		}
+		r.advance()
+	}
+	return variable, relType, chars("()")
 }
 
 // parseCreateLookupIndex parses the relationship-type index (rmp #2166):
@@ -810,265 +1056,80 @@ func cutUnquoted(s string, sep byte) (before, after string, found bool) {
 // (Neo4j Cypher Manual 5, indexes/syntax). The node form, FOR (n) ON EACH
 // labels(n), is rejected: GoGraph's node-label index is built in and always on.
 func parseCreateLookupIndex(r *tokenReader) (*CreateIndex, error) {
-	ifNotExists, err := parseIfNotExists(r)
+	name, ifNotExists, err := parseIndexHead(r)
 	if err != nil {
 		return nil, err
 	}
-	name := ""
-	if kw := r.peekUpper(); kw != "FOR" && kw != "IF" {
-		if name, err = unquoteIdent(r.consume()); err != nil {
-			return nil, err
-		}
-		if err := checkReservedIndexName("CREATE LOOKUP INDEX", name); err != nil {
-			return nil, err
-		}
-	}
-	if !ifNotExists {
-		if ifNotExists, err = parseIfNotExists(r); err != nil {
-			return nil, err
-		}
-	}
-	if err := r.expectU("FOR"); err != nil {
-		return nil, err
-	}
 	if !isRelPatternStart(r) {
-		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: only the relationship form FOR ()-[r]-() ON EACH type(r) is supported; the node-label lookup index is built in")
+		return nil, r.refuse("only the relationship form FOR ()-[r]-() ON EACH type(r) is supported; the node-label lookup index is built in")
 	}
-	if _, err := parseRelPattern(r, false); err != nil {
-		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: %w", err)
-	}
-	if err := r.expectU("ON"); err != nil {
+	variable, _, err := parseRelPattern(r, false)
+	if err != nil {
 		return nil, err
 	}
-	if r.peekUpper() == "EACH" {
-		r.consume()
+	if err := r.keywords("ON"); err != nil {
+		return nil, err
 	}
-	fn := r.consume()
-	if !strings.EqualFold(fn, "type") {
-		return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: expected type(r), got %q", fn)
+	if r.tok.word("EACH") {
+		r.advance()
 	}
-	for _, want := range []string{"(", "", ")"} {
-		t := r.consume()
-		if want != "" && t != want {
-			return nil, fmt.Errorf("ir: CREATE LOOKUP INDEX: expected type(r), got %q", t)
-		}
+	if err := r.keywords("type"); err != nil {
+		return nil, err
+	}
+	if err := r.char("("); err != nil {
+		return nil, err
+	}
+	if err := r.use(variable); err != nil {
+		return nil, err
+	}
+	if err := r.char(")"); err != nil {
+		return nil, err
 	}
 	if name == "" {
 		name = "rel_type_lookup"
-	}
-	if err := checkSchemaIdentifier("CREATE LOOKUP INDEX", "name", name); err != nil {
-		return nil, err
 	}
 	ci := NewCreateIndex(name, "", "", IndexTypeLookup, ifNotExists)
 	ci.Entity = EntityRelationship
 	return ci, nil
 }
 
-// parseIfNotExists consumes "IF NOT EXISTS" when present and returns true.
-func parseIfNotExists(r *tokenReader) (bool, error) {
-	if r.peekUpper() != "IF" {
-		return false, nil
+// parseIndexOptions reads `{indexType: 'hash'|'btree'|'bsi'}`, or an empty map, and returns the
+// chosen IndexType. An option it does not know is an error: the index would not be what the
+// statement says.
+func parseIndexOptions(r *tokenReader) (IndexType, error) {
+	if err := r.char("{"); err != nil {
+		return 0, err
 	}
-	r.consume() // IF
-	if err := r.expectU("NOT"); err != nil {
-		return false, err
-	}
-	if err := r.expectU("EXISTS"); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// parseIfExists consumes "IF EXISTS" when present and returns true.
-func parseIfExists(r *tokenReader) (bool, error) {
-	if r.peekUpper() != "IF" {
-		return false, nil
-	}
-	r.consume() // IF
-	if err := r.expectU("EXISTS"); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// parseOptionalIndexOptions consumes the OPTIONS clause when present.
-func parseOptionalIndexOptions(r *tokenReader, name string) (IndexType, error) {
-	if r.peekUpper() != "OPTIONS" {
-		return IndexTypeHash, nil
-	}
-	r.consume() // OPTIONS
-	t, err := parseIndexOptions(r.tokens, &r.pos)
-	if err != nil {
-		return IndexTypeHash, fmt.Errorf("ir: CREATE INDEX %q options: %w", name, err)
-	}
-	return t, nil
-}
-
-// tokAt returns tokens[pos] and true, or ("", false) when pos is out of range.
-// Every DDL sub-parser reads tokens through tokAt (never a bare tokens[pos]
-// index) so truncated input returns a typed error instead of an
-// index-out-of-range panic (#F-PARSER1): the DDL parser is a public boundary
-// for untrusted query text and must fail with a SyntaxError, not crash.
-func tokAt(tokens []string, pos int) (string, bool) {
-	if pos < 0 || pos >= len(tokens) {
-		return "", false
-	}
-	return tokens[pos], true
-}
-
-// tokDisplay renders tokens[pos] for an error message, or "end of input" when
-// pos is past the end.
-func tokDisplay(tokens []string, pos int) string {
-	if t, ok := tokAt(tokens, pos); ok {
-		return t
-	}
-	return "end of input"
-}
-
-// parseNodePattern parses "(n:Label)" at tokens[*pos] and advances *pos past
-// the closing paren. Returns the Label string. Truncated input yields an error.
-func parseNodePattern(tokens []string, pos *int) (string, error) {
-	open, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected node pattern (n:Label), got end of input")
-	}
-	if !strings.EqualFold(open, "(") {
-		// Tokens may have included the parenthesis as part of a single token
-		// if the query had no spaces. Try a fallback approach.
-		return parseNodePatternCompact(tokens, pos)
-	}
-	(*pos)++ // (
-	// Skip variable name (before ':').
-	if _, ok := tokAt(tokens, *pos); !ok {
-		return "", fmt.Errorf("unterminated node pattern: expected variable after '('")
-	}
-	(*pos)++
-	// ':'
-	if colon, ok := tokAt(tokens, *pos); !ok || colon != ":" {
-		return "", fmt.Errorf("expected ':' in node pattern, got %q", tokDisplay(tokens, *pos))
-	}
-	(*pos)++
-	// Label
-	rawLabel, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected label in node pattern, got end of input")
-	}
-	label, err := unquoteIdent(rawLabel)
-	if err != nil {
-		return "", err
-	}
-	(*pos)++
-	// )
-	if closeTok, ok := tokAt(tokens, *pos); !ok || closeTok != ")" {
-		return "", fmt.Errorf("expected ')' in node pattern, got %q", tokDisplay(tokens, *pos))
-	}
-	(*pos)++
-	return label, nil
-}
-
-// parseNodePatternCompact handles the case where the pattern is a single token
-// like "(n:Label)".
-func parseNodePatternCompact(tokens []string, pos *int) (string, error) {
-	tok, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected node pattern (n:Label), got end of input")
-	}
-	// Strip optional parens.
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(tok, "("), ")")
-	// Expect "var:Label".
-	colonIdx := strings.Index(trimmed, ":")
-	if colonIdx < 0 {
-		return "", fmt.Errorf("expected node pattern (n:Label), got %q", tok)
-	}
-	(*pos)++
-	return unquoteIdent(trimmed[colonIdx+1:])
-}
-
-// parsePropAccess parses "(n.prop)" and returns the property key. Truncated
-// input yields an error.
-func parsePropAccess(tokens []string, pos *int) (string, error) {
-	open, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected property access (n.prop), got end of input")
-	}
-	if !strings.EqualFold(open, "(") {
-		return parsePropAccessCompact(tokens, pos)
-	}
-	(*pos)++ // (
-	// "n.prop"
-	access, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("unterminated property access: expected n.prop after '('")
-	}
-	(*pos)++
-	// A comma here means a multi-property list — a composite index. Give a
-	// specific, actionable error rather than a bare "expected ')'" (#F-CY4):
-	// composite indexes are out of scope (single node property only).
-	if next, ok := tokAt(tokens, *pos); ok && next == "," {
-		return "", fmt.Errorf("composite indexes (multiple properties) are not supported; index a single property")
-	}
-	if closeTok, ok := tokAt(tokens, *pos); !ok || closeTok != ")" {
-		return "", fmt.Errorf("expected ')' in property access, got %q", tokDisplay(tokens, *pos))
-	}
-	(*pos)++
-	return propKeyFromAccess(access)
-}
-
-func parsePropAccessCompact(tokens []string, pos *int) (string, error) {
-	tok, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected n.prop form, got end of input")
-	}
-	trimmed := strings.TrimSuffix(strings.TrimPrefix(tok, "("), ")")
-	(*pos)++
-	return propKeyFromAccess(trimmed)
-}
-
-// parseIndexOptions parses "{indexType: 'hash'|'btree'|'bsi'}" and returns the
-// chosen IndexType.
-func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
-	// Consume tokens until we find indexType value.
-	// Accept any ordering; ignore unknown keys.
-	// Reconstruct the options map from the token stream.
-	if *pos >= len(tokens) || tokens[*pos] != "{" {
-		// The brace may be part of the preceding token — try the full string approach.
-		return IndexTypeHash, nil
-	}
-	(*pos)++ // {
 	idxType := IndexTypeHash
-	for *pos < len(tokens) && tokens[*pos] != "}" {
-		key := strings.ToLower(tokens[*pos])
-		(*pos)++
-		if *pos < len(tokens) && tokens[*pos] == ":" {
-			(*pos)++ // :
-		}
-		if *pos >= len(tokens) {
-			break
-		}
-		val := strings.ToLower(strings.Trim(tokens[*pos], `"'`))
-		(*pos)++
-		if key == "indextype" {
-			switch val {
-			case "hash":
-				idxType = IndexTypeHash
-			case "btree":
-				idxType = IndexTypeBTree
-			case "bsi":
-				idxType = IndexTypeBSI
-			default:
-				return 0, fmt.Errorf("unknown indexType %q (want 'hash', 'btree' or 'bsi')", val)
-			}
-		}
-		// Skip trailing commas.
-		if *pos < len(tokens) && tokens[*pos] == "," {
-			(*pos)++
-		}
+	if r.tok.is("}") {
+		r.advance()
+		return idxType, nil
 	}
-	if *pos >= len(tokens) {
-		return 0, fmt.Errorf("expected '}', got end of input")
+	at := r.tok
+	key, err := r.name("option")
+	if err != nil {
+		return 0, err
 	}
-	(*pos)++ // }
-	return idxType, nil
+	if !strings.EqualFold(key, "indexType") {
+		return 0, fmt.Errorf("ir: %s: unknown option %q at %s; the only option is indexType", r.kind, key, r.at(at.off))
+	}
+	if err := r.char(":"); err != nil {
+		return 0, err
+	}
+	if r.tok.kind != ddlString || r.err != nil {
+		return 0, r.unexpected("'hash', 'btree' or 'bsi'")
+	}
+	switch strings.ToLower(r.tok.text[1 : len(r.tok.text)-1]) {
+	case "hash":
+	case "btree":
+		idxType = IndexTypeBTree
+	case "bsi":
+		idxType = IndexTypeBSI
+	default:
+		return 0, r.refuse("unknown indexType (want 'hash', 'btree' or 'bsi')")
+	}
+	r.advance()
+	return idxType, r.char("}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1077,14 +1138,8 @@ func parseIndexOptions(tokens []string, pos *int) (IndexType, error) {
 
 // parseDropIndex parses: DROP INDEX name [IF EXISTS]
 func parseDropIndex(r *tokenReader) (*DropIndex, error) {
-	name, err := unquoteIdent(r.consume())
+	name, err := r.name("name")
 	if err != nil {
-		return nil, fmt.Errorf("ir: DROP INDEX: %w", err)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("ir: DROP INDEX: missing index name")
-	}
-	if err := checkSchemaIdentifier("DROP INDEX", "name", name); err != nil {
 		return nil, err
 	}
 	// A UNIQUE constraint's backing index may only be dropped via DROP
@@ -1093,7 +1148,6 @@ func parseDropIndex(r *tokenReader) (*DropIndex, error) {
 	if err := checkReservedIndexName("DROP INDEX", name); err != nil {
 		return nil, err
 	}
-
 	ifExists, err := parseIfExists(r)
 	if err != nil {
 		return nil, err
@@ -1104,6 +1158,9 @@ func parseDropIndex(r *tokenReader) (*DropIndex, error) {
 // ─────────────────────────────────────────────────────────────────────────────
 // CREATE CONSTRAINT parser
 // ─────────────────────────────────────────────────────────────────────────────
+
+// supportedConstraints names the constraints that a statement can create.
+const supportedConstraints = "only node property UNIQUE, NOT NULL and property-type constraints are supported"
 
 // parseCreateConstraint parses both the modern and the legacy node-property
 // constraint grammars, which map to the same IR:
@@ -1119,203 +1176,129 @@ func parseDropIndex(r *tokenReader) (*DropIndex, error) {
 // internal/proptype (rmp #2202).
 //
 // FOR … REQUIRE is the current Neo4j form (the ON … ASSERT form was removed in
-// Neo4j 5 and is kept here as a legacy alias). Out-of-scope forms — relationship
-// constraints, composite (multi-property) constraints, NODE KEY / relationship
-// key, and property type constraints (IS :: <TYPE>) — are rejected with a
-// specific error.
-//
-// parser function: complexity reflects DDL grammar, not hidden branching
+// Neo4j 5 and is kept here as a legacy alias). Relationship constraints,
+// composite (multi-property) constraints, NODE KEY and relationship key are
+// refused with a specific error.
 func parseCreateConstraint(r *tokenReader) (*CreateConstraint, error) {
-	// Optional name (present unless the next token starts the constraint body:
-	// FOR/ON, or IF for IF NOT EXISTS). Excluding FOR is essential — otherwise
-	// the modern FOR … REQUIRE form mis-parses the keyword FOR as the name
-	// (#1906).
+	// The name is there unless the next token starts the rest: FOR, ON or IF (#1906).
 	name := ""
-	if u := r.peekUpper(); u != "ON" && u != "FOR" && u != "IF" {
-		var err error
-		if name, err = unquoteIdent(r.consume()); err != nil {
-			return nil, fmt.Errorf("ir: CREATE CONSTRAINT: %w", err)
+	var err error
+	if !r.tok.word("ON") && !r.tok.word("FOR") && !r.tok.word("IF") {
+		if name, err = r.name("name"); err != nil {
+			return nil, err
 		}
 	}
-
-	// Optional IF NOT EXISTS (before ON in some dialects, but we accept it here
-	// for symmetry; the more common position is after the assertion — handled below)
 	ifNotExists, err := parseIfNotExists(r)
 	if err != nil {
 		return nil, err
 	}
 
-	// Connective: modern FOR … REQUIRE (Neo4j 4.x+/current) or legacy
-	// ON … ASSERT (Neo4j 3.x, removed in Neo4j 5). Both map to the same IR.
-	var assertKW string
-	switch r.peekUpper() {
-	case "FOR":
-		assertKW = "REQUIRE"
-	case "ON":
+	// Modern FOR … REQUIRE (Neo4j 4.x+/current) or legacy ON … ASSERT (Neo4j 3.x).
+	assertKW := "REQUIRE"
+	if r.tok.word("ON") {
 		assertKW = "ASSERT"
-	default:
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected FOR or ON, got %q", name, r.peek())
+	} else if !r.tok.word("FOR") {
+		return nil, r.unexpected("FOR or ON")
 	}
-	r.consume() // FOR | ON
+	r.advance()
 
-	// Reject relationship constraints (FOR ()-[r:T]-() REQUIRE …): only node
-	// property UNIQUE, NOT NULL and property-type constraints are supported.
-	// Scan the pattern span up to the
-	// assert keyword for a relationship bracket so the error is specific rather
-	// than a misleading node-pattern parse failure.
-	for i := r.pos; i < len(r.tokens) && !strings.EqualFold(r.tokens[i], assertKW); i++ {
-		if strings.ContainsAny(r.tokens[i], "[]") && !strings.ContainsRune(r.tokens[i], '`') {
-			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: relationship constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
-		}
+	if isRelPatternStart(r) {
+		return nil, r.refuse("relationship constraints are not supported; " + supportedConstraints)
 	}
-
-	// (n:Label)
-	label, err := parseNodePattern(r.tokens, &r.pos)
+	variable, label, err := parseNodePattern(r)
 	if err != nil {
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, err)
+		return nil, err
 	}
-
-	if err := r.expectU(assertKW); err != nil {
+	if r.tok.is("-") || r.tok.is("<") {
+		return nil, r.refuse("relationship constraints are not supported; " + supportedConstraints)
+	}
+	if err := r.keywords(assertKW); err != nil {
+		return nil, err
+	}
+	propKey, err := r.soleProperty(variable, "composite constraints")
+	if err != nil {
 		return nil, err
 	}
 
-	// n.prop — a single node property. A parenthesised composite (n.a, n.b) is
-	// recognised and rejected (out of scope).
-	propKey, err := parseConstraintProp(r.tokens, &r.pos)
-	if err != nil {
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, err)
-	}
-
 	// `REQUIRE n.p :: <TYPE>` omits IS (rmp #2202); every other form has it.
-	if r.peek() != ":" {
-		if err := r.expectU("IS"); err != nil {
+	if !r.tok.is(":") {
+		if err := r.keywords("IS"); err != nil {
 			return nil, err
 		}
 	}
-
-	// UNIQUE, NOT NULL and property type (IS :: <TYPE>, :: <TYPE>, IS TYPED
-	// <TYPE>) are supported. NODE KEY and relationship-key constraints are
-	// recognised and rejected with a specific error rather than a misleading
-	// parse failure.
 	var kind ConstraintKind
-	var propertyType string
-	switch nextKw := strings.ToUpper(r.consume()); nextKw {
-	case "UNIQUE":
-		kind = ConstraintUnique
-	case "NOT":
-		if err := r.expectU("NULL"); err != nil {
+	var propertyType, suffix string
+	switch {
+	case r.tok.word("UNIQUE"):
+		r.advance()
+		kind, suffix = ConstraintUnique, "unique"
+	case r.tok.word("NOT"):
+		if err := r.keywords("NOT", "NULL"); err != nil {
 			return nil, err
 		}
-		kind = ConstraintNotNull
-	case "NODE":
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: NODE KEY constraints are not supported; declare IS UNIQUE and IS NOT NULL separately", name)
-	case "RELATIONSHIP", "REL", "KEY":
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: key constraints are not supported; only node property UNIQUE, NOT NULL and property-type constraints are supported", name)
-	case ":", "TYPED":
-		if nextKw == ":" {
-			if tok := r.consume(); tok != ":" {
-				return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected '::', got ':%s'", name, tok)
+		kind, suffix = ConstraintNotNull, "not_null"
+	case r.tok.word("NODE"):
+		return nil, r.refuse("NODE KEY constraints are not supported; declare IS UNIQUE and IS NOT NULL separately")
+	case r.tok.word("RELATIONSHIP"), r.tok.word("REL"), r.tok.word("KEY"):
+		return nil, r.refuse("key constraints are not supported; " + supportedConstraints)
+	case r.tok.is(":"), r.tok.word("TYPED"):
+		if r.tok.is(":") {
+			r.advance()
+			if err := r.char(":"); err != nil {
+				return nil, err
 			}
+		} else {
+			r.advance()
 		}
-		// The type runs to the end of the statement, less a trailing IF NOT
-		// EXISTS (the legacy ON … ASSERT order) and a terminating ';'. The
-		// DDL tokenizer does not split '<', '>' or '|', so the r.tokens are
-		// re-joined and the type grammar lexes them itself.
-		rest := r.tokens[r.pos:]
-		if n := len(rest); n > 0 && rest[n-1] == ";" {
-			rest = rest[:n-1]
+		if propertyType, err = parsePropertyType(r); err != nil {
+			return nil, err
 		}
-		if n := len(rest); n >= 3 && strings.EqualFold(rest[n-3], "IF") &&
-			strings.EqualFold(rest[n-2], "NOT") && strings.EqualFold(rest[n-1], "EXISTS") {
-			if ifNotExists {
-				return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: IF NOT EXISTS given twice", name)
-			}
-			rest, ifNotExists = rest[:n-3], true
-		}
-		r.pos = len(r.tokens)
-		t, terr := proptype.Parse(strings.Join(rest, " "))
-		if terr != nil {
-			return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: %w", name, terr)
-		}
-		kind, propertyType = ConstraintPropertyType, t.String()
+		kind, suffix = ConstraintPropertyType, "type"
 	default:
-		return nil, fmt.Errorf("ir: CREATE CONSTRAINT %q: expected UNIQUE, NOT NULL or :: <TYPE> after IS, got %q", name, nextKw)
+		return nil, r.unexpected("UNIQUE, NOT NULL or :: <TYPE>")
 	}
 
-	// Optional IF NOT EXISTS (after assertion)
+	// IF NOT EXISTS may stand here instead.
+	if r.tok.word("IF") && ifNotExists {
+		return nil, r.refuse("IF NOT EXISTS is given twice")
+	}
 	if !ifNotExists {
 		if ifNotExists, err = parseIfNotExists(r); err != nil {
 			return nil, err
 		}
 	}
 
-	// Auto-name when not provided.
 	if name == "" {
-		suffix := "unique"
-		switch kind {
-		case ConstraintNotNull:
-			suffix = "not_null"
-		case ConstraintPropertyType:
-			suffix = "type"
-		}
 		name = strings.ToLower(label) + "_" + strings.ToLower(propKey) + "_" + suffix
-	}
-
-	for _, f := range [...]struct{ what, val string }{
-		{"name", name}, {"label", label}, {"property", propKey},
-	} {
-		if err := checkSchemaIdentifier("CREATE CONSTRAINT", f.what, f.val); err != nil {
+		if err := checkSchemaIdentifier("CREATE CONSTRAINT", "name", name); err != nil {
 			return nil, err
 		}
 	}
-
 	cc := NewCreateConstraint(name, label, propKey, kind, ifNotExists)
 	cc.PropertyType = propertyType
 	return cc, nil
 }
 
-// parseConstraintProp parses the property target of a REQUIRE/ASSERT clause and
-// returns the single property key. The tokeniser keeps "n.prop" as one token
-// (it does not split on "."), so the bare form is a single token. A
-// parenthesised form is also accepted: a single "(n.prop)" is unwrapped, while a
-// composite "(n.a, n.b)" is recognised and rejected — composite constraints are
-// out of scope.
-func parseConstraintProp(tokens []string, pos *int) (string, error) {
-	tok, ok := tokAt(tokens, *pos)
-	if !ok {
-		return "", fmt.Errorf("expected n.prop, got end of input")
-	}
-	if tok == "(" {
-		(*pos)++ // (
-		first, ok := tokAt(tokens, *pos)
-		if !ok {
-			return "", fmt.Errorf("unterminated property list after '('")
+// parsePropertyType reads the property type of a constraint, which runs to the end of the
+// statement or to IF, and returns its canonical name. [proptype.Parse] has the grammar of types.
+func parsePropertyType(r *tokenReader) (string, error) {
+	start := r.tok.off
+	var b strings.Builder // the tokens, one space between: a comment is no part of a type
+	for r.tok.kind != ddlEnd && !r.tok.is(";") && !r.tok.word("IF") {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
 		}
-		(*pos)++
-		if next, ok := tokAt(tokens, *pos); ok && next == "," {
-			return "", fmt.Errorf("composite constraints (multiple properties) are not supported; constrain a single property")
-		}
-		if closeTok, ok := tokAt(tokens, *pos); !ok || closeTok != ")" {
-			return "", fmt.Errorf("expected ')' after property, got %q", tokDisplay(tokens, *pos))
-		}
-		(*pos)++
-		return propKeyFromAccess(first)
+		b.WriteString(r.tok.text)
+		r.advance()
 	}
-	(*pos)++
-	return propKeyFromAccess(tok)
-}
-
-// propKeyFromAccess extracts the property key from an "n.prop" access token.
-//
-// The key may be backtick-quoted (n.`my prop`, n.`a.b`): the dot that separates
-// the variable from the key is the LAST one outside a quoted run, and the key is
-// unquoted per openCypher's EscapedSymbolicName (a doubled backtick is one).
-func propKeyFromAccess(tok string) (string, error) {
-	dotIdx := lastUnquotedDot(tok)
-	if dotIdx < 0 {
-		return "", fmt.Errorf("expected n.prop form, got %q", tok)
+	if r.err != nil {
+		return "", r.err
 	}
-	return unquoteIdent(tok[dotIdx+1:])
+	t, err := proptype.Parse(b.String())
+	if err != nil {
+		return "", fmt.Errorf("ir: %s: property type at %s: %w", r.kind, r.at(start), err)
+	}
+	return t.String(), nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1324,17 +1307,10 @@ func propKeyFromAccess(tok string) (string, error) {
 
 // parseDropConstraint parses: DROP CONSTRAINT name [IF EXISTS]
 func parseDropConstraint(r *tokenReader) (*DropConstraint, error) {
-	name, err := unquoteIdent(r.consume())
+	name, err := r.name("name")
 	if err != nil {
-		return nil, fmt.Errorf("ir: DROP CONSTRAINT: %w", err)
-	}
-	if name == "" {
-		return nil, fmt.Errorf("ir: DROP CONSTRAINT: missing constraint name")
-	}
-	if err := checkSchemaIdentifier("DROP CONSTRAINT", "name", name); err != nil {
 		return nil, err
 	}
-
 	ifExists, err := parseIfExists(r)
 	if err != nil {
 		return nil, err
@@ -1342,130 +1318,4 @@ func parseDropConstraint(r *tokenReader) (*DropConstraint, error) {
 	// Kind is unknown when dropping by name only; default to ConstraintUnique
 	// (the executor uses the registry to resolve the actual kind on drop).
 	return NewDropConstraint(name, "", "", ConstraintUnique, ifExists), nil
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// tokenise — split a DDL string into tokens
-// ─────────────────────────────────────────────────────────────────────────────
-
-// tokenise splits a Cypher DDL string into tokens, treating whitespace as a
-// separator and punctuation characters as individual tokens. A comment separates like
-// whitespace; one that does not end becomes a token, which no statement accepts.
-//
-// A backtick-quoted run (openCypher EscapedSymbolicName, a doubled backtick
-// inside it being one literal backtick) is kept INSIDE the current token with
-// its backticks, so whitespace and punctuation in a quoted name neither split
-// the token nor become punctuation: `My Label` stays one token. Keeping the
-// quotes lets a quoted keyword (`FOR`) stay a name and lets [propKeyFromAccess]
-// find the separating dot outside the quotes; [unquoteIdent] removes them where
-// an identifier is read. An unterminated quote runs to the end of the input and
-// is reported by unquoteIdent. A run in ' or " is kept whole too, so that nothing in a
-// string is read as punctuation or as a comment.
-func tokenise(s string) []string {
-	var tokens []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-		}
-	}
-	for s != "" {
-		if startsComment(s) {
-			flush()
-			rest := skipBlank(s)
-			if rest == s {
-				return append(tokens, s)
-			}
-			s = rest
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s)
-		switch {
-		case r == '`' || r == '\'' || r == '"':
-			size = quotedLen(s)
-			cur.WriteString(s[:size])
-		case unicode.IsSpace(r):
-			flush()
-		case strings.ContainsRune("(){}:,;", r):
-			flush()
-			tokens = append(tokens, s[:size])
-		default:
-			cur.WriteString(s[:size])
-		}
-		s = s[size:]
-	}
-	flush()
-	return tokens
-}
-
-// quotedLen returns the length of the quoted run s begins with, or of s when the run
-// does not end. A doubled backtick reads as two adjacent runs, which leaves it in the
-// token all the same; within ' and " a backslash escapes the next character.
-func quotedLen(s string) int {
-	for i := 1; i < len(s); i++ {
-		switch {
-		case s[i] == '\\' && s[0] != '`':
-			i++
-		case s[i] == s[0]:
-			return i + 1
-		}
-	}
-	return len(s)
-}
-
-// unquoteIdent returns raw with every backtick-quoted run unquoted (a doubled
-// backtick inside a run is one literal backtick). A raw token without a
-// backtick is returned unchanged. An unterminated run is an error: the DDL
-// parser is a public boundary and must not guess where a name ends.
-func unquoteIdent(raw string) (string, error) {
-	if !strings.ContainsRune(raw, '`') {
-		return raw, nil
-	}
-	var b strings.Builder
-	inQuote := false
-	rs := []rune(raw)
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		if r != '`' {
-			b.WriteRune(r)
-			continue
-		}
-		if !inQuote {
-			inQuote = true
-			continue
-		}
-		if i+1 < len(rs) && rs[i+1] == '`' {
-			b.WriteRune('`')
-			i++
-			continue
-		}
-		inQuote = false
-	}
-	if inQuote {
-		return "", fmt.Errorf("unterminated backtick-quoted name %q", raw)
-	}
-	return b.String(), nil
-}
-
-// lastUnquotedDot returns the byte index of the last '.' in s that lies outside
-// every backtick-quoted run, or -1.
-func lastUnquotedDot(s string) int {
-	last := -1
-	inQuote := false
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '`':
-			if inQuote && i+1 < len(s) && s[i+1] == '`' {
-				i++
-				continue
-			}
-			inQuote = !inQuote
-		case '.':
-			if !inQuote {
-				last = i
-			}
-		}
-	}
-	return last
 }

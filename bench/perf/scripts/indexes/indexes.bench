@@ -2,7 +2,8 @@
 # the node (Item.v) and relationship (LINK.w) B+tree property indexes, run
 # every seek through them (each answer checked against a naive answer computed
 # from the generated records), scan a label through the label token index,
-# read the count store, then the IndexedWrite A/B: the same writes with and
+# read the count store, create the bit-sliced index on Other.v and aggregate a
+# range through it (BSIBuild, BSIAggregate), then the IndexedWrite A/B: the same writes with and
 # without an index on the written property (Item.u), counterbalanced A B B A
 # inside every round, because the variant run second measured about 8 % slower
 # at p50 whichever it was (rmp #3277, R6). The setup of each IndexedWrite block
@@ -21,6 +22,8 @@ IndexOpen
   [ { "SeekRangeRel" SeekRange(kind: "rel") > : 16 ] : ${workers}
   [ { "LabelScan" LabelScan > : 2 ] : ${workers}
   [ { "CountLookup" CountLookup > : 16 ] : ${workers}
+  BSIBuild
+  [ { "BSIAggregate" BSIAggregate > : 4 ] : ${workers}
   [ { "IndexedWrite" IndexedWrite(indexes: true) > : 4 ] : ${workers}
   IndexVerify
   [ { "UnindexedWrite" IndexedWrite(indexes: false) > : 4 ] : ${workers}

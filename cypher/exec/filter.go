@@ -18,8 +18,8 @@ import (
 )
 
 // FilterFn is a predicate over a Row. It must return (BoolValue(true), nil) to
-// accept the row. Any other non-error return value (including NULL and
-// BoolValue(false)) causes the row to be dropped. An error halts the pipeline.
+// accept the row. NULL and BoolValue(false) cause the row to be dropped. An error,
+// or a value of another kind ([expr.Holds]), halts the pipeline.
 type FilterFn func(row Row) (expr.Value, error)
 
 // Filter is a Volcano pipeline operator that applies a [FilterFn] predicate to
@@ -82,8 +82,9 @@ func (op *Filter) Next(out *Row) (bool, error) {
 		}
 
 		// Only BoolValue(true) passes; NULL and false both drop the row.
-		if expr.IsTruthy(result) {
-			return true, nil
+		keep, err := expr.Holds(result)
+		if keep || err != nil {
+			return keep, err
 		}
 		op.removed++
 	}

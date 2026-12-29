@@ -17,18 +17,17 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
-
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
-// TestMain runs the suite under goleak: a migration starts and stops the
+// TestMain runs the suite under goleak (testfw.Main): a migration starts and stops the
 // paged engine's goroutines.
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	testfw.Main(m)
 }
 
 func TestParseFlags(t *testing.T) {
@@ -41,6 +40,7 @@ func TestParseFlags(t *testing.T) {
 	}{
 		{name: "store only", args: []string{"-store", "d"}, want: config{store: "d", memoryMiB: migrate.DefaultMemoryBytes >> 20}},
 		{name: "all flags", args: []string{"-store", "d", "-scratch", "s", "-memory-mib", "64"}, want: config{store: "d", scratch: "s", memoryMiB: 64}},
+		{name: "accept a torn tail", args: []string{"-store", "d", "-accept-torn-tail"}, want: config{store: "d", memoryMiB: migrate.DefaultMemoryBytes >> 20, acceptTorn: true}},
 		{name: "no store", args: nil, wantErr: "-store is required"},
 		{name: "positional argument", args: []string{"-store", "d", "extra"}, wantErr: "unexpected arguments"},
 		{name: "memory below minimum", args: []string{"-store", "d", "-memory-mib", "1"}, wantErr: "-memory-mib must be between"},
@@ -125,7 +125,7 @@ func TestRunMigratesStore(t *testing.T) {
 		t.Fatalf("run: %v (log %s)", err, logw.String())
 	}
 	report := out.String()
-	for _, want := range []string{"migrated " + dir, "1 tail transactions replayed", "backup " + dir + migrate.BackupSuffix} {
+	for _, want := range []string{"migrated " + dir, "1 tail transactions replayed", "backup " + dir + migrate.BackupSuffix, "the new store holds 4 nodes, 3 relationships (0 without a type), "} {
 		if !strings.Contains(report, want) {
 			t.Fatalf("report %q lacks %q", report, want)
 		}
@@ -154,5 +154,35 @@ func TestRunMigratesStore(t *testing.T) {
 	out.Reset()
 	if err := run(ctx, []string{"-store", dir, "-scratch", scratch, "-memory-mib", "64"}, &out, &logw); !errors.Is(err, migrate.ErrAlreadyMigrated) {
 		t.Fatalf("second run = %v, want migrate.ErrAlreadyMigrated", err)
+	}
+}
+
+// TestRunTornTail: a store whose log ends inside a record is refused, with the way out;
+// with the flag it migrates, and the report says what is missing (rmp #4024).
+func TestRunTornTail(t *testing.T) {
+	testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "store")
+	writeLegacyStore(t, dir)
+	seg := filepath.Join(dir, "wal.d", "0000000000000001.wal")
+	fi, err := os.Stat(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 343 bytes from the end lies inside the commit record of the one tail transaction.
+	if err := os.Truncate(seg, fi.Size()-343); err != nil {
+		t.Fatal(err)
+	}
+	var out, logw bytes.Buffer
+	err = run(t.Context(), []string{"-store", dir, "-memory-mib", "64"}, &out, &logw)
+	if !errors.Is(err, migrate.ErrTornTail) || !strings.Contains(err.Error(), "-accept-torn-tail") || !strings.Contains(err.Error(), seg) || out.Len() != 0 {
+		t.Fatalf("run = %v, output %q; want ErrTornTail naming the file and the flag", err, out.String())
+	}
+	if err := run(t.Context(), []string{"-store", dir, "-memory-mib", "64", "-accept-torn-tail"}, &out, &logw); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{" 0 tail transactions replayed", "WARNING: the new store may lack the last commits", "wal.d/0000000000000001.wal"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the report lacks %q:\n%s", want, out.String())
+		}
 	}
 }

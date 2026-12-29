@@ -16,8 +16,6 @@
 //     the committed state as the index.NodeState, publish, FinishApplied,
 //     ExitCommit; a batch the Manager reports unconcerned is dropped).
 //   - RunLabel checks label.Index, including its node and edge scopes.
-//   - RunRelProp checks relprop.Index of each kind, parallel instances,
-//     self-loops and unresolved instances included.
 //   - RunCounts checks the durable count.Counts (exact counts at every
 //     snapshot, own deltas, deltas applied only at commit, concurrent
 //     publication); RunCountStore checks the in-memory count.Store.
@@ -25,7 +23,7 @@
 //     statistics bundle codec.
 //
 // Every bound and label index also runs the shared contract tests: build-log
-// replay (Manager.BeginBoundBuild, BeginBuild or BeginEdgeBuild, then
+// replay (Manager.BeginBoundBuild or BeginBuild, then
 // FinishBuild) rebuilds an index equal to the brute force and to an index
 // built from the final state; registering a name twice fails with
 // index.ErrIndexExists and leaves the second index unmaintained; when
@@ -39,8 +37,8 @@
 // The suite reads each implementation through a small interface of the
 // methods it checks, so a test can hand it a deliberately broken wrapper.
 // The brute-force evaluations derive only from the model and the projections
-// the suite itself supplies (StringKeys, NumericKeys, the BSI and relationship
-// projections), never from the implementation. Each failure names the read,
+// the suite itself supplies (StringKeys, NumericKeys, the BSI
+// projection), never from the implementation. Each failure names the read,
 // the observed and expected values and the last transactions applied; the
 // testfw REPRODUCE line replays the same seeded sequence.
 //

@@ -5,12 +5,15 @@
 # assignment. Every result is verified in Teardown against union-find, a naive
 # count, Kruskal, a validity certificate, vertex/edge removal or brute force;
 # the cheap whole-graph kernels also run swept over the published concurrency
-# levels. Two runs do identical work (bench/perf/perftest).
+# levels. WCCStore repeats the components over the same graph in a paged store:
+# the projection of the store plus the algorithm. Two runs do identical work
+# (bench/perf/perftest).
 seed = 20261207
 scale = tiny
 workers = sweep(w: 1, 8, 64, 256, 1024)
 ---
 StructureGraph(gen: "rmat")
+StructureStore(graph: "rmat")
 StructureGraph(gen: "simple")
 StructureGraph(gen: "dag")
 StructureGraph(gen: "euler")
@@ -18,6 +21,7 @@ StructureGraph(gen: "euler")
   StructureSources(width: 1)
   WCC
   WCCParallel(workers: 4)
+  WCCStore
   TarjanSCC
   KCore
   CountTriangles
@@ -29,6 +33,7 @@ StructureGraph(gen: "euler")
   BCC
   Hungarian
   [ WCC KCore CountTriangles ] : ${workers}
+  [ WCCStore ] : ${workers}
   NewRound
 } : 5
 RepSumByName

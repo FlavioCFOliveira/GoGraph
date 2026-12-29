@@ -55,9 +55,8 @@ func (dir *Directory) treeFor(id uint32, d Descriptor) *Tree {
 }
 
 // entryEdit latches the root-directory page of id inside s and returns its
-// edit and the entry's word index. A page never written gets its header
-// (INIT ROOT_DIRECTORY) when init is set.
-func (dir *Directory) entryEdit(ctx context.Context, s *smo, id uint32, init bool) (*pageEdit, int, error) {
+// edit and the entry's word index.
+func (dir *Directory) entryEdit(ctx context.Context, s *smo, id uint32) (*pageEdit, int, error) {
 	e := dir.env
 	page, w := dirLocation(id)
 	meta, err := e.addMeta(ctx, s, nil, []uint64{page})
@@ -65,21 +64,7 @@ func (dir *Directory) entryEdit(ctx context.Context, s *smo, id uint32, init boo
 		return nil, 0, err
 	}
 	pe := meta[0]
-	switch pagefile.PageType(pe.img[offType]) {
-	case pagefile.PageTypeRootDirectory:
-	case pagefile.PageTypeNone:
-		if !allZero(pe.img[:]) {
-			return nil, 0, corrupt(e.kind, page, "root-directory page without a header is not all zero")
-		}
-		if init {
-			owner := page - rootDirFirstPage
-			if err := pe.note(applyInit(&pe.img, pagefile.PageTypeRootDirectory, owner, nil)); err != nil {
-				return nil, 0, err
-			}
-			pe.ops.Init(uint8(pagefile.PageTypeRootDirectory), owner, nil)
-			pe.willInit = true
-		}
-	default:
+	if pagefile.PageType(pe.img[offType]) != pagefile.PageTypeRootDirectory {
 		return nil, 0, corrupt(e.kind, page, "root-directory page has another type")
 	}
 	return pe, w, nil
@@ -99,7 +84,7 @@ func (dir *Directory) Create(ctx context.Context, id uint32, d Descriptor) error
 		return err
 	}
 	defer e.release(s)
-	pe, w, err := dir.entryEdit(ctx, s, id, true)
+	pe, w, err := dir.entryEdit(ctx, s, id)
 	if err != nil {
 		return err
 	}
@@ -170,7 +155,7 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 		return err
 	}
 	defer e.release(s)
-	pe, w, err := dir.entryEdit(ctx, s, id, false)
+	pe, w, err := dir.entryEdit(ctx, s, id)
 	if err != nil {
 		return err
 	}
@@ -243,7 +228,7 @@ func (dir *Directory) markReleasing(ctx context.Context, id uint32) (uint64, Des
 		return 0, Descriptor{}, err
 	}
 	defer e.release(s)
-	pe, w, err := dir.entryEdit(ctx, s, id, false)
+	pe, w, err := dir.entryEdit(ctx, s, id)
 	if err != nil {
 		return 0, Descriptor{}, err
 	}
@@ -279,7 +264,7 @@ func (dir *Directory) clearReleased(ctx context.Context, id uint32, root uint64)
 		return err
 	}
 	defer e.release(s)
-	pe, w, err := dir.entryEdit(ctx, s, id, false)
+	pe, w, err := dir.entryEdit(ctx, s, id)
 	if err != nil {
 		return err
 	}

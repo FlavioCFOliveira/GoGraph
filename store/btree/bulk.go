@@ -118,10 +118,39 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 			return err
 		}
 	}
+	returned := false
+	defer func() {
+		if !returned {
+			// src or a method of ctx panicked: the pages built so far are latched
+			// and unreachable. The panic goes on; a failed abort leaves them to the
+			// anchor slot.
+			_ = b.abort(context.WithoutCancel(ctx))
+		}
+	}()
+	err = t.bulkLoad(ctx, b, old, src)
+	returned = true
+	if err == nil {
+		return nil
+	}
+	// The abort must run to the end even when ctx ended the load: the pages
+	// built so far are ALLOCATED and unreachable, and only the abort (or,
+	// for an anchored load, the next open) marks them RETIRED; skipped, the
+	// pages of a dense.bin load would leak for good (no space-map audit
+	// exists). Its waits are WAL credits and latches of unreachable pages.
+	if aerr := b.abort(context.WithoutCancel(ctx)); aerr != nil {
+		return errors.Join(err, aerr)
+	}
+	return err
+}
+
+// bulkLoad builds and publishes the tree of [Tree.BulkLoad] with b. After an
+// error the caller aborts b.
+func (t *Tree) bulkLoad(ctx context.Context, b *bulk, old uint64, src iter.Seq2[Entry, error]) error {
 	// Pooled: a stack array captured by the range-over-func loop body moves
 	// to the heap, one ~4 KiB allocation per load.
 	buf := t.env.getBuf()
 	defer t.env.putBuf(buf)
+	var err error
 	for ent, serr := range src {
 		if serr != nil {
 			err = serr
@@ -160,14 +189,6 @@ func (t *Tree) BulkLoad(ctx context.Context, src iter.Seq2[Entry, error]) error 
 				err = ErrNotEmpty
 			}
 		}
-	}
-	// The abort must run to the end even when ctx ended the load: the pages
-	// built so far are ALLOCATED and unreachable, and only the abort (or,
-	// for an anchored load, the next open) marks them RETIRED; skipped, the
-	// pages of a dense.bin load would leak for good (no space-map audit
-	// exists). Its waits are WAL credits and latches of unreachable pages.
-	if aerr := b.abort(context.WithoutCancel(ctx)); aerr != nil {
-		return errors.Join(err, aerr)
 	}
 	return err
 }
@@ -257,6 +278,12 @@ func (b *bulk) newPage(ctx context.Context, lvl int, prev *pageEdit, leftmost ui
 		return nil, err
 	}
 	defer e.release(s)
+	returned := false
+	defer func() {
+		if !returned && prev != nil && s.find(prev.r.page) == prev {
+			b.dropCurrent(prev) // a panic: s, released next, holds prev
+		}
+	}()
 	var out *pageEdit
 	err = e.newPages(ctx, t.hint(), 1, func(pages []allocPage) error {
 		pe, err := e.take(s, &pages[0])
@@ -298,6 +325,7 @@ func (b *bulk) newPage(ctx context.Context, lvl int, prev *pageEdit, leftmost ui
 		out = pe
 		return nil
 	})
+	returned = true
 	if err != nil {
 		if prev != nil && s.find(prev.r.page) == nil {
 			// prev was never adopted; it stays with its level.
@@ -346,19 +374,8 @@ func (b *bulk) finish(ctx context.Context) (uint64, error) {
 			return 0, err
 		}
 		L.cur = nil
-		n := pe.node()
-		if top {
-			err = pe.putWord(8*wShape, shapeWord(n.level, t.desc, nodeFlagRoot))
-		}
-		if err == nil {
-			err = pe.rebuild()
-		}
-		if err == nil {
-			err = e.commit(s, t.id, wal.SMOSubTreeCreate)
-		}
 		page := pe.r.page
-		e.release(s)
-		if err != nil {
+		if err := b.finishPage(s, pe, top); err != nil {
 			return 0, err
 		}
 		if top {
@@ -373,6 +390,23 @@ func (b *bulk) finish(ctx context.Context) (uint64, error) {
 func (b *bulk) putSlot() {
 	b.t.env.putAnchor(b.slot)
 	b.slot, b.anchor = 0, 0
+}
+
+// finishPage logs pe, adopted by s, as the last page of its level — the root when
+// top — and releases s.
+func (b *bulk) finishPage(s *smo, pe *pageEdit, top bool) error {
+	t := b.t
+	defer t.env.release(s)
+	if top {
+		n := pe.node()
+		if err := pe.putWord(8*wShape, shapeWord(n.level, t.desc, nodeFlagRoot)); err != nil {
+			return err
+		}
+	}
+	if err := pe.rebuild(); err != nil {
+		return err
+	}
+	return t.env.commit(s, t.id, wal.SMOSubTreeCreate)
 }
 
 // abort releases the pages still latched and retires every page built: the

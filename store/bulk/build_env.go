@@ -11,8 +11,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/checkpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -80,17 +82,32 @@ func (b *builder) open(ctx context.Context) error {
 	if err := b.fs.data.MkdirAll(b.staging); err != nil {
 		return fmt.Errorf("bulk: create staging directory: %w", err)
 	}
+	// The staging directory marks a creation that has not committed: the open takes data
+	// files without it and without a control file for a store that lost its control file
+	// (§3.3). So it is durable before the first data file gets its name (rmp #4044).
+	if err := b.fs.data.SyncDir(b.dir); err != nil {
+		return fmt.Errorf("bulk: sync store directory: %w", err)
+	}
+	// Then the name of the store directory, when the mark is in it: a process that dies in an
+	// fsync that fails leaves a directory whose name a power failure takes away, whatever a
+	// later process syncs (rmp #4053). No open may take it for an empty directory.
+	if err := b.fs.data.SyncDir(filepath.Dir(claimdir.RealDir(b.dir))); err != nil {
+		b.nameLost = true
+		return fmt.Errorf("bulk: sync parent of build target: %w", err)
+	}
 	if err := b.fs.data.MkdirAll(b.scratch.dir); err != nil {
 		return fmt.Errorf("bulk: create scratch directory: %w", err)
 	}
 	e := &env{weight: b.cfg.weight, horizon: &mvcc.Horizon{}, clock: &mvcc.Clock{}}
 	b.env = e
-	w, err := b.fs.openWAL(filepath.Join(b.staging, walBaseName), wal.Options{FrameVersion: wal.PagedVersion})
+	w, err := b.fs.openWAL(filepath.Join(b.staging, walBaseName), wal.Options{
+		FrameVersion: wal.PagedVersion, BufferBytes: b.cfg.walBuffer,
+	})
 	if err != nil {
 		return fmt.Errorf("bulk: open WAL: %w", err)
 	}
 	e.wal = w
-	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: b.fs.data, StoreID: w.StoreID(), Weight: b.cfg.weight}); err != nil {
+	if err := pagefile.Create(b.dir, pagefile.CreateOptions{FS: createFS{b.fs.data, filepath.Dir(filepath.Clean(b.dir))}, StoreID: w.StoreID(), Lineage: w.Control().Lineage, Weight: b.cfg.weight, Codecs: b.cfg.codecs}); err != nil {
 		return fmt.Errorf("bulk: create data files: %w", err)
 	}
 	weight := b.cfg.weight
@@ -185,9 +202,9 @@ func (e *env) putPage(ctx context.Context, k pagefile.FileKind, page uint64, img
 	if err != nil {
 		return fmt.Errorf("bulk: %s page %d: %w", k, page, err)
 	}
+	defer e.frames.ExclusiveRelease(f)
 	e.arena.StoreWords(f, 0, img[:])
 	e.frames.MarkDirty(f, e.recLSN())
-	e.frames.ExclusiveRelease(f)
 	return nil
 }
 
@@ -201,19 +218,18 @@ func (e *env) setMeta(ctx context.Context, k pagefile.FileKind, slot int, v uint
 	if err != nil {
 		return fmt.Errorf("bulk: %s meta page: %w", k, err)
 	}
+	defer e.frames.ExclusiveRelease(f)
 	words := e.arena.Words(f)
 	if pagefile.HeaderFromWords([4]uint64{0, atomic.LoadUint64(&words[1]), 0, 0}).Type != pagefile.PageTypeMeta {
-		e.frames.ExclusiveRelease(f)
 		return &pagefile.CorruptError{File: k, Page: pagefile.MetaPageNo, Reason: "page 1 is not a meta page"}
 	}
 	atomic.StoreUint64(&words[w], v)
 	e.frames.MarkDirty(f, e.recLSN())
-	e.frames.ExclusiveRelease(f)
 	return nil
 }
 
 // setSpace changes the space-map field of allocation a from want to code,
-// unlogged, initialising the map page's header when it is still zero (§6).
+// unlogged. The allocator has created the map page (§6).
 func (e *env) setSpace(ctx context.Context, a pagefile.Allocation, want, code pagefile.SpaceCode) error {
 	word, shift, ok := pagefile.SpaceMapField(a.PageInGroup)
 	if !ok {
@@ -225,14 +241,6 @@ func (e *env) setSpace(ctx context.Context, a pagefile.Allocation, want, code pa
 	}
 	defer e.frames.ExclusiveRelease(f)
 	words := e.arena.Words(f)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&words[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		e.arena.StoreWords(f, 1, h[1:])
-	}
 	mw := atomic.LoadUint64(&words[word])
 	if got := pagefile.SpaceCodeAt(mw, shift); got != want {
 		return &pagefile.CorruptError{File: a.Kind, Page: a.MapPage,
@@ -301,7 +309,7 @@ func (e *env) writeChain(ctx context.Context, owner uint64, data []byte) (record
 func (e *env) writePackedChain(ctx context.Context, owner uint64, data []byte) (record.ChainRef, error) {
 	total := uint64(len(data))
 	head, packed := record.PackedHeadBytes(total)
-	if !packed || !e.files.PacksChains() || total > record.MaxValueBytes {
+	if !packed || total > record.MaxValueBytes {
 		return e.writeChain(ctx, owner, data)
 	}
 	var next uint64
@@ -379,10 +387,9 @@ func (e *env) checkpoint(ctx context.Context) error {
 	if err := e.flushAll(ctx); err != nil {
 		return err
 	}
-	for _, k := range pagefile.FileKinds() {
-		if err := e.pager.SyncFile(k); err != nil {
-			return fmt.Errorf("bulk: checkpoint: %w", err)
-		}
+	kinds := pagefile.FileKinds()
+	if err := checkpoint.SyncStamped(e.wal, e.pager, kinds[:], e.files.WriteStamp, p0); err != nil {
+		return fmt.Errorf("bulk: %w", err)
 	}
 	m := wal.CheckpointMain{
 		StreamHighWater: make([]uint64, pagefile.MaxUndoStreams),
@@ -404,7 +411,7 @@ func (e *env) checkpoint(ctx context.Context) error {
 	if err := e.wal.SyncGroup(lsn); err != nil {
 		return fmt.Errorf("bulk: sync checkpoint: %w", err)
 	}
-	if err := e.wal.MarkCheckpoint(p0); err != nil {
+	if err := e.wal.MarkCheckpoint(p0, lsn); err != nil {
 		return fmt.Errorf("bulk: mark checkpoint: %w", err)
 	}
 	if _, err := e.wal.ReclaimSegments(); err != nil {

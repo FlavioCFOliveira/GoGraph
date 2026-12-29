@@ -30,7 +30,7 @@ import (
 type testGraph = paged.Graph[string, struct{}]
 
 // ioHooks observes the data-file I/O of a [hookFS]. A nil field is a no-op.
-// onWrite runs before a page write reaches the file; onSync runs before an
+// onWrite runs before the write of a page after page 0 reaches the file; onSync runs before an
 // fsync and its error replaces the fsync's.
 type ioHooks struct {
 	onWrite func(path string, off int64)
@@ -67,7 +67,8 @@ type hookFile struct {
 }
 
 func (h *hookFile) WriteAt(p []byte, off int64) (int, error) {
-	if hk := h.fs.hooks.Load(); hk != nil && hk.onWrite != nil {
+	// A checkpoint stamp goes into page 0, and is no page write.
+	if hk := h.fs.hooks.Load(); hk != nil && hk.onWrite != nil && off >= pagefile.PageSize {
 		hk.onWrite(h.path, off)
 	}
 	return h.File.WriteAt(p, off)
@@ -125,11 +126,11 @@ func createStore(t testing.TB, dir string) {
 	if err != nil {
 		t.Fatalf("create WAL: %v", err)
 	}
-	id := w.StoreID()
+	id, lineage := w.StoreID(), w.Control().Lineage
 	if err := w.Close(); err != nil {
 		t.Fatalf("close WAL: %v", err)
 	}
-	if err := pagefile.Create(dir, pagefile.CreateOptions{StoreID: id, Weight: weightless(t)}); err != nil {
+	if err := pagefile.Create(dir, pagefile.CreateOptions{StoreID: id, Lineage: lineage, Weight: weightless(t)}); err != nil {
 		t.Fatalf("create data files: %v", err)
 	}
 }
@@ -292,6 +293,7 @@ func ownCheckpointer(t *testing.T, s *store, cfg *checkpoint.PagedConfig) *check
 	t.Helper()
 	cfg.WAL, cfg.Pager, cfg.Frames = s.c.WAL, s.c.Pager, s.c.Frames
 	cfg.Status, cfg.Clock, cfg.ATT = s.c.Status, s.c.Clock, s.c.ATT
+	cfg.Stamp = s.c.Files.WriteStamp
 	cp, err := checkpoint.NewPaged(cfg)
 	if err != nil {
 		t.Fatalf("NewPaged: %v", err)

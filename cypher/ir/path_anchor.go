@@ -22,12 +22,17 @@ package ir
 // body of a subquery, a pattern comprehension. A MATCH of the statement itself keeps
 // the written order. There the equality on the bound node is the key of a hash join,
 // which scans once however many rows there are (cypher/hash_join_plan.go), and which of
-// the two reads less depends on counts the translator does not have.
+// the two reads less depends on counts the translator does not have: the physical
+// planner decides it for one hop (cypher/bound_end_plan.go, rmp #3897).
+//
+// A named path of fixed-length hops that is bound at its last node alone is reversed as
+// a whole, and its value is put together in the written order ([NamedPath.Reversed]).
 //
 // A path keeps the order it is written in when
 //
-//   - it is named, or it binds a variable-length relationship: both list the elements
-//     in the written order;
+//   - it binds a variable-length relationship, or is named and has one: both list the
+//     elements in the written order;
+//   - it is named and bound before its last node: its parts would be two plans;
 //   - its first node has a constant key ([hasConstantKey]). An index may find that node
 //     at once, and the bound node may have any number of relationships.
 
@@ -42,8 +47,9 @@ import (
 // allows it. bound says which variables are bound before the pattern; those of a path
 // are bound for the paths after it. where is the predicate of the clause, or nil.
 //
-// pat is not modified: a subquery body is shared between executions.
-func anchorPaths(pat *ast.Pattern, where ast.Expression, bound func(string) bool, mint func() string) *ast.Pattern {
+// pat is not modified: a subquery body is shared between executions. reversed holds the
+// names of the paths that are walked from their last node, nil for none.
+func anchorPaths(pat *ast.Pattern, where ast.Expression, bound func(string) bool, mint func() string) (_ *ast.Pattern, reversed []string) {
 	seen := map[string]struct{}{}
 	isBound := func(np *ast.NodePattern) bool {
 		if np == nil || np.Variable == nil {
@@ -59,6 +65,9 @@ func anchorPaths(pat *ast.Pattern, where ast.Expression, bound func(string) bool
 				paths = slices.Clone(pat.Paths[:i])
 			}
 			paths = append(paths, parts...)
+			if pp.Variable != nil {
+				reversed = append(reversed, *pp.Variable)
+			}
 		} else if paths != nil {
 			paths = append(paths, pp)
 		}
@@ -67,17 +76,17 @@ func anchorPaths(pat *ast.Pattern, where ast.Expression, bound func(string) bool
 		}
 	}
 	if paths == nil {
-		return pat
+		return pat, nil
 	}
 	out := *pat
 	out.Paths = paths
-	return &out
+	return &out, reversed
 }
 
 // cutAtBound returns the parts of pp, each of which starts at the first bound node of
 // pp, or nil when pp is planned as written.
 func cutAtBound(pp *ast.PathPattern, where ast.Expression, isBound func(*ast.NodePattern) bool, mint func() string) []*ast.PathPattern {
-	if pp == nil || pp.Variable != nil || pp.Shortest != ast.ShortestNone || pp.Head == nil ||
+	if pp == nil || pp.Variable != nil && pathHasVarLength(pp) || pp.Shortest != ast.ShortestNone || pp.Head == nil ||
 		pp.Head.Node == nil || isBound(pp.Head.Node) {
 		return nil
 	}
@@ -95,7 +104,7 @@ func cutAtBound(pp *ast.PathPattern, where ast.Expression, isBound func(*ast.Nod
 		}
 		reversed = &ast.PathElement{Node: node, Next: reversed}
 		if el != pp.Head && isBound(node) {
-			if hasConstantKey(&head, where) {
+			if hasConstantKey(&head, where) || pp.Variable != nil && el.Next != nil {
 				return nil
 			}
 			if head.Variable == nil {
@@ -103,7 +112,7 @@ func cutAtBound(pp *ast.PathPattern, where ast.Expression, isBound func(*ast.Nod
 				name := mint()
 				head.Variable = &name
 			}
-			parts := []*ast.PathPattern{{Head: reversed, Pos: pp.Pos, EndPos: pp.EndPos}}
+			parts := []*ast.PathPattern{{Variable: pp.Variable, Head: reversed, Pos: pp.Pos, EndPos: pp.EndPos}}
 			if el.Next != nil {
 				// The first part checks the labels and the map of the node.
 				bare := &ast.NodePattern{Variable: node.Variable, Pos: node.Pos, EndPos: node.EndPos}
@@ -177,6 +186,14 @@ func hasConstantKey(np *ast.NodePattern, where ast.Expression) bool {
 		return false
 	}
 	return holds(where)
+}
+
+// enterReversed makes names the paths of the clause under translation that are walked
+// from their last node ([anchorPaths]) until leave is called.
+func (t *translator) enterReversed(names []string) (leave func()) {
+	prev := t.reversedPaths
+	t.reversedPaths = names
+	return func() { t.reversedPaths = prev }
 }
 
 // enterPerRow marks what is translated until leave is called as a plan that runs once

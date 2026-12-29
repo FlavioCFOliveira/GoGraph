@@ -20,7 +20,7 @@ import (
 // external sorts, then the slots are joined with their label-column records.
 //
 // The sorts, and what the previous engine's restore made of each record
-// (store/snapshot ApplyLabelsToGraph, deleted, and legacy_undirected.go,
+// (store/snapshot legacy_undirected.go, and code removed with it:
 // internal/snaprestore appliers, graph/lpg edge_slot_reltype*.go and
 // SetEdgeLabel, cypher/reltype_instance.go):
 //
@@ -32,16 +32,16 @@ import (
 //     only).
 //   - slots (src ‖ dst ‖ handle ‖ pos): csr.bin edge slots. Within a pair the
 //     order (handle, pos) is the canonical slot order the per-slot label
-//     ordinals index (graph/lpg canonicalPairSlots). A legacy undirected
+//     ordinals index. A legacy undirected
 //     csr.bin without a handle column first gets the mirror handles the
 //     previous engine's loader assigned (mirror.go).
 //   - cells (src ‖ dst ‖ ordinal ‖ seq): version-2 labels.bin per-slot types.
 //     The first record of an ordinal fills the slot's cell; a later record
 //     with another name finds the cell occupied and joins the pair's overflow
-//     list (lpgrestore.LabelSlotOccupied); a record naming no slot changes
+//     list; a record naming no slot changes
 //     nothing. A version-1 labels.bin names pairs instead (pair kind
 //     kindPairLabel): its first type fills every cell of the pair, every later
-//     distinct one joins the overflow list (graph/lpg setEdgeLabelLocked).
+//     distinct one joins the overflow list.
 //   - pairs (a ‖ b ‖ class ‖ …): the pair aggregates and, per handle, the
 //     edgehandles.bin records and the slots with their cells.
 type pipeline[N comparable, W any] struct {
@@ -68,6 +68,8 @@ type pipeline[N comparable, W any] struct {
 	// fold selects the legacy undirected fold: pair records keyed by the
 	// unordered pair, the direction in each record.
 	fold bool
+	// read counts the records streamed, for the comparison with the manifest.
+	read read
 	// slotProps is the properties.bin edge rule of manifest version 6 on:
 	// pair records describe the slots without a handle only. Before, they
 	// describe every slot of the pair.
@@ -75,6 +77,10 @@ type pipeline[N comparable, W any] struct {
 	// compat reports a history written before rmp #3138, whose folding also
 	// compares the two directions' pair properties.
 	compat bool
+	// pairTyped reports a relationship whose type comes from an operation on its pair.
+	pairTyped bool
+	// overflow reports a second type of a pair.
+	overflow bool
 }
 
 // streamBatch is the number of records one reader call returns.
@@ -211,6 +217,7 @@ func (p *pipeline[N, W]) streamMapper(ctx context.Context) (err error) {
 		return fmt.Errorf("%w: mapper.bin version %d", ErrSourceInvalid, v)
 	}
 	return readAll(ctx, r.Read, func(recs []snapstream.MapperRecord) error {
+		p.read.keys += uint64(len(recs))
 		for i := range recs {
 			key := recs[i].Key
 			if v == mapperRawKeyVersion {
@@ -251,6 +258,7 @@ func (p *pipeline[N, W]) streamTombstones(ctx context.Context) (err error) {
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
 	return readAll(ctx, r.Read, func(ids []graph.NodeID) error {
+		p.read.tombstones += uint64(len(ids))
 		for _, id := range ids {
 			if err := p.add(p.ns, p.nodeRec(id, tagNodeTombstone)); err != nil {
 				return err
@@ -426,6 +434,7 @@ func (p *pipeline[N, W]) streamCSR(ctx context.Context) (err error) {
 		return p.rebuildMirrorHandles(ctx, r, &info)
 	}
 	return readAll(ctx, r.Read, func(edges []snapstream.CSREdge) error {
+		p.read.slots += uint64(len(edges))
 		for i := range edges {
 			e := &edges[i]
 			w, err := p.weight(&info, e.Weight)

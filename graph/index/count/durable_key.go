@@ -24,6 +24,9 @@ const (
 	// CounterDegree is DEGREE(node, type, dir): the relationships of one dense
 	// node, per type and direction code.
 	CounterDegree CounterKind = 6
+	// CounterWide is WIDE(label): the nodes carrying a label and more than
+	// [WideLabels] labels, whose relationship ends D and T do not count.
+	CounterWide CounterKind = 7
 )
 
 // KeyDir is the direction code of a [Key], bits 0–7 of its first word
@@ -100,6 +103,12 @@ func TripleKey(a, rt, b uint32) Key {
 	return Key{keyW0(CounterTriple, rt, 0), labelWord(a), labelWord(b)}
 }
 
+// WideKey returns the key of WIDE(label); label may be AnyLabel, for all wide
+// nodes.
+func WideKey(label uint32) Key {
+	return Key{keyW0(CounterWide, 0, 0), labelWord(label), 0}
+}
+
 // DegreeKey returns the key of DEGREE(node, rt, dir) of a dense node; dir is
 // DirOut, DirLoop or DirIn. degree(OUT) = OUT + LOOP, degree(IN) = IN + LOOP,
 // degree(BOTH) = OUT + LOOP + IN (§12.7).
@@ -127,7 +136,7 @@ func (k Key) Valid() bool {
 	switch k.Kind() {
 	case CounterNodes:
 		return rt == 0 && dir == 0 && k[1] == 0 && k[2] == 0
-	case CounterNodesByLabel:
+	case CounterNodesByLabel, CounterWide:
 		return rt == 0 && dir == 0 && k[2] == 0
 	case CounterEdges:
 		return dir == 0 && k[1] == 0 && k[2] == 0

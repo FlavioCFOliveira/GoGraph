@@ -9,8 +9,7 @@ package exec
 // properties, its stored endpoint order, and its removal, so MERGE, DELETE,
 // SET and REMOVE all name the instance the read path resolves.
 //
-// The instance rule is the read path's rule (see buildEdgeProps in package
-// cypher): a relationship whose handle a stored slot carries owns that slot's
+// The instance rule is the read path's rule (package cypher): a relationship whose handle a stored slot carries owns that slot's
 // property cells, the one home of its properties (rmp #3137), so it is read and
 // written by handle and never through the per-pair surface, which names any one
 // of the parallel relationships of the pair. A handle no slot carries names a
@@ -168,10 +167,10 @@ func relValueEntity(mut GraphMutator, v expr.RelationshipValue) (entityBinding, 
 
 // removeBoundRelationship removes the ONE relationship a DELETE target names,
 // given its endpoints (in either order) and its handle, and returns the removed
-// instance's type and properties for the row's deleted-entity snapshot.
+// instance's type for the cell of the deleted relationship.
 //
 // A handle that names a stored instance of the pair removes exactly that
-// instance ([GraphMutator.RemoveEdgeByHandle]) and snapshots its own metadata.
+// instance ([GraphMutator.RemoveEdgeByHandle]).
 // A value that names no stored instance falls back to the pair removal only
 // when the pair holds a slot without a handle — handle 0, or the positional
 // identity a graph without handles emits — because that is the only identity
@@ -182,20 +181,16 @@ func relValueEntity(mut GraphMutator, v expr.RelationshipValue) (entityBinding, 
 //
 // wantType selects whether the removed instance's type is resolved; callers
 // whose deleted-row value already carries its type pass false and skip the read.
-func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uint64, wantType bool) (relType string, props expr.MapValue) {
+func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uint64, wantType bool) (relType string) {
 	if st, en, ok := relStoredOrder(mut, srcKey, dstKey, handle); ok {
-		// The rule of relInstanceProps: relStoredOrder found the slot, so the
-		// instance's own cells are its properties, even when there are none.
-		raw := mut.EdgePropertiesByHandle(st, en, handle)
 		if wantType {
 			if labels := relInstanceLabels(mut, st, en, handle); len(labels) > 0 {
 				relType = labels[0]
 			}
 		}
-		props = exprMapFromLPGProps(raw)
 		mut.RemoveEdgeByHandle(st, en, handle)
 		mut.DecEdgeCreateCount(st, en)
-		return relType, props
+		return relType
 	}
 	if handle != 0 && !pairHasHandlelessSlot(mut, srcKey, dstKey) {
 		// The value names a handled instance that is no longer stored. Removing
@@ -217,7 +212,7 @@ func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uin
 		// the relationship came back, and this transaction committed a delete
 		// that never happened.
 		mut.RemoveEdgeByHandle(srcKey, dstKey, handle)
-		return "", nil
+		return ""
 	}
 	st, en := srcKey, dstKey
 	if !mut.HasEdge(st, en) && mut.HasEdge(en, st) {
@@ -228,9 +223,8 @@ func removeBoundRelationship(mut GraphMutator, srcKey, dstKey string, handle uin
 			relType = labels[0]
 		}
 	}
-	props = exprMapFromLPGProps(mut.EdgeProperties(st, en))
 	removeEdgeEitherDirection(mut, st, en)
-	return relType, props
+	return relType
 }
 
 // pairHasHandlelessSlot reports whether either order of the pair stores a slot

@@ -137,8 +137,8 @@ const (
 
 	// OpAddNode buffers an AddNode(key) mutation.
 	OpAddNode
-	// OpRemoveNode buffers a logical node removal (strips labels and
-	// properties; the mapper entry is permanent).
+	// OpRemoveNode buffers the deletion of a node, see [Tx.RemoveNode]. In a log
+	// of the previous engine it stripped the labels and properties.
 	OpRemoveNode
 	// OpRemoveNodeLabel buffers a RemoveNodeLabel(node, label) mutation.
 	// The label is carried in the Label field of the Op.
@@ -193,15 +193,17 @@ const (
 	// edge-no-tail body followed by the 8-byte handle.
 	OpRemoveEdgeInstanceByHandle
 
-	// Schema-DDL op kinds. They are appended AFTER the Stage-2 handle ops so
+	// Schema-DDL op kinds. [Tx.Commit] refuses them ([ErrNotSupportedByPagedStore]);
+	// what follows describes them in a log of the previous engine, which the
+	// migration reads. They are appended AFTER the Stage-2 handle ops so
 	// every pre-existing OpKind value keeps its stable wire identity; a WAL
 	// written by an older binary never carries these kinds, and a reader that
 	// predates them surfaces them as unknown kinds. Unlike every mutation kind
 	// above, a constraint op carries NO node-identifier endpoints — it is a
 	// schema record, so its body is three length-prefixed strings (label,
 	// property, name) preceded by a one-byte [ConstraintKind] tag, encoded
-	// independently of the node [Codec] (see [appendOpConstraintBody]). The
-	// recovery decoder surfaces the record via [store/recovery.Result] rather
+	// independently of the node [Codec]. The
+	// recovery decoder returned the record beside the graph rather
 	// than applying it to the graph, because constraint definitions are engine
 	// schema, not graph topology.
 
@@ -231,14 +233,14 @@ const (
 	// edge's per-instance property bag while leaving sibling handles untouched.
 	// It is the single-key removal analogue of [OpSetEdgePropertyByHandle] and
 	// the handle-keyed analogue of [OpDelEdgeProperty]: the body is the
-	// edge-property body (NO value — the value-append guard in
-	// [encodeOpEdgeProperty] omits it for any kind other than the two Set kinds)
+	// edge-property body (NO value — the encoder
+	// omitted it for any kind other than the two Set kinds)
 	// followed by the 8-byte little-endian handle, byte-symmetric to how
 	// [OpDelEdgeProperty] relates to [OpSetEdgeProperty]. It is appended after the
 	// schema-DDL kinds so every pre-existing OpKind value keeps its stable wire
 	// identity; a WAL written by an older binary never carries it, and a reader
-	// that predates it surfaces it as an unknown kind. Emitted by the Cypher
-	// write path (walMutatorAdapter) for REMOVE r.x / SET r.x = null on a bound
+	// that predates it surfaces it as an unknown kind. Emitted by the previous
+	// engine's Cypher write path for REMOVE r.x / SET r.x = null on a bound
 	// parallel relationship, so the per-instance removal survives recovery.
 	OpDelEdgePropertyByHandle
 
@@ -266,7 +268,7 @@ const (
 	// applies its entries in order, exactly as it would apply the n frames. The
 	// body is the two codec-encoded endpoints, the 8-byte little-endian handle, a
 	// uint16 entry count (at least 2), then per entry a uint16-length-prefixed
-	// key and the encoded property value (see [encodeEdgePropertiesByHandleInto]).
+	// key and the encoded property value.
 	// It is written only in WAL frame version 3, which every build that predates
 	// it refuses.
 	OpSetEdgePropertiesByHandle
@@ -339,8 +341,7 @@ const (
 	// OpRecordV1 is the reserved logical version of the legacy untagged
 	// record format. This format is no longer produced — the v1 store
 	// constructor and its encoder were removed — and any v1 frame found
-	// on disk is rejected on read by [store/recovery.Decode] with
-	// [store/recovery.ErrUnsupportedRecordVersion]. The constant is
+	// on disk is rejected on read by the migration (internal/migrate/legacylog). The constant is
 	// retained (value 0) as a RESERVED sentinel so the rejection path and
 	// its tests can name the version they refuse; it is never written to
 	// disk and must not be reused for a new record version.
@@ -532,7 +533,7 @@ func (s *Store[N, W]) MaxTxnOps() int { return s.maxTxnOps }
 // ([lpg.Graph.BeginRead] plus [lpg.Graph.ReadAt], released with
 // [lpg.Graph.EndRead]).
 // A direct accessor call made outside a snapshot (HasNodeLabel, NodeProperties,
-// AdjList().Neighbours, NodeIndex().Scan, and the like) remains per-operation
+// AdjList().Neighbours, and the like) remains per-operation
 // atomic, but may observe a multi-operation transaction half-applied — for
 // example the edge of an edge-plus-labels write before its endpoint labels.
 // An embedding application that reads this graph concurrently with committing
@@ -785,7 +786,7 @@ type Tx[N comparable, W any] struct {
 // The registration is taken once, in [Store.BeginCtx], and two paths can reach
 // its release: [Tx.Commit] and [Tx.Rollback] — and, on a panic, a containment
 // boundary that calls Rollback after the commit's own deferred release has
-// already run (cypher's recoverFinishPanic, rmp #2707). The guard keeps the
+// already run (rmp #2707). The guard keeps the
 // decrement single: an unpaired exitWriter would drive the in-flight count
 // negative, and drainInflight waits for exactly zero, so it would never return.
 func (t *Tx[N, W]) releaseWriter() {
@@ -819,6 +820,12 @@ func (t *Tx[N, W]) SetNodeLabel(node N, label string) error {
 // The underlying edge must exist at apply time; otherwise the
 // underlying SetEdgeLabel call is a documented no-op.
 //
+// It gives the type to every relationship from src to dst that this transaction created
+// and that has no type. When none of the pair is without a type, it does nothing if one has
+// this type. In every other case the type of a relationship that exists would have to change,
+// and the commit fails with [ErrNotSupportedByPagedStore]: nothing is typed in part. v0.19.0
+// typed such a relationship, or gave the pair a second type.
+//
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when label
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
@@ -842,9 +849,14 @@ func (t *Tx[N, W]) AddNode(key N) error {
 	return nil
 }
 
-// RemoveNode buffers a logical node removal: strips all labels and properties
-// from key. The mapper entry is permanent; this op records the intent so WAL
-// replay can reproduce the stripped state.
+// RemoveNode buffers the deletion of the node key, with its labels and properties.
+// A key without a node is a no-op.
+//
+// The node must have no relationships by then: otherwise [Tx.Commit] fails with an
+// error that wraps paged.ErrNodeHasRelationships, and nothing of the transaction is
+// applied. Remove its relationships, those that end at it too, earlier in the same
+// transaction or in one before. A node added later under the same key is a new one,
+// without the labels and properties of the deleted node.
 func (t *Tx[N, W]) RemoveNode(key N) error {
 	if t.finished {
 		return ErrTxFinished
@@ -886,8 +898,7 @@ func (t *Tx[N, W]) RemoveNodeLabel(node N, label string) error {
 // That breaks the Consistency half of the ACID contract, which names
 // label/property typing among the invariants a committed transaction must
 // leave satisfied. Validating here also makes this path agree with the Cypher
-// one, where walMutatorAdapter.SetNodeProperty has always validated before
-// buffering its WAL op.
+// one, which has always validated before it buffered.
 //
 // The cost is deliberate and stated: the error now surfaces at BUFFER time
 // rather than from Commit.
@@ -902,7 +913,7 @@ func (t *Tx[N, W]) validateProperty(propKey string, value lpg.PropertyValue) err
 // schema validator, for a caller that has ALREADY validated the value against
 // the same graph.
 //
-// It exists for the Cypher engine's walMutatorAdapter, which performs the
+// It was written for the Cypher engine, which performed the
 // validated [lpg.WriteView] write and only then buffers the WAL op. Routing that
 // caller through the validating [Tx.SetNodeProperty] would validate the same
 // value TWICE, and a [lpg.SchemaValidator] is permitted to be stateful — a
@@ -998,7 +1009,14 @@ func (t *Tx[N, W]) DelNodeProperty(node N, propKey string) error {
 	return nil
 }
 
-// RemoveEdge buffers a RemoveEdge(src, dst) operation.
+// RemoveEdge buffers a RemoveEdge(src, dst) operation: it deletes one relationship from
+// src to dst, and nothing when there is none.
+//
+// Of several relationships, do not rely on which one it deletes. v0.19.0 deleted the oldest;
+// this store does not record their order. It takes the first in traversal order, as
+// lpg.Graph.RemoveEdge does and always the same one within a snapshot, and one that this
+// transaction created only when there is no other. It is not the one whose value the readers of
+// the pair prefer, which is the last. To delete a certain one use [Tx.RemoveEdgeByHandle].
 func (t *Tx[N, W]) RemoveEdge(src, dst N) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1007,7 +1025,9 @@ func (t *Tx[N, W]) RemoveEdge(src, dst N) error {
 	return nil
 }
 
-// SetEdgeProperty buffers a SetEdgeProperty(src, dst, propKey, value) operation.
+// SetEdgeProperty buffers a SetEdgeProperty(src, dst, propKey, value) operation: it sets the
+// property on every relationship from src to dst, those that this transaction created
+// included, and does nothing when there is none. [Tx.SetEdgePropertyByHandle] sets it on one.
 //
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
@@ -1026,7 +1046,9 @@ func (t *Tx[N, W]) SetEdgeProperty(src, dst N, propKey string, value lpg.Propert
 	return nil
 }
 
-// DelEdgeProperty buffers a DelEdgeProperty(src, dst, propKey) operation.
+// DelEdgeProperty buffers a DelEdgeProperty(src, dst, propKey) operation: it removes the
+// property from every relationship from src to dst. [Tx.DelEdgePropertyByHandle] removes it
+// from one.
 //
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
@@ -1044,11 +1066,10 @@ func (t *Tx[N, W]) DelEdgeProperty(src, dst N, propKey string) error {
 
 // AddEdgeWithHandle buffers an [OpAddEdgeH] operation: an AddEdge(src, dst,
 // w) carrying the supplied durable stable per-edge handle. The handle must
-// be a value the caller minted from the graph's [lpg.Graph.NextEdgeHandle]
+// be a value the caller minted from the graph's handle
 // counter (or replayed from a durable record); it is written verbatim into
 // the WAL frame and re-inserted on recovery via
-// [lpg.Graph.AddEdgeHIfAbsent]. Used by the Cypher write path
-// (walMutatorAdapter) so a parallel CREATE's handle is durable; the direct
+// [lpg.Graph.AddEdgeHIfAbsent]. It exists so a parallel CREATE's handle is durable; the direct
 // [Tx.AddEdge] path mints its own handle. Requires a weight codec.
 func (t *Tx[N, W]) AddEdgeWithHandle(src, dst N, w W, handle uint64) error {
 	if t.finished {
@@ -1068,6 +1089,9 @@ func (t *Tx[N, W]) AddEdgeWithHandle(src, dst N, w W, handle uint64) error {
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when label
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle].
 func (t *Tx[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, label string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1086,6 +1110,16 @@ func (t *Tx[N, W]) SetEdgeLabelByHandle(src, dst N, handle uint64, label string)
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// # How long a handle is valid
+//
+// The handle is one that [Tx.AddEdgeWithHandle] gave a relationship of this transaction, or the
+// record id of an existing relationship. The latter is valid only while that relationship
+// exists: some time after its deletion a new relationship gets the same id. When it is one of
+// another pair, the commit fails with an error wrapping graph/lpg/paged.ErrRelNotFound. One of
+// the SAME pair cannot be told from the old one, and is changed. This transaction reads nothing,
+// so a handle that was read before it may be out of date: to change a relationship that others
+// can delete, read and write it in one transaction of [lpg.Graph.ApplyVersioned], or in Cypher.
 func (t *Tx[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, propKey string, value lpg.PropertyValue) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1110,6 +1144,9 @@ func (t *Tx[N, W]) SetEdgePropertyByHandle(src, dst N, handle uint64, propKey st
 // It returns an error wrapping [ErrFieldTooLong], buffering nothing, when propKey
 // does not fit its uint16 WAL length prefix — reject at the API, backstop at
 // the encoder; see [Tx.SetNodeLabel] (rmp #2747).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle].
 func (t *Tx[N, W]) DelEdgePropertyByHandle(src, dst N, handle uint64, propKey string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1138,6 +1175,9 @@ func (t *Tx[N, W]) RemoveEdgeInstanceByHandle(src, dst N, handle uint64) error {
 // sibling instances untouched. It is the instance-precise counterpart of
 // [Tx.RemoveEdge]; emitted for DELETE of a specifically-bound parallel
 // relationship so the exact instance is gone after recovery (rmp #2018).
+//
+// The handle is valid only while its relationship exists, and must be one of the pair: see
+// [Tx.SetEdgePropertyByHandle]. Of a handle the pair does not have, nothing is removed.
 func (t *Tx[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1146,13 +1186,10 @@ func (t *Tx[N, W]) RemoveEdgeByHandle(src, dst N, handle uint64) error {
 	return nil
 }
 
-// CreateConstraint buffers an [OpCreateConstraint] schema change recording that
-// a constraint of the given kind, named name, is declared on (label).property.
-// The op carries no node endpoints and mutates no graph state on
-// [Tx.Commit]; its sole effect is the durable WAL record that
-// [store/recovery.Open] replays to re-register the constraint in the engine's
-// registry, so a constraint created before a crash survives recovery
-// (Durability + Consistency).
+// CreateConstraint buffers an [OpCreateConstraint], which no store accepts:
+// [Tx.Commit] fails with an error that wraps [ErrNotSupportedByPagedStore], and
+// nothing of the transaction is applied. Declare a constraint with the Cypher
+// statement CREATE CONSTRAINT.
 func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1162,11 +1199,8 @@ func (t *Tx[N, W]) CreateConstraint(kind ConstraintKind, label, property, name s
 }
 
 // CreatePropertyTypeConstraint buffers an [OpCreateConstraint] of kind
-// [ConstraintPropertyType] (rmp #2202): a property-type constraint named name
-// on (label).property requiring the canonical type propertyType. Like
-// [Tx.CreateConstraint] it mutates no graph state; its effect is the durable
-// record recovery replays. propertyType is stored verbatim; validating and
-// normalising it is the caller's job (the Cypher engine does).
+// [ConstraintPropertyType]. [Tx.Commit] refuses it as it refuses
+// [Tx.CreateConstraint].
 func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyType string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1178,10 +1212,8 @@ func (t *Tx[N, W]) CreatePropertyTypeConstraint(label, property, name, propertyT
 	return nil
 }
 
-// DropConstraint buffers an [OpDropConstraint] schema change recording that the
-// constraint of the given kind, named name, on (label).property is removed. On
-// recovery the record suppresses an earlier [OpCreateConstraint] for the same
-// key. The op carries no node endpoints and mutates no graph state.
+// DropConstraint buffers an [OpDropConstraint], which [Tx.Commit] refuses as it
+// refuses [Tx.CreateConstraint]. Use the Cypher statement DROP CONSTRAINT.
 func (t *Tx[N, W]) DropConstraint(kind ConstraintKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1190,19 +1222,8 @@ func (t *Tx[N, W]) DropConstraint(kind ConstraintKind, label, property, name str
 	return nil
 }
 
-// CreateIndex buffers an [OpCreateIndex] schema change recording that a
-// secondary index named name of the given kind is declared on
-// (label).property. The op carries no node endpoints and mutates no graph
-// state on [Tx.Commit]; its sole effect is the durable WAL record that
-// [store/recovery.Open] surfaces as a recovered index DEFINITION, from which the
-// engine re-registers the index on reopen — so a user-created index survives a
-// crash and a restart.
-//
-// How the re-registered index is POPULATED is the engine's decision, not this
-// record's: it hydrates the index from the snapshot's indexes/<name>.bin payload
-// when recovery certified that payload still describes the recovered graph, and
-// otherwise re-backfills it by scanning. Either way the definition, and the
-// resulting contents, are the same.
+// CreateIndex buffers an [OpCreateIndex], which [Tx.Commit] refuses as it refuses
+// [Tx.CreateConstraint]. Use the Cypher statement CREATE INDEX.
 func (t *Tx[N, W]) CreateIndex(kind IndexKind, label, property, name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1211,10 +1232,8 @@ func (t *Tx[N, W]) CreateIndex(kind IndexKind, label, property, name string) err
 	return nil
 }
 
-// DropIndex buffers an [OpDropIndex] schema change recording that the named
-// index is removed. On recovery the record suppresses an earlier
-// [OpCreateIndex] for the same name. The op carries no node endpoints and
-// mutates no graph state.
+// DropIndex buffers an [OpDropIndex], which [Tx.Commit] refuses as it refuses
+// [Tx.CreateConstraint]. Use the Cypher statement DROP INDEX.
 func (t *Tx[N, W]) DropIndex(name string) error {
 	if t.finished {
 		return ErrTxFinished
@@ -1417,7 +1436,7 @@ func errFieldTooLong(kind error, what string, n int, maxLen uint64) error {
 }
 
 // errFieldTooLongN is [errFieldTooLong] for a length that is already an int64,
-// which [checkSnapshotFoldableLen] needs because it sums a list's elements and
+// for a sum of the lengths of a list's elements;
 // that sum must not be truncated on a 32-bit platform. It holds the ONE format
 // string, so the two refusal shapes cannot drift apart.
 func errFieldTooLongN(kind error, what string, n int64, maxLen uint64) error {

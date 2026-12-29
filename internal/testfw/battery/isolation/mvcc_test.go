@@ -214,19 +214,17 @@ func TestClockTxIDs(t *testing.T) {
 }
 
 // horizonModel is the serial model of an mvcc.Horizon: the start of every
-// registered reader, the claimed-but-unpublished slots, and the readers that
-// found no slot.
+// registered reader and the claimed-but-unpublished slots.
 type horizonModel struct {
 	ts      map[int]uint64 // slot -> published start
 	holding map[int]bool   // slots claimed by EnterHolding, not yet published
-	unreg   int
 }
 
-// oldest is the documented watermark: zero while a reader holds no slot or a
-// claimed slot is unpublished; otherwise the minimum of fallback and every
+// oldest is the documented watermark: zero while a claimed slot is unpublished;
+// otherwise the minimum of fallback and every
 // published start (the fallback is a ceiling, horizon.go).
 func (m *horizonModel) oldest(fallback uint64) uint64 {
-	if m.unreg > 0 || len(m.holding) > 0 {
+	if len(m.holding) > 0 {
 		return 0
 	}
 	o := fallback
@@ -238,14 +236,13 @@ func (m *horizonModel) oldest(fallback uint64) uint64 {
 
 // TestHorizonTruthTable drives an mvcc.Horizon serially with random Enter,
 // EnterHolding, Publish and Leave calls, including more readers than
-// HorizonCapacity, and checks Oldest, Active and Unregistered against the
-// model after every call.
+// HorizonCapacity (rmp #3959: they are tracked as well), and checks Oldest and
+// Active against the model after every call.
 func TestHorizonTruthTable(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	var h mvcc.Horizon
 	m := &horizonModel{ts: map[int]uint64{}, holding: map[int]bool{}}
-	var unregSlots []int
 	live := func() []int {
 		s := make([]int, 0, len(m.ts)+len(m.holding))
 		for k := range m.ts {
@@ -260,27 +257,22 @@ func TestHorizonTruthTable(t *testing.T) {
 	burst := false
 	for step := range testfw.AtLeast(r, 6000) {
 		if !burst && step > 1000 && testfw.Rarely(r) {
-			burst = true // fill every slot once, so some readers get none
+			burst = true // fill every fixed slot once, so some readers get overflow slots
 		}
 		target := 32
 		if burst {
-			target = mvcc.HorizonCapacity + 8
+			target = mvcc.HorizonCapacity + 80
 		}
-		n := len(m.ts) + len(m.holding) + m.unreg
+		n := len(m.ts) + len(m.holding)
 		switch op := r.IntN(10); {
 		case op < 5 && n < target:
 			ts := uint64(testfw.IntBetween(r, 1, 1000))
 			slot := h.Enter(ts)
-			if len(m.ts)+len(m.holding) >= mvcc.HorizonCapacity {
-				m.unreg++
-				unregSlots = append(unregSlots, slot)
-				break
-			}
 			if _, dup := m.ts[slot]; dup || m.holding[slot] {
 				t.Fatalf("step %d: Enter returned slot %d, already held", step, slot)
 			}
 			m.ts[slot] = ts
-		case op < 6 && n < target && len(m.ts)+len(m.holding) < mvcc.HorizonCapacity:
+		case op < 6 && n < target:
 			slot := h.EnterHolding()
 			m.holding[slot] = true
 		case op < 7 && len(m.holding) > 0:
@@ -292,33 +284,23 @@ func TestHorizonTruthTable(t *testing.T) {
 				break
 			}
 		default:
-			if m.unreg > 0 && (r.IntN(2) == 0 || len(m.ts)+len(m.holding) == 0) {
-				i := r.IntN(len(unregSlots))
-				h.Leave(unregSlots[i])
-				unregSlots = slices.Delete(unregSlots, i, i+1)
-				m.unreg--
-				break
-			}
 			if l := live(); len(l) > 0 {
 				slot := l[r.IntN(len(l))]
 				h.Leave(slot)
 				delete(m.ts, slot)
 				delete(m.holding, slot)
 			}
-			if burst && len(m.ts)+len(m.holding)+m.unreg < 32 {
+			if burst && len(m.ts)+len(m.holding) < 32 {
 				burst = false
 			}
 		}
 		fallback := uint64(testfw.IntBetween(r, 1, 1200))
 		if got, want := h.Oldest(fallback), m.oldest(fallback); got != want {
-			t.Fatalf("step %d: Oldest(%d) = %d, want %d (%d published, %d holding, %d unregistered)",
-				step, fallback, got, want, len(m.ts), len(m.holding), m.unreg)
+			t.Fatalf("step %d: Oldest(%d) = %d, want %d (%d published, %d holding)",
+				step, fallback, got, want, len(m.ts), len(m.holding))
 		}
 		if got, want := h.Active(), len(m.ts)+len(m.holding); got != want {
 			t.Fatalf("step %d: Active() = %d, want %d", step, got, want)
-		}
-		if got := h.Unregistered(); got != int64(m.unreg) {
-			t.Fatalf("step %d: Unregistered() = %d, want %d", step, got, m.unreg)
 		}
 	}
 }

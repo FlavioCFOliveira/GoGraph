@@ -34,6 +34,7 @@ func runScalarRows(t *testing.T, e *Engine, q, col string) []expr.Value {
 }
 
 func TestEngine_Timestamp_StatementFrozen(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	// Five rows in one statement must all observe the SAME timestamp — the
 	// per-query now-aware registry freezes the instant. Without freezing,
@@ -57,6 +58,7 @@ func TestEngine_Timestamp_StatementFrozen(t *testing.T) {
 }
 
 func TestEngine_RandomUUID_ShapeAndUniqueness(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	v4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
@@ -81,6 +83,7 @@ func TestEngine_RandomUUID_ShapeAndUniqueness(t *testing.T) {
 }
 
 func TestEngine_ElementID_LiveNode(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("a"); err != nil {
 		t.Fatal(err)

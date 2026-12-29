@@ -63,7 +63,6 @@ const (
 	codeTimedOut      = "Neo.ClientError.Transaction.TransactionTimedOut"
 	codeLimitExceeded = "Neo.ClientError.General.LimitExceeded"
 	codeTxQuota       = "Neo.TransientError.Transaction.MaximumTransactionLimitReached"
-	codeInboundOOM    = "Neo.TransientError.General.OutOfMemoryError"
 	authFailedMessage = "Authentication failed."
 )
 

@@ -98,9 +98,11 @@ const storedValues3919 = "UNWIND {list} AS x CREATE (:V {g: 1, p: x})"
 // TestAggregateTypes_3919 runs every case over every path, with the values in both
 // orders, as a read and as a write transaction.
 func TestAggregateTypes_3919(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, p := range aggregatePaths3919 {
 		t.Run(p.name, func(t *testing.T) {
+			t.Parallel()
+			empty := newEngine3040(t) // for the paths that store nothing
 			for _, c := range aggregateTypeCases3919 {
 				backwards := make([]string, 0, len(c.values))
 				for i := len(c.values) - 1; i >= 0; i-- {
@@ -111,8 +113,9 @@ func TestAggregateTypes_3919(t *testing.T) {
 						"{list}", "["+strings.Join(values, ", ")+"]",
 						"{agg}", c.agg,
 						"{prop}", strings.Replace(c.agg, "(x", "(n.p", 1))
-					eng := newEngine3040(t)
+					eng, part := empty, cypher.NewScope(t)
 					if p.setup != "" {
+						eng = newEngine3040(part)
 						for _, stmt := range strings.Split(p.setup, "; ") {
 							mustRun3040(t, eng, fill.Replace(stmt))
 						}
@@ -129,6 +132,7 @@ func TestAggregateTypes_3919(t *testing.T) {
 							t.Errorf("%s over %v (%s): got %s, error %v; want %s", stmt, values, name, got, err, c.want)
 						}
 					}
+					part.End()
 				}
 			}
 		})
@@ -176,6 +180,7 @@ func readResult3919(_ *testing.T, eng *cypher.Engine, stmt string) (r string, er
 // TestAggregateTypesStatements_3919 checks DISTINCT, groups of different types, and
 // the use of a duration an aggregate returns.
 func TestAggregateTypesStatements_3919(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{"UNWIND [duration('P1D'), duration('P1D')] AS x RETURN sum(DISTINCT x) AS r", "P1D", ""},
 		{"UNWIND [duration('P1D'), duration('P1D'), duration('PT1H')] AS x RETURN avg(DISTINCT x) AS r", "PT12H30M", ""},
@@ -203,6 +208,7 @@ func TestAggregateTypesStatements_3919(t *testing.T) {
 // TestAvgOfManyDurations_3919 divides by a count whose reciprocal is not exact in
 // binary; it needs the exact division of a duration (rmp #3924).
 func TestAvgOfManyDurations_3919(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{"UNWIND range(1, 49) AS i WITH duration('P1D') AS x RETURN avg(x) AS r", "P1D", ""},
 	})

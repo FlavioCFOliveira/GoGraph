@@ -476,6 +476,7 @@ func (a *MaxAgg) Result() expr.Value {
 type CollectAgg struct {
 	items  expr.ListValue
 	budget maxItems
+	nested expr.NestedElements
 }
 
 // NewCollectAgg returns an AggregatorFactory for CollectAgg using the default
@@ -493,7 +494,7 @@ func NewCollectAggN(limit int) AggregatorFactory {
 }
 
 // Init resets the collection.
-func (a *CollectAgg) Init() { a.items = nil }
+func (a *CollectAgg) Init() { a.items, a.nested = nil, 0 }
 
 // Step appends v to the collection if it is non-NULL. It returns
 // [ErrCollectItemsExceeded] when the append would push the buffer past the
@@ -504,6 +505,9 @@ func (a *CollectAgg) Step(v expr.Value) error {
 		return nil
 	}
 	if a.budget.exceeded(len(a.items)) {
+		return ErrCollectItemsExceeded
+	}
+	if a.nested.Exceed(v, a.budget.limit) {
 		return ErrCollectItemsExceeded
 	}
 	a.items = append(a.items, v)

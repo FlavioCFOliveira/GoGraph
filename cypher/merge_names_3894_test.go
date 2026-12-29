@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -31,7 +32,7 @@ var unnamedMerges = []struct {
 // TestUnnamedMergeElements_3895 crosses the pattern of a MERGE, with and without a path
 // name, and the clauses after it. Each case has a graph of its own.
 func TestUnnamedMergeElements_3895(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	tails := []struct{ text, value string }{
 		{"RETURN x.k AS k, size([()-[r]->() WHERE r.w > 0 | 1]) AS v", "Integer 2"},
 		{"RETURN x.k AS k, COUNT { ()-[:S]->(x) } AS v", "Integer 1"},
@@ -48,11 +49,14 @@ func TestUnnamedMergeElements_3895(t *testing.T) {
 	for _, p := range unnamedMerges {
 		for _, named := range []string{"", "q = "} {
 			t.Run("MERGE "+named+p.text, func(t *testing.T) {
-				testfw.Begin(t)
+				t.Parallel()
 				for _, tail := range tails {
 					stmt := "MATCH (x:A) MERGE " + named + p.text + " " + tail.text
 					want := strings.Join(slices.Repeat([]string{"Integer 1|" + tail.value}, p.rows), " ; ")
-					if got, err := namedRows(deletedRelEngine(t, namesSetup), stmt, true); err != nil || got != want {
+					part := cypher.NewScope(t)
+					got, err := namedRows(deletedRelEngine(part, namesSetup), stmt, true)
+					part.End()
+					if err != nil || got != want {
 						t.Errorf("%s\n got %s, error %v\nwant %s", stmt, got, err, want)
 					}
 				}
@@ -64,7 +68,7 @@ func TestUnnamedMergeElements_3895(t *testing.T) {
 // TestWritesAfterUnnamedMerge_3895 crosses the same patterns with the writes that follow,
 // alone and in a FOREACH, and reads what they left in the graph.
 func TestWritesAfterUnnamedMerge_3895(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	writes := []struct{ text, read, want string }{
 		{"SET x.j = x.k + y.k, r.j = r.w + 10", "MATCH (n:A)-[r:R]->() RETURN n.j, r.j", "Integer 3|Integer 11"},
 		{"SET y:New", "MATCH (n:New) RETURN n.k", "Integer 2"},
@@ -87,15 +91,17 @@ func TestWritesAfterUnnamedMerge_3895(t *testing.T) {
 	}
 	for _, p := range unnamedMerges {
 		t.Run("MERGE "+p.text, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, w := range writes {
 				stmt := "MATCH (x:A)-[r:R]->(y:B) MERGE " + p.text + " " + w.text
-				eng := deletedRelEngine(t, namesSetup)
+				part := cypher.NewScope(t)
+				eng := deletedRelEngine(part, namesSetup)
 				_, err := namedRows(eng, stmt, true)
 				got := ""
 				if err == nil {
 					got, err = namedRows(eng, w.read, false)
 				}
+				part.End()
 				if err != nil || got != w.want {
 					t.Errorf("%s\n%s\n got %s, error %v\nwant %s", stmt, w.read, got, err, w.want)
 				}
@@ -106,7 +112,7 @@ func TestWritesAfterUnnamedMerge_3895(t *testing.T) {
 
 // TestMergePathOfUnnamed_3894 covers the path a MERGE binds over unnamed elements.
 func TestMergePathOfUnnamed_3894(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const ks = "[n IN nodes(q) | coalesce(n.k, n.v)] AS v ORDER BY v"
 	for _, c := range [][2]string{
 		{"MATCH (x:A) MERGE q = () RETURN " + ks, "list Integer 1 ; list Integer 2"},
@@ -120,7 +126,7 @@ func TestMergePathOfUnnamed_3894(t *testing.T) {
 		{"MATCH (x:A) MERGE () RETURN *", namesA + " ; " + namesA},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			if got, err := namedRows(deletedRelEngine(t, namesSetup), c[0], true); err != nil || got != c[1] {
 				t.Errorf("got %s, error %v, want %s", got, err, c[1])
 			}
@@ -131,7 +137,7 @@ func TestMergePathOfUnnamed_3894(t *testing.T) {
 // TestValueAsEntity_3896 crosses an expression that gives no entity, the clause that names
 // its value, and the pattern that takes it for an entity.
 func TestValueAsEntity_3896(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	exprs := []string{
 		"1", "1 + 1", "-n.k", "n.k", "n.k > 0", "NOT true", "'a' + 'b'", "n:A", "[1][0..1]",
@@ -153,7 +159,7 @@ func TestValueAsEntity_3896(t *testing.T) {
 	uses := []string{"COUNT { MATCH (v) }", "COUNT { (v)-->() }", "size([(v)-->() | 1])", "COUNT { MATCH ()-[v]->() }"}
 	for _, clause := range clauses {
 		t.Run(clause, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, e := range exprs {
 				for _, use := range uses {
 					stmt := strings.NewReplacer("#", e, "@", use).Replace(clause)
@@ -169,7 +175,7 @@ func TestValueAsEntity_3896(t *testing.T) {
 // TestUnknownValueAsEntity_3896 covers a value whose kind is known at run time only: a
 // pattern refuses a number and takes a node, in a sort key as elsewhere.
 func TestUnknownValueAsEntity_3896(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, clause := range []string{
 		"MATCH (n:A) WITH {a: #} AS m RETURN m.a AS v ORDER BY @",
@@ -183,7 +189,7 @@ func TestUnknownValueAsEntity_3896(t *testing.T) {
 		"MATCH (n:A) WITH {a: #} AS m UNWIND [0, 1] AS i WITH m.a AS v, i ORDER BY @, i RETURN v LIMIT 1",
 	} {
 		t.Run(clause, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, use := range []string{"COUNT { MATCH (v) }", "COUNT { (v)-->() }", "size([(v)-->() | 1])", "COUNT { WITH 1 AS o MATCH (v)-->() RETURN 1 AS z }"} {
 				for value, want := range map[string]string{"n": namesA, "n.k": "", "null": "null"} {
 					stmt := strings.NewReplacer("#", value, "@", use).Replace(clause)
@@ -204,7 +210,7 @@ func TestUnknownValueAsEntity_3896(t *testing.T) {
 // TestValueThatIsNoReference_3896 pins what only looks like a value used as an entity, and
 // the functions that do give one.
 func TestValueThatIsNoReference_3896(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, c := range [][2]string{
 		{"MATCH (n:A) RETURN n.k AS v ORDER BY size([v IN [n] | COUNT { (v)-->() }])", "Integer 1"},
@@ -223,7 +229,7 @@ func TestValueThatIsNoReference_3896(t *testing.T) {
 		{"MATCH (:A)-[rs*1..1]->() WITH rs[0..1] AS q MATCH ()-[q*]->(m) RETURN m.k", "Integer 2"},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkShapes(t, eng, c[0], c[1])
 		})
 	}

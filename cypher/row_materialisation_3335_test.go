@@ -102,6 +102,14 @@ func TestRowMaterialisation_SameResults(t *testing.T) {
 			`MATCH (u:P)-[:K]->(v:P) WITH u, CASE WHEN v.rank % 2 = 0 THEN head([v]) END AS d WHERE d IS NOT NULL RETURN u.rank AS u, count(DISTINCT d) AS n ORDER BY u`},
 		{`MATCH (u:P)-[:K]->(v:P) WITH CASE WHEN v.rank < 10 THEN v END AS d WHERE d IS NOT NULL WITH d RETURN d ORDER BY d.rank`,
 			`MATCH (u:P)-[:K]->(v:P) WITH CASE WHEN v.rank < 10 THEN head([v]) END AS d WHERE d IS NOT NULL WITH d RETURN d ORDER BY d.rank`},
+		// A CASE tested for null returns relationships, nodes, properties, null
+		// rows of an OPTIONAL MATCH, and a nested CASE (rmp #3571).
+		{`MATCH (u:P)-[r:K]->(v:P) WHERE CASE WHEN r.w > 2 THEN r WHEN v.rank < 5 THEN v ELSE v.missing END IS NOT NULL RETURN u.rank AS u, v.rank AS v ORDER BY u, v`,
+			`MATCH (u:P)-[r:K]->(v:P) WHERE CASE WHEN r.w > 2 THEN head([r]) WHEN v.rank < 5 THEN head([v]) ELSE v.missing END IS NOT NULL RETURN u.rank AS u, v.rank AS v ORDER BY u, v`},
+		{`MATCH (u:P) OPTIONAL MATCH (u)-[:NONE]->(x) WITH u, x WHERE CASE WHEN u.rank < 9 THEN x ELSE CASE WHEN u.rank < 20 THEN u END END IS NULL RETURN u.rank AS u, x ORDER BY u`,
+			`MATCH (u:P) OPTIONAL MATCH (u)-[:NONE]->(x) WITH u, x WHERE CASE WHEN u.rank < 9 THEN head([x]) ELSE CASE WHEN u.rank < 20 THEN head([u]) END END IS NULL RETURN u.rank AS u, x ORDER BY u`},
+		{`MATCH (u:P)-[:K]->(v:P) RETURN u.rank AS u, v.rank AS v, CASE v.rank % 2 WHEN 0 THEN v END IS NULL AS b ORDER BY u, v`,
+			`MATCH (u:P)-[:K]->(v:P) RETURN u.rank AS u, v.rank AS v, CASE v.rank % 2 WHEN 0 THEN head([v]) END IS NULL AS b ORDER BY u, v`},
 		// Several property reads of one node, batched.
 		{`MATCH (n:P) WHERE n.age >= 10 AND n.age < 20 AND n.name STARTS WITH 'name-1' RETURN n.rank AS r, n.email AS e, n.name AS nm, n.missing AS m ORDER BY r`,
 			`MATCH (n:P) WHERE properties(n).age >= 10 AND properties(n).age < 20 AND properties(n).name STARTS WITH 'name-1' RETURN properties(n).rank AS r, properties(n).email AS e, properties(n).name AS nm, properties(n).missing AS m ORDER BY r`},
@@ -149,30 +157,28 @@ func TestRowMaterialisation_AllocationBound(t *testing.T) {
 		q        string
 		rows     float64
 		maxPerRw float64
-		deferred string // non-empty: the case is skipped, citing this task
 		noRace   string // non-empty: the case is skipped under the race detector, with this reason
 	}{
 		// A filter that does not read the path: 61.44 → 8.28.
-		{`MATCH p = (u:P)-[:K*2..2]->(v:P) WHERE v <> u RETURN count(*) AS c`, edges * nodeRefOutDegree, 30, "", ""},
+		{`MATCH p = (u:P)-[:K*2..2]->(v:P) WHERE v <> u RETURN count(*) AS c`, edges * nodeRefOutDegree, 30, ""},
 		// length(p) as the only use of the path: 61.44 → 9.28.
-		{`MATCH p = (u:P)-[:K*2..2]->(v:P) RETURN length(p) AS l, count(*) AS c`, edges * nodeRefOutDegree, 30, "", ""},
+		{`MATCH p = (u:P)-[:K*2..2]->(v:P) RETURN length(p) AS l, count(*) AS c`, edges * nodeRefOutDegree, 30, ""},
 		// The Q087 shape: 16.07 → 2.04.
-		{`MATCH (a:P) WHERE a.rank < 4 MATCH p = shortestPath((a)-[:K*..6]-(x:P)) WHERE x <> a RETURN length(p) / 2 AS h, count(x) AS c`, 4 * nodeRefNodes, 8, "", ""},
+		{`MATCH (a:P) WHERE a.rank < 4 MATCH p = shortestPath((a)-[:K*..6]-(x:P)) WHERE x <> a RETURN length(p) / 2 AS h, count(x) AS c`, 4 * nodeRefNodes, 8, ""},
 		// collect() read through size() and UNWIND (the Q060 shape): 13.46 → 6.89.
-		{`MATCH (u:P)-[:K]->(v:P) WITH u, collect(v) AS vs WHERE size(vs) >= 2 UNWIND vs AS a RETURN sum(a.rank) AS s`, edges, 10, "", "sync.Pool drops random Puts under -race, so rowCtxPool rebuilds its values: 9.7-10.0 vs bound 10 (6.69 without -race)"},
+		{`MATCH (u:P)-[:K]->(v:P) WITH u, collect(v) AS vs WHERE size(vs) >= 2 UNWIND vs AS a RETURN sum(a.rank) AS s`, edges, 10, "sync.Pool drops random Puts under -race, so rowCtxPool rebuilds its values: 9.7-10.0 vs bound 10 (6.69 without -race)"},
 		// collect() read through size() only: 12.45 → 4.16.
-		{`MATCH (u:P)-[:K]->(v:P) WITH u, collect(v) AS vs RETURN sum(size(vs)) AS s`, edges, 8, "", ""},
+		{`MATCH (u:P)-[:K]->(v:P) WITH u, collect(v) AS vs RETURN sum(size(vs)) AS s`, edges, 8, ""},
 		// A pattern comprehension read through size() (the Q044 shape): 46.45 → 11.57.
-		{`MATCH (u:P)-[:K]->(v:P) WITH u, v, size([(v)<-[:K]-(c:P) | c]) AS n RETURN sum(n) AS s`, edges, 28, "", ""},
-		// A CASE item choosing a node, then null-tested (the Q033 shape): 17.57 → 14.31.
-		{`MATCH (u:P)-[:K]->(v:P) WITH u, CASE WHEN v.rank % 2 = 0 THEN v END AS d WHERE d IS NOT NULL RETURN u.rank AS u, count(DISTINCT d) AS n`, edges, 16, "deferred: paged DISTINCT aggregation upgrades lazy nodes, rmp #3571 (D656)", ""},
+		{`MATCH (u:P)-[:K]->(v:P) WITH u, v, size([(v)<-[:K]-(c:P) | c]) AS n RETURN sum(n) AS s`, edges, 28, ""},
+		// A CASE item choosing a node, then null-tested (the Q033 shape): 17.57 →
+		// 14.31; 15.82 → 5.83 once the filter pushed below the WITH stopped loading
+		// the node it tests for null (rmp #3571), hence the lower bound.
+		{`MATCH (u:P)-[:K]->(v:P) WITH u, CASE WHEN v.rank % 2 = 0 THEN v END AS d WHERE d IS NOT NULL RETURN u.rank AS u, count(DISTINCT d) AS n`, edges, 10, ""},
 		// A carried node null-tested by a filter: 9.30 → 0.58.
-		{`MATCH (u:P)-[:K]->(v:P) WITH u, v WHERE v IS NOT NULL RETURN count(*) AS c`, edges, 4, "", ""},
+		{`MATCH (u:P)-[:K]->(v:P) WITH u, v WHERE v IS NOT NULL RETURN count(*) AS c`, edges, 4, ""},
 	} {
 		t.Run(tc.q, func(t *testing.T) {
-			if tc.deferred != "" {
-				t.Skip(tc.deferred)
-			}
 			if raceOn && tc.noRace != "" {
 				t.Skip(tc.noRace)
 			}

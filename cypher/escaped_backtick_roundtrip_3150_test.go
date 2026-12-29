@@ -66,6 +66,7 @@ func stringsOf(t *testing.T, v expr.Value) []string {
 }
 
 func TestEscapedBacktickEngineRoundTrip(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	runEscaped(t, eng, "CREATE (:`L``1` {`k``1`: 1})-[:`T``1` {`p``1`: 2}]->(:M)")

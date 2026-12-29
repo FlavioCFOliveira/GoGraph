@@ -22,7 +22,7 @@ package cypher_test
 // # The defect
 //
 // Transaction A appends Z→X and does not commit. Transaction B detach-deletes
-// X. B's in-edge loop calls RemoveEdge(Z, X); [Graph.removeEdgeInfo] refuses it
+// X. B's in-edge loop calls RemoveEdge(Z, X); the graph refuses it
 // on Z's adjacency claim (rmp #2300) and mutates nothing — that half was always
 // correct. The adapter could not see the refusal, because RemoveEdge was void,
 // so it recorded an undo inverse anyway. Then:
@@ -67,6 +67,7 @@ import (
 // adjacency, so B changes nothing net whatever it does, and B's commit must be
 // refused rather than reporting a delete it never performed.
 func TestMVCCDetachDeleteRollback_DoesNotResurrectPeerInboundArc(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, aCommits := range []bool{false, true} {
 		for _, bCommits := range []bool{false, true} {

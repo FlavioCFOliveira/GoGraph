@@ -11,6 +11,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -72,7 +73,7 @@ var (
 	// ErrRollbackClosed reports a rollback handed to a closed pool: the
 	// transaction stays ABORTING in the active-transaction table and the
 	// next Open rolls it back.
-	ErrRollbackClosed = errors.New("undo: rollback pool closed")
+	ErrRollbackClosed = fmt.Errorf("undo: rollback pool closed: %w", pagefile.ErrStoreClosed)
 )
 
 // Restorer applies the data side of one rollback step (format §15.5): for an
@@ -180,6 +181,8 @@ type RollbackPool struct {
 	alive                                                atomic.Int64
 	completed, handedOff, losers, abandoned, failedCount atomic.Uint64
 	steps, clrs, retries                                 atomic.Uint64
+	// retrying is the error of the last step that a rollback waits to repeat.
+	retrying atomic.Pointer[error]
 }
 
 // NewRollbackPool returns the rollback pool of cfg.Store. It validates the
@@ -311,16 +314,18 @@ func (p *RollbackPool) Rollback(ctx context.Context, tx *Tx) error {
 		if j.tx == nil || j.ended {
 			return // the job was released, ended or handed over: nothing to settle
 		}
-		if r := recover(); r != nil {
-			// A panic while the rollback runs on the caller's goroutine
-			// (a step calls the store's metrics backend): the job, whose
-			// next pointer names the first record not yet undone, is handed
-			// to the background pool, as on a step's error, so the
-			// transaction still ends ABORTED and its stream is released
-			// (sprint 382 D653). The panic propagates.
-			if p.enqueue(j) == nil {
-				p.handedOff.Add(1)
-			}
+		// A panic while the rollback runs on the caller's goroutine, or the end
+		// of that goroutine by runtime.Goexit, which recover does not report (a
+		// step calls the store's metrics backend): the job, whose
+		// next pointer names the first record not yet undone, is handed
+		// to the background pool, as on a step's error, so the
+		// transaction still ends ABORTED and its stream is released
+		// (sprint 382 D653). The panic propagates.
+		r := recover()
+		if p.enqueue(j) == nil {
+			p.handedOff.Add(1)
+		}
+		if r != nil {
 			panic(r)
 		}
 	}()
@@ -406,8 +411,7 @@ func (p *RollbackPool) RecoverLoser(e wal.ATTEntry) error {
 		j.next = nxt
 	}
 	if err := p.enqueue(j); err != nil {
-		tx.Release()
-		return err
+		return err // tx is released, and may be another transaction's by now
 	}
 	p.losers.Add(1)
 	return nil
@@ -430,20 +434,20 @@ func (p *RollbackPool) markAborting(txid uint64) error {
 // (0 before the first CLR). The section under the shard latch does no I/O
 // and no page latch is held.
 func (p *RollbackPool) setAborting(tx *Tx, undoNxt Ptr) error {
-	att := p.s.att
-	att.LockTx(tx.txid)
-	err := att.SetLocked(wal.ATTEntry{
-		TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(tx.last),
-		UndoNxtPtr: uint64(undoNxt), State: wal.ATTAborting,
+	err := p.s.underATT(tx.txid, func() error {
+		return p.s.att.SetLocked(wal.ATTEntry{
+			TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(tx.last),
+			UndoNxtPtr: uint64(undoNxt), State: wal.ATTAborting,
+		})
 	})
-	att.UnlockTx(tx.txid)
 	if err != nil {
 		return p.s.fail(fmt.Errorf("mark %#x ABORTING in the active-transaction table: %w", tx.txid, err))
 	}
 	return nil
 }
 
-// enqueue hands j to the background pool. The queue holds one job per
+// enqueue hands j to the background pool, which owns its Tx from then on, whatever
+// enqueue returns: on an error it is released already. The queue holds one job per
 // stream and every job owns its stream, so a full queue is an internal
 // invariant violation (fail-stop). After Close the job is abandoned.
 func (p *RollbackPool) enqueue(j rollbackJob) error {
@@ -491,10 +495,11 @@ var errRollbackPanic = errors.New("undo: panic in a background rollback")
 // undo.rollback.panics), the panic value and its stack go into the fail-stop
 // error [RollbackPool.Err] and the undo store report, the job is failed — its
 // Tx released, the store fail-stopped, the transaction left ABORTING for the
-// next Open — and the goroutine exits. The process does not crash.
+// next Open — and the goroutine exits. The process does not crash. A runtime.Goexit is
+// treated in the same way: nobody would finish the job.
 func (p *RollbackPool) driveContained(ctx context.Context, j *rollbackJob, b *rollbackBuffers) (ok bool) {
 	defer func() {
-		r := recover()
+		r := metrics.Ended(recover(), ok)
 		if r == nil {
 			return
 		}
@@ -519,8 +524,16 @@ func containPanic(fn func()) {
 
 // drive runs j to completion, retrying a failed step with a bounded back-off;
 // it abandons j when ctx ends (Close) and fail-stops after maxStepAttempts
-// consecutive failures without progress.
+// consecutive failures without progress. A step that finds no room ([pagecache.Saturated]:
+// a full disk, above all) is repeated for as long as it takes: to stop the store would end
+// its reads too, and an open would meet the same rollback (rmp #4045).
 func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuffers) {
+	var mine *error
+	defer func() { // another rollback that still waits reports its own error again
+		if mine != nil {
+			p.retrying.CompareAndSwap(mine, nil)
+		}
+	}()
 	wait := minRetryWait
 	attempts := 0
 	for {
@@ -536,12 +549,16 @@ func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuf
 		if j.next != at {
 			attempts, wait = 0, minRetryWait
 		}
-		attempts++
+		if !pagecache.Saturated(err) {
+			attempts++
+		}
 		if j.ended || p.fatal(err) || attempts >= maxStepAttempts {
 			p.failJob(j, err)
 			return
 		}
 		p.retries.Add(1)
+		mine = &err
+		p.retrying.Store(mine)
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -552,6 +569,15 @@ func (p *RollbackPool) drive(ctx context.Context, j *rollbackJob, b *rollbackBuf
 		}
 		wait = min(2*wait, maxRetryWait)
 	}
+}
+
+// Retrying returns the error of the last step that a running rollback repeats, or nil. Such a
+// rollback holds its undo stream until the cause has gone. Safe for concurrent use.
+func (p *RollbackPool) Retrying() error {
+	if e := p.retrying.Load(); e != nil {
+		return *e
+	}
+	return nil
 }
 
 // fatal reports whether err stops the rollback for good: the store failed or
@@ -596,13 +622,14 @@ func (p *RollbackPool) walk(ctx context.Context, j *rollbackJob, b *rollbackBuff
 	s, tx := p.s, j.tx
 	lg := &b.lg
 	lg.bind(tx)
-	limit := s.maxTxBytes/FrameBytes + 1
 	for n := int64(0); ; n++ {
 		if j.next == tx.txHdr {
 			return p.end(ctx, j)
 		}
-		if n > limit {
-			return s.fail(corruptPtr(j.next, "rollback walk exceeds the transaction undo bound"))
+		// Not MaxTxUndoBytes: a transaction of an earlier open may be larger than the bound
+		// of this one (rmp #4057).
+		if n > s.RecordBound() {
+			return s.fail(corruptPtr(j.next, "rollback walk longer than the undo history: a cycle"))
 		}
 		if err := ctx.Err(); err != nil {
 			return err

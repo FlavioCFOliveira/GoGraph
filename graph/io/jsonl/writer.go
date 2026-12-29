@@ -20,9 +20,6 @@ import (
 )
 
 const (
-	// maxEncodedListDepth bounds list-property nesting during serialisation,
-	// guarding the recursive encoder's stack. Matches packstream's maxValueDepth.
-	maxEncodedListDepth = 128
 	// maxEncodedPropertyBytes caps the serialised size of a single property
 	// value. The JSONL list encoding embeds each nested level as a re-escaped
 	// JSON string, so serialised size grows ~4x per nesting level (#1792);
@@ -38,8 +35,8 @@ const (
 // nested-list re-escaping blowup (#1792).
 var ErrPropertyValueTooLarge = errors.New("jsonl: encoded property value exceeds size limit")
 
-// ErrPropertyNestingTooDeep is returned when a list property nests deeper than
-// [maxEncodedListDepth].
+// ErrPropertyNestingTooDeep is returned when a list property nests deeper than the
+// readers accept, 64 levels.
 var ErrPropertyNestingTooDeep = errors.New("jsonl: property value nesting too deep")
 
 // ErrInvalidUTF8 is returned by every writer when a node key or a string
@@ -63,6 +60,25 @@ func checkUTF8(what, s string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %s %q", ErrInvalidUTF8, what, s)
+}
+
+// newLineEncoder returns an encoder of records to w that fails with [ErrLineTooLong]
+// for one that the readers would refuse, and writes nothing of it.
+func newLineEncoder(w io.Writer) *json.Encoder {
+	enc := json.NewEncoder(lineWriter{w})
+	enc.SetEscapeHTML(false)
+	return enc
+}
+
+// lineWriter passes on lines, one with each Write, as [json.Encoder] writes them.
+type lineWriter struct{ w io.Writer }
+
+// Write implements [io.Writer].
+func (l lineWriter) Write(p []byte) (int, error) {
+	if n := len(p) - 1; n > MaxLineBytes { // without its line feed
+		return 0, fmt.Errorf("%w: %d bytes, at most %d", ErrLineTooLong, n, MaxLineBytes)
+	}
+	return l.w.Write(p)
 }
 
 // Write streams every node and edge of a to w as JSON Lines. Nodes
@@ -94,8 +110,7 @@ func Write(w io.Writer, a *adjlist.AdjList[string, int64]) (int, error) {
 func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64]) (int, error) {
 	defer metrics.Time("graph.io.jsonl.Write").Stop()
 	bw := bufio.NewWriterSize(w, 64*1024)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
+	enc := newLineEncoder(bw)
 	written := 0
 
 	maxID := uint64(a.MaxNodeID())
@@ -168,10 +183,15 @@ func WriteCtx(ctx context.Context, w io.Writer, a *adjlist.AdjList[string, int64
 	return written, nil
 }
 
-// WriteWithProps streams the full contents of an [lpg.Graph] to w as
+// WriteWithProps streams the nodes of g with their labels and properties, and its
+// relationships with their types, weights and properties, to w as
 // JSON Lines. Output order is: all node records, then all edge
-// records, then all property records. This ordering ensures that
-// [ReadWithProps] can reconstruct the graph in a single pass.
+// records, each followed by its properties, then all node property records. [ReadWithProps]
+// reads the same graph back, except what the format does not hold:
+//
+//   - indexes and constraints: create them again;
+//   - the ids of nodes and relationships: the new graph gives its own;
+//   - the time zone of a PropTime value, which the store does not keep either.
 //
 // The export is [WriteStoreWithProps] over the paged store behind g: every
 // record is read at one snapshot, pinned for the whole export, so the output
@@ -235,9 +255,6 @@ func encodePropertyValue(pv lpg.PropertyValue) (kind, value string, err error) {
 // [ErrPropertyValueTooLarge] rather than allowing the nested-list re-escaping
 // blowup to exhaust memory (#1792).
 func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value string, err error) {
-	if depth > maxEncodedListDepth {
-		return "", "", ErrPropertyNestingTooDeep
-	}
 	switch pv.Kind() {
 	case lpg.PropString:
 		s, _ := pv.String()
@@ -288,6 +305,9 @@ func encodePropertyValueDepth(pv lpg.PropertyValue, depth int) (kind, value stri
 		b, _ := pv.Bytes()
 		return "bytes", base64.StdEncoding.EncodeToString(b), nil
 	case lpg.PropList:
+		if depth >= maxListNestingDepth {
+			return "", "", ErrPropertyNestingTooDeep
+		}
 		elems, _ := pv.List()
 		// Encode as a JSON array of [kindString, encodedValueString] pairs.
 		pairs := make([][2]string, len(elems))

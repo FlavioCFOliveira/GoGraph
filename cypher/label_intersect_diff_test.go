@@ -339,15 +339,19 @@ func TestLabelIntersect_StaleBitmapAndRelabelling(t *testing.T) {
 // memberships. It counts how often the path fired so the property cannot pass
 // vacuously.
 //
-// Not parallel: it keeps a counter across rapid iterations.
+// The counter is of the whole process, so the test has one of its own.
 func TestLabelIntersect_Rapid(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	// The fixture is periodic in i with period 30 (i%10 for A, (i/3)%10 for B), so
-	// any multiple of 30 holds the same membership pattern, scaled: 300 is ten
+	// any multiple of 30 holds the same membership pattern, scaled: 60 is two
 	// periods, as the 1 200 this test used until rmp #3597 was forty. The cut is
-	// because each node costs about 0.3 ms to write under -race. The intersection gate has no population floor (it
+	// because each node costs about a millisecond to write under -race. The intersection gate has no population floor (it
 	// declines only an empty smallest label, label_intersect_plan.go), and the
 	// fired counter below still proves the path ran.
-	const pop = 300
+	const pop = 60
 
 	fired := 0
 	rapid.Check(t, func(rt *rapid.T) {
@@ -394,7 +398,7 @@ func TestLabelIntersect_Rapid(t *testing.T) {
 		eng := NewEngineWithOptions(g, EngineOptions{MaxResultRows: MaxResultRowsUnlimited})
 		// The paged plan rendering carries no intersection marker, so the build
 		// counter, which the paged engine's own intersection tests read, is the
-		// signal. Not parallel, so the counter's movement is this run's.
+		// signal. No other test runs in this process, so its movement is this run's.
 		const q = `MATCH (n:A:B) RETURN id(n) AS i`
 		before := labelIntersectBuildCount.Load()
 		res, err := eng.Run(context.Background(), q, nil)

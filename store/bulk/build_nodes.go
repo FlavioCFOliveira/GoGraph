@@ -47,6 +47,8 @@ type builder struct {
 	scratch   *scratchSpace
 	dir       string
 	staging   string
+	published bool // the control file has been moved out of staging
+	nameLost  bool // the fsync that makes the name of dir durable failed
 	spoolPath string
 	schema    []*schemaItem
 	uniques   []*schemaItem // by unique-check ordinal
@@ -202,7 +204,7 @@ func (b *builder) nextSchemaID() (uint32, error) {
 // allocTree returns the next user tree id.
 func (b *builder) allocTree() (uint32, error) {
 	if b.nextTree >= btree.MaxTrees {
-		return 0, fmt.Errorf("%w: more than %d backing trees", ErrInvalidInput, btree.MaxTrees-btree.FirstUserTree)
+		return 0, fmt.Errorf("%w: more than %d indexes and UNIQUE constraints, the most a store holds", ErrInvalidInput, btree.MaxTrees-btree.FirstUserTree)
 	}
 	id := b.nextTree
 	b.nextTree++
@@ -332,6 +334,9 @@ type ConstraintViolationError struct {
 	// EntityID is the violating entity; Holder the entity that already holds
 	// the value (ReasonDuplicate), 0 otherwise.
 	EntityID, Holder uint64
+	// Key is the encoded key of the violating node; nil for a relationship, a node
+	// without one, and ReasonDuplicate.
+	Key []byte
 	// Entity is the entity kind.
 	Entity index.Entity
 	// Kind is the constraint kind.
@@ -691,14 +696,19 @@ func (b *builder) node(ctx context.Context, sw *spoolWriter, id uint64, nd *Node
 			return err
 		}
 	}
-	b.agg.add(count.NodesKey(), 1)
+	for k := range count.NodeKeys(b.labels) {
+		b.agg.add(k, 1)
+	}
 	for _, l := range b.labels {
 		b.labelN[l]++
-		b.agg.add(count.NodesByLabelKey(l), 1)
 		if err := b.addTokenWord(b.labelWord, uint16(btree.TreeLabelIndex), l, id); err != nil {
 			return err
 		}
 		if err := b.entityIndexes(index.EntityNode, l, id); err != nil {
+			var ce *ConstraintViolationError
+			if errors.As(err, &ce) {
+				ce.Key = bytes.Clone(nd.Key)
+			}
 			return err
 		}
 	}
@@ -980,22 +990,27 @@ func relPageHeader() [4]uint64 {
 // recordPage accumulates the image of one record page of nodes.bin or
 // rels.bin; records arrive in id order, so each page is written once.
 type recordPage struct {
-	words [pagefile.PageSize / 8]uint64
-	kind  pagefile.FileKind
-	page  uint64
-	used  bool
+	words  [pagefile.PageSize / 8]uint64
+	header [4]uint64 // of every page of the file
+	kind   pagefile.FileKind
+	page   uint64
+	next   uint64 // the first page not written yet; 0 before the first
+	used   bool
 }
 
 // at returns the image of page, writing the previous page first.
-func (p *recordPage) at(ctx context.Context, e *env, page uint64, hdr [4]uint64) error {
+func (p *recordPage) at(ctx context.Context, e *env, page uint64) error {
 	if p.used && p.page == page {
 		return nil
 	}
 	if err := p.flush(ctx, e); err != nil {
 		return err
 	}
+	if err := p.fill(ctx, e, page); err != nil {
+		return err
+	}
 	p.words = [pagefile.PageSize / 8]uint64{}
-	copy(p.words[:4], hdr[:])
+	copy(p.words[:4], p.header[:])
 	p.page, p.used = page, true
 	return nil
 }
@@ -1006,7 +1021,29 @@ func (p *recordPage) flush(ctx context.Context, e *env) error {
 		return nil
 	}
 	p.used = false
+	p.next = p.page + 1
 	return e.putPage(ctx, p.kind, p.page, &p.words)
+}
+
+// fill writes the pages before end that hold no record, with their header only: every
+// page below the id high-water exists (§1.8).
+func (p *recordPage) fill(ctx context.Context, e *env, end uint64) error {
+	first := max(p.next, pagefile.RecordPagesEnd(p.kind, 0))
+	if first >= end {
+		return nil
+	}
+	p.words = [pagefile.PageSize / 8]uint64{}
+	copy(p.words[:4], p.header[:])
+	for pg := first; pg < end; pg++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := e.putPage(ctx, p.kind, pg, &p.words); err != nil {
+			return err
+		}
+	}
+	p.next = end
+	return nil
 }
 
 // tokenName returns the name of token kind/id.

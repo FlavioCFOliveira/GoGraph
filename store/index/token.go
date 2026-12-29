@@ -133,15 +133,19 @@ func (t *TokenIndex) clearBit(ctx context.Context, token uint32, id uint64, lg b
 // math.MaxUint64 means no upper bound. The cursor holds no latch between
 // calls; Close returns it to the pool.
 func (t *TokenIndex) Scan(ctx context.Context, token uint32, from, to uint64, s mvcc.Snapshot) *TokenCursor {
-	c, _ := t.x.tokCursors.Get().(*TokenCursor)
+	return &TokenCursor{t.scan(ctx, token, from, to, s)} // inlined, as btree.Tree.Seek is
+}
+
+func (t *TokenIndex) scan(ctx context.Context, token uint32, from, to uint64, s mvcc.Snapshot) *tokenScan {
+	c, _ := t.x.tokCursors.Get().(*tokenScan)
 	if c == nil {
-		c = new(TokenCursor)
+		c = new(tokenScan)
 	}
 	lk, _ := t.x.lookups.Get().(*lookup)
 	if lk == nil {
 		lk = new(lookup)
 	}
-	*c = TokenCursor{t: t, ctx: ctx, s: s, lk: lk, token: token, from: from, to: to}
+	*c = tokenScan{t: t, ctx: ctx, s: s, lk: lk, token: token, from: from, to: to}
 	if to == 0 {
 		c.to = math.MaxUint64
 	}
@@ -158,7 +162,7 @@ func (t *TokenIndex) Scan(ctx context.Context, token uint32, from, to uint64, s 
 		c.done = true
 		return c
 	}
-	c.bc = t.tree.Seek(ctx, c.lo[:], c.hi[:])
+	c.bc = *t.tree.Seek(ctx, c.lo[:], c.hi[:])
 	return c
 }
 
@@ -180,19 +184,23 @@ func (t *TokenIndex) Scan(ctx context.Context, token uint32, from, to uint64, s 
 // tokens is copied; an empty tokens yields an empty cursor. to = 0 or
 // math.MaxUint64 means no upper bound. Close returns the cursor to the pool.
 func (t *TokenIndex) ScanAll(ctx context.Context, tokens []uint32, from, to uint64, s mvcc.Snapshot) *TokenCursor {
+	return &TokenCursor{t.scanAll(ctx, tokens, from, to, s)}
+}
+
+func (t *TokenIndex) scanAll(ctx context.Context, tokens []uint32, from, to uint64, s mvcc.Snapshot) *tokenScan {
 	if len(tokens) == 1 {
-		return t.Scan(ctx, tokens[0], from, to, s)
+		return t.scan(ctx, tokens[0], from, to, s)
 	}
-	c, _ := t.x.tokCursors.Get().(*TokenCursor)
+	c, _ := t.x.tokCursors.Get().(*tokenScan)
 	if c == nil {
-		c = new(TokenCursor)
+		c = new(tokenScan)
 	}
 	lk, _ := t.x.lookups.Get().(*lookup)
 	if lk == nil {
 		lk = new(lookup)
 	}
 	legs, toks := c.legs[:0], c.toks[:0]
-	*c = TokenCursor{t: t, ctx: ctx, s: s, lk: lk, from: from, to: to}
+	*c = tokenScan{t: t, ctx: ctx, s: s, lk: lk, from: from, to: to}
 	if to == 0 {
 		c.to = math.MaxUint64
 	}
@@ -218,7 +226,7 @@ func (t *TokenIndex) ScanAll(ctx context.Context, tokens []uint32, from, to uint
 		toks = append(toks, tok)
 	}
 	for i := range legs {
-		legs[i].bc = t.tree.Seek(ctx, legs[i].lo[:], legs[i].hi[:])
+		legs[i].bc = *t.tree.Seek(ctx, legs[i].lo[:], legs[i].hi[:])
 	}
 	c.legs, c.toks = legs, toks
 	return c
@@ -250,7 +258,7 @@ func (t *TokenIndex) CountAllBound(ctx context.Context, tokens []uint32) (uint64
 // tree cursor, its key bounds, and the id range (w1) and bitset of its
 // current entry.
 type tokenLeg struct {
-	bc    *btree.Cursor
+	bc    btree.Cursor
 	w1    uint64
 	bits  uint64
 	lo    [tokenKeyBytes]byte
@@ -261,11 +269,18 @@ type tokenLeg struct {
 // TokenCursor iterates the entities a [TokenIndex.Scan] admits.
 //
 // A TokenCursor is owned by one goroutine and is not safe for concurrent use.
-// ID is valid after a Next that returned true.
-type TokenCursor struct {
+// ID is valid after a Next that returned true. A closed cursor returns nothing, its Err is
+// not nil, and a second Close does nothing ([btree.Cursor]).
+type TokenCursor struct{ *tokenScan }
+
+// closedTokenScan is the state of every closed cursor. Nothing writes to it.
+var closedTokenScan = &tokenScan{err: errCursorClosed, done: true}
+
+// tokenScan is the pooled state of a [TokenCursor].
+type tokenScan struct {
 	t     *TokenIndex
 	ctx   context.Context //nolint:containedctx // the scan's context, checked by every Next
-	bc    *btree.Cursor
+	bc    btree.Cursor
 	lk    *lookup
 	err   error
 	s     mvcc.Snapshot
@@ -282,14 +297,19 @@ type TokenCursor struct {
 	// Scan.
 	legs []tokenLeg
 	toks []uint32
+	// whole is set by ReadWhole; props is then the property block of the current
+	// node, and propsOK false when it is in a chain.
+	props   []byte
+	whole   bool
+	propsOK bool
 }
 
 // Next advances to the next entity that carries the token at the snapshot
 // and reports whether there is one. It returns false at the end of the range
 // or on an error (see Err).
-func (c *TokenCursor) Next() bool {
+func (c *tokenScan) Next() bool {
 	for !c.done {
-		if err := c.ctx.Err(); err != nil {
+		if err := readable(c.ctx, c.s); err != nil {
 			return c.fail(err)
 		}
 		if c.bits == 0 {
@@ -306,9 +326,12 @@ func (c *TokenCursor) Next() bool {
 		}
 		var ok bool
 		var err error
-		if len(c.legs) == 0 {
+		switch {
+		case c.whole:
+			ok, err = c.readWhole(id)
+		case len(c.legs) == 0:
 			ok, err = c.lk.hasToken(c.ctx, c.t.x, c.t.entity, id, c.token, c.s)
-		} else {
+		default:
 			ok, err = c.lk.hasTokens(c.ctx, c.t.x, c.t.entity, id, c.toks, c.s)
 		}
 		if err != nil {
@@ -324,11 +347,11 @@ func (c *TokenCursor) Next() bool {
 
 // advance loads the next bitset of the range: the token's next entry, or for
 // a conjunction the AND of the next id range every leg holds.
-func (c *TokenCursor) advance() bool {
+func (c *tokenScan) advance() bool {
 	if len(c.legs) != 0 {
 		return c.advanceAll()
 	}
-	w1, b, ok := c.step(c.bc, c.token)
+	w1, b, ok := c.step(&c.bc, c.token)
 	if !ok {
 		return false
 	}
@@ -338,7 +361,7 @@ func (c *TokenCursor) advance() bool {
 
 // step moves bc to its next entry and decodes it as token's bitset. At the
 // end of the range or on an error it ends the iteration and returns false.
-func (c *TokenCursor) step(bc *btree.Cursor, token uint32) (w1, b uint64, ok bool) {
+func (c *tokenScan) step(bc *btree.Cursor, token uint32) (w1, b uint64, ok bool) {
 	if !bc.Next() {
 		if err := bc.Err(); err != nil {
 			return 0, 0, c.fail(err)
@@ -358,9 +381,9 @@ func (c *TokenCursor) step(bc *btree.Cursor, token uint32) (w1, b uint64, ok boo
 }
 
 // stepLeg moves leg i to its next entry.
-func (c *TokenCursor) stepLeg(i int) bool {
+func (c *tokenScan) stepLeg(i int) bool {
 	lg := &c.legs[i]
-	w1, b, ok := c.step(lg.bc, lg.token)
+	w1, b, ok := c.step(&lg.bc, lg.token)
 	if ok {
 		lg.w1, lg.bits = w1, b
 	}
@@ -373,7 +396,7 @@ func (c *TokenCursor) stepLeg(i int) bool {
 const legSeekAfter = 4
 
 // reachLeg moves leg i to its first entry at or after id range target.
-func (c *TokenCursor) reachLeg(i int, target uint64) bool {
+func (c *tokenScan) reachLeg(i int, target uint64) bool {
 	lg := &c.legs[i]
 	for n := 0; lg.w1 < target; n++ {
 		if n == legSeekAfter {
@@ -381,7 +404,7 @@ func (c *TokenCursor) reachLeg(i int, target uint64) bool {
 			// unchanged upper bound.
 			lg.bc.Close()
 			binary.LittleEndian.PutUint64(lg.lo[8:], target)
-			lg.bc = c.t.tree.Seek(c.ctx, lg.lo[:], lg.hi[:])
+			lg.bc = *c.t.tree.Seek(c.ctx, lg.lo[:], lg.hi[:])
 		}
 		if !c.stepLeg(i) {
 			return false
@@ -394,7 +417,7 @@ func (c *TokenCursor) reachLeg(i int, target uint64) bool {
 // leapfrog over the legs' entries, each leg moved forward until it reaches the
 // largest range any leg holds. A range absent from one leg has no id in the
 // conjunction. The iteration ends when any leg is exhausted.
-func (c *TokenCursor) advanceAll() bool {
+func (c *tokenScan) advanceAll() bool {
 	// Every leg leaves its last aligned range (or, on the first call, loads
 	// its first entry).
 	for i := range c.legs {
@@ -431,35 +454,68 @@ func (c *TokenCursor) advanceAll() bool {
 }
 
 // fail ends the iteration with err.
-func (c *TokenCursor) fail(err error) bool {
+func (c *tokenScan) fail(err error) bool {
 	c.err, c.done = err, true
 	return false
 }
 
+// ReadWhole makes the recheck of a node read its whole version, not its label list alone, from
+// the next call of Next on, so that [TokenCursor.PropBlock] can hand on the properties of the
+// node. It changes nothing in a scan of relationships.
+func (c *tokenScan) ReadWhole() { c.whole = c.t != nil && c.t.entity == EntityNode }
+
+// readWhole is the recheck of node id after ReadWhole: [lookup.hasTokens] on the whole version.
+func (c *tokenScan) readWhole(id uint64) (bool, error) {
+	c.props, c.propsOK = nil, false
+	body, ok, err := c.lk.visibleNode(c.ctx, c.t.x, id, c.s)
+	if err != nil || !ok {
+		return false, err
+	}
+	labels := body.Labels()
+	toks := c.toks
+	if len(c.legs) == 0 {
+		toks = []uint32{c.token}
+	}
+	for _, t := range toks {
+		if has, err := nodeHasLabel(c.ctx, c.t.x.chains, &labels, id, t, &c.lk.chain); err != nil || !has {
+			return false, err
+		}
+	}
+	_, chained := body.PropsChain()
+	c.props, c.propsOK = body.PropBlock(), !chained
+	return true, nil
+}
+
+// PropBlock returns the property block of the current node (§8.4) without copying it, or false
+// when the node keeps it in a chain and when the scan does not read whole nodes. The bytes are
+// valid until the next call of Next or Close.
+func (c *tokenScan) PropBlock() ([]byte, bool) { return c.props, c.propsOK }
+
 // ID returns the current entity id.
-func (c *TokenCursor) ID() uint64 { return c.id }
+func (c *tokenScan) ID() uint64 { return c.id }
 
 // Err returns the error that ended the iteration, or nil.
-func (c *TokenCursor) Err() error { return c.err }
+func (c *tokenScan) Err() error { return c.err }
 
-// Close ends the iteration and returns the cursor to its pool. The cursor
-// must not be used afterwards.
-func (c *TokenCursor) Close() {
-	x := c.t.x
-	if c.bc != nil {
-		c.bc.Close()
+// Close ends the iteration and returns its state to the pool. Closing a closed or zero
+// cursor does nothing.
+func (h *TokenCursor) Close() {
+	c := h.tokenScan
+	if c == nil || c == closedTokenScan {
+		return
 	}
+	h.tokenScan = closedTokenScan
+	x := c.t.x
+	c.bc.Close()
 	legs := c.legs
 	for i := range legs {
-		if legs[i].bc != nil {
-			legs[i].bc.Close()
-		}
+		legs[i].bc.Close()
 		legs[i] = tokenLeg{}
 	}
 	toks := c.toks
 	c.lk.trim()
 	x.lookups.Put(c.lk)
-	*c = TokenCursor{legs: legs[:0], toks: toks[:0]}
+	*c = tokenScan{legs: legs[:0], toks: toks[:0]}
 	x.tokCursors.Put(c)
 }
 
@@ -524,8 +580,10 @@ func treeGone(err error) bool {
 }
 
 // UndoInsert applies the rollback of an IDXINS undo record (format §13.3,
-// §15.5): it deletes the entry the record names from its property-index tree,
-// logging the leaf change through lg — the CLR logger of the rollback, whose
+// §15.5). No other version needs an entry its transaction had to add: entries are
+// there from the write of a version on, and a build, which adds them later, does not
+// rely on one that may go ([Writer.Build]). So it deletes the entry the record names
+// from its property-index tree, logging the leaf change through lg — the CLR logger of the rollback, whose
 // WAL credits are taken after the stripe and before any latch
 // ([undo.CreditTaker]) — and reports whether
 // the entry was present. An absent entry, or a tree dropped since, changes

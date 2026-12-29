@@ -34,6 +34,7 @@ func createStore(t *testing.T, env *testfw.Env, b backend, name string) string {
 	t.Helper()
 	in := &bulk.Input{Nodes: func(func(*bulk.Node, error) bool) {}}
 	opts := bulk.BuildOptions{
+		Codecs:         pagefile.CodecNames{Key: "gograph/string-u32"},
 		Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightNone},
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,

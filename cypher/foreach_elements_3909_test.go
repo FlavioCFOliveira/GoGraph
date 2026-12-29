@@ -22,7 +22,7 @@ var foreachClauses3909 = []string{
 // first before the second (rmp #3909): the graph is the one that a statement for each
 // element leaves.
 func TestForeachRunsByElement_3909(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	run := func(statements ...string) string {
 		t.Helper()
@@ -58,6 +58,7 @@ func TestForeachRunsByElement_3909(t *testing.T) {
 }
 
 func TestForeachMergeSeesWrites_3909(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const count = " WITH count(*) AS o MATCH (n) RETURN count(n)"
 	checkScopeCases(t, []scopeCase{
 		{query: "WITH 1 AS o FOREACH (b IN [1, 2] | MERGE () CREATE ())" + count, want: "8"},
@@ -73,7 +74,7 @@ func TestForeachMergeSeesWrites_3909(t *testing.T) {
 // The variable of a FOREACH may have the name of a node that the statement deletes on an
 // earlier row (rmp #3910).
 func TestForeachDeletesShadowed_3910(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, c := range []struct{ statement, used, fresh string }{
 		{"MATCH ()-[]-(r) FOREACH (# IN [r] | DETACH DELETE #) RETURN 1 AS n", "r", "x"},
 		{"MATCH ()-[]-(r) FOREACH (# IN [r, r] | DETACH DELETE #) RETURN 1 AS n", "r", "x"},

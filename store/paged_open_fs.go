@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -42,7 +45,9 @@ func probeOf(po *paged.Options) formatProbe {
 		return p
 	}
 	if d, ok := po.FS.(pagefile.DirFS); ok {
-		p.data = d
+		if _, osfs := po.FS.(*pagefile.OSFS); !osfs { // that one is the operating system
+			p.data = d
+		}
 	}
 	p.wal = po.WALFS
 	return p
@@ -70,6 +75,43 @@ func (p formatProbe) walExists(path string) (bool, error) {
 		return pathExists(path)
 	}
 	return listed(p.wal.ReadDir, path)
+}
+
+// migrating reports whether dir holds the mark of a migration (pagefile.MigrationMark). On the
+// operating system it also refuses, with an [*UnsafeFileError], a directory in which a name of the
+// store stands for something of another kind: nothing has been opened there yet.
+func (p formatProbe) migrating(dir string) (bool, error) {
+	var names []string
+	var err error
+	if p.data != nil {
+		names, err = p.data.ReadDir(dir)
+	} else {
+		names, err = claimdir.CheckKinds(dir)
+		if errors.Is(err, ErrUnsafeFile) {
+			return false, fmt.Errorf("store: open %q: %w", dir, err)
+		}
+	}
+	if err != nil { // no directory, or one that the probes of the gate judge
+		return false, nil //nolint:nilerr // as said above
+	}
+	return slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, pagefile.MigrationMark) }), nil
+}
+
+// logWithoutRecords reports whether the file at walPath holds no record that can be read.
+func (p formatProbe) logWithoutRecords(walPath string) (bool, error) {
+	var r io.ReadCloser
+	var err error
+	if p.wal != nil {
+		r, err = walLogView{fsys: p.wal}.Open(walPath)
+	} else {
+		r, err = storefile.OpenFile(walPath, os.O_RDONLY)
+	}
+	if err != nil {
+		return false, fmt.Errorf("store: probe %q: %w", walPath, err)
+	}
+	defer func() { _ = r.Close() }() // read only
+	none, _ := claimdir.LogWithoutRecords(r)
+	return none, nil
 }
 
 // listed reports whether the parent listing readDir returns holds path's

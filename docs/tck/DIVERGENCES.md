@@ -76,7 +76,9 @@ either too restrictive (rejecting valid Cypher) or too permissive
 (accepting input that the openCypher specification rejects). Task #402
 (Sprint 43) closed the last open sub-classes; **no Category 1 entries
 remain active**. The table below preserves the historical record so that
-regressions can be traced back to the originating fix.
+regressions can be traced back to the originating fix. The `normalize…` functions it names rewrote the text of a
+statement before the lexer; the grammar has read these forms itself since rmp #4109, which removed them
+(`cypher/parser/grammar/README.md`).
 
 | Skip reason | Final count | Syntax gap | Resolution status |
 |---|---:|---|---|

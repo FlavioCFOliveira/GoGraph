@@ -56,12 +56,13 @@ func checkTemporalTable(t *testing.T, name string, atLeast int) {
 }
 
 func TestTemporalValues_3921(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	checkTemporalTable(t, "temporal_values.tsv", 1500)
 }
 
 func TestDurationScaling_3924(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	checkTemporalTable(t, "temporal_scaling.tsv", 300)
 	r := env.Rand()
 	for range testfw.AtLeast(r, 500) {
@@ -82,7 +83,7 @@ func TestDurationScaling_3924(t *testing.T) {
 // TestTemporalErrorNamesTheField_3921 pins the messages: the function, the field, its
 // range and the value.
 func TestTemporalErrorNamesTheField_3921(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	const prefix = "ArgumentError: InvalidArgumentValue: "
 	for _, c := range [][2]string{
@@ -106,7 +107,7 @@ func TestTemporalErrorNamesTheField_3921(t *testing.T) {
 // a property. A property map has a literal path of its own; it must store what RETURN
 // gives, and a statement that fails must store nothing.
 func TestTemporalValuesWritten_3921(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	writes := []string{ // $ is the expression
 		"CREATE (n:T {v: $})",
@@ -159,7 +160,7 @@ func TestTemporalValuesWritten_3921(t *testing.T) {
 
 // TestTemporalConversionOfRows_3921: a value from a row, a parameter list and a null.
 func TestTemporalConversionOfRows_3921(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	for _, c := range [][3]string{ // statement, rows, error
 		{"UNWIND ['2020-01-01', null, '2020-1-2'] AS s RETURN date(s) AS d", "[2020-01-01 null 2020-01-02]", ""},

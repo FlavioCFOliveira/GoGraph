@@ -34,7 +34,11 @@ func openFDs() int {
 }
 
 func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
-	const iterations = 250
+	t.Parallel()
+	if !InOwnProcess(t) { // it counts the descriptors of the process and turns its collector off
+		return
+	}
+	const iterations = 60
 	if openFDs() < 0 {
 		t.Skip("no per-process file-descriptor directory on this platform")
 	}
@@ -42,9 +46,9 @@ func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
 	// before), writes through an engine, and closes the store.
 	route := func(t *testing.T, path string) {
 		// The smallest page cache and WAL buffer: the subject is descriptors,
-		// and the collector is off for 250 cycles, so a default-sized store
+		// and the collector is off for 60 cycles, so a default-sized store
 		// (64 MiB arena + 16 MiB ring, Go heap under -race) would grow the
-		// heap by ~20 GiB per subtest (rmp #3620).
+		// heap by ~5 GiB per subtest (rmp #3620).
 		o, err := store.OpenPaged(path,
 			store.Options[string, float64]{Codec: txn.NewStringCodec()},
 			&paged.Options{NoSync: true, PageCacheBytes: lpgtest.PageCacheBytes, WALBufferBytes: wal.MinBufferBytes})
@@ -68,7 +72,7 @@ func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
 			// collection runs the finalizer of every unreachable *os.File, which
 			// closes a descriptor the route leaked and hides the leak (audit R5-3).
 			// The collector is off for the measured cycles only, and a leak of
-			// one descriptor per cycle still shows 250-fold.
+			// one descriptor per cycle still shows 60-fold.
 			base := openFDs()
 			func() {
 				defer debug.SetGCPercent(debug.SetGCPercent(-1))

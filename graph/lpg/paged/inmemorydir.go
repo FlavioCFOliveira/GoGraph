@@ -51,7 +51,8 @@ func OpenInMemoryDir[N comparable, W any](ctx context.Context, dir string, cfg C
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	o.NoSync, o.FS, o.Weight = true, noSyncDataFS{inner: pagefile.NewOSFS(nil)}, &weight
+	names := codecNames(cfg.Codec, cfg.WeightCodec)
+	o.NoSync, o.FS, o.Weight, o.Codecs = true, noSyncDataFS{inner: pagefile.NewOSFS(nil)}, &weight, &names
 	asm, err := Assemble(ctx, dir, &o)
 	if err != nil {
 		return nil, err

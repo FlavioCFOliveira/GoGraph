@@ -86,8 +86,7 @@ func TestSubtractionIsNotNegativeHex_3206(t *testing.T) {
 			t.Errorf("%s = %v, want %d", tc.q, got, tc.want)
 		}
 	}
-	// A zero lower bound of a variable-length pattern is rewritten to `-0` by
-	// the parser's normalizer and must stay one token.
+	// A zero lower bound of a variable-length pattern.
 	mustRun3040(t, eng, "MATCH (a)-[:T*0..]->(b) RETURN a")
 }
 

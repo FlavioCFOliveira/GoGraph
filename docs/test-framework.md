@@ -41,7 +41,7 @@ it. Each principle has one mechanism here:
 | A directory that forgets unsynced data at a crash | `simdisk.Disk.CrashHost`, `simdisk.Disk.CrashProcess` | `internal/testfw/simdisk` |
 | Random I/O errors, a full disk, open-handle tracking | `faultfs.Controller` | `internal/testfw/faultfs` |
 | Named test points inside protocols | `tpoint.Install` | `internal/testfw/tpoint` |
-| The index is checked whenever a test closes it | the epilogue of `storetest.Open`, `storecheck.Check` | `internal/testfw/storetest`, `internal/testfw/storecheck` |
+| The index is checked whenever a test closes it | the epilogue of `storetest.Open`, `storecheck.Check` | `internal/testfw/storetest`, `internal/storecheck` |
 | A naive model duels the real implementation | `model.Driver`, `model.AssertEqual` | `internal/testfw/model` |
 | One base test class per interface | the suites of section 8 | `internal/testfw/conform` |
 | The same work serial and on many threads | `stress.SameAsSerial` | `internal/testfw/stress` |
@@ -113,7 +113,7 @@ layers, their budgets and how a test selects one. The framework adds three thing
   assertions and runs with `GOGRAPH_TEST_AWAITSFIX`.
 
 Two build tags compile checks into production code for tests. `gograph_invariants` makes misuse of a kernel
-cursor panic; `gograph_testpoint` lets a test act at the named test points. `make test-fw-invariants` and
+cursor panic, and a Cypher statement fail when an operator emits rows of another width than its plan; `gograph_testpoint` lets a test act at the named test points. `make test-fw-invariants` and
 `make test-fw-testpoint` run the packages that need them.
 
 ## 5. Writing a test
@@ -179,6 +179,12 @@ if err := s.Close(ctx); err != nil {
   `faultfs.Controller.LieOnSync` for an fsync that reports success and does nothing.
 * **Crashes.** `storetest.Store.Crash` simulates a kill (`storetest.CrashProcess`) or a power loss
   (`storetest.CrashHost`, `storetest.CrashHostTorn`; memory disk only); `storetest.Store.Reopen` recovers.
+  What a power loss may leave beyond the loss of all unsynced data is a `simdisk.Outcome`: an unsynced name
+  that is there, changes of names in any order across directories, an older content of a sector, a part of an
+  fsync in flight, and more. The seed draws them; `simdisk.Disk.SetOutcome` switches one off or on. All are on
+  but `simdisk.OutcomeStaleBlocks`, which the storage format excludes (§14.8, A3). The package documentation
+  names the file systems that have each. A rig that stops a process in an fsync tells the disk with
+  `simdisk.Disk.SyncBegun`.
 * **Test points.** Under `gograph_testpoint`, `tpoint.Install` runs actions at the names listed in the
   documentation of `internal/testfw/tpoint`: `tpoint.Yield`, `tpoint.FailAt`, `tpoint.Barrier`,
   `tpoint.Record`.
@@ -214,7 +220,7 @@ own `conform_test.go`, so `go test` on that package proves its conformance.
 | Suite | Contract | Entry points |
 |---|---|---|
 | `internal/testfw/conform/graphconf` | the interfaces of package `graph` | `graphconf.RunGraph`, `graphconf.RunGraphV2`, `graphconf.RunView` |
-| `internal/testfw/conform/indexconf` | the in-memory indexes, counts and statistics | `indexconf.RunHash`, `indexconf.RunBTree`, `indexconf.RunBSI`, `indexconf.RunLabel`, `indexconf.RunRelProp`, `indexconf.RunCounts`, `indexconf.RunCountStore`, `indexconf.RunStats` |
+| `internal/testfw/conform/indexconf` | the in-memory indexes, counts and statistics | `indexconf.RunHash`, `indexconf.RunBTree`, `indexconf.RunBSI`, `indexconf.RunLabel`, `indexconf.RunCounts`, `indexconf.RunCountStore`, `indexconf.RunStats` |
 | `internal/testfw/conform/btreeconf` | the B+trees of the paged store | `btreeconf.Run` |
 | `internal/testfw/conform/cacheconf` | the page cache | `cacheconf.Run` |
 | `internal/testfw/conform/walconf` | the write-ahead log over a filesystem | `walconf.Run` |
@@ -343,12 +349,22 @@ permitted, not as a failure**: GoGraph guarantees snapshot isolation, under whic
 read what the other writes and both commit when they write different items. UNIQUE values are the exception.
 [isolation-design.md](isolation-design.md) states the contract.
 
+`TestEnginesHistory` in the same package records histories through Cypher: explicit, managed and autocommit
+transactions of two engines and of Bolt sessions over one store. Cypher shows no commit instants, so the
+order of the versions comes from the content: every write appends a value of its own to a list. The test
+requires that nothing is lost, applied twice or read in part, that a session sees its own commits, and that no
+cycle exists that snapshot isolation forbids. `TestEnginesHistoryDetector` lets reads go around the snapshot of
+their transaction and requires a report.
+
 ## 12. Cypher and Bolt batteries
 
 | Battery | Checks |
 |---|---|
 | `internal/testfw/battery/cypherdiff` | random statements against the reference evaluator, rows and stored state |
 | `internal/testfw/battery/cyphereq` | the same statement under different planner options gives the same result |
+| `internal/testfw/battery/cypherduel` | statements that nest freely against a second evaluator without a parser, at eight combinations of store, options and call, and many at once ([test-battery.md](test-battery.md#second-evaluator-internaltestfwbatterycypherduel)) |
+| `internal/testfw/battery/cyphertck` | the scenarios of the openCypher TCK that expect rows, under rewrites that keep their result: every rewrite in the soak layer, a sample in the short one |
+| `internal/testfw/battery/onerule` | every place that decides equality or order of two values gives one answer |
 | `internal/testfw/battery/cypherfuncs` | every function and aggregator, value order, `db.*` procedures, EXPLAIN |
 | `internal/testfw/battery/cypherfront` | parser, printer, semantic analysis and plan translation on untrusted text |
 | `internal/testfw/battery/boltwire` | PackStream, message framing and the server state table against the Bolt specification |
@@ -364,6 +380,55 @@ The other batteries cover storage and the graph surfaces: `internal/testfw/batte
 `internal/testfw/battery/index`, `internal/testfw/battery/records`, `internal/testfw/battery/pagerecord`,
 `internal/testfw/battery/projection`, `internal/testfw/battery/memory`, `internal/testfw/battery/metrics`,
 `internal/testfw/battery/concurrency`, `internal/testfw/battery/lpg` and `internal/testfw/battery/io`.
+
+### Content under faults
+
+`internal/testfw/battery/content` compares the whole content of a store, written through Cypher by concurrent
+writers beside schema changes, with an exact model. Every check also reads by an index and by a scan, the
+relationships from both ends, and counts by counters and by rows; a closed store must pass `storecheck` at
+level 3.
+
+| Test | What happens to the store |
+|---|---|
+| `TestPowerLoss` | kills, power failures, torn sectors and failed fsyncs on the simulated disk, some of them inside the recovery; backups made during the load are opened and compared |
+| `TestNoRoom` | the data files have no room for a time while the log has; transactions larger than the page cache, and deadlines. The store must not stop, and must commit again by itself |
+| `TestLargerThanCache` | a store many times larger than its page cache, long readers, a small undo space, reopens |
+| `TestContentDetectors` | an fsync of the log that lies, a refused page write that reports success and a dropped page write must each be reported |
+
+The short layer takes about 10 seconds. The soak layer took 42 minutes on a busy host, with outages of up to three
+minutes: pass `-timeout`. Its files need up to 400 MB in `TMPDIR`; the simulated disk is in memory.
+
+```bash
+go test -tags=soak -count=1 -timeout=90m -v ./internal/testfw/battery/content
+```
+
+A seed fixes what the writers draw and which fault strikes, not the order in which goroutines meet: repeat a
+failure with `make testfw-beast` and `GOGRAPH_TEST_SEED`.
+
+### Endurance
+
+`internal/testfw/battery/endurance` runs mixed load on a persistent store with fsync on: writers and readers
+through Cypher and `store/txn`, UNIQUE and property indexes, long values, write conflicts, cancelled contexts
+and long read transactions, over a working set of fixed size. The store is closed and opened again, and its
+process killed with SIGKILL, many times. After each open the whole content is compared with the one that the
+acknowledged operations give, each writer reads its item back after every operation, and `storecheck` checks the closed files at level 3. Samples of memory,
+goroutines, files, undo, store and WAL size go to a CSV file; the run fails when one of them grows after the
+warm-up.
+
+It takes a few seconds in the short layer and two minutes in the soak layer. For hours:
+
+```bash
+GOGRAPH_ENDURANCE=4h GOGRAPH_ENDURANCE_MIX=write GOGRAPH_ENDURANCE_DIR=/data/endurance \
+  go test -count=1 -timeout=6h -v -run '^TestEndurance$' ./internal/testfw/battery/endurance
+```
+
+The mixes are `write`, `read`, `smallcache` and `balanced`; without one the seed draws it. The directory must
+be empty or absent. It keeps the store, `samples.csv`, `lives.log` and `verdict.txt`.
+`GOGRAPH_ENDURANCE_MAXWRITE` limits what the run may write, in GiB: the writers slow down to spread it over the
+duration, and the run ends when it is reached. Without it a run with small caches writes hundreds of GB.
+It counts the writes of the test itself; the disk sees 14 to 19% more, so set it about 20% below the real limit.
+`TestChecksDetectDefects` injects a lost write, a torn write, a snapshot that stays open and leaks of
+goroutines, files and memory, and requires each to be reported.
 
 ## 13. Self-tests
 

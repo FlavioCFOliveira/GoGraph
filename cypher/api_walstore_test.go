@@ -1,7 +1,7 @@
 package cypher_test
 
 // api_walstore_test.go — tests for the WAL-backed engine path
-// ([cypher.NewEngineWithStore], [walMutatorAdapter], [Result.Close] commit /
+// ([cypher.NewEngineWithStore], [Result.Close] commit /
 // rollback). These tests are the main coverage lift for task-400: the WAL
 // mutator surface has roughly twenty exported methods that were previously
 // untested, plus the success/rollback branches of [Result.Close].
@@ -25,7 +25,7 @@ import (
 
 // newWALStoreEngine returns an engine over a fresh durable paged store, its
 // graph, and the store; both are closed when the test ends.
-func newWALStoreEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
+func newWALStoreEngine(t testing.TB) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
 	t.Helper()
 	o, eng := portIOpenTemp(t, nil)
 	g := o.Graph()
@@ -60,7 +60,7 @@ func drainOK(t *testing.T, eng *cypher.Engine, query string) int {
 
 // TestNewEngineWithStore_HappyPath_CreateNode confirms that a node CREATE'd
 // via a WAL-backed engine lands in the underlying graph and that
-// [Result.Close] commits cleanly (no error from CommitWALOnly).
+// [Result.Close] commits cleanly.
 func TestNewEngineWithStore_HappyPath_CreateNode(t *testing.T) {
 	t.Parallel()
 	eng, g, _ := newWALStoreEngine(t)
@@ -99,10 +99,10 @@ func TestNewEngineWithStore_InstallsIndexManager(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// walMutatorAdapter — methods exercised via RunInTx
+// Mutator methods exercised via RunInTx
 // ─────────────────────────────────────────────────────────────────────────────
 
-// TestWALMutator_FullMutationSurface drives every walMutatorAdapter
+// TestWALMutator_FullMutationSurface drives every
 // mutator method through one or more Cypher write queries on a WAL-backed
 // engine. Each subtest mutates and then reads back, asserting the mutation is
 // visible to subsequent reads within the same engine instance.
@@ -169,7 +169,7 @@ func TestWALMutator_FullMutationSurface(t *testing.T) {
 	})
 
 	t.Run("RemoveEdge_via_DETACH_DELETE_endpoint", func(t *testing.T) {
-		// DETACH DELETE on an endpoint flows through walMutatorAdapter.RemoveEdge
+		// DETACH DELETE on an endpoint flows through RemoveEdge of the mutator
 		// for every incident edge before the node is removed — covers RemoveEdge
 		// without relying on Cypher-level DELETE r support.
 		eng, _, _ := newWALStoreEngine(t)
@@ -200,7 +200,7 @@ func TestWALMutator_FullMutationSurface(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // TestResult_Close_CommitsWALOnSuccess verifies that, for a WAL-backed engine,
-// a successful RunInTx + Close commits to the WAL (CommitWALOnly path). The
+// a successful RunInTx + Close commits to the WAL. The
 // indirect check is that a second RunInTx on the same engine succeeds — if
 // the first call had not released the store mutex on Close, the second
 // Begin() would deadlock.
@@ -252,7 +252,7 @@ func TestResult_Close_PartialConsumption(t *testing.T) {
 
 // TestResult_Close_ErrorPathRollsBack drives the rollback branch of
 // [Result.Close]: a runtime error during iteration must trigger
-// tx.Rollback rather than CommitWALOnly. A unique-constraint violation is
+// a rollback rather than a commit. A unique-constraint violation is
 // the simplest way to inject an error mid-pipeline.
 //
 // After the rollback the store mutex must be released, otherwise the next

@@ -10,11 +10,11 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -208,8 +208,12 @@ func editPage(tb testing.TB, d *simdisk.Disk, dir string, k pagefile.FileKind, p
 		tb.Fatalf("read %s page %d: %v", k, pg, err)
 	}
 	fn(p[:])
+	var id [8]byte // the store id of page 0
+	if _, err := f.ReadAt(id[:], 48); err != nil {
+		tb.Fatalf("read the store id of %s: %v", k, err)
+	}
 	if checksum {
-		pagefile.SetCRC(&p, pg, k)
+		pagefile.SetCRC(&p, pg, k, pagefile.SeedOf(binary.LittleEndian.Uint64(id[:])))
 	}
 	if _, err := f.WriteAt(p[:], off); err != nil {
 		tb.Fatalf("write %s page %d: %v", k, pg, err)

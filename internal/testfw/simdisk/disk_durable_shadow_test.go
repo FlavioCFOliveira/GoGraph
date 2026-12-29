@@ -255,6 +255,7 @@ func TestSimDisk_CrashPrimitivesAreDistinguishable(t *testing.T) {
 	stage := func(t *testing.T) (*Disk, *FileHandle, int64) {
 		t.Helper()
 		d := NewDisk(env.Rand().Uint64(), 0)
+		d.SetOutcome(OutcomeNamesSurvive, false)
 		h, appended := walShapedFrames(t, d, "db/wal", 50)
 		// Make the WAL's NAME durable so the data axis is measured on a file that
 		// survives both primitives; without this a host crash revokes the name and
@@ -434,6 +435,7 @@ func TestSimDisk_OverwriteBelowTheWatermarkKeepsTheDurableBytes(t *testing.T) {
 func TestSimDisk_HostCrashDuringAnInFlightFsyncGrantsNoDurability(t *testing.T) {
 	env := testfw.Begin(t)
 	d := NewDisk(env.Rand().Uint64(), 0)
+	d.SetOutcome(OutcomePartialSync, false)
 
 	h, err := d.OpenFile("wal", os.O_CREATE|os.O_WRONLY|os.O_APPEND)
 	if err != nil {
@@ -778,6 +780,7 @@ func TestWALPhantomCommit_CrashInsideTheLeaderFsyncLosesTheFlushedSuffix(t *test
 
 	const path = "phantom_commit.wal"
 	disk := NewDisk(env.Rand().Uint64(), 0) // faultRate 0: only the gate acts
+	disk.SetOutcome(OutcomePartialSync, false)
 	w, err := wal.OpenFS(disk.WALFS(), path)
 	if err != nil {
 		t.Fatalf("OpenFS: %v", err)

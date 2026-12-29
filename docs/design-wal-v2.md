@@ -538,7 +538,7 @@ No global lock is added. Contiguity and the mint inside the run are unchanged
 | Existing `wal.appendrun.frame-emitted`, `wal.sync.pre-datasync` | Unchanged | Unmarked tail discarded. |
 | Existing `checkpoint.p2-snapshot-published-pre-truncate` | New snapshot (R), old control | F ≤ R; replay from R. |
 | `checkpoint.control-tmp-pre-rename`, `checkpoint.control-renamed-pre-dirfsync` | Old or new control, all segments | Both consistent. |
-| `checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync` | Some segments below OR survive | Ignored as leftovers; the writer deletes them. |
+| `checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync` | Some segments below OR survive | Ignored as leftovers; the writer deletes them after its first checkpoint (rmp #4050). |
 | `checkpoint.legacy-stub-renamed-pre-dirfsync` | Full v1 file or stub | v4 snapshot ⇒ legacy content skipped either way. |
 | Existing `recovery.snapshot-promote-post-rename-pre-fsync` | Promoted `.bak` (older R) | Control not advanced past it ⇒ F ≤ R. |
 | `wal.close.exactnext-appended-pre-fsync` | Exact record may be lost | Falls back to reservations (≤ K per shard wasted). |
@@ -714,7 +714,7 @@ Storage-engine audit fixes, each with a regression test that fails on `7ba2c36b`
 - **A gap below OR is not missing data.** The segment listing skips the consecutive-number
   check before a segment whose first frame is at or below OR: every earlier segment lies
   wholly below OR, so a filesystem that persisted a checkpoint's oldest-first unlinks out of
-  order leaves leftovers, which readers ignore and a writable open deletes. A gap before an
+  order leaves leftovers, which readers ignore and the first checkpoint of the next writer deletes. A gap before an
   empty segment, or above OR, is still `ErrSegmentGap`
   (`TestListSegments_OutOfOrderUnlinkIsNotAGap`).
 - `TestRecovery_PropertyBased_SnapshotWAL` and `internal/sim`

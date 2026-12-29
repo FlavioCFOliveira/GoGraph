@@ -78,6 +78,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // ParallelCountScan is a Volcano leaf operator that computes a group-by-less
@@ -96,6 +97,7 @@ type ParallelCountScan struct {
 	initErr error              // error captured during Init (e.g. cancellation)
 	gov     *ParallelGovernor  // adaptive worker-budget governor (nil = unbounded)
 	cancel  context.CancelFunc // cancels the worker context
+	trap    *panicTrap         // of the workers of this run; set by Init
 
 	partials []int64 // one private counter per worker; read only after wg.Wait
 	errs     []error // one private error per range worker; read only after wg.Wait
@@ -138,6 +140,7 @@ func NewParallelCountScan(g nodeWalker, morselSize int, gov *ParallelGovernor) *
 // the first Next call so every worker is joined on the Next goroutine.
 func (op *ParallelCountScan) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.trap = new(panicTrap)
 	// A re-Init drops the previous buffer rather than pooling it: workers of
 	// the previous run may not have been joined yet.
 	op.idBuf = nil
@@ -222,15 +225,17 @@ func (op *ParallelCountScan) Init(ctx context.Context) error {
 	}
 	close(workCh)
 
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.partials = make([]int64, nWorkers)
 	op.wg.Add(nWorkers)
 
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i)), func(ctx context.Context) {
 				op.partials[i] = op.countWorker(ctx, workCh)
 			})
 		}()
@@ -252,15 +257,17 @@ func (op *ParallelCountScan) startRanged(ctx context.Context, rm *nodeRangeMorse
 			return err
 		}
 	}
-	wCtx, cancel := context.WithCancel(ctx)
+	wCtx, cancel := readfail.WithCancel(ctx)
 	op.cancel = cancel
+	trap := newPanicTrap(cancel)
+	op.trap = trap
 	op.partials = make([]int64, nWorkers)
 	op.errs = make([]error, nWorkers)
 	op.wg.Add(nWorkers)
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
-			pprof.Do(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
+			trap.run(wCtx, pprof.Labels("component", "cypher-parallel-count-scan", "worker", fmt.Sprintf("%d", i), "mode", "ranges"), func(ctx context.Context) {
 				op.partials[i], op.errs[i] = op.countRanges(ctx, rm)
 			})
 		}()
@@ -395,6 +402,11 @@ func (op *ParallelCountScan) Next(out *Row) (bool, error) {
 
 	if !op.joined {
 		op.wg.Wait() // happens-before: every worker has returned and written its partial
+		op.trap.rethrow()
+		// A worker that saw the end of the context stopped with a part of its count.
+		if err := op.ctx.Err(); err != nil {
+			return false, err
+		}
 		op.joined = true
 		for _, err := range op.errs {
 			if err != nil {

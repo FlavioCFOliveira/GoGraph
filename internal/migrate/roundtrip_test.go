@@ -118,7 +118,7 @@ func TestMigrateCompletesInterruptedPublication(t *testing.T) {
 	if _, err := migrateDir(ctx, dir); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	if err := os.Rename(dir, dir+migrate.StagingSuffix); err != nil {
+	if err := errors.Join(os.Rename(dir, dir+migrate.StagingSuffix), migrate.MarkComplete(dir, dir+migrate.BackupSuffix)); err != nil {
 		t.Fatal(err)
 	}
 	rep, err := migrateDir(ctx, dir)

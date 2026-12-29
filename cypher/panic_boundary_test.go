@@ -147,9 +147,8 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 	eng, _ := newBoomWALEngine(t)
 
 	probe := withPanicProbe(t, func() {
-		// boom() is evaluated during exec.Run, which RunInTx executes inside the
-		// ApplyAtomically barrier AFTER the store's single-writer transaction is
-		// opened — exactly the window in which the writer mutex could leak.
+		// boom() is evaluated during exec.Run, which RunInTx executes after the
+		// transaction is opened — exactly the window in which it could leak.
 		res, err := eng.RunInTx(context.Background(), "CREATE (n:N) SET n.v = boom() RETURN n", nil)
 		if err == nil {
 			if res != nil {
@@ -205,6 +204,7 @@ func TestEngineRunInTx_RecoversExecutionPanicAndReleasesWriter(t *testing.T) {
 // converts an operator panic itself — to an error wrapping ErrInternalPanic that
 // ends the iteration — and releases the stream (rmp #3224 step 3).
 func TestRunStreamed_RecoversIterationPanic(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	r, err := eng.RunStreamed(context.Background(), "UNWIND [1, 2] AS x RETURN boom() AS b", nil)

@@ -38,7 +38,7 @@
 //     reopened (recovery), checked against the model (Durability: every
 //     acknowledged commit is present; Atomicity: no unacknowledged transaction
 //     is partly present), closed, and checked offline by
-//     internal/testfw/storecheck at level 3 (level 2, rarely, above 10^5
+//     internal/storecheck at level 3 (level 2, rarely, above 10^5
 //     entities). A reopen refused with *store.UncleanPagedError fails the test
 //     unless the test declared WAL corruption (Store.ExpectUncleanWAL).
 //

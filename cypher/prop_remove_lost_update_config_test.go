@@ -17,6 +17,7 @@ import (
 // under both endings of T: after T's rollback P's committed write must be the
 // final state, and after T's commit P and T may not both have committed.
 func TestPropRemove_RelationshipShapesOnEveryConfiguration(t *testing.T) {
+	t.Parallel()
 	configs := []struct {
 		name string
 		tRel string // pattern T binds r through

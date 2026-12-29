@@ -11,7 +11,7 @@ package cypher_test
 // concurrent reader could observe (and act on) a CREATE'd row, yet a crash
 // before Close lost it though it had been observed — a Durability violation and
 // a breach of the all-or-nothing intent. The fix moves the fsync inside the
-// barrier (commitUnderBarrier): the transaction becomes durable and visible as
+// barrier: the transaction becomes durable and visible as
 // one atomic step.
 //
 // These tests drive the PUBLIC Cypher engine over a durable paged store.
@@ -72,6 +72,7 @@ func recoveredPersonNames(t *testing.T, s *portIStore) map[string]bool {
 // is durable by reopening the store. A reader that observes a node must observe a
 // CONSISTENT node (correct label + name), never a half-built one.
 func TestRunInTx_DurableThenVisible_ConcurrentReader(t *testing.T) {
+	t.Parallel()
 	eng, _, st := walEngineWithGraph(t)
 	ctx := context.Background()
 

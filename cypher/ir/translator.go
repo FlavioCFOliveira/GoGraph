@@ -40,6 +40,16 @@ func FromAST(q ast.Query) (LogicalPlan, error) {
 // cancelled translation can leave q with part of its anonymous entities named, so q
 // must not be used again.
 func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
+	return FromASTReserved(ctx, q, nil)
+}
+
+// FromASTReserved is [FromASTContext] that calls reserve, when it is not nil, with the
+// bytes of the columns each `*` of q stands for, before it writes them out. An error of
+// reserve ends the translation, which returns it.
+//
+// It is for the engine of package cypher, which accounts for the memory of a statement;
+// other callers use [FromASTContext].
+func FromASTReserved(ctx context.Context, q ast.Query, reserve func(bytes int64) error) (LogicalPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -50,7 +60,7 @@ func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
 	// the fix for the rmp #2508 data race; see NameSubqueryAnonymousEntities for
 	// why it belongs here and not at the point of use.
 	NameSubqueryAnonymousEntities(q)
-	t := &translator{ctx: ctx}
+	t := &translator{ctx: ctx, reserve: reserve, root: q}
 	t.moveLateCompProps(q)
 	return t.query(q)
 }
@@ -100,7 +110,18 @@ func FromASTContext(ctx context.Context, q ast.Query) (LogicalPlan, error) {
 // seeds each branch separately; the fold records the order and the
 // de-duplication mode, and is not a pipeline to build in one piece.
 func TranslateSubquery(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
-	t := &translator{}
+	return translateSubquery(&translator{}, q, outerVars, argTag)
+}
+
+// TranslateSubqueryAfterDelete is [TranslateSubquery] for a statement that deletes: a node of
+// outerVars may be gone, and no pattern of the body finds it then ([Selection.BoundNode]).
+//
+// It is for the engine of package cypher, which knows the statement around the subquery.
+func TranslateSubqueryAfterDelete(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
+	return translateSubquery(&translator{afterDelete: true}, q, outerVars, argTag)
+}
+
+func translateSubquery(t *translator, q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
 	// The subquery is a NEW translator, so its anonymous-variable counter would
 	// otherwise restart at zero and mint `__anon_0` for the inner pattern's first
 	// anonymous entity — a name the outer scope may ALREADY have bound and which
@@ -163,6 +184,9 @@ func stripProduceResults(plan LogicalPlan) LogicalPlan {
 // construction. It carries an anonCounter for generating unique internal variable
 // names for anonymous nodes in CREATE patterns (e.g. CREATE ()-[:R]->()).
 type translator struct {
+	// reserve accounts for memory that is no share of the text ([translator.writeOut]);
+	// nil accounts for nothing.
+	reserve func(bytes int64) error
 	// outerBoundRels carries the relationship-variable names already in
 	// scope at the entry of the current matchPattern call that the current
 	// MATCH pattern names again (a reused relationship variable); a variable
@@ -192,6 +216,12 @@ type translator struct {
 	// perRow says that the plan under translation runs once for each row of another:
 	// the body of a subquery or a pattern comprehension ([translator.enterPerRow]).
 	perRow bool
+	// reversedPaths names the paths of the current MATCH clause that are walked from
+	// their last node ([translator.enterReversed]).
+	reversedPaths []string
+	// searchConds holds the conditions of the shortest paths not translated yet
+	// ([translator.takeSearchConds]).
+	searchConds map[*ast.PathPattern]ast.Expression
 	// merges records the AST-derived read and write footprint of every MERGE
 	// operator this translator built, for the clause-isolation analysis of
 	// eagerness.go (rmp #3732): the IR keeps a MERGE pattern only as text.
@@ -209,6 +239,19 @@ type translator struct {
 	// inForeach is set while the body of a FOREACH that streams its elements is
 	// translated: no Eager may stand in it ([translator.foreachClause]).
 	inForeach bool
+	// sameDelete holds, when the current clause is the first of some DELETE clauses of
+	// variables that follow one another, all of them
+	// ([translator.isolateWrites]).
+	sameDelete []ast.UpdatingClause
+	// gone is [planFacts.gone] of the plan below the clause under translation.
+	gone bool
+	// root is the statement under translation; nil for the body of a subquery
+	// ([translator.deletes], which keeps its answer in deleting).
+	root     ast.Query
+	deleting *bool
+	// afterDelete says that the subquery under translation can read deleted entities
+	// ([TranslateSubqueryAfterDelete]).
+	afterDelete bool
 	// ctx stops the translation when it is done; checks counts the calls of
 	// [translator.stopped].
 	ctx    context.Context //nolint:containedctx // the translator lives for one call of FromASTContext
@@ -249,7 +292,7 @@ func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argT
 	// The caller does not say what the variables hold; the builder, which knows the
 	// columns, drops the check of one that holds nodes ([EntityCheck]).
 	outer := viewOf(outerVars)
-	arg := t.argument(&planFacts{live: outer, loose: outer}, false, argTag)
+	arg := t.argument(&planFacts{live: outer, loose: outer, gone: t.afterDelete}, false, argTag)
 	defer t.enterPerRow()()
 	plan, err := t.subqueryBody(q, arg)
 	if err != nil {
@@ -396,11 +439,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 			clauses = append(clauses, orderedClause{pos: positionFromNode(uc), kind: 1, uc: uc})
 		}
 		sortByPos(clauses)
-		for _, c := range clauses {
+		for i, c := range clauses {
 			var err error
 			if c.kind == 0 {
 				plan, err = t.readingClause(c.rc, plan)
 			} else {
+				t.sameDelete = deletesFrom(clauses, i, func(c orderedClause) ast.UpdatingClause { return c.uc })
 				plan, err = t.updatingClause(c.uc, plan)
 			}
 			if err != nil {
@@ -422,8 +466,9 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 				return nil, err
 			}
 		}
-		for _, uc := range q.UpdatingClauses {
+		for i, uc := range q.UpdatingClauses {
 			var err error
+			t.sameDelete = deletesFrom(q.UpdatingClauses, i, func(uc ast.UpdatingClause) ast.UpdatingClause { return uc })
 			plan, err = t.updatingClause(uc, plan)
 			if err != nil {
 				return nil, err
@@ -436,6 +481,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 		plan, err = t.returnClause(q.Return, plan)
 		if err != nil {
 			return nil, err
+		}
+	} else if sel, ok := plan.(*Selection); ok {
+		// `CALL p() YIELD a WHERE …` is a whole statement: it returns the columns it
+		// yields, as it does without the WHERE (rmp #4110).
+		if call, ok := sel.Child.(*ProcedureCall); ok {
+			plan = NewProduceResults(call.YieldVars, sel)
 		}
 	}
 
@@ -617,6 +668,13 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 // before the branch's first clause, which then binds every name afresh.
 func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
 	outer := t.facts(child)
+	if c.InTransactions || t.deletes() {
+		// The body runs for one row after the other, or in transactions of its own: what
+		// one run deletes, a later one still holds.
+		o := *outer
+		o.gone = true
+		outer = &o
+	}
 	branches := ast.QueryBranches(c.Query)
 	if len(branches) == 0 {
 		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
@@ -677,8 +735,10 @@ func (t *translator) withClause(w *ast.With, child LogicalPlan) (LogicalPlan, er
 
 func (t *translator) returnClause(r *ast.Return, child LogicalPlan) (LogicalPlan, error) {
 	child = t.isolateReads(r, child)
-	proj := t.expandStar(r.Projection, child)
-
+	proj, err := t.expandStar(r.Projection, child)
+	if err != nil {
+		return nil, err
+	}
 	plan, items, tail, err := t.project(proj, child, nil, true)
 	if err != nil {
 		return nil, err
@@ -706,6 +766,7 @@ func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (L
 	if err := t.stopped(); err != nil {
 		return nil, err
 	}
+	uc, child = t.takeValues(uc, child)
 	child = t.isolateWrites(uc, child)
 	switch v := uc.(type) {
 	case *ast.Create:

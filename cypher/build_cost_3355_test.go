@@ -41,6 +41,7 @@ func idParam3355(i int) map[string]expr.Value {
 // TestResetProjectionSchema_AliasesOnly pins the layout a projection leaves: each alias
 // at its column, the later item winning a duplicated alias, and no other key.
 func TestResetProjectionSchema_AliasesOnly(t *testing.T) {
+	t.Parallel()
 	pi := func(name, x string) ir.ProjectionItem { return ir.ProjectionItem{Name: name, Expression: x} }
 	items := []ir.ProjectionItem{pi("a", "n.a"), pi("b", "n.b"), pi("n.c", "n.c"), pi("a", "n.d"), pi("e", "")}
 	got := map[string]int{"stale": 9, "n": 0}
@@ -54,6 +55,7 @@ func TestResetProjectionSchema_AliasesOnly(t *testing.T) {
 // TestBuildCost3355_ProjectionRows runs the five-item projection as the root, under an
 // ORDER BY whose key is a projected expression, and in both branches of a UNION.
 func TestBuildCost3355_ProjectionRows(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	// Root projection.
 	for i := 0; i < 3; i++ {
@@ -90,7 +92,7 @@ MATCH (c:Contract {contractId: 'c2'}) RETURN c.contractId AS a, c.object AS b, c
 // five expression keys grew the schema map to a table on every execution.
 // Serial: AllocsPerRun panics in a parallel test.
 func TestBuildCost3355_PointLookupAllocBound(t *testing.T) {
-	t.Skip("deferred: paged planner lacks the optimisation, rmp #3534 (D656)")
+	skipPooledAllocationGate(t)
 	const bound = 38
 	e, _ := pointLookupEngine(t)
 	ctx := context.Background()
@@ -118,6 +120,7 @@ func TestBuildCost3355_PointLookupAllocBound(t *testing.T) {
 // clock of datetime(), which is one instant per statement and moves between
 // statements.
 func TestBuildCost3355_CachedPlanAcrossExecutions(t *testing.T) {
+	t.Parallel()
 	e, ddl := pointLookupEngine(t)
 	for i := 0; i < 5; i++ {
 		if got, want := reuseRows(t, e, q001Query3355, idParam3355(i)), q001Row3355(i, nil); got != want {
@@ -182,6 +185,7 @@ RETURN c.contractId AS contract, c.object AS object, c.price AS awarded, c.year 
 // TestBuildCost3355_ConcurrentExecutions runs the cached five-item point lookup
 // from eight goroutines at once, each with its own parameters, under -race.
 func TestBuildCost3355_ConcurrentExecutions(t *testing.T) {
+	t.Parallel()
 	e, _ := pointLookupEngine(t)
 	_ = reuseRows(t, e, q001Query3355, idParam3355(0))
 	const workers, perWorker = 8, 40

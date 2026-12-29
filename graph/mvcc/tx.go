@@ -39,7 +39,7 @@ package mvcc
 // commit 572d5b4311a279de550522344a6f10d352d11c48 (branch master, 2026-08-03).
 //
 // GoGraph adopts both halves: [Tx] here is the parameter, and
-// [lpg.WriteView] plus [adjlist.Writer] are the accessors that carry it.
+// [lpg.WriteView] is the accessor that carries it.
 // CreateAndLinkDelta's `transaction->EnsureCommitInfoExists()` is
 // [TxState.Ensure], which is why [Tx.Record] can be a one-line forward: the
 // lazy allocation of the shared record already lives on the transaction, where

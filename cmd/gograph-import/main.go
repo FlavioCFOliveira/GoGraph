@@ -20,8 +20,8 @@
 //	gograph-import -store DIR -nodes nodes.csv -edges edges.csv [flags]
 //
 // The store directory must not exist, or must exist and be empty. Importing into
-// a directory that already holds data is refused, not merged. Missing parent
-// directories are created.
+// a directory that already holds data is refused, not merged. Its parent must
+// exist.
 //
 // # CSV format
 //
@@ -39,10 +39,15 @@
 //	edges.csv:  src,dst,type,since
 //	            n1,n2,KNOWS,2020
 //
-// Property values are typed by inspection: an integer parses as an integer, a
-// decimal as a float, true/false as a boolean, anything else as a string. Pass
-// -string-props to disable inference and store every property as a string, which
-// is the safe choice when a column holds identifiers that merely look numeric.
+// Property values are typed by inspection: an integer that fits 64 bits parses as
+// an integer, a decimal with a point or an exponent as a float (the nearest
+// float64), true/false as a boolean, anything else as a string: a longer integer,
+// and words such as Nan and Infinity, keep their text. Spaces around a number or a
+// boolean and leading zeros are not part of the value, so 007 is 7. An empty cell
+// sets no property, quoted or not. Pass -string-props to disable inference and
+// store every property as a string, which is the safe choice when a column holds
+// identifiers that merely look numeric. A UTF-8 byte order mark at the start of a
+// file is skipped, and a line break inside a quoted cell is read as LF.
 //
 // # Store format
 //
@@ -57,7 +62,10 @@
 // to node ids by external sorts and merge-joins over scratch files, so the
 // memory of the import is bounded independently of the graph's size: at most
 // two 64 MiB sort buffers plus the bulk builder's own budget
-// (bulk.DefaultBuildMemoryBytes). The scratch files live in a private (0700)
+// (bulk.DefaultBuildMemoryBytes). One CSV record is held in memory, with about
+// four times its size: a record of more than 16 MiB (-max-record) or 262,144
+// cells is refused, so a quote that is never closed ends the import early, with
+// an error that names its line. The scratch files live in a private (0700)
 // directory created beside the store directory and are removed when the
 // command ends.
 //
@@ -68,7 +76,7 @@
 // the build; until then the directory holds data files without a control file,
 // which every open refuses as an uncommitted creation. A failed import removes
 // everything it wrote, and so does one interrupted by SIGINT (Ctrl-C) or
-// SIGTERM, which cancels it; a crash or SIGKILL leaves a directory to delete
+// SIGTERM, which cancels it, also within a long row; a crash or SIGKILL leaves a directory to delete
 // before importing again. No reader can ever observe a partial import.
 //
 // What this is NOT: a transaction. There is no transaction id, no isolation level
@@ -92,10 +100,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
+	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
 func main() {
@@ -117,6 +129,7 @@ type config struct {
 	weightCol   string
 	labelCols   []string
 	stringProps bool
+	maxRecord   int64 // bytes of one CSV record; 0 for no limit
 }
 
 // run is main's testable body: it writes progress to out and returns an error
@@ -137,7 +150,7 @@ func run(args []string, out io.Writer) (err error) {
 	if err := requireEmptyTarget(cfg.store); err != nil {
 		return err
 	}
-	if err := mkdirParents(cfg.store); err != nil {
+	if err := requireParent(cfg.store); err != nil {
 		return err
 	}
 	scratch, err := os.MkdirTemp(filepath.Dir(filepath.Clean(cfg.store)), ".gograph-import-*")
@@ -169,7 +182,7 @@ func run(args []string, out io.Writer) (err error) {
 	if edges != nil {
 		in.Rels = p.relSeq(ctx, edges)
 	}
-	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight})
+	stats, err := bulk.Build(ctx, cfg.store, in, bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(p.weightEnc)}})
 	if err != nil {
 		return err
 	}
@@ -185,8 +198,13 @@ func run(args []string, out io.Writer) (err error) {
 }
 
 // requireEmptyTarget refuses a store directory that exists and is not an
-// empty directory, with an error wrapping bulk.ErrTargetNotEmpty.
+// empty directory, or a symbolic link to one, with an error wrapping
+// bulk.ErrTargetNotEmpty.
 func requireEmptyTarget(dir string) error {
+	dir, err := claimdir.Follow(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", bulk.ErrTargetNotEmpty, err)
+	}
 	fi, err := os.Lstat(dir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -201,42 +219,30 @@ func requireEmptyTarget(dir string) error {
 		return fmt.Errorf("inspect target directory %q: %w", dir, err)
 	}
 	if len(entries) != 0 {
-		return fmt.Errorf("%w: %q holds %d entries; import into a fresh directory",
-			bulk.ErrTargetNotEmpty, dir, len(entries))
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		return fmt.Errorf("%w: %q holds %d entries%s; import into a fresh directory",
+			bulk.ErrTargetNotEmpty, dir, len(entries), claimdir.RootHint(names))
 	}
 	return nil
 }
 
-// mkdirParents creates the missing ancestors of dir (bulk.Build creates dir
-// itself and requires its parent) and makes every directory entry it created
-// durable: deepest first, each created directory's parent is fsynced.
-func mkdirParents(dir string) error {
+// requireParent refuses a store directory whose parent does not exist. The import does not create
+// it: when the fsync that makes such a directory durable fails, or the process is killed in it, a
+// rerun finds the directory and cannot know that a power failure takes it away, with the store in
+// it (rmp #4095).
+func requireParent(dir string) error {
 	parent := filepath.Dir(filepath.Clean(dir))
-	var created []string
-	for d := parent; ; d = filepath.Dir(d) {
-		_, err := os.Lstat(d)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect %q: %w", d, err)
-		}
-		created = append(created, d)
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	if len(created) == 0 {
-		return nil
-	}
-	if err := os.MkdirAll(parent, 0o750); err != nil {
-		return fmt.Errorf("create %q: %w", parent, err)
-	}
-	osfs := pagefile.NewOSFS(nil)
-	for _, d := range created {
-		if err := osfs.SyncDir(filepath.Dir(d)); err != nil {
-			return fmt.Errorf("sync parent of %q: %w", d, err)
-		}
+	fi, err := os.Stat(parent)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("the parent %q of the store directory: %w; create it first", parent, err)
+	case err != nil:
+		return fmt.Errorf("inspect the parent of the store directory: %w", err)
+	case !fi.IsDir():
+		return fmt.Errorf("the parent %q of the store directory is not a directory", parent)
 	}
 	return nil
 }
@@ -245,7 +251,7 @@ func parseFlags(args []string) (config, error) {
 	var cfg config
 	var labels string
 	fs := flag.NewFlagSet("gograph-import", flag.ContinueOnError)
-	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty)")
+	fs.StringVar(&cfg.store, "store", "", "store directory to create (must be absent or empty; its parent must exist)")
 	fs.StringVar(&cfg.nodesPath, "nodes", "", "CSV file of node records")
 	fs.StringVar(&cfg.edgesPath, "edges", "", "CSV file of edge records (optional)")
 	fs.StringVar(&cfg.keyCol, "key", "id", "nodes column holding the node key")
@@ -255,6 +261,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&cfg.typeCol, "type", "type", "edges column holding the relationship type")
 	fs.StringVar(&cfg.weightCol, "weight", "weight", "edges column holding an integer weight")
 	fs.BoolVar(&cfg.stringProps, "string-props", false, "store every property as a string, with no type inference")
+	fs.Int64Var(&cfg.maxRecord, "max-record", csvguard.DefaultRecordBytes, "largest CSV record accepted, in bytes; 0 for no limit")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -263,6 +270,9 @@ func parseFlags(args []string) (config, error) {
 	}
 	if cfg.nodesPath == "" {
 		return cfg, errors.New("-nodes is required")
+	}
+	if cfg.maxRecord < 0 {
+		return cfg, fmt.Errorf("-max-record is %d; it must not be negative", cfg.maxRecord)
 	}
 	for _, l := range strings.Split(labels, ",") {
 		if l = strings.TrimSpace(l); l != "" {
@@ -282,6 +292,34 @@ func columnIndex(header []string, name string) int {
 	return -1
 }
 
+// columnList describes header for an error: up to ten names, each cut to 40 bytes, and
+// how many there are when that is not all.
+func columnList(header []string) string {
+	const names, bytes = 10, 40
+	var b strings.Builder
+	for i, h := range header[:min(len(header), names)] {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if len(h) > bytes {
+			h = strings.ToValidUTF8(h[:bytes], "") + "…"
+		}
+		b.WriteString(strconv.Quote(h))
+	}
+	if len(header) > names {
+		fmt.Fprintf(&b, ", … %d in all", len(header))
+	}
+	return b.String()
+}
+
+// isDecimal reports whether s is a decimal number with a point or an exponent.
+// strconv.ParseFloat accepts more, all of it text here: an integer too large for
+// an int64, whose digits a float would drop, the words Nan, Inf and Infinity, and
+// hexadecimal floats (rmp #4000).
+func isDecimal(s string) bool {
+	return strings.ContainsAny(s, ".eE") && strings.Trim(s, "+-0123456789.eE") == ""
+}
+
 // propertyValue types a CSV cell.
 //
 // Inference is convenient and occasionally wrong: an identifier column of digits
@@ -296,8 +334,10 @@ func propertyValue(cell string, asString bool) lpg.PropertyValue {
 	if i, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return lpg.Int64Value(i)
 	}
-	if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
-		return lpg.Float64Value(f)
+	if isDecimal(trimmed) {
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return lpg.Float64Value(f)
+		}
 	}
 	switch strings.ToLower(trimmed) {
 	case "true":

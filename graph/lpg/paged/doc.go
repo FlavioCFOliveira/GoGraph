@@ -36,10 +36,10 @@
 // their recheck to store/index; counters to graph/index/count; the page cache
 // to store/pagecache; the WAL to store/wal; recovery to store/recovery, which
 // the open path runs between [Assemble] and [Components.Start]. paged does
-// not maintain property indexes (task 3444: the commit fan-out does) and does
-// not enforce constraints (the Cypher write surface, task 3450, and the schema
-// validator hook, task 3435, call [Graph.Constraints]); it maintains the token
-// indexes of labels and relationship types, which every record write implies.
+// not define the rules of property indexes and constraints: every record write
+// maintains the token indexes and the property indexes, with UNIQUE, through
+// store/index (indexmaint.go), and every commit checks NOT NULL and
+// property-type constraints on what the transaction wrote (commitcheck.go).
 // The durable Op-buffering transaction API stays in store/txn (task 3445),
 // which drives a [Tx].
 //
@@ -50,6 +50,14 @@
 // one goroutine; its read view ([Tx.View]) may be read by the goroutines of
 // its statement (morsel workers). A [ReadView] is safe for concurrent use
 // except Close.
+//
+// Lock order: the write admission (admission.go) comes first. A caller that
+// guards its writes with a lock of its own takes the admission slot before that
+// lock and never waits for a slot while it holds it: in [Graph.Update] it takes
+// the lock inside fn, where the slot is already held; around an explicit
+// transaction the module's own callers use internal/admitseam. A caller that
+// waits for a slot with a lock held can deadlock: every holder of a slot may be
+// waiting for that lock (rmp #4011).
 //
 // Prior art: Neo4j's kernel transaction over storage cursors
 // (docs/research/sprint-382/phase1-neo4j.md §7) and PostgreSQL REL_18_7

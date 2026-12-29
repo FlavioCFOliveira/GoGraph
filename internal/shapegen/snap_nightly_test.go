@@ -5,6 +5,8 @@ package shapegen
 import (
 	"errors"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSNAP_SocLiveJournal1_Nightly exercises AC #4: the heaviest
@@ -15,6 +17,7 @@ import (
 func TestSNAP_SocLiveJournal1_Nightly(t *testing.T) {
 	cacheDir := snapTestCacheDir(t)
 	g, err := SocLiveJournal1(cacheDir)
+	lpgtest.Own(t, g)
 	if errors.Is(err, ErrSNAPOffline) {
 		t.Skipf("SNAP offline (no network, %v) — soc-LiveJournal1 nightly skipped", err)
 	}

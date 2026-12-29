@@ -1,6 +1,10 @@
 package undo
 
-import "github.com/FlavioCFOliveira/GoGraph/store/wal"
+import (
+	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
+)
 
 // SetPurgeLoadFault installs f as the purge worker's page-load fault: every
 // undo page purge copies afterwards first calls f and fails with its error.
@@ -37,6 +41,18 @@ func SetPurgeHoldFrees(p *Purger, f func(stream int) bool) {
 	p.holdFrees.Store(&f)
 }
 
+// SetPurgeDeferStep installs f, which the purge worker calls when the advance of a purged
+// transaction is deferred, before and after the record that makes it durable that the
+// transaction is purged. When f(false) returns false the record is not logged, as before
+// rmp #4111. A nil f removes it. Test-only seam.
+func SetPurgeDeferStep(p *Purger, f func(marked bool) bool) {
+	if f == nil {
+		p.deferStep.Store(nil)
+		return
+	}
+	p.deferStep.Store(&f)
+}
+
 // SetTxHdrLogFault installs f as the store's TXHDR logging fault: every COMMIT
 // or END record first calls f with its type while the TXHDR page latch and the
 // active-transaction shard lock are held, before the record is logged. A nil f
@@ -47,4 +63,59 @@ func SetTxHdrLogFault(s *Store, f func(typ wal.RecordType)) {
 		return
 	}
 	s.logFault.Store(&f)
+}
+
+// HeldTx is a Tx as a transaction holds it: what a second release of it would end.
+type HeldTx struct {
+	tx *Tx
+	s  *Store
+	st stream
+}
+
+// TakeTx takes a Tx from the pool of s for another transaction.
+func TakeTx(s *Store) *HeldTx {
+	h := &HeldTx{s: s}
+	h.tx, _ = s.txPool.Get().(*Tx)
+	h.tx.s, h.tx.st, h.tx.txid = s, &h.st, 1
+	h.st.owner.Store(1)
+	return h
+}
+
+// Held reports whether the transaction still holds its Tx.
+func (h *HeldTx) Held() bool { return h.tx.s == h.s && h.st.owner.Load() == 1 }
+
+// GiveBack returns the Tx to the pool.
+func (h *HeldTx) GiveBack() {
+	h.tx.s, h.tx.st, h.tx.txid = nil, nil, 0
+	h.s.txPool.Put(h.tx)
+}
+
+// FillQueue leaves p a queue that takes no job.
+func FillQueue(p *RollbackPool) { p.queue = make(chan rollbackJob) }
+
+// ClearFailure makes a store that has failed serve again.
+func ClearFailure(s *Store) { s.failed.Store(nil) }
+
+// SetPurgePassEnd installs f as the end of every purge pass: it runs when the work of the pass is
+// done, before the pass says which readers it waits for. A nil f removes it. Test-only seam (rmp #4019).
+func SetPurgePassEnd(p *Purger, f func()) {
+	if f == nil {
+		p.passEnd.Store(nil)
+		return
+	}
+	p.passEnd.Store(&f)
+}
+
+// SetPurgeIdle makes the worker wait d after a pass that ran to its end, so that only a wake
+// begins the next one. Test-only seam (rmp #4019).
+func SetPurgeIdle(p *Purger, d time.Duration) { p.idle.Store(int64(d)) }
+
+// SetLoadStep installs f to run before the load of a stream reads the page before
+// another. A nil f removes it. Test-only seam (task 4127).
+func SetLoadStep(s *Store, f func(stream int)) {
+	if f == nil {
+		s.loadStep.Store(nil)
+		return
+	}
+	s.loadStep.Store(&f)
 }

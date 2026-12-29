@@ -263,7 +263,7 @@ func TestWriter_PoisonedStateSurface(t *testing.T) {
 	t.Run("checkpoint_side_ignores_the_poison", func(t *testing.T) {
 		t.Parallel()
 		p := newPoisonedWriter(t, false)
-		if err := p.w.MarkCheckpoint(p.durable); !errors.Is(err, wal.ErrSegmentsUnsupported) {
+		if err := p.w.MarkCheckpoint(p.durable, p.durable); !errors.Is(err, wal.ErrSegmentsUnsupported) {
 			t.Errorf("MarkCheckpoint on a poisoned single-file writer returned %v; expected wal.ErrSegmentsUnsupported", err)
 		}
 		if _, err := p.w.ReclaimSegments(); !errors.Is(err, wal.ErrSegmentsUnsupported) {

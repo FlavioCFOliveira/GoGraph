@@ -116,7 +116,7 @@ func WriteCaptureFS[W any](fsys fileSystem, dir string, capt *Capture[W], constr
 // bytes, their sizes and their CRC32Cs were all fixed at capture time, so the
 // published bytes are identical to those a streaming write of the same instant
 // would have produced, and no component can observe a later state than another.
-// The exception is a Capture built by [streamedCapture] for the one-shot
+// The exception is a Capture built for the one-shot
 // present-time writer, whose components are serialised from the graph here,
 // under the caller's exclusion (rmp #3303).
 //
@@ -631,11 +631,10 @@ func writeCapturedComponent(fsys fileSystem, path string, c component) (size int
 }
 
 // writeCapturedIndexes writes the captured indexes/<name>.bin payloads under
-// dir and returns their manifest entries. It mirrors [writeIndexesWith]'s
-// on-disk layout and durability ordering exactly — one fsync per file, then a
-// single fsync of the indexes/ directory so the dirents linking the names to
-// their inodes are durable — differing only in that the payloads were
-// serialised earlier, at capture time.
+// dir and returns their manifest entries: one fsync per file, then a single
+// fsync of the indexes/ directory, so the dirents linking the names to their
+// inodes are durable. The payloads were serialised earlier, at capture time,
+// so the image is consistent at a transaction boundary.
 func writeCapturedIndexes(fsys fileSystem, dir string, idx []capturedIndex) ([]IndexFileEntry, error) {
 	if len(idx) == 0 {
 		return nil, nil
@@ -660,8 +659,8 @@ func writeCapturedIndexes(fsys fileSystem, dir string, idx []capturedIndex) ([]I
 		metrics.IncCounter("store.snapshot.WriteIndexes.errors", 1)
 		return nil, fmt.Errorf("snapshot: fsync indexes dir %q: %w", idxDir, err)
 	}
-	// The WRITE-path counter; see the note on the same increment in
-	// [writeIndexesWith] for why it is not called `.loaded`.
+	// Payloads written, not loaded: the counters of the read side are apart
+	// (rmp #2490).
 	metrics.IncCounter("store.snapshot.indexes.written", uint64(len(out)))
 	return out, nil
 }

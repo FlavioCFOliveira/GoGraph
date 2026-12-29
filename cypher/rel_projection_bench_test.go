@@ -167,6 +167,7 @@ func BenchmarkScalarFilterProjection(b *testing.B) {
 // seedRelGraph writes TWO edges per (i, fanout) step, so a fixture that silently
 // kept one would halve this number.
 func TestRelBenchFixtureAcceptsParallelEdges(t *testing.T) {
+	t.Parallel()
 	const nNodes, fanout = 8, 2
 	eng := newRelBenchEngine(t, nNodes, fanout)
 

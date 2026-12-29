@@ -20,15 +20,24 @@ import (
 // holds: live undo pages × PageSize ([Store.LiveUndoBytes]), maintained exactly
 // by the undo append path and by purge, without the one page each idle stream
 // keeps, which holds no history and which no revocation could reclaim (D652,
-// space.go). The revocation policy is the current
-// engine's, unchanged: when the live bytes exceed the budget after a purge
-// pass — so everything the horizon allows is already purged — the OLDEST
-// reader that opted in to revocation is revoked through
+// space.go). When the live bytes exceed the budget after a purge pass, which has
+// purged everything that the horizon it read allows, the OLDEST reader is revoked
+// if it opted in to revocation and that pass reached it (its start is not after
+// that horizon: [Retention.enforce]). It is revoked through
 // mvcc.Horizon.RevokeOldest; it stops holding the horizon, the next pass purges
 // the history it alone needed, and its next validation fails with
 // mvcc.ErrSnapshotTooOld. A reader that did not opt in (mvcc.Horizon
 // MarkRevocable) is never revoked: when it is the oldest, the history behind it
 // stays, and [RetentionStats.HeldByPlain] counts each pass that found this.
+//
+// # The commit-status rings
+//
+// A reader also keeps the entries of the transactions that ended after it began in the
+// commit-status rings (mvcc.CommitStatus), which have a fixed size: writers are refused
+// with mvcc.ErrNoUndoStream when no stream has a free entry. Small transactions fill the
+// rings long before their undo reaches a byte budget (rmp #3959: 65,536 commits held
+// 12 MiB of the 8 GiB budget). So the oldest reader that opted in is revoked as well when
+// the rings are nearly full ([Purger.ringsNearlyFull]), by the same rule.
 //
 // # Relation to the space limit
 //
@@ -48,7 +57,8 @@ type RetentionConfig struct {
 	Horizon *mvcc.Horizon
 	Clock   *mvcc.Clock
 	// Bytes is the retention budget: positive sets it, 0 selects the
-	// store's UndoSpaceLimit, negative disables revocation.
+	// store's UndoSpaceLimit, negative disables revocation, also for nearly
+	// full commit-status rings.
 	Bytes int64
 }
 
@@ -143,14 +153,24 @@ func (r *Retention) Stats() RetentionStats {
 }
 
 // enforce revokes the oldest revocable reader when the live undo bytes exceed
-// the budget, and reports whether purge should pass again at once (a reader
-// was revoked or left, so the horizon may have moved). Purge calls it after a
-// pass, so everything the current horizon allows is already purged.
-func (r *Retention) enforce() bool {
-	if !r.Over() {
+// the budget or ringsFull reports that the commit-status rings are nearly full, and
+// reports whether purge should pass again at once (a reader
+// was revoked or left, so the horizon may have moved).
+//
+// Purge calls it at the end of a pass that purged all that horizon, the one the
+// pass read, allows. Only a reader that began at or before that horizon is
+// revoked: all history left was committed after it began, or is the undo of
+// transactions that have not ended, which counts for the budget too. Before a younger reader
+// there may be history that no reader needs and that the pass did not reach,
+// because an older reader has left since, or was about to publish its start (the
+// horizon is then 0), or because the reader began during the pass (rmp #4122). The
+// next pass reads the horizon again and reaches that reader if it is still the
+// oldest: no reader that holds history is spared for longer.
+func (r *Retention) enforce(horizon uint64, ringsFull bool) bool {
+	if r.Bytes() < 0 || !ringsFull && !r.Over() {
 		return false
 	}
-	res, _ := r.horizon.RevokeOldest(r.clock.ReadTS())
+	res, _ := r.horizon.RevokeOldest(min(r.clock.ReadTS(), horizon+1))
 	switch res {
 	case mvcc.RevokeDone:
 		r.revoked.Add(1)
@@ -166,8 +186,8 @@ func (r *Retention) enforce() bool {
 		r.suspended.Add(1)
 		metrics.IncCounter("undo.retention.suspended_passes", 1)
 	case mvcc.RevokeNone:
-		// Nothing older than the clock holds history back: the excess is
-		// in-flight writers' undo, freed when they end.
+		// No reader that the pass reached holds history back: the excess is
+		// in-flight writers' undo, freed when they end, or for the next pass.
 	}
 	return false
 }

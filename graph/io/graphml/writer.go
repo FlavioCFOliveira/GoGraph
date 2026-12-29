@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -163,7 +164,10 @@ func encodeNode(enc *xml.Encoder, id string) error {
 	// Fail fast on node ids XML 1.0 cannot represent rather than letting
 	// encoding/xml silently coerce them to U+FFFD (see ErrInvalidXMLChar).
 	if err := validateXMLText(id); err != nil {
-		return fmt.Errorf("graphml: node id %q: %w", id, err)
+		return fmt.Errorf("graphml: node id %s: %w", storeio.Brief(id), err)
+	}
+	if err := checkText("node key", id, id); err != nil {
+		return err
 	}
 	return enc.EncodeElement(struct {
 		XMLName xml.Name `xml:"node"`
@@ -172,6 +176,10 @@ func encodeNode(enc *xml.Encoder, id string) error {
 }
 
 func encodeEdge(enc *xml.Encoder, src, dst string, weight int64) error {
+	// Both keys are in one tag.
+	if err := checkText("pair of keys of an edge from", src, src, dst); err != nil {
+		return err
+	}
 	type dataElem struct {
 		XMLName xml.Name `xml:"data"`
 		Key     string   `xml:"key,attr"`

@@ -10,29 +10,24 @@ import (
 // tree per insert as [Constraints.InsertUnique] does; it needs a key that is
 // equal exactly when two values are equal under openCypher equality.
 
-// AppendFoldedKey appends the folded encoding of v to dst: its §12.6 encoding
-// ([AppendKey]) in which every number that has an exact counterpart in the
-// other numeric class — top level or a list element — is written in its Int64
-// form (the value-stripe encoding of the UNIQUE insert, unique.go). Two values
-// are equal under openCypher equality (1 = 1.0, −0.0 = 0, NaN = NaN) exactly
-// when their folded encodings are equal. Errors are those of [AppendKey]; dst
-// is then returned unchanged in length.
+// AppendFoldedKey appends the folded encoding of v to dst (fold.go). Two values are equal
+// under openCypher equality (1 = 1.0, −0.0 = 0, two DateTime or two Time of one instant,
+// inside lists too), or both NaN, exactly when their folded encodings are the same bytes.
+// Errors are those of [AppendKey]; dst is then returned unchanged in length.
 func AppendFoldedKey(dst []byte, v value.PropertyValue) ([]byte, error) {
-	mark := len(dst)
 	out, err := AppendKey(dst, v)
 	if err != nil {
 		return dst, err
 	}
-	var elem []byte
-	tw, err := appendTwins(nil, v, out[mark:], &elem)
+	enc := out[len(dst):]
+	ch, err := appendChoices(nil, enc)
 	if err != nil {
-		return dst[:mark], err
+		return dst, err
 	}
-	for i := range tw {
-		t := &tw[i]
-		if out[mark+t.off] == classFloat {
-			copy(out[mark+t.off:], t.alt[:])
-		}
+	if len(ch) == 0 {
+		return out, nil
 	}
-	return out, nil
+	// In place: the folded form is never longer, so each byte is read before it is
+	// written over.
+	return appendFolded(out[:len(dst)], enc, ch), nil
 }

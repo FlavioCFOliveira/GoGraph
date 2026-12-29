@@ -58,6 +58,5 @@ package cypher
 //
 // # Concurrency
 //
-// A mergeIndexProbe belongs to one MERGE operator and is driven by the goroutine
-// that owns the operator tree; it is NOT safe for concurrent use. The indexes it
-// reads are safe for concurrent use.
+// A probe belongs to one MERGE operator and is driven by the goroutine that owns
+// the operator tree; it is NOT safe for concurrent use. The indexes it reads are.

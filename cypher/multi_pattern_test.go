@@ -41,6 +41,7 @@ func nodeID(tb testing.TB, g *lpg.Graph[string, float64], name string) int64 {
 // MATCH (a)-[]->(b), (c) return one row per (edge, c-node) combination, with
 // each variable column carrying the correct value.
 func TestMultiPattern_CartesianProduct(t *testing.T) {
+	t.Parallel()
 	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -106,6 +107,7 @@ func TestMultiPattern_CartesianProduct(t *testing.T) {
 // variable join on that variable's value, producing only the rows where the
 // shared variable binds consistently.
 func TestMultiPattern_SharedVariableJoin(t *testing.T) {
+	t.Parallel()
 	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -166,6 +168,7 @@ func TestMultiPattern_SharedVariableJoin(t *testing.T) {
 // one row per outer-matching node when the inner pattern fails to match: the
 // inner-only variable is bound to NULL.
 func TestOptionalMatch_NullRowEmission(t *testing.T) {
+	t.Parallel()
 	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -224,6 +227,7 @@ func TestOptionalMatch_NullRowEmission(t *testing.T) {
 // TestOptionalMatch_MatchedRow verifies that an OPTIONAL MATCH which DOES match
 // emits the joined row (NOT the NULL row).
 func TestOptionalMatch_MatchedRow(t *testing.T) {
+	t.Parallel()
 	g := newDirectedTestGraph(t)
 	if err := g.AddNode("alice"); err != nil {
 		t.Fatalf("AddNode: %v", err)

@@ -111,10 +111,7 @@ func liPlan(t *testing.T, g *lpg.Graph[string, float64], q string, disable bool)
 const intersectMarker = "∩"
 
 // TestLabelIntersect_SingleLabelSeekUnaffected is a precedence assertion: adding
-// a peephole to the Selection build must not perturb the seek that fires. (The
-// multi-label form of the same precedence — the seek winning over the
-// intersection — is the multilabel_with_property case of
-// TestLabelIntersect_PlanShape since rmp #2207.) This pins a single-label indexed equality still plans a seek, with the
+// a peephole to the Selection build must not perturb the seek that fires. This pins a single-label indexed equality still plans a seek, with the
 // intersection enabled and disabled alike.
 func TestLabelIntersect_SingleLabelSeekUnaffected(t *testing.T) {
 	t.Parallel()
@@ -143,6 +140,9 @@ func TestLabelIntersect_SingleLabelSeekUnaffected(t *testing.T) {
 // optimised path.
 func TestLabelIntersect_DisabledFallsThroughToMinLabel(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	g := liGraph(t, 5000)
 	const q = `MATCH (n:Big:Small) RETURN n.sid AS s`
 

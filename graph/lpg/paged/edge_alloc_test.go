@@ -30,7 +30,12 @@ func TestAddEdgeAllocs(t *testing.T) {
 	for range 16 { // warm the pools
 		add()
 	}
+	// The count is that of the process, so a pass of the background purge that falls into a
+	// measurement adds its own: the least of a few is the cost of the write (rmp #4059).
 	n := testing.AllocsPerRun(200, add)
+	for range 4 {
+		n = min(n, testing.AllocsPerRun(200, add))
+	}
 	t.Logf("AddEdgeLabeledWithProperty: %.1f allocs/op", n)
 	if n > addEdgeAllocCeiling {
 		t.Fatalf("AddEdgeLabeledWithProperty: %.1f allocs/op, want <= %d", n, addEdgeAllocCeiling)

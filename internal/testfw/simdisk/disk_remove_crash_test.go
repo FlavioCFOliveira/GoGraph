@@ -249,6 +249,7 @@ func TestSimDiskRemoveCrash_RemoveAllRestoresTheWholeSubtree(t *testing.T) {
 	build := func(t *testing.T, seed uint64) *Disk {
 		t.Helper()
 		d := NewDisk(seed, 0)
+		d.SetOutcome(OutcomeNamesSurvive, false)
 		writeFile(t, d, "db/stage/a", []byte("aa"))
 		writeFile(t, d, "db/stage/b", []byte("bb"))
 		if err := d.DirSync("db/stage"); err != nil {
@@ -400,6 +401,7 @@ func (o direntOutcome) String() string {
 func stageRenameThenRemove(t *testing.T, seed uint64, arm func(d *Disk)) (*Disk, direntOutcome) {
 	t.Helper()
 	d := NewDisk(seed, 0)
+	d.SetOutcome(OutcomeDirsUnordered, false)
 	stageDurableFile(t, d, "a/src", []byte("moved"))
 	stageDurableFile(t, d, "b/victim", []byte("removed"))
 	if arm != nil {
@@ -428,9 +430,8 @@ func stageRenameThenRemove(t *testing.T, seed uint64, arm func(d *Disk)) (*Disk,
 // a PREFIX of the issued sequence. "The removal reached stable storage but the
 // rename that preceded it did not" is a durable prefix with a hole in it — no
 // filesystem produces it. One ordered log with ONE draw makes it unreachable by
-// construction; two independent logs with two draws would produce it, which is
-// what TestSimDiskDirentUndo_SeparateLogsReachTheImpossibleInterleaving
-// demonstrates.
+// construction. A file system without one journal for all does produce it: this is the disk
+// without [OutcomeDirsUnordered], and outcomes_test.go shows the other.
 func TestSimDiskDirentUndo_NoUnlinkOutlivesARolledBackRename(t *testing.T) {
 	env := testfw.Begin(t)
 	seeds := removeCrashSeeds(env.Rand())
@@ -473,65 +474,6 @@ func TestSimDiskDirentUndo_NoUnlinkOutlivesARolledBackRename(t *testing.T) {
 	t.Logf("prefix distribution over %d seeds: %s", len(seeds), strings.Join(keys, " | "))
 }
 
-// TestSimDiskDirentUndo_SeparateLogsReachTheImpossibleInterleaving is the gate on
-// the gate: it proves the verdict above can fail, by reproducing what the design
-// alternative would have done.
-//
-// Keeping unlinks in their own log with their own draw is the natural way to add
-// them, and it is wrong. The state it produces is constructed here surgically —
-// the unlink record is dropped from the shared log while the rename before it
-// stays pending, which is exactly "the unlink's own draw kept it" — and the
-// resulting durable image is one the verdict gate rejects. Without this, a
-// verdict gate that passed because the model no longer reaches any interesting
-// state would be indistinguishable from one that passed because the model is
-// correct.
-func TestSimDiskDirentUndo_SeparateLogsReachTheImpossibleInterleaving(t *testing.T) {
-	env := testfw.Begin(t)
-	d := NewDisk(env.Rand().Uint64(), 0)
-	stageDurableFile(t, d, "a/src", []byte("moved"))
-	stageDurableFile(t, d, "b/victim", []byte("removed"))
-
-	// Pin the rename to the rolled-back branch, so the only question is what
-	// happens to the unlink issued after it.
-	d.ArmRenameRollbackForPath("a/dst")
-	if err := d.Rename("a/src", "a/dst"); err != nil {
-		t.Fatalf("Rename: %v", err)
-	}
-	if err := d.Remove("b/victim"); err != nil {
-		t.Fatalf("Remove: %v", err)
-	}
-
-	// Simulate the two-log design: adjudicate the unlink independently of the
-	// rename by removing its record from the shared log. Nothing in the public
-	// API can do this, which is the point — under the shared log the outcome
-	// below is unreachable.
-	kept := d.direntUndos[:0]
-	dropped := 0
-	for _, rec := range d.direntUndos {
-		if rec.kind == direntUndoUnlink {
-			dropped++
-			continue
-		}
-		kept = append(kept, rec)
-	}
-	d.direntUndos = kept
-	if dropped != 1 {
-		t.Fatalf("dropped %d unlink records, want 1: the removal was not recorded, so this test reproduces nothing", dropped)
-	}
-
-	d.Crash()
-	got := direntOutcome{
-		oldName:     d.Exists("a/src"),
-		newName:     d.Exists("a/dst"),
-		removedName: d.Exists("b/victim"),
-	}
-	if !got.oldName || got.removedName {
-		t.Fatalf("the reproduction did not produce the impossible interleaving: got %s, want the rename rolled back (old=true) and the unlink kept (removed=false)",
-			got)
-	}
-	t.Logf("two independent draws reproduce the impossible durable prefix: %s", got)
-}
-
 // TestSimDiskDirentUndo_ChainedRenameKeepsOneName is a regression gate on the
 // defect rmp #2536 uncovered while generalising the log, and it fails on the code
 // as it stood before.
@@ -544,11 +486,6 @@ func TestSimDiskDirentUndo_SeparateLogsReachTheImpossibleInterleaving(t *testing
 // BOTH names of a rename. That is the outcome rmp #2514 exists to forbid, and it
 // needed no arming to reach — measured at 23 of 64 sampled seeds before the fix,
 // and 35 of the 96 this test samples.
-//
-// Only dir/b and dir/c are reachable outcomes: the second rename consumes dir/b,
-// which pins the first rename into the durable prefix, so "neither rename reached
-// stable storage" is no longer sampled. The gate is on the count of surviving
-// names rather than on which one, so it does not depend on that narrowing.
 func TestSimDiskDirentUndo_ChainedRenameKeepsOneName(t *testing.T) {
 	env := testfw.Begin(t)
 	seeds := removeCrashSeeds(env.Rand())
@@ -576,11 +513,10 @@ func TestSimDiskDirentUndo_ChainedRenameKeepsOneName(t *testing.T) {
 		}
 		seen[held[0]]++
 	}
-	// Shape: the intermediate name is really reachable, so the gate is watching a
-	// live choice. dir/a and dir/c are the two extremes of the prefix draw.
-	if seen["dir/b"] == 0 {
-		t.Errorf("the intermediate name dir/b never survived across %d seeds: the chained-rename prefix is not sampled",
-			len(seeds))
+	for _, name := range legal { // neither rename, the first, both
+		if seen[name] == 0 {
+			t.Errorf("%s never held the file across %d seeds", name, len(seeds))
+		}
 	}
 	t.Logf("chained-rename surviving name: %v", seen)
 }
@@ -597,6 +533,7 @@ func TestSimDiskDirentUndo_ChainedRenameKeepsOneName(t *testing.T) {
 func TestSimDiskDirentUndo_PrunedPrefixHardensEveryRecordItDrops(t *testing.T) {
 	env := testfw.Begin(t)
 	d := NewDisk(env.Rand().Uint64(), 0)
+	d.SetOutcome(OutcomeDirsUnordered, false)
 	stageDurableFile(t, d, "a/x", []byte("payload-a"))
 	stageDurableFile(t, d, "b/p", []byte("payload-b"))
 	if err := d.Rename("a/x", "a/y"); err != nil {
@@ -636,6 +573,7 @@ func TestSimDiskDirentUndo_WritebackArmPinsThePrefix(t *testing.T) {
 	seeds := removeCrashSeeds(env.Rand())
 	for _, seed := range seeds {
 		d := NewDisk(seed, 0)
+		d.SetOutcome(OutcomeDirsUnordered, false)
 		stageDurableFile(t, d, "db/snapshot/manifest.json", []byte("old"))
 		writeFile(t, d, "db/snapshot.tmp/manifest.json", []byte("new"))
 		if err := d.DirSync("db/snapshot.tmp"); err != nil {

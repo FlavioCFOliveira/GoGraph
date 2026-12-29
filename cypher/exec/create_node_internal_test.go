@@ -12,8 +12,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// TestParseSynthKeySuffix verifies the recogniser used by
-// [seedGlobalNodeCounter] to extract numeric suffixes from synthetic node
+// TestParseSynthKeySuffix verifies the recogniser of the
+// numeric suffixes of synthetic node
 // keys produced by [CreateNode.freshNodeKey].
 func TestParseSynthKeySuffix(t *testing.T) {
 	cases := []struct {

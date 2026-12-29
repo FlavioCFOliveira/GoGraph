@@ -6,30 +6,30 @@ package index
 //
 // # Equality
 //
-// A UNIQUE constraint compares values under openCypher equality, exactly as
-// the current engine's value-sets do (cypher/exec/constraints.go,
-// propertyValueToString): an integer and a float that are the same number are
-// equal (1 = 1.0, 0 = −0.0), inside lists too; every NaN equals every NaN;
-// −0.0 equals +0.0 in points. The §12.6 encoding already maps equal values of
-// one kind to one encoding (−0 normalised, one canonical NaN) but keeps
-// Int64 and Float64 in separate classes, so the entries a value collides with
-// are those of its **twins**: the encodings obtained by replacing any of its
-// numbers that has an exact counterpart in the other numeric class (top
-// level, or a list element) by that counterpart, which has the same length.
+// A UNIQUE constraint compares values under openCypher equality, except that every NaN
+// equals every NaN: an integer and a float that are the same number are equal (1 = 1.0,
+// 0 = −0.0), so are two DateTime, or two Time, of one instant with different offsets or
+// zones (rmp #4025), inside lists too, and −0.0 equals +0.0 in points. The §12.6
+// encoding maps some equal values to one encoding (−0 normalised, one canonical NaN) and
+// keeps the others apart; fold.go holds the form they share, which decides, and the
+// search of the entries of all their encodings.
+//
+// No released version wrote this format with another rule. A development store from before
+// rmp #4025 may hold two values of one instant with different offsets: the store check
+// reports them, and a write of an equal value finds each of them and is refused.
 //
 // # Protocol
 //
 //  1. Holding no latch and no stripe, take the undo reservation and the WAL
 //     credits of the IDXINS write (§15.1, 3390 C8).
-//  2. Take the value stripe of the value's folded encoding (every number that
-//     has a twin written in its Int64 form), so the inserts of equal values —
-//     twins included — serialise. A stripe is a mutex taken while no page
+//  2. Take the value stripe of the value's folded form, so the inserts of equal
+//     values serialise, whatever their encodings. A stripe is a mutex taken while no page
 //     latch is held; the lock order is value stripe, then entity stripe
 //     (doc.go), and purge takes entity stripes only, so no cycle exists. The
 //     value stripe is held across the candidates' record reads (page I/O),
 //     never across a wait for another transaction.
-//  3. Gather the candidates: every entry whose key is a twin of the value
-//     (the DFS below), and resolve each against its record (classify). A
+//  3. Gather the candidates: the entries of every encoding of an equal value
+//     (fold.go), and resolve each against its record (classify). A
 //     committed holder, or the transaction's own other entity, is a
 //     violation; an entity whose newest version is another transaction's
 //     in-flight write that holds the value or replaces a committed version
@@ -58,16 +58,6 @@ package index
 // is for the current engine's value-sets, so two snapshot-isolated
 // transactions can never both commit a value (write skew on a UNIQUE value is
 // not permitted).
-//
-// # Candidates (D9a)
-//
-// The DFS walks the twins in key order. At each number with a twin it tries
-// both encodings and descends only when some entry starts with the prefix
-// built so far, so it visits at most (twins × candidates) prefixes and never
-// the 2^twins variants of a list nobody else holds. An oversize value (D21)
-// keeps only the first PrefixBytes of its encoding in the key: twins past
-// them do not change the key, and every oversize entry of each prefix is a
-// candidate, confirmed on the full value read from its record.
 
 import (
 	"bytes"
@@ -76,7 +66,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"math"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -88,14 +77,6 @@ import (
 // numEncBytes is the length of the encoding of an Int64 or a Float64: class
 // byte and one word.
 const numEncBytes = 9
-
-// uqTwin is one number of a value's encoding that has an exact counterpart in
-// the other numeric class: its offset in the encoding and the counterpart's
-// encoding.
-type uqTwin struct {
-	off int
-	alt [numEncBytes]byte
-}
 
 // uqState is the classification of one candidate.
 type uqState uint8
@@ -113,20 +94,20 @@ const (
 // A uniqueScratch is owned by one goroutine at a time; it is not safe for
 // concurrent use.
 type uniqueScratch struct {
-	lk     lookup
-	nb     *record.NodeBuffer
-	rb     *record.RelBuffer
-	enc    []byte   // the full encoding of the inserted value
-	fold   []byte   // the folded encoding (value stripe hash)
-	elem   []byte   // one list element's encoding
-	pre    []byte   // the DFS prefix
-	succ   []byte   // a prefix successor
-	tw     []uqTwin // the twins of enc
-	choice []uint8  // the DFS choice per twin
-	cands  []uint64 // candidate ids, sorted and unique
-	ok     []uint64 // candidates resolved as dead, sorted
-	self   uint64   // the inserting entity
-	check  btree.UniqueCheck
+	lk    lookup
+	nb    *record.NodeBuffer
+	rb    *record.RelBuffer
+	enc   []byte        // the full encoding of the inserted value
+	fold  []byte        // the folded form of enc
+	ofold []byte        // the folded form of a candidate's value
+	next  []byte        // the key where a search goes on
+	limit int           // the bytes of a key a search compares
+	ch    []choicePoint // of enc
+	och   []choicePoint // of a candidate's value
+	cands []uint64      // candidate ids, sorted and unique
+	ok    []uint64      // candidates resolved as dead, sorted
+	self  uint64        // the inserting entity
+	check btree.UniqueCheck
 }
 
 // newUniqueScratch returns a scratch whose check is bound once, so a UNIQUE
@@ -184,7 +165,7 @@ func (c *Constraints) getScratch() *uniqueScratch {
 // maxRetainedBytes so a pooled scratch does not pin one huge value.
 func (c *Constraints) putScratch(sc *uniqueScratch) {
 	sc.lk.trim()
-	for _, b := range []*[]byte{&sc.enc, &sc.fold, &sc.elem, &sc.pre, &sc.succ} {
+	for _, b := range []*[]byte{&sc.enc, &sc.fold, &sc.ofold, &sc.next} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
 		}
@@ -196,11 +177,10 @@ func (c *Constraints) putScratch(sc *uniqueScratch) {
 	if cap(sc.ok) > maxIDs {
 		sc.ok = nil
 	}
-	if cap(sc.tw) > maxRetainedBytes/numEncBytes {
-		sc.tw = nil
-	}
-	if cap(sc.choice) > maxRetainedBytes {
-		sc.choice = nil
+	for _, ch := range []*[]choicePoint{&sc.ch, &sc.och} {
+		if cap(*ch) > maxRetainedBytes/40 {
+			*ch = nil
+		}
 	}
 	sc.self = 0
 	c.scratch.Put(sc)
@@ -243,7 +223,6 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	if txID == 0 {
 		return fmt.Errorf("%w: a UNIQUE insert follows the transaction's record write, which binds its txid", ErrInvalidConfig)
 	}
-	p := k.Index
 	sc := c.getScratch()
 	defer c.putScratch(sc)
 	enc, err := AppendKey(sc.enc[:0], v)
@@ -251,16 +230,17 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	if err != nil {
 		return err
 	}
-	if sc.tw, err = appendTwins(sc.tw[:0], v, enc, &sc.elem); err != nil {
+	if sc.ch, err = appendChoices(sc.ch[:0], enc); err != nil {
 		return err
 	}
+	sc.fold = appendFolded(sc.fold[:0], enc, sc.ch)
 	key, flags := appendKeyForm(w.key[:0], enc)
 	key = binary.BigEndian.AppendUint64(key, id)
 	w.key = key
 	if cap(w.key) > maxRetainedBytes {
 		defer func() { w.key = nil }()
 	}
-	vmu := &c.values[c.valueHash(sc)&c.vmask].mu
+	ins := uniqueInsert{k: k, w: w, sc: sc, v: v, key: key, flags: flags, id: id, lock: c.values[maphash.Bytes(c.seed, sc.fold)&c.vmask]}
 	if err := w.begin(ctx, insertReserve(len(key))); err != nil {
 		return err
 	}
@@ -271,18 +251,12 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		vmu.Lock()
-		head, err := c.resolve(ctx, k, sc, me, v, id)
-		if err != nil {
-			vmu.Unlock()
-			return err
-		}
+		head, err := c.tryInsertUnique(ctx, &ins, me)
 		if head != 0 {
 			// Blocked by another transaction in flight. One that is
 			// committing (or has ended, or is rolling back since) is waited
 			// for, holding no stripe, latch or credit, and the value
 			// resolved again (D651); any other dooms.
-			vmu.Unlock()
 			ended, err := cl.AwaitCommitting(ctx, head)
 			if err != nil {
 				return err
@@ -292,24 +266,6 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 			}
 			return cl.Doom(mvcc.NewConflict(uniqueStore(k), head, cl.StartTS(), cl.TxID()))
 		}
-		emu := c.x.lockEntity(p.def.Entity, id)
-		if err := w.takeCredits(ctx, c.x); err != nil {
-			emu.Unlock()
-			vmu.Unlock()
-			return err
-		}
-		w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: key}
-		err = p.tree.InsertUnique(ctx, btree.Entry{Key: key, Flags: flags}, len(key)-idBytes, sc.check, &w.log)
-		w.log.AbandonFill()
-		if errors.Is(err, btree.ErrKeyExists) {
-			// The entry is present: log the no-flip IDXINS record under the
-			// stripes and credits (Insert, rmp #3739).
-			err = w.logNoFlipInsert(ctx, p.def.TreeID, key)
-		}
-		// A retry waits for the value stripe again: hold no credits there.
-		c.x.wal.ReleaseCredits(&w.credits)
-		emu.Unlock()
-		vmu.Unlock()
 		switch {
 		case err == nil:
 			return nil
@@ -321,18 +277,72 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	}
 }
 
-// valueHash returns the value-stripe hash of sc.enc: the hash of its folded
-// encoding, in which every number that has a twin is written in its Int64
-// form, so equal values (twins included) share a stripe.
-func (c *Constraints) valueHash(sc *uniqueScratch) uint64 {
-	sc.fold = append(sc.fold[:0], sc.enc...)
-	for i := range sc.tw {
-		t := &sc.tw[i]
-		if sc.fold[t.off] == classFloat {
-			copy(sc.fold[t.off:], t.alt[:])
-		}
+// uniqueInsert is one insert of [Constraints.InsertUnique]: the entry key of v
+// for entity id and the value stripe it is decided under.
+type uniqueInsert struct {
+	k     *Constraint
+	w     *Writer
+	sc    *uniqueScratch
+	lock  valueLock
+	key   []byte
+	v     value.PropertyValue
+	id    uint64
+	flags btree.EntryFlags
+}
+
+// valueLock is the lock of one value stripe: a channel with one place, so that a wait for it
+// ends with its context. The holder reads records, which may take long.
+type valueLock chan struct{}
+
+// acquire takes l, or returns ctx's error.
+func (l valueLock) acquire(ctx context.Context) error {
+	select {
+	case l <- struct{}{}:
+		return nil
+	default:
 	}
-	return maphash.Bytes(c.seed, sc.fold)
+	select {
+	case l <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l valueLock) release() { <-l }
+
+// tryInsertUnique resolves the value of in and, when nothing holds it, inserts
+// its entry, all under the value stripe. head is the stamp of a transaction in
+// flight that blocks the insert (then nothing was inserted and err is nil). It
+// returns btree.ErrUniqueWait when an entry no resolution covered was met. The
+// stripes and the credits are given back on every return, a panic included: the
+// host's code runs under them, through ctx (rmp #3969).
+func (c *Constraints) tryInsertUnique(ctx context.Context, in *uniqueInsert, me mvcc.Snapshot) (head uint64, err error) {
+	p, w := in.k.Index, in.w
+	if err := in.lock.acquire(ctx); err != nil {
+		return 0, err
+	}
+	defer in.lock.release()
+	head, err = c.resolve(ctx, in.k, in.sc, me, in.v, in.id)
+	if err != nil || head != 0 {
+		return head, err
+	}
+	emu := c.x.lockEntity(p.def.Entity, in.id)
+	defer emu.Unlock()
+	if err := w.takeCredits(ctx, c.x); err != nil {
+		return 0, err
+	}
+	// A retry waits for the value stripe again: hold no credits there.
+	defer c.x.wal.ReleaseCredits(&w.credits)
+	w.log = writeLog{tx: w.Tx, credits: &w.credits, treeID: p.def.TreeID, cid: w.CID, kind: writeInsert, key: in.key}
+	err = p.tree.InsertUnique(ctx, btree.Entry{Key: in.key, Flags: in.flags}, len(in.key)-idBytes, in.sc.check, &w.log)
+	w.log.AbandonFill()
+	if errors.Is(err, btree.ErrKeyExists) {
+		// The entry is present: log the no-flip IDXINS record under the
+		// stripes and credits (Insert, rmp #3739).
+		err = w.present(ctx, p, in.id, in.key)
+	}
+	return 0, err
 }
 
 // uniqueStore is the conflict store a UNIQUE refusal on k is attributed to.
@@ -391,6 +401,11 @@ func (c *Constraints) resolve(ctx context.Context, k *Constraint, sc *uniqueScra
 // is therefore the candidate's corruption only while its newest version is the
 // one that was read; otherwise classify starts again (rmp #3946). Each new
 // start follows a step of a rollback or another write of the candidate.
+//
+// The rollback of a write that changed a version in place frees the chains of
+// that write while the newest version still names them. A failed read of a
+// version that is being rolled back is therefore no corruption either: the
+// candidate blocks until the rollback has ended (rmp #4076).
 func (c *Constraints) classify(ctx context.Context, k *Constraint, sc *uniqueScratch, id uint64, me mvcc.Snapshot) (uqState, uint64, error) {
 	for {
 		st, ts, h, err := c.classifyOnce(ctx, k, sc, id, me)
@@ -401,7 +416,15 @@ func (c *Constraints) classify(ctx context.Context, k *Constraint, sc *uniqueScr
 		if herr != nil {
 			return uqFree, 0, herr
 		}
-		if now == h {
+		if now != h {
+			continue
+		}
+		switch st, _ := c.status.Resolve(h.Stamp); st {
+		case mvcc.StatusAborting:
+			ts, _, serr := c.stamp(h, me)
+			return uqBlocked, ts, serr
+		case mvcc.StatusAborted: // ended since: the newest version is another one
+		default:
 			return uqFree, 0, err
 		}
 	}
@@ -496,7 +519,7 @@ func (c *Constraints) stamp(h record.Header, me mvcc.Snapshot) (uint64, bool, er
 }
 
 // nodeHolds reports whether body, a version of node id, carries k's label
-// and holds a value equal to the inserted one (sc.enc, its twins included).
+// and holds a value equal to the inserted one (whatever its encoding).
 func (c *Constraints) nodeHolds(ctx context.Context, k *Constraint, sc *uniqueScratch, body *record.NodeBody, id uint64) (bool, error) {
 	x, l := c.x, &sc.lk
 	labels := body.Labels()
@@ -512,7 +535,7 @@ func (c *Constraints) nodeHolds(ctx context.Context, k *Constraint, sc *uniqueSc
 	if err != nil || !found {
 		return false, err
 	}
-	return twinEqual(l.enc, sc.enc, sc.tw), nil
+	return sc.folds(l.enc)
 }
 
 // relHolds reports whether rec, a version of a relationship, has k's type and
@@ -530,236 +553,17 @@ func (c *Constraints) relHolds(ctx context.Context, k *Constraint, sc *uniqueScr
 	if err != nil || !found {
 		return false, err
 	}
-	return twinEqual(l.enc, sc.enc, sc.tw), nil
+	return sc.folds(l.enc)
 }
 
-// twinEqual reports whether a, a full encoding, is enc or one of its twins:
-// the same bytes except that each twin's number may be either encoding.
-func twinEqual(a, enc []byte, tw []uqTwin) bool {
-	if len(a) != len(enc) {
-		return false
+// folds reports whether enc, a full encoding, is that of a value equal to the inserted
+// one: whether they fold to the same bytes.
+func (sc *uniqueScratch) folds(enc []byte) (bool, error) {
+	ch, err := appendChoices(sc.och[:0], enc)
+	sc.och = ch
+	if err != nil {
+		return false, err
 	}
-	prev := 0
-	for i := range tw {
-		t := &tw[i]
-		if !bytes.Equal(a[prev:t.off], enc[prev:t.off]) {
-			return false
-		}
-		seg := a[t.off : t.off+numEncBytes]
-		if !bytes.Equal(seg, enc[t.off:t.off+numEncBytes]) && !bytes.Equal(seg, t.alt[:]) {
-			return false
-		}
-		prev = t.off + numEncBytes
-	}
-	return bytes.Equal(a[prev:], enc[prev:])
-}
-
-// numericTwin returns the encoding of the number in the other numeric class
-// equal to v, when v is a number that has one: an integer exactly
-// representable as a float, or a float that is an integer in the int64 range
-// (−0.0 included). NaN and infinities have none.
-func numericTwin(v value.PropertyValue) ([numEncBytes]byte, bool) {
-	var alt [numEncBytes]byte
-	switch v.Kind() {
-	case value.PropInt64:
-		i, _ := v.Int64()
-		f := float64(i)
-		if f >= -twoTo63 && f < twoTo63 && int64(f) == i {
-			alt[0] = classFloat
-			binary.BigEndian.PutUint64(alt[1:], floatKey(f))
-			return alt, true
-		}
-	case value.PropFloat64:
-		f, _ := v.Float64()
-		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < -twoTo63 || f >= twoTo63 {
-			break
-		}
-		if i := int64(f); float64(i) == f {
-			alt[0] = classInt
-			binary.BigEndian.PutUint64(alt[1:], uint64(i)^signBit64) //nolint:gosec // G115: two's-complement reinterpretation by design (§12.6)
-			return alt, true
-		}
-	}
-	return alt, false
-}
-
-// appendTwins appends to dst the twins of enc, the full encoding of v, in
-// ascending offset order: the number at offset 0 of a numeric v, or the
-// numbers of a list that have a twin, located by encoding each element
-// (§12.6: a list is its class byte, each element's encoding, then 0x00). An
-// element layout that does not account for enc exactly is corruption of the
-// encoder's invariant and fails stop.
-func appendTwins(dst []uqTwin, v value.PropertyValue, enc []byte, elem *[]byte) ([]uqTwin, error) {
-	switch v.Kind() {
-	case value.PropInt64, value.PropFloat64:
-		if alt, ok := numericTwin(v); ok {
-			dst = append(dst, uqTwin{off: 0, alt: alt})
-		}
-		return dst, nil
-	case value.PropList:
-	default:
-		return dst, nil
-	}
-	elems, _ := v.List()
-	hasTwin := false
-	for _, e := range elems {
-		if _, ok := numericTwin(e); ok {
-			hasTwin = true
-			break
-		}
-	}
-	if !hasTwin {
-		return dst, nil
-	}
-	off := 1
-	for _, e := range elems {
-		n := numEncBytes
-		if alt, ok := numericTwin(e); ok {
-			dst = append(dst, uqTwin{off: off, alt: alt})
-		} else if k := e.Kind(); k != value.PropInt64 && k != value.PropFloat64 {
-			b, err := AppendKey((*elem)[:0], e)
-			*elem = b
-			if err != nil {
-				return dst, err
-			}
-			n = len(b)
-		}
-		off += n
-	}
-	if off+1 != len(enc) || enc[off] != 0x00 {
-		return dst, corrupt("list encoding does not match its elements' encodings")
-	}
-	return dst, nil
-}
-
-// gather fills sc.cands with the ids of the entries of p whose key is a twin
-// of sc.enc (an inline value), or whose oversize key starts with a twin's
-// first PrefixBytes (an oversize value), sorted and without duplicates.
-func (c *Constraints) gather(ctx context.Context, p *PropIndex, sc *uniqueScratch) error {
-	sc.cands = sc.cands[:0]
-	enc := sc.enc
-	oversize := len(enc) > MaxInlineValueBytes
-	limit := len(enc)
-	tw := sc.tw
-	if oversize {
-		limit = PrefixBytes
-		n := 0
-		for n < len(tw) && tw[n].off < PrefixBytes {
-			n++
-		}
-		tw = tw[:n]
-	}
-	if len(tw) == 0 {
-		if err := c.scanRun(ctx, p, sc, enc[:limit], len(enc), oversize); err != nil {
-			return err
-		}
-	} else if err := c.walkTwins(ctx, p, sc, tw, limit, oversize); err != nil {
-		return err
-	}
-	slices.Sort(sc.cands)
-	sc.cands = slices.Compact(sc.cands)
-	return nil
-}
-
-// walkTwins is the DFS over the twins tw of sc.enc (see the file comment),
-// iterative so a long list cannot deepen the stack: level d holds the prefix
-// up to tw[d]'s offset, tries the original encoding (choice 0) then the twin
-// (choice 1), and descends only when an entry starts with the prefix up to
-// the next twin. At the last level the variant — truncated to limit — is a
-// run whose entries are candidates.
-func (c *Constraints) walkTwins(ctx context.Context, p *PropIndex, sc *uniqueScratch, tw []uqTwin, limit int, oversize bool) error {
-	enc := sc.enc
-	k := len(tw)
-	sc.choice = slices.Grow(sc.choice[:0], k)[:k]
-	clear(sc.choice)
-	sc.pre = append(sc.pre[:0], enc[:tw[0].off]...)
-	buf := sc.pre
-	defer func() { sc.pre = buf[:0] }()
-	for d := 0; d >= 0; {
-		if sc.choice[d] == 2 {
-			sc.choice[d] = 0
-			d--
-			if d >= 0 {
-				sc.choice[d]++
-			}
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		t := &tw[d]
-		buf = buf[:t.off]
-		if sc.choice[d] == 0 {
-			buf = append(buf, enc[t.off:t.off+numEncBytes]...)
-		} else {
-			buf = append(buf, t.alt[:]...)
-		}
-		end := limit
-		if d+1 < k {
-			end = tw[d+1].off
-		}
-		if t.off+numEncBytes < end {
-			buf = append(buf, enc[t.off+numEncBytes:end]...)
-		}
-		if len(buf) > limit {
-			buf = buf[:limit]
-		}
-		if d+1 == k {
-			if err := c.scanRun(ctx, p, sc, buf, len(enc), oversize); err != nil {
-				return err
-			}
-			sc.choice[d]++
-			continue
-		}
-		has, err := c.probe(ctx, p, sc, buf)
-		if err != nil {
-			return err
-		}
-		if !has {
-			sc.choice[d]++
-			continue
-		}
-		d++
-	}
-	return nil
-}
-
-// probe reports whether some entry of p has a key starting with prefix.
-func (c *Constraints) probe(ctx context.Context, p *PropIndex, sc *uniqueScratch, prefix []byte) (bool, error) {
-	hi, ok := prefixSuccessor(sc.succ[:0], prefix)
-	sc.succ = hi
-	if !ok {
-		hi = nil
-	}
-	cur := p.tree.Seek(ctx, prefix, hi)
-	has := cur.Next()
-	err := cur.Err()
-	cur.Close()
-	return has, err
-}
-
-// scanRun appends to sc.cands the ids of the entries of p whose key starts
-// with prefix: inline entries whose value part is exactly encLen bytes (the
-// prefix is then the whole encoding, which no other encoding extends), or,
-// for an oversize value, oversize entries.
-func (c *Constraints) scanRun(ctx context.Context, p *PropIndex, sc *uniqueScratch, prefix []byte, encLen int, oversize bool) error {
-	hi, ok := prefixSuccessor(sc.succ[:0], prefix)
-	sc.succ = hi
-	if !ok {
-		hi = nil
-	}
-	cur := p.tree.Seek(ctx, prefix, hi)
-	defer cur.Close()
-	for cur.Next() {
-		f := cur.Flags()
-		part, id, ok := splitEntryKey(cur.Key(), f)
-		if !ok {
-			return corrupt("property-index entry key of the wrong shape")
-		}
-		if over := f&btree.FlagOversize != 0; over != oversize || (!over && len(part) != encLen) {
-			continue
-		}
-		sc.cands = append(sc.cands, id)
-	}
-	return cur.Err()
+	sc.ofold = appendFolded(sc.ofold[:0], enc, ch)
+	return bytes.Equal(sc.ofold, sc.fold), nil
 }

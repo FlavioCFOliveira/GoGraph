@@ -110,6 +110,7 @@ func estProfileTable(t *testing.T, e *Engine, q string) string {
 //   - the operator ABOVE it has no estimate and still reports rows, which proves the
 //     two columns are independently sourced.
 func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *testing.T) {
+	t.Parallel()
 	const n = 25
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	table := estProfileTable(t, e, "MATCH (p:Person) RETURN p")
@@ -179,30 +180,32 @@ func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *t
 func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	add := func(key, grp string) {
-		t.Helper()
-		if err := g.AddNode(key); err != nil {
-			t.Fatalf("AddNode(%s): %v", key, err)
-		}
-		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			t.Fatalf("SetNodeLabel(%s): %v", key, err)
-		}
-		if err := g.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
-			t.Fatalf("SetNodeProperty(%s): %v", key, err)
-		}
-	}
-	for h := 0; h < 32; h++ {
-		for i := 0; i < 100; i++ {
-			add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
-		}
-	}
 	warmCount = 90
-	for i := 0; i < warmCount; i++ {
-		add(fmt.Sprintf("warm-%d", i), "warm")
-	}
-	for i := 0; i < 400; i++ {
-		add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
-	}
+	fillGraph(t, g, func(w nodeWriter) {
+		add := func(key, grp string) {
+			t.Helper()
+			if err := w.AddNode(key); err != nil {
+				t.Fatalf("AddNode(%s): %v", key, err)
+			}
+			if err := w.SetNodeLabel(key, "Person"); err != nil {
+				t.Fatalf("SetNodeLabel(%s): %v", key, err)
+			}
+			if err := w.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
+				t.Fatalf("SetNodeProperty(%s): %v", key, err)
+			}
+		}
+		for h := 0; h < 32; h++ {
+			for i := 0; i < 100; i++ {
+				add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
+			}
+		}
+		for i := 0; i < warmCount; i++ {
+			add(fmt.Sprintf("warm-%d", i), "warm")
+		}
+		for i := 0; i < 400; i++ {
+			add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
+		}
+	})
 	e = NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -220,6 +223,7 @@ func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 // and falls back to the 1/NDV average, which under-predicts by an order of
 // magnitude — and the table says so, on one line, without arithmetic.
 func TestProfileEstimate_AWrongEstimateIsVisiblyWrongOnItsOwnLine(t *testing.T) {
+	t.Parallel()
 	e, warmCount := seedSkewedGroupGraph(t)
 	table := estProfileTable(t, e, `MATCH (p:Person) WHERE p.grp = 'warm' RETURN p`)
 
@@ -282,6 +286,7 @@ func TestProfileEstimate_AWrongEstimateIsVisiblyWrongOnItsOwnLine(t *testing.T) 
 // prevent, because it would look like every other estimate while standing on data
 // the engine has already disowned. Both renderings must show the absence.
 func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testing.T) {
+	t.Parallel()
 	const n = 400
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	ctx := context.Background()
@@ -356,6 +361,7 @@ func TestProfileEstimate_StaleStatisticRendersDashNotAFabricatedNumber(t *testin
 // It matters because it is what keeps every existing reader of this table seeing
 // the columns it always had for a plan that has nothing to say about estimates.
 func TestProfileEstimate_ColumnIsAbsentWhenNothingWasEstimated(t *testing.T) {
+	t.Parallel()
 	e, _, _ := seedPersonGraph(t, 40, 0.0)
 
 	// A plan that reads no stored graph at all: no operator in it is the lowering of
@@ -392,6 +398,7 @@ func TestProfileEstimate_ColumnIsAbsentWhenNothingWasEstimated(t *testing.T) {
 // starts deriving physical estimates independently fails here rather than silently
 // putting two different numbers on two surfaces describing one plan.
 func TestProfileEstimate_PhysicalAndLogicalAgreeAboutTheSameNode(t *testing.T) {
+	t.Parallel()
 	const n = 3000
 	e, heavyCount, _ := seedPersonGraph(t, n, 0.40)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -447,6 +454,7 @@ func TestProfileEstimate_PhysicalAndLogicalAgreeAboutTheSameNode(t *testing.T) {
 // that collected no estimates would also mutate nothing, and would satisfy a
 // weaker version of this test while delivering none of the feature.
 func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *testing.T) {
+	t.Parallel()
 	const n = 60
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	g := e.g
@@ -489,6 +497,7 @@ func TestProfileEstimate_ExplainCollectsEstimatesAndStillExecutesNothing(t *test
 // rendering could hide the work: the estimate might be computed and then not
 // printed, which is precisely the cost the ULTRA EFFICIENT mandate forbids.
 func TestProfileEstimate_RunCarriesNoEstimates(t *testing.T) {
+	t.Parallel()
 	const n = 30
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	ctx := context.Background()
@@ -551,6 +560,7 @@ func countEstimatedNodes(n *exec.PlanNode) int {
 // no-estimate glyph would hide exactly the prediction a reader of an empty result
 // most wants to check.
 func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
@@ -620,6 +630,7 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 // number would put a confident-looking "0" beside a measured 200, which reads as a
 // catastrophic planner error rather than as the silence it is.
 func TestProfileEstimate_AnUnderivableShapeRendersDashNotZero(t *testing.T) {
+	t.Parallel()
 	const n = 200
 	e, _, _ := seedPersonGraph(t, n, 0.30)
 	if err := e.RefreshStatistics(context.Background()); err != nil {
@@ -674,6 +685,7 @@ func (noGraphWalker) WalkNodeIDs(func(graph.NodeID) bool) {}
 // silently putting a filtered estimate on an operator that filters nothing. A rule
 // with no gate is a rule that can be deleted without anything going red.
 func TestPlanEstimate_AttributionRules(t *testing.T) {
+	t.Parallel()
 	const n = 600
 	e, _, _ := seedPersonGraph(t, n, 0.0)
 	// The statistics have to exist, or the Selection below carries no estimate and

@@ -71,16 +71,23 @@ func pagedHopDirection(d ast.RelDirection) record.Direction {
 	}
 }
 
-// pagedHopTypes resolves the hop's relationship type names to tokens. fillable is
-// false when the hop names types and none of them exists, so no relationship
-// can fill it; an untyped hop returns (nil, true).
-func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.RelationshipPattern) (types []uint32, fillable bool, err error) {
+// hopTypeRoom is the room of the stack buffers the callers of [pagedHopTypes]
+// pass: a hop rarely names more types.
+const hopTypeRoom = 4
+
+// pagedHopTypes resolves the hop's relationship type names to tokens, appended
+// to buf (empty). fillable is false when the hop names types and none of them
+// exists, so no relationship can fill it; an untyped hop returns (nil, true).
+func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.RelationshipPattern, buf []uint32) (types []uint32, fillable bool, err error) {
 	if rel == nil || len(rel.Types) == 0 {
 		return nil, true, nil
 	}
 	ts := ps.PagedTokens()
-	types = make([]uint32, 0, len(rel.Types))
-	for _, name := range rel.Types {
+	types = buf
+	for i, name := range rel.Types {
+		if err := pollNames(ctx, i); err != nil {
+			return nil, false, err
+		}
 		id, ok, err := ts.Lookup(ctx, record.TokenRelType, name)
 		if err != nil {
 			return nil, false, fmt.Errorf("cypher: resolve relationship type %q: %w", name, err)
@@ -94,8 +101,7 @@ func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.Relationsh
 
 // pagedRelPropsMatch reports whether relationship relID carries every property
 // of props with an equal value (openCypher equality: a missing property or a
-// NULL wanted value never matches), as [patternEvaluator.slotPropsMatch] does
-// on the old engine.
+// NULL wanted value never matches).
 func pagedRelPropsMatch(ctx context.Context, ps exec.PagedSource, relID uint64, props expr.MapValue) (bool, error) {
 	r := pagedRead{ps: ps, ctx: ctx}
 	for k, want := range props {
@@ -110,13 +116,13 @@ func pagedRelPropsMatch(ctx context.Context, ps exec.PagedSource, relID uint64, 
 	return true, nil
 }
 
-// pagedVarLenCandidates is [patternEvaluator.varLenCandidates] on the paged
-// engine: it appends to buf every relationship the hop s may cross from cur in
+// pagedVarLenCandidates lists the candidates of one variable-length hop: it appends to buf every relationship the hop s may cross from cur in
 // direction dir — of an accepted type, satisfying the hop's property map and
 // not already on used — reserving each appended candidate in mem first. Every
 // relationship read is charged to the traversal budget.
 func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.PagedSource, mem *memtrack.Local, cur graph.NodeID, s step, dir ast.RelDirection, used relPath, buf []candidateHop) ([]candidateHop, error) {
-	types, fillable, err := pagedHopTypes(ctx, ps, s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, s.rel, typeBuf[:0])
 	if err != nil || !fillable {
 		return buf, err
 	}
@@ -158,7 +164,7 @@ func (pe *patternEvaluator) pagedVarLenCandidates(ctx context.Context, ps exec.P
 	return buf, nil
 }
 
-// pagedHopRelValue is [relValueFromHop] on the paged engine: the record of the
+// pagedHopRelValue is the value of a crossed hop: the record of the
 // relationship the hop crossed, with its stored endpoints, type and properties.
 // A read failure is recorded on the view, which fails the statement; a
 // relationship absent at the snapshot keeps the hop's identity and endpoints.

@@ -29,9 +29,11 @@ func TestCreate_ThenMatch_Rapid(t *testing.T) {
 	t.Parallel()
 
 	rapid.Check(t, func(rt *rapid.T) {
-		n := rapid.IntRange(1, 50).Draw(rt, "n")
+		n := rapid.IntRange(1, 20).Draw(rt, "n")
 
-		g := lpgtest.StringFloat64(t)
+		part := cypher.NewScope(t)
+		defer part.End()
+		g := lpgtest.StringFloat64(part)
 		eng := cypher.NewEngine(g)
 		ctx := context.Background()
 

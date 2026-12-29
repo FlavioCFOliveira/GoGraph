@@ -1,6 +1,10 @@
 package expr
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
 
 // MaxValueDepth bounds how deeply a Cypher value (nested List/Map, or a
 // property map reached through a Node/Relationship/Path) may nest before the
@@ -108,6 +112,35 @@ func ExceedsValueDepth(v Value) bool {
 		}
 		// Scalars (Integer/Float/String/Boolean/Null, temporal/point) are
 		// leaves: nothing to push.
+	}
+	return false
+}
+
+// depthProbeStride returns how many iterations of a reduce with this projection may pass
+// between two calls of [ExceedsValueDepth] on the accumulator: the iterations that nest it
+// ctxIterCheckStride levels deeper at most.
+func depthProbeStride(projection ast.Expression) int {
+	return max(1, ctxIterCheckStride/max(1, ast.ValueNesting(projection)))
+}
+
+// ParameterTooDeep reports whether v, a value of the caller, nests lists and maps deeper
+// than [MaxValueDepth]. It visits the elements of v once and allocates nothing.
+func ParameterTooDeep(v Value) bool { return nestsDeeper(v, MaxValueDepth) }
+
+func nestsDeeper(v Value, levels int) bool {
+	switch x := v.(type) {
+	case ListValue:
+		for _, e := range x {
+			if levels == 0 || nestsDeeper(e, levels-1) {
+				return true
+			}
+		}
+	case MapValue:
+		for _, e := range x {
+			if levels == 0 || nestsDeeper(e, levels-1) {
+				return true
+			}
+		}
 	}
 	return false
 }

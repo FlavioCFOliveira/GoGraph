@@ -279,7 +279,7 @@ func BFSSource[W any](ctx context.Context, s AdjacencySource[W], src graph.NodeI
 				return nil
 			}
 			var gerr error
-			for a := range s.Out(ctx, node) {
+			for a := range (nodeArcs[W]{s: s, ctx: ctx, node: node}).each {
 				if _, seen := visited[a.To]; seen {
 					continue
 				}
@@ -359,7 +359,7 @@ func DFSSource[W any](ctx context.Context, s AdjacencySource[W], src graph.NodeI
 		}
 		buf = buf[:0]
 		var gerr error
-		for a := range s.Out(ctx, top.node) {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: top.node}).each {
 			if gerr = sb.admit(len(buf)+1, &peakB, unitB); gerr != nil {
 				break
 			}

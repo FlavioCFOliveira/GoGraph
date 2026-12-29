@@ -64,7 +64,7 @@ var rebindings3902 = []struct{ statement, used, fresh string }{
 // The clauses of a statement are separated by what its variables hold, not by their names
 // (rmp #3902, #3903).
 func TestConflictsByBinding_3902(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	// run returns the rows of q and the graph it leaves. Each statement has a graph of
 	// its own, so that both scan it in one order.
 	run := func(t *testing.T, q string) string {
@@ -104,6 +104,7 @@ func TestConflictsByBinding_3902(t *testing.T) {
 }
 
 func TestConflictsByBindingValues_3902(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const read = " WITH count(*) AS o MATCH (n) WITH n ORDER BY n.k RETURN collect(n.w)"
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (n) DETACH DELETE n WITH count(*) AS o CREATE (), () WITH count(*) AS o UNWIND [1, 2] AS x CREATE (c) WITH c CALL { MATCH (c) RETURN 1 AS y } RETURN count(*) AS n", want: "8"},

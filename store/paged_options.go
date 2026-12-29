@@ -54,6 +54,7 @@ func pagedOptions[N comparable, W any](opts *Options[N, W], popts *paged.Options
 			return po, false, err
 		}
 	}
+	po.AssertNotCopied = po.AssertNotCopied || opts.AssertNotCopied
 	if po.PageCacheBytes == 0 {
 		sized = true
 		po.PageCacheBytes = defaultPageCacheBytes(0, &po, host)

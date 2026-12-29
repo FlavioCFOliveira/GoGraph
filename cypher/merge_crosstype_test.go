@@ -10,7 +10,7 @@ package cypher_test
 // (1 == 1.0 → true, per Comparison1.feature [9]/[10]/[11]).
 //
 // The fix routes MERGE's property comparison through the same value-equality
-// as the `=` operator (cypher/exec/mergePropValueEquals → expr.Value.Equal),
+// as the `=` operator (expr.Value.Equal),
 // so MERGE now matches across the Integer/Float boundary. These tests pin:
 //   - the cross-type match (no duplicate created);
 //   - the absence of side effects on a pure match (stored kind unchanged);

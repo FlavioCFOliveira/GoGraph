@@ -5,7 +5,6 @@ package exec_test
 // exec_coverage_ext_test.go — targeted tests for low-coverage branches in:
 //   - mergeProps (create_node.go ~13%)
 //   - lpgPropToExprBinding (create_relationship.go ~22%)
-//   - decodeTemporalBinding (create_relationship.go ~29%)
 //   - detachDeletePath (detach_delete.go ~0%)
 //   - DetachDelete.Next (detach_delete.go ~42%)
 //   - CreateRelationship.Next (create_relationship.go ~65%)
@@ -23,6 +22,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/label"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -138,7 +138,7 @@ func TestCreateNode_MergeProps_EmptyDynamic(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// lpgPropToExprBinding and decodeTemporalBinding
+// lpgPropToExprBinding
 //
 // These are exercised via CreateRelationship.Next when the operator has
 // properties. The relationship variable is emitted as a RelationshipValue;
@@ -243,216 +243,65 @@ func TestCreateRelationship_PropBinding_ListType(t *testing.T) {
 	}
 }
 
-// TestCreateRelationship_PropBinding_TemporalDate exercises decodeTemporalBinding
-// for a SOH+0x01-prefixed date string. The RelationshipValue.Properties["d"]
-// must carry a DateValue, not a StringValue.
-func TestCreateRelationship_PropBinding_TemporalDate(t *testing.T) {
+// TestCreateRelationship_PropBinding_Temporal: the relationship that CREATE binds carries a
+// temporal property as the value that was written, and a string that begins with one of the
+// marks of the former text form (0x01 to 0x06) stays that string.
+func TestCreateRelationship_PropBinding_Temporal(t *testing.T) {
 	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "p")
-	dstID := mustAddNode(t, mut, "q")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
+	must := func(v expr.Value, err error) expr.Value {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
 	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
+	date, errDate := expr.ParseDate("2024-03-15")
+	duration, errDuration := expr.ParseDuration("P1Y2M3DT4H5M6S")
+	localDateTime, errLocalDateTime := expr.ParseLocalDateTime("2024-03-15T10:20:30")
+	dateTime, errDateTime := expr.ParseDateTime("2024-03-15T10:20:30+01:00")
+	localTime, errLocalTime := expr.ParseLocalTime("10:20:30")
+	timeOfDay, errTime := expr.ParseTime("10:20:30+01:00")
+	want := map[string]expr.Value{
+		"date":          must(date, errDate),
+		"duration":      must(duration, errDuration),
+		"localdatetime": must(localDateTime, errLocalDateTime),
+		"datetime":      must(dateTime, errDateTime),
+		"localtime":     must(localTime, errLocalTime),
+		"time":          must(timeOfDay, errTime),
+		"marked":        expr.StringValue("\x012024-03-15"),
+	}
+	props := make([]exec.PropEntry, 0, len(want))
+	for key, v := range want {
+		value := lpg.StringValue("\x012024-03-15")
+		if stored, ok := temporalprop.FromExpr(v); ok {
+			value = lpg.TemporalValue(stored)
+		}
+		props = append(props, exec.PropEntry{Key: key, Value: value})
+	}
+
+	mut := newStubMutator()
+	row := exec.Row{
+		expr.IntegerValue(int64(mustAddNode(t, mut, "p"))),
+		expr.IntegerValue(int64(mustAddNode(t, mut, "q"))),
+	}
+	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, map[string]int{"a": 0, "b": 1},
 		newSliceOperator(row), mut)
 	if err != nil {
 		t.Fatalf("NewCreateRelationship: %v", err)
 	}
-
-	// Encode a date as PropString with SOH prefix 0x01 ("date" tag).
-	dateStr := "\x01" + "2024-03-15"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "d", Value: lpg.StringValue(dateStr)},
-		}, nil
-	})
-
+	op.WithPropsEvalFn(func(exec.Row) ([]exec.PropEntry, error) { return props, nil })
 	rows, err := exec.Drain(context.Background(), op)
 	if err != nil {
 		t.Fatalf("Drain: %v", err)
 	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	_, ok := relVal.Properties["d"].(expr.DateValue)
-	if !ok {
-		t.Errorf("d = %T %v, want DateValue", relVal.Properties["d"], relVal.Properties["d"])
+	got := rows[0][2].(expr.RelationshipValue).Properties
+	if len(got) != len(want) {
+		t.Errorf("%d properties, want %d", len(got), len(want))
 	}
-}
-
-// TestCreateRelationship_PropBinding_TemporalDuration exercises the Duration
-// arm (tag 0x06) of decodeTemporalBinding.
-func TestCreateRelationship_PropBinding_TemporalDuration(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "u")
-	dstID := mustAddNode(t, mut, "v")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-
-	// Duration tag is 0x06, body is ISO 8601 duration.
-	durationStr := "\x06" + "P1Y2M3DT4H5M6S"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "dur", Value: lpg.StringValue(durationStr)},
-		}, nil
-	})
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	_, ok := relVal.Properties["dur"].(expr.DurationValue)
-	if !ok {
-		t.Errorf("dur = %T %v, want DurationValue", relVal.Properties["dur"], relVal.Properties["dur"])
-	}
-}
-
-// TestCreateRelationship_PropBinding_TemporalLocalDateTime exercises tag 0x02.
-func TestCreateRelationship_PropBinding_TemporalLocalDateTime(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "e")
-	dstID := mustAddNode(t, mut, "f")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-	ldtStr := "\x02" + "2024-03-15T10:20:30"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "ldt", Value: lpg.StringValue(ldtStr)},
-		}, nil
-	})
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	if _, ok := relVal.Properties["ldt"].(expr.LocalDateTimeValue); !ok {
-		t.Errorf("ldt = %T, want LocalDateTimeValue", relVal.Properties["ldt"])
-	}
-}
-
-// TestCreateRelationship_PropBinding_TemporalDateTime exercises tag 0x03.
-func TestCreateRelationship_PropBinding_TemporalDateTime(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "g")
-	dstID := mustAddNode(t, mut, "h")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-	dtStr := "\x03" + "2024-03-15T10:20:30+01:00"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "dt", Value: lpg.StringValue(dtStr)},
-		}, nil
-	})
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	if _, ok := relVal.Properties["dt"].(expr.DateTimeValue); !ok {
-		t.Errorf("dt = %T, want DateTimeValue", relVal.Properties["dt"])
-	}
-}
-
-// TestCreateRelationship_PropBinding_TemporalLocalTime exercises tag 0x04.
-func TestCreateRelationship_PropBinding_TemporalLocalTime(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "i")
-	dstID := mustAddNode(t, mut, "j")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-	ltStr := "\x04" + "10:20:30"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "lt", Value: lpg.StringValue(ltStr)},
-		}, nil
-	})
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	if _, ok := relVal.Properties["lt"].(expr.LocalTimeValue); !ok {
-		t.Errorf("lt = %T, want LocalTimeValue", relVal.Properties["lt"])
-	}
-}
-
-// TestCreateRelationship_PropBinding_TemporalTime exercises tag 0x05.
-func TestCreateRelationship_PropBinding_TemporalTime(t *testing.T) {
-	t.Parallel()
-	mut := newStubMutator()
-	srcID := mustAddNode(t, mut, "k")
-	dstID := mustAddNode(t, mut, "l")
-
-	schema := map[string]int{"a": 0, "b": 1}
-	row := exec.Row{
-		expr.IntegerValue(int64(srcID)),
-		expr.IntegerValue(int64(dstID)),
-	}
-	op, err := exec.NewCreateRelationship("a", "b", "r", "T", nil, schema,
-		newSliceOperator(row), mut)
-	if err != nil {
-		t.Fatalf("NewCreateRelationship: %v", err)
-	}
-	tStr := "\x05" + "10:20:30+01:00"
-	op.WithPropsEvalFn(func(_ exec.Row) ([]exec.PropEntry, error) {
-		return []exec.PropEntry{
-			{Key: "t", Value: lpg.StringValue(tStr)},
-		}, nil
-	})
-
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
-	}
-	relVal := rows[0][2].(expr.RelationshipValue)
-	if _, ok := relVal.Properties["t"].(expr.TimeValue); !ok {
-		t.Errorf("t = %T, want TimeValue", relVal.Properties["t"])
+	for key, v := range want {
+		if g := got[key]; g == nil || g.Kind() != v.Kind() || g.String() != v.String() {
+			t.Errorf("%s = %T %v, want %T %v", key, g, g, v, v)
+		}
 	}
 }
 

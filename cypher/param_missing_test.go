@@ -30,6 +30,7 @@ func newStorelessEngine(t *testing.T) *cypher.Engine {
 // TestParamMissing_ReturnParam verifies that RETURN $x with no params map
 // returns *sema.ErrParamMissing instead of null.
 func TestParamMissing_ReturnParam(t *testing.T) {
+	t.Parallel()
 	eng := newStorelessEngine(t)
 
 	res, err := eng.Run(context.Background(), "RETURN $x", nil)
@@ -53,6 +54,7 @@ func TestParamMissing_ReturnParam(t *testing.T) {
 // TestParamMissing_WhereParam verifies that a missing $p in a WHERE clause
 // is caught before execution.
 func TestParamMissing_WhereParam(t *testing.T) {
+	t.Parallel()
 	eng := newStorelessEngine(t)
 
 	res, err := eng.Run(context.Background(),
@@ -74,6 +76,7 @@ func TestParamMissing_WhereParam(t *testing.T) {
 // TestParamMissing_PresentParamSucceeds confirms that when the referenced
 // parameter IS supplied the query executes normally.
 func TestParamMissing_PresentParamSucceeds(t *testing.T) {
+	t.Parallel()
 	eng := newStorelessEngine(t)
 
 	params := map[string]expr.Value{"x": expr.IntegerValue(5)}
@@ -99,6 +102,7 @@ func TestParamMissing_PresentParamSucceeds(t *testing.T) {
 // TestParamMissing_PartialParams verifies that $y is reported missing when
 // $x is present but $y is absent.
 func TestParamMissing_PartialParams(t *testing.T) {
+	t.Parallel()
 	eng := newStorelessEngine(t)
 
 	params := map[string]expr.Value{"x": expr.IntegerValue(1)}
@@ -123,6 +127,7 @@ func TestParamMissing_PartialParams(t *testing.T) {
 // TestParamMissing_WriteQuery verifies that a write-only query referencing
 // a missing parameter is also caught.
 func TestParamMissing_WriteQuery(t *testing.T) {
+	t.Parallel()
 	eng := newStorelessEngine(t)
 
 	res, err := eng.RunInTx(context.Background(),

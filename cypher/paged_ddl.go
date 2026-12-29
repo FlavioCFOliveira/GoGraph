@@ -44,7 +44,8 @@ package cypher
 //
 // The schema statements of one engine serialise on Engine.pagedDDL, so a name
 // check, the store call and the catalogue registration form one step against
-// the other schema statements; no reader or writer is excluded. The catalogue
+// the other schema statements; no reader or writer is excluded. The step begins with
+// the schema changes other engines have made (Engine.catchUpPagedSchema). The catalogue
 // mutations themselves run under the schema gate, briefly, as on the in-memory
 // engine.
 //
@@ -67,6 +68,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -267,14 +269,14 @@ func pagedKindOfExec(k exec.ConstraintKind) pagedindex.ConstraintKind {
 // (syncPagedSchema) passes invalidate false: every plan-cache decision that
 // depends on the catalogue is filed under the [index.Manager.CatalogEpoch] it
 // was derived at and re-derived once the epoch advances (rmp #3099, #3329), so
-// a cached plan stays valid across that change, as it did when engines shared
-// one catalogue. A schema statement of this engine passes true.
+// a cached plan stays valid across that change. A schema statement of this engine
+// passes true.
 func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex, invalidate bool) error {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(p.Name); err == nil {
-		// The graph's index manager is shared by every engine over the
-		// graph: another engine registered the descriptor. Record the
-		// definition in this engine's registry, which is its own.
+		// The descriptor is in this engine's index manager already. Every engine
+		// has a manager and a definition registry of its own; here they are made
+		// to agree when the registry lacks the definition.
 		if _, recorded := e.indexDefReg.get(p.Name); !recorded {
 			e.recordPagedIndexDef(p)
 			e.invalidatePlansIf(invalidate)
@@ -284,7 +286,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex, invalidate bool)
 	view := e.g.ReadAt(nil)
 	if p.Entity == ir.EntityRelationship {
 		kind := relKindOfIR(p.Type)
-		if err := idxMgr.CreateIndex(p.Name, newRelIndex(kind, p.Label, p.Property)); err != nil {
+		if err := idxMgr.CreateIndex(p.Name, relprop.New(kind, p.Label, p.Property)); err != nil {
 			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 		}
 		e.recordPagedIndexDef(p)
@@ -338,14 +340,19 @@ func (e *Engine) invalidatePlansIf(invalidate bool) {
 // recordPagedIndexDef records the definition of the index p describes in this
 // engine's index-definition registry.
 func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
+	e.indexDefReg.record(p.Name, indexDefOf(p))
+}
+
+// indexDefOf returns the registry entry of the index p describes. That of a lookup index
+// has no label and no property, as the store has none for it.
+func indexDefOf(p *ir.CreateIndex) indexDefEntry {
 	switch {
+	case p.Entity == ir.EntityRelationship && p.Type == ir.IndexTypeLookup:
+		return indexDefEntry{rel: relKindOfIR(p.Type)}
 	case p.Entity == ir.EntityRelationship:
-		e.recordRelIndexDef(p.Name, relKindOfIR(p.Type), p.Label, p.Property)
-	case p.Type == ir.IndexTypeBSI:
-		e.recordBSIIndexDef(p.Name, p.Label, p.Property)
-	default:
-		e.recordIndexDef(p.Name, p.Type == ir.IndexTypeHash, p.Label, p.Property)
+		return indexDefEntry{rel: relKindOfIR(p.Type), label: p.Label, property: p.Property}
 	}
+	return indexDefEntry{bsi: p.Type == ir.IndexTypeBSI, hash: p.Type == ir.IndexTypeHash, label: p.Label, property: p.Property}
 }
 
 // unregisterPagedIndexCatalogue removes the catalogue entry of index name, with
@@ -355,8 +362,8 @@ func (e *Engine) recordPagedIndexDef(p *ir.CreateIndex) {
 func (e *Engine) unregisterPagedIndexCatalogue(name string, invalidate bool) bool {
 	idxMgr := e.idxMgr
 	if _, err := idxMgr.GetIndex(name); err != nil {
-		// Another engine over the graph dropped the shared descriptor: only
-		// this engine's own definition remains to forget.
+		// This engine's index manager has no descriptor of that name: only a
+		// definition in its registry can remain to forget.
 		if _, recorded := e.indexDefReg.get(name); !recorded {
 			return false
 		}
@@ -382,9 +389,8 @@ func (e *Engine) registerPagedConstraintCatalogue(name, label, prop string, kind
 	if kind == exec.ConstraintUnique {
 		backing := exec.UniqueIndexName(label, prop)
 		if _, err := e.idxMgr.GetIndex(backing); err == nil {
-			// The backing descriptor is in the graph's shared index manager
-			// (another engine over the graph registered it): register this
-			// engine's own constraint entry only.
+			// The backing descriptor is in this engine's index manager already:
+			// only the constraint entry can be missing.
 			if !e.constraintReg.HasUnique(label, prop) {
 				e.constraintReg.RegisterUnique(label, prop, backing)
 				e.constraintReg.SetConstraintName(true, label, prop, name)
@@ -481,6 +487,21 @@ func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float6
 		return nil, err
 	}
 	defer release()
+	// The definition of a CREATE that failed and could not take it back would refuse the
+	// same CREATE now (rmp #4038).
+	if err := pg.DropUnacknowledgedSchema(ctx); err != nil {
+		slog.Default().Warn("cypher: the definition of a failed CREATE is still there", slog.String("error", err.Error()))
+	}
+	if err := e.catchUpPagedSchema(ctx, pg); err != nil {
+		switch plan.(type) {
+		case *ir.DropIndex, *ir.DropConstraint:
+			// A DROP reads the definition from the store, and it may be the one that
+			// cannot be catalogued.
+			slog.Default().Warn("cypher: a DROP goes on with an old planner catalogue", slog.String("error", err.Error()))
+		default:
+			return nil, err
+		}
+	}
 	switch p := plan.(type) {
 	case *ir.CreateIndex:
 		return e.createPagedIndex(ctx, pg, p)
@@ -822,17 +843,18 @@ func (e *Engine) runShowPagedConstraints(ctx context.Context, pg *paged.Graph[st
 // pagedStatisticsCollector returns the statistics collector of a store-backed
 // engine, publishing the store's persisted set into it on the first call
 // ([stats.Store.EnsureLoaded]: one atomic load afterwards). A failed load is
-// counted and retried by the next call; the collector is returned either way,
-// and a lookup it cannot answer makes the planner fall back.
-func (e *Engine) pagedStatisticsCollector(ctx context.Context) *statsCollector {
+// counted, returned and retried by the next call; the collector is returned either
+// way, and a lookup it cannot answer makes the planner fall back.
+func (e *Engine) pagedStatisticsCollector(ctx context.Context) (*statsCollector, error) {
 	if e.pagedStats == nil {
-		return e.statsCollector.Load()
+		return e.statsCollector.Load(), nil
 	}
 	c := e.statsCollectorOrInit()
-	if err := e.pagedStats.EnsureLoaded(ctx, c); err != nil {
+	err := e.pagedStats.EnsureLoaded(ctx, c)
+	if err != nil {
 		cmetrics.IncCounter("cypher.stats.paged.load_errors", 1)
 	}
-	return c
+	return c, err
 }
 
 // refreshPagedStatistics rebuilds the statistics of a store-backed engine from

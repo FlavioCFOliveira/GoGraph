@@ -53,7 +53,7 @@
 //     never observe keys out of order or a torn value; the final tree equals
 //     the writer's model.
 //
-// Every row ends by closing the store and running internal/testfw/storecheck
+// Every row ends by closing the store and running internal/storecheck
 // at level 2 (LevelStructure), which must report zero findings.
 //
 // The user trees are index trees the store creates through

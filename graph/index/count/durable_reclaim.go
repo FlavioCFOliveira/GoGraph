@@ -8,7 +8,7 @@ import (
 
 // Reader-safe reuse of delta-log chunks (task 3530, decision D628).
 //
-// A chunk dropped from a stripe's view by [Counts.trimLocked] may still be in
+// A chunk dropped from a stripe's view by [stripe.trimLocked] may still be in
 // use: [Counts.Count] and [Counts.foldCell] read views without the stripe's
 // mutex, so a reader that loaded the previous view can still be summing the
 // dropped chunk. Resetting the chunk under that reader would make it miss
@@ -23,7 +23,7 @@ import (
 //   - a reader [chunkReclaimer.pin]s before it loads a view and unpins after
 //     its last chunk read. To pin, it reads the epoch e and increments the
 //     counter of parity e&1 in its per-P slot;
-//   - [Counts.trimLocked] unlinks chunks by publishing a new view, THEN reads
+//   - [stripe.trimLocked] unlinks chunks by publishing a new view, THEN reads
 //     the epoch t and retires the chunks tagged t;
 //   - the epoch advances from e to e+1 only when every slot's counter of
 //     parity (e+1)&1 is zero ([chunkReclaimer.tryAdvance]). It is a
@@ -177,6 +177,9 @@ func (r *chunkReclaimer) retireAt(s int, chunks []*chunk) {
 	// before calling retire) and under mu, so tags stay non-decreasing.
 	tag := r.epoch.Load()
 	for _, c := range chunks {
+		if len(c.e) != chunkEntries {
+			continue // one of the first chunks of a stripe, too small to serve again
+		}
 		if p.n == poolChunks {
 			break
 		}
@@ -214,7 +217,7 @@ func (r *chunkReclaimer) getAt(s int) *chunk {
 	}
 	p.allocated++
 	p.mu.Unlock()
-	return new(chunk)
+	return newChunk()
 }
 
 // counts returns the chunks served from the pools and the chunks allocated.

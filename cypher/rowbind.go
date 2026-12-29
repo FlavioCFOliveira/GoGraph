@@ -1,7 +1,9 @@
 package cypher
 
 import (
+	"cmp"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -160,7 +162,7 @@ type bindMeta struct {
 // those maps carried, and its entry in the closure's scalar-use analysis.
 //
 // The variable's position in the walk is also its slot in the [expr.RowContext]
-// the plan builds: [rowBindPlan.layout] names slot i after vars[i].name, so the
+// the plan builds: the plan's row schema names slot i after vars[i].name, so the
 // per-row path stores by index and never by name (rmp #2876).
 type boundVar struct {
 	name string
@@ -294,21 +296,18 @@ func (m *bindMeta) equal(o *bindMeta) bool {
 		m.vleRel.equal(&o.vleRel) && m.edge.equal(&o.edge)
 }
 
-// owned returns a copy of m whose slices share no backing array with the build
-// maps it was read from (rmp #3338). A program is published to the plan-cache
+// owned returns a copy of m whose steps and segments share no backing array with the
+// build maps it was read from (rmp #3338). A program is published to the plan-cache
 // entry's memo and read by later executions, while the build that resolved it
 // goes on rewriting its maps — the Apply-arm rebase shifts pathVarChain steps in
-// place (hash_join_plan.go) — so the program must own what it reads.
+// place (hash_join_plan.go) — so the program must own what it reads. The lists of
+// relationship types are shared: they are those of the plan, which nothing changes, and a
+// copy for every item of a projection grows with the items times the types (rmp #4048).
 func (m *bindMeta) owned() bindMeta {
 	c := *m
 	c.chain.steps = slices.Clone(c.chain.steps)
 	c.path.segments = slices.Clone(c.path.segments)
-	for i := range c.path.segments {
-		c.path.segments[i].acceptedTypes = slices.Clone(c.path.segments[i].acceptedTypes)
-	}
 	c.path.leadingSteps = slices.Clone(c.path.leadingSteps)
-	c.vleRel.acceptedTypes = slices.Clone(c.vleRel.acceptedTypes)
-	c.edge.acceptedTypes = slices.Clone(c.edge.acceptedTypes)
 	return c
 }
 
@@ -426,6 +425,9 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 // by [bindProgram.reusableFor], never by the key alone.
 func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], scalarUse map[string]*nodeScalarUse) *rowBindPlan {
 	p := bopts.allocBindPlan()
+	if scalarUse != nil && len(rs.walk) > pruneColumnsMin && len(scalarUse) < len(rs.walk) {
+		rs = rs.only(scalarUse)
+	}
 	p.rs, p.bopts, p.g, p.scalarUse, p.gated = rs, bopts, g, scalarUse, scalarUse != nil
 	if bopts != nil {
 		if bopts.layoutMemo != nil {
@@ -435,6 +437,22 @@ func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadVie
 		bopts.pendingBindPlans = p
 	}
 	return p
+}
+
+// only returns the part of rs with the names of use. A gated plan reads no other, and each
+// item of a projection has a plan: a layout of the whole row for every one of them grows
+// with the items times the columns (rmp #4048).
+func (rs rowSchema) only(use map[string]*nodeScalarUse) rowSchema {
+	walk := make(schemaWalk, 0, len(use))
+	for name := range use {
+		if col, ok := rs.cols[name]; ok {
+			walk = append(walk, schemaBinding{name: name, col: col})
+		}
+	}
+	slices.SortFunc(walk, func(a, b schemaBinding) int {
+		return cmp.Or(a.col-b.col, strings.Compare(a.name, b.name))
+	})
+	return rowSchema{cols: rs.cols, walk: walk, width: len(walk)}
 }
 
 // allocBindPlan returns a zero [rowBindPlan] for this build (rmp #3345).
@@ -488,7 +506,7 @@ func (b *buildOpts) allocBindPlan() *rowBindPlan {
 // it does not spell — yields the ungated plan, exactly as before.
 //
 // A named variable is loaded exactly as the ungated plan loads it, because
-// [populateRowCtx], [relLazyRoute] and [buildEdgeProps] treat a needsWholeNode use
+// [populateRowCtx] treats a needsWholeNode use
 // as no use at all; the plan differs only by the variables it omits, which the
 // expression cannot read. Its contexts are always built on fresh slots (see
 // [rowBindPlan.fresh]).

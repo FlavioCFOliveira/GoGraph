@@ -110,10 +110,8 @@ func newNumericDiffEngine(t *testing.T, n int, disableSeek bool) *cypher.Engine 
 // assertNumericIdentical runs q (with optional params) with the seek enabled
 // and disabled and asserts the result multisets are identical. runRows /
 // renderValue live in range_seek_differential_test.go.
-func assertNumericIdentical(t *testing.T, n int, q string, params map[string]expr.Value, ordered bool) {
+func assertNumericIdentical(t *testing.T, engOn, engOff *cypher.Engine, q string, params map[string]expr.Value, ordered bool) {
 	t.Helper()
-	engOn := newNumericDiffEngine(t, n, false)
-	engOff := newNumericDiffEngine(t, n, true)
 	got := runRowsP(t, engOn, q, params)
 	want := runRowsP(t, engOff, q, params)
 	if !ordered {
@@ -179,11 +177,12 @@ func TestRangeSeekNumericDifferential(t *testing.T) {
 		// Equality-to-NaN-style trap: a comparison can never select the NaN row.
 		{"nan_never_returned", `MATCH (p:Person) WHERE p.age > 0 AND p.age < 2 RETURN p.age`, false},
 	}
+	engOn, engOff := newNumericDiffEngine(t, n, false), newNumericDiffEngine(t, n, true) // only read
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertNumericIdentical(t, n, tc.query, nil, tc.ordered)
+			assertNumericIdentical(t, engOn, engOff, tc.query, nil, tc.ordered)
 		})
 	}
 }
@@ -221,11 +220,12 @@ func TestRangeSeekNumericParam(t *testing.T) {
 			map[string]expr.Value{"max": expr.IntegerValue(25)},
 		},
 	}
+	engOn, engOff := newNumericDiffEngine(t, n, false), newNumericDiffEngine(t, n, true) // only read
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assertNumericIdentical(t, n, tc.query, tc.params, false)
+			assertNumericIdentical(t, engOn, engOff, tc.query, tc.params, false)
 		})
 	}
 }

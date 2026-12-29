@@ -69,6 +69,7 @@ func planVarsByWalk(p ir.LogicalPlan, out map[string]bool) {
 
 func TestReorderSitesMatchWalks_3800(t *testing.T) {
 	e := testfw.Begin(t)
+	e.Parallel()
 	scenarios, err := tck.LoadScenarios()
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +151,7 @@ func (c *doneAfter) Err() error {
 }
 
 func TestCompilationStopsWhenContextIsDone_3800(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := NewEngine(lpgtest.StringFloat64(t))
 	const clauses = 3000
 	q := strings.Repeat("MATCH (x) ", clauses) + "RETURN 1"
@@ -195,14 +196,14 @@ func TestCompilationStopsWhenContextIsDone_3800(t *testing.T) {
 // TestPlanBuildStopsWhenContextIsDone_3800 cancels a cached statement while its
 // operators are built, on the read and on the write path.
 func TestPlanBuildStopsWhenContextIsDone_3800(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const clauses = 1000
 	for name, q := range map[string]string{
 		"read":  strings.Repeat("MATCH (x) ", clauses) + "RETURN 1 AS r",
 		"write": strings.Repeat("CREATE () ", clauses),
 	} {
 		t.Run(name, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			entry, _, err := NewEngine(lpgtest.StringFloat64(t)).parseAndAnalyse(q)
 			if err != nil {
 				t.Fatal(err)

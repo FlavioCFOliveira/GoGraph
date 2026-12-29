@@ -262,12 +262,18 @@ func (g *gen) intValue() int64 {
 	if g.adv() {
 		return randgen.Int64(g.r, math.MinInt64, math.MaxInt64)
 	}
+	if !g.rich() && g.r.IntN(edgeOneIn) == 0 {
+		return edgeInt(g.r)
+	}
 	return randgen.Int64(g.r, -1000, 1000)
 }
 
 func (g *gen) floatValue() float64 {
 	if g.adv() {
 		return randgen.Float64(g.r, math.Inf(-1), math.Inf(1))
+	}
+	if !g.rich() && g.r.IntN(edgeOneIn) == 0 {
+		return edgeFloat(g.r)
 	}
 	return randgen.Float64(g.r, -1000, 1000)
 }
@@ -557,9 +563,88 @@ func (g *gen) binary(l, op, r string) string {
 	return "(" + l + " " + op + " " + r + ")"
 }
 
+// nearStored returns a comparison of a property with a value stored under its key or the
+// next one to it, of the same kind of number or of the other: the boundary at which two
+// implementations of one comparison differ, if they do.
+func (g *gen) nearStored() (string, bool) {
+	e, ok := g.entityVar()
+	if !ok {
+		return "", false
+	}
+	pk := g.propKey()
+	if len(pk.Samples) == 0 {
+		return "", false
+	}
+	l, ok := g.nearLit(pk.Samples[g.r.IntN(len(pk.Samples))])
+	if !ok {
+		return "", false
+	}
+	p := e.name + "." + g.tok(pk.Name)
+	switch g.r.IntN(8) {
+	case 0:
+		return g.binary(p, "IN", "["+l+"]"), true
+	case 1:
+		return g.binary(l, compareOps[g.r.IntN(len(compareOps))], p), true
+	}
+	return g.binary(p, compareOps[g.r.IntN(len(compareOps))], l), true
+}
+
+// nearLit returns the literal of v or of a neighbour of v, and false for a value that
+// has none.
+func (g *gen) nearLit(v value.PropertyValue) (string, bool) {
+	number := func(i int64, f float64, isInt bool) string {
+		if isInt {
+			if i < 0 {
+				g.ops++
+			}
+			return intLit(i)
+		}
+		if math.Signbit(f) {
+			g.ops++
+		}
+		return floatLit(f)
+	}
+	d := int64(g.r.IntN(3) - 1)
+	switch v.Kind() {
+	case value.PropInt64:
+		i, _ := v.Int64()
+		if g.chance(50) {
+			return number(0, float64(i)+float64(d), false), true
+		}
+		if d > 0 && i == math.MaxInt64 || d < 0 && i == math.MinInt64 {
+			d = 0
+		}
+		return number(i+d, 0, true), true
+	case value.PropFloat64:
+		f, _ := v.Float64()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", false // no literal: Fragment has no division
+		}
+		if g.chance(50) && f >= -(1<<62) && f <= 1<<62 {
+			return number(int64(f)+d, 0, true), true
+		}
+		return number(0, math.Nextafter(f, f+float64(d)), false), true
+	case value.PropString:
+		s, _ := v.String()
+		if d > 0 {
+			s += "a"
+		}
+		return quoteString(s), true
+	case value.PropBool:
+		b, _ := v.Bool()
+		return strconv.FormatBool(b), true
+	}
+	return "", false
+}
+
 var compareOps = []string{"=", "<>", "<", "<=", ">", ">="}
 
 func (g *gen) boolExpr(d int) string {
+	if g.chance(25) {
+		if e, ok := g.nearStored(); ok {
+			return e
+		}
+	}
 	n := 5
 	if g.rich() {
 		n = 9
@@ -570,7 +655,16 @@ func (g *gen) boolExpr(d int) string {
 		if g.rich() && g.chance(10) {
 			kc = kTemporal
 		}
-		return g.binary(g.expr(kc, d-1), compareOps[g.r.IntN(len(compareOps))], g.expr(kc, d-1))
+		other := kc
+		if g.chance(40) { // a number against one of the other kind
+			switch kc {
+			case kInt:
+				other = kFloat
+			case kFloat:
+				other = kInt
+			}
+		}
+		return g.binary(g.expr(kc, d-1), compareOps[g.r.IntN(len(compareOps))], g.expr(other, d-1))
 	case 2:
 		return g.binary(g.expr(kBool, d-1), []string{"AND", "OR", "XOR"}[g.r.IntN(3)], g.expr(kBool, d-1))
 	case 3:
@@ -917,6 +1011,11 @@ func (g *gen) node(m patMode, first, single bool) string {
 // patValue returns a literal or parameter for a pattern property map, of a
 // kind the key holds.
 func (g *gen) patValue(pk PropKey) string {
+	if len(pk.Samples) > 0 && g.chance(40) {
+		if l, ok := g.nearLit(pk.Samples[g.r.IntN(len(pk.Samples))]); ok {
+			return l
+		}
+	}
 	k := g.litKind(g.keyKind(pk))
 	if paramable(k) && g.chance(25) {
 		return g.param(k)

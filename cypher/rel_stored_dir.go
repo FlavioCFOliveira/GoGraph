@@ -6,7 +6,7 @@ package cypher
 // # The cost this removes
 //
 // [exec.Expand] emits (src, edge, dst) in TRAVERSAL order and keeps no
-// direction flag, so [relStoredInverted] had to recover the stored orientation
+// direction flag, so the engine had to recover the stored orientation
 // from the graph itself, once per row, for every bound relationship. On
 // examples/26_social_scale_bench at its default 50 000 users that recovery was
 // 20.11s of a 118.05s CPU profile (17.04%), and 19.59s of it was two
@@ -29,8 +29,8 @@ package cypher
 //     pair too, and is strictly stronger than what the topology ladder could
 //     conclude there: the reverse adjacency cannot contain the forward member
 //     of the pair, so no probe is needed to tell the two apart.
-//   - DirBoth walks BOTH, so the orientation is genuinely per row and stays on
-//     [relStoredInverted]. That is rmp #2504's reciprocal-pair surface.
+//   - DirBoth walks BOTH, so the orientation is genuinely per row and stays with
+//     the per-row recovery. That is rmp #2504's reciprocal-pair surface.
 //
 // The direction is read from the [ir.Expand] node at the registration site, NOT
 // from the query text: [mirrorAnchorSite] re-roots a written-forward hop onto
@@ -65,14 +65,14 @@ import (
 // relDirUnresolved is the [edgeVarInfo.dir] sentinel meaning "the plan did not
 // resolve this relationship variable's stored orientation" — the zero value, so
 // an edgeVarInfo built without setting dir (a hand-built test row, a future
-// producer that forgets) falls through to [relStoredInverted] and is SLOW rather
+// producer that forgets) falls through to the per-row recovery and is SLOW rather
 // than WRONG. That is the whole reason the sentinel is the zero value and the
 // resolved directions are not.
 const relDirUnresolved = exec.Direction(0)
 
 // relDirPlanDisabled turns the plan-time orientation off for the plans built
-// while it is set, leaving every bound relationship on the [relStoredInverted]
-// ladder.
+// while it is set, leaving every bound relationship on the per-row
+// recovery.
 //
 // It exists for MEASUREMENT and FALSIFICATION, not for tuning, and mirrors
 // [projFusionDisabled]: it is what lets one process run both arms of an
@@ -147,7 +147,7 @@ func demoteRelDirOnDisagreement(info, prev *edgeVarInfo) edgeVarInfo {
 
 // relDirColDisabled turns the undirected hop's fourth stored-direction COLUMN
 // off for the plans built while it is set, leaving an undirected hop on the
-// [relStoredInverted] ladder. It is the second measurement seam, independent of
+// per-row recovery. It is the second measurement seam, independent of
 // [relDirPlanDisabled] so the two halves of rmp #2864 can be measured apart:
 // the plan-time half answers a DIRECTED hop, and this column answers an
 // UNDIRECTED one, and each has to justify itself on its own numbers.

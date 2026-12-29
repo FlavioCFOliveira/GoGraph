@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
 // Kind names one operation a wrapper observes.
@@ -814,6 +816,16 @@ func (c *Controller) quotaLocked(r *req) (fit int, full bool) {
 	return int(min(max(limit-r.off, 0), int64(r.n))), true
 }
 
+// roomFor returns ENOSPC when the quota does not let the file at path grow to end.
+func (c *Controller) roomFor(path string, end int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if q := c.cfg.DiskQuota; q > 0 && end-c.sizes[path] > q-c.used {
+		return &os.PathError{Op: "fallocate", Path: path, Err: syscall.ENOSPC}
+	}
+	return nil
+}
+
 // growLocked raises the size of path to end when it is larger.
 func (c *Controller) growLocked(path string, end int64) {
 	if size := c.sizes[path]; end > size {
@@ -909,10 +921,13 @@ func (c *Controller) synced(h *handle) {
 	c.sealed[h.path] = true
 }
 
-// checkPageZero records a violation when a write at off of length n touches
-// the sealed page 0 of a data file.
+// checkPageZero records a violation when a write at off of length n touches the sealed
+// page 0 of a data file outside the two blocks of its checkpoint stamps.
 func (c *Controller) checkPageZero(h *handle, op Op, off int64, n int, pageSize int64) {
 	if !c.cfg.CheckPageZero || !h.data || n == 0 || off >= pageSize {
+		return
+	}
+	if off >= pagefile.HeaderBlockBytes && off+int64(n) <= pagefile.HeaderBlockBytes+2*pagefile.StampBlockBytes {
 		return
 	}
 	c.mu.Lock()

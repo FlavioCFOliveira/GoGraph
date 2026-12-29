@@ -84,6 +84,7 @@ func countQ(t *testing.T, ctx context.Context, eng *cypher.Engine, q string) int
 // :Acct violates NOT NULL(Acct.email). Before the fix T1 saw T2's uncommitted 'x',
 // accepted, and left a durable violation behind after T2's rollback.
 func TestConstraint_NotNullCheck_IgnoresUncommittedWrites(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 
@@ -163,6 +164,7 @@ func TestConstraint_NotNullCheck_IgnoresUncommittedWrites(t *testing.T) {
 // simply ignored unpublished versions would break this — the check must resolve
 // through the transaction's OWN id, seeing its own writes and nobody else's.
 func TestConstraint_NotNullCheck_SeesItsOwnWrites(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	ctx := context.Background()
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -109,9 +111,12 @@ func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ ui
 // version the transaction sees written (its own uncommitted CREATE
 // included), 0 for a definition without one; false when id has no entry.
 func (t *Tx[N, W]) SchemaTree(ctx context.Context, id uint32) (uint32, bool, error) {
+	if t.done.Load() {
+		return 0, false, ErrTxDone
+	}
 	v, ok, err := t.g.c.Schema.Head(ctx, id)
 	if err != nil || !ok {
-		return 0, false, err
+		return 0, false, storeerr.Map(err)
 	}
 	return v.Def.TreeID, true, nil
 }
@@ -183,7 +188,7 @@ func (t *Tx[N, W]) DropSchema(ctx context.Context, id uint32) (err error) {
 func (t *Tx[N, W]) unapplyDrops() {
 	for i := range t.schema {
 		if t.schema[i].drop {
-			unapplySchema(t.g.c, &t.schema[i].def)
+			t.g.unregister(&t.schema[i].def)
 		}
 	}
 }
@@ -199,6 +204,14 @@ func (t *Tx[N, W]) unapplyDrops() {
 func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 	var errs []error
 	c := t.g.c
+	// register runs f for a definition the transaction created, unless another one has
+	// dropped it since the publication: it finds nothing to remove then, and the
+	// definition would stay registered for good.
+	register := func(def *record.SchemaDef, f func() error) {
+		if _, err := t.g.register(def.ID, f); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, ch := range t.schema {
 		switch {
 		case ch.drop:
@@ -210,27 +223,37 @@ func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 					c.Indexes.MarkOnline(ch.def.TreeID, ts)
 				}
 			case record.SchemaFailed:
-				unapplySchema(c, &ch.def)
+				t.g.unregister(&ch.def)
 			}
 		case ch.def.Kind == record.SchemaConstraint:
-			if ch.def.State == record.SchemaPopulating {
-				// Register the backing tree first, as populating: Add's own
-				// Register then returns it unchanged, and no reader seeks
-				// the index before its validation ends.
-				if pd, ok := treeDefOf(&ch.def); ok {
-					if _, err := c.Indexes.RegisterPopulating(ctx, pd); err != nil {
-						errs = append(errs, fmt.Errorf("paged: register backing index of constraint %q: %w", ch.def.Name, err))
-						continue
-					}
+			// The tree is opened outside enterMu. It is there: the snapshot of this
+			// transaction, still open, is older than any drop.
+			var tree *btree.Tree
+			pd, hasTree := treeDefOf(&ch.def)
+			if hasTree && ch.def.State == record.SchemaPopulating {
+				var err error
+				if tree, err = c.Indexes.OpenTree(ctx, pd); err != nil {
+					errs = append(errs, fmt.Errorf("paged: open backing index of constraint %q: %w", ch.def.Name, err))
+					t.g.leave(ch.def.ID)
+					continue
 				}
 			}
-			if _, err := c.Constraints.Add(ctx, ch.def); err != nil {
-				errs = append(errs, fmt.Errorf("paged: put constraint %q in force: %w", ch.def.Name, err))
-			}
+			register(&ch.def, func() error {
+				if tree != nil {
+					// Register the backing tree first, as populating: Add's own
+					// Register then returns it unchanged, and no reader seeks
+					// the index before its validation ends.
+					if _, err := c.Indexes.EnrolPopulating(pd, tree); err != nil {
+						return fmt.Errorf("paged: register backing index of constraint %q: %w", ch.def.Name, err)
+					}
+				}
+				if _, err := c.Constraints.Add(ctx, ch.def); err != nil {
+					return fmt.Errorf("paged: put constraint %q in force: %w", ch.def.Name, err)
+				}
+				return nil
+			})
 		case ch.def.State == record.SchemaOnline:
-			if err := registerIndex(ctx, c.Indexes, ch.def); err != nil {
-				errs = append(errs, err)
-			}
+			register(&ch.def, func() error { return registerIndex(ctx, c.Indexes, ch.def) })
 		}
 	}
 	if len(t.schema) > 0 {
@@ -240,6 +263,73 @@ func (t *Tx[N, W]) applySchema(ctx context.Context, ts uint64) error {
 	}
 	t.schema = t.schema[:0]
 	return errors.Join(errs...)
+}
+
+// enter notes that definition id is on its way into the registries. The caller calls it
+// before another transaction can drop the definition, or before it checks that the
+// definition is still there, and later [Graph.register] or [Graph.leave].
+func (g *Graph[N, W]) enter(id uint32) {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	if g.entering == nil {
+		g.entering = make(map[uint32]struct{})
+	}
+	g.entering[id] = struct{}{}
+}
+
+// leave forgets the note of enter.
+func (g *Graph[N, W]) leave(id uint32) {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	delete(g.entering, id)
+}
+
+// isEntering reports whether the note of enter stands: no transaction has dropped definition
+// id. A caller that took a snapshot before it asks may use the definition's tree until it
+// releases that snapshot: a drop commits after the snapshot then, so purge keeps the tree.
+func (g *Graph[N, W]) isEntering(id uint32) bool {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	_, ok := g.entering[id]
+	return ok
+}
+
+// errDropped is the error of a build whose definition id was dropped meanwhile.
+func errDropped(id uint32) error {
+	return fmt.Errorf("%w: schema id %d was dropped during its build", record.ErrSchemaNotFound, id)
+}
+
+// register runs f, which puts definition id into the registries and waits for nothing, unless a transaction
+// dropped the definition since enter; it reports whether f ran. Schema ids are never used
+// again, so a note is that of this definition.
+func (g *Graph[N, W]) register(id uint32, f func() error) (bool, error) {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	if _, ok := g.entering[id]; !ok {
+		return false, nil
+	}
+	delete(g.entering, id)
+	return true, f()
+}
+
+// unregister takes definition def, dropped or failed, out of the registries, and keeps one
+// that is on its way from coming in.
+func (g *Graph[N, W]) unregister(def *record.SchemaDef) {
+	g.enterMu.Lock()
+	defer g.enterMu.Unlock()
+	delete(g.entering, def.ID)
+	unapplySchema(g.c, def)
+}
+
+// enterCreated notes the definitions the transaction created and [Tx.applySchema] will
+// register, before the commit is published.
+func (t *Tx[N, W]) enterCreated() {
+	for i := range t.schema {
+		ch := &t.schema[i]
+		if !ch.drop && !ch.state && (ch.def.Kind == record.SchemaConstraint || ch.def.State == record.SchemaOnline) {
+			t.g.enter(ch.def.ID)
+		}
+	}
 }
 
 // unapplySchema takes definition def out of the registries: a constraint out

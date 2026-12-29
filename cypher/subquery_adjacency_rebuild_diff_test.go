@@ -45,6 +45,7 @@ func buildRebuildFixture(tb testing.TB, n int) *lpg.Graph[string, float64] {
 // adjacency the answer is 0; read freshly it is the node count — an oracle
 // whose two outcomes cannot be confused.
 func TestSubqueryAdjacencyRebuild_WritePathStaysUncached(t *testing.T) {
+	t.Parallel()
 	const n = 4
 	ctx := context.Background()
 	want := fmt.Sprintf("map[c:%d]", n)

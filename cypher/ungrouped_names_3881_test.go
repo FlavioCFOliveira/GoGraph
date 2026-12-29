@@ -14,7 +14,7 @@ import (
 )
 
 func TestUngroupedNames_3881(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	// The node with k = 1 has two outgoing relationships, the one with k = 2 has one.
 	eng := deletedRelEngine(t, "CREATE (a {k: 1, j: 5})-[:R]->(b {k: 2, j: 5}), (b)-[:S]->(a), (a)-[:S]->(b)")
 
@@ -77,7 +77,7 @@ func TestUngroupedNames_3881(t *testing.T) {
 	}
 	for _, cl := range clauses {
 		t.Run(cl.text, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, c := range constructs {
 				stmt := strings.Replace(cl.text, "#", c.text, 1)
 				if cl.groups == groupsNothing || cl.groups == groupsProperty && c.node {
@@ -115,7 +115,7 @@ func checkUngrouped(t *testing.T, stmt string, run func() (string, error)) {
 // TestOwnNamesBesideAggregate_3881 covers the variables that are no reference to the row:
 // those the construct binds, and those inside the aggregate.
 func TestOwnNamesBesideAggregate_3881(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, c := range [][2]string{
 		{"MATCH (a) RETURN size([a IN [1, 2] | a + 1]) + count(*) AS c", "Integer 4"},
@@ -134,7 +134,7 @@ func TestOwnNamesBesideAggregate_3881(t *testing.T) {
 		{"WITH {b: {c: 3, d: 4}} AS a RETURN a.b.c AS x, a.b AS y, COUNT { MATCH (m) WHERE m.k < a.b.d } + count(*) AS c", "Integer 3|{c=Integer 3,d=Integer 4}|Integer 3"},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkShapes(t, eng, c[0], c[1])
 		})
 	}
@@ -146,7 +146,7 @@ func TestOwnNamesBesideAggregate_3881(t *testing.T) {
 		"MATCH (a) RETURN a.k AS k, COUNT { MATCH (m) WHERE m.k = a.k AND m.k = a.j } + count(*) AS c",
 	} {
 		t.Run(stmt, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkUngrouped(t, stmt, func() (string, error) { return namedRows(eng, stmt, true) })
 		})
 	}

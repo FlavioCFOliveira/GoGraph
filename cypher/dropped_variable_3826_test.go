@@ -18,7 +18,7 @@ import (
 const droppedGraph = "CREATE (a:A {k: 1})-[:R]->(b:B {k: 2}), (b)-[:S]->(a)"
 
 func TestDroppedVariableIsNewVariable_3826(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	cases := []struct {
 		name, setup, query string // # is the reused name; setup runs before query
 		want               string // the one value the query returns

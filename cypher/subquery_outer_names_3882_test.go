@@ -15,7 +15,7 @@ import (
 )
 
 func TestSubqueryOuterNames_3882(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "CREATE (a:A {k: 1, j: 7})-[:R]->(b:B {k: 2, j: 7}), (b)-[:S]->(a)")
 	mids := []struct {
 		text string
@@ -58,7 +58,7 @@ func TestSubqueryOuterNames_3882(t *testing.T) {
 	}
 	for _, mid := range mids {
 		t.Run(mid.text, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for _, use := range uses {
 				body := "{ MATCH (m) " + mid.text + " " + use.text + " }"
 				var lists, counts, exists, kept, lost []string
@@ -100,7 +100,7 @@ func TestSubqueryOuterNames_3882(t *testing.T) {
 // UNION, nested bodies, the ORDER BY of a RETURN that collapses rows, and what stays as it
 // was: a variable of the body that its WITH dropped, and the scope of a CALL.
 func TestSubqueryOuterKinds_3882(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, c := range [][2]string{
 		{"MATCH (a:A) RETURN COUNT { MATCH (m) WITH m AS q MATCH (a) RETURN 1 AS z } AS k", "Integer 2"},
@@ -126,7 +126,7 @@ func TestSubqueryOuterKinds_3882(t *testing.T) {
 		{"MATCH (a:A) RETURN COLLECT { MATCH (m) WITH m CALL { WITH a WITH a.k AS q MATCH (a) RETURN count(a) AS c } RETURN c }", "list Integer 2,Integer 2"},
 	} {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			checkShapes(t, eng, c[0], c[1])
 		})
 	}
@@ -135,7 +135,7 @@ func TestSubqueryOuterKinds_3882(t *testing.T) {
 // TestSubqueryShadowing_3882 pins that no clause of a body binds an outer name again, and
 // that what only looks like it is accepted.
 func TestSubqueryShadowing_3882(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, namesSetup)
 	for _, body := range []string{
 		"MATCH (m) WITH m AS a RETURN 1 AS z",

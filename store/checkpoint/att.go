@@ -35,7 +35,10 @@ import (
 // effect is in the captured entry; a record appended after starts at or above
 // it, and recovery applies it on top of the entry (§15.7 step 3). The append
 // under the latch is O(1) and never does I/O (3390 C6), so the latch is a leaf
-// held for a bounded number of instructions.
+// held for a bounded number of instructions. The one exception is a COMMIT
+// record above half of the WAL buffer: its append writes the record, up to
+// 16 MiB, to the log under the latch. That write waits for no latch, so the
+// order holds; the other streams of the shard, and a capture, wait for it.
 
 // DefaultATTShards is the shard count of an [ATT] when [NewATT] is given 0.
 // Sixty-four shards keep 1 024 concurrent writers at 16 per latch on average,
@@ -106,7 +109,8 @@ func (a *ATT) Shards() int { return a.n }
 // Latch locks the shard serving txid's stream and returns it. The caller holds
 // it across the WAL append that changes the transaction's undo chain and
 // releases it with [ATTShard.Unlock]. It blocks only behind another holder of
-// the same shard, which holds it for a bounded, I/O-free section.
+// the same shard, which holds it for a bounded section, free of I/O except for
+// the append of a very large COMMIT record (see the file comment).
 func (a *ATT) Latch(txid uint64) ATTShard {
 	i := mvcc.TxIDStream(txid) % a.n
 	a.shards[i].mu.Lock()

@@ -61,5 +61,11 @@ func dataSync(f WALFile) error {
 		// Sync, which surfaces the same error os.File would report.
 		return osf.Sync()
 	}
-	return unix.Fdatasync(fd)
+	for {
+		// A signal may interrupt the call before it starts. os.File.Sync retries it
+		// for fsync(2); an error here would stop the store (rmp #3994).
+		if err := unix.Fdatasync(fd); err != unix.EINTR {
+			return err
+		}
+	}
 }

@@ -1,6 +1,10 @@
 package index
 
-import "context"
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+)
 
 // populate.go — the populating state of a property index (sprint 382 task
 // 3444; docs/storage-format-v1.md §12.3 state POPULATING; decision D25).
@@ -23,6 +27,12 @@ import "context"
 // not), as Register does.
 func (x *Indexes) RegisterPopulating(ctx context.Context, def PropDef) (*PropIndex, error) {
 	return x.register(ctx, def, true)
+}
+
+// EnrolPopulating is [Indexes.RegisterPopulating] over tree t, which [Indexes.OpenTree] opened
+// for def. It waits for nothing.
+func (x *Indexes) EnrolPopulating(def PropDef, t *btree.Tree) (*PropIndex, error) {
+	return x.enrol(def, t, true)
 }
 
 // MarkOnline clears the populating mark of registered index treeID, recording

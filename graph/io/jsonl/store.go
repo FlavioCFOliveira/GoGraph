@@ -26,11 +26,21 @@ var (
 	// ErrUnsupportedWeight reports a store whose weights cannot be decoded
 	// with the graph's weight codec (a weight encoding without a codec).
 	ErrUnsupportedWeight = storeio.ErrUnsupportedWeight
+	// ErrGeneratedKey reports a node key that Cypher generated and that already names another
+	// node, of the store or, except in CSV, of the same input. Nothing was imported.
+	ErrGeneratedKey = storeio.ErrGeneratedKey
+	// ErrLossy reports an export that would leave out a part of the graph; its text names
+	// the part. Nothing was written.
+	ErrLossy = storeio.ErrLossy
 )
 
-// WriteStore streams every node and relationship of the paged store g to w
+// WriteStore streams the node keys, relationships and weights of the paged store g to w
 // as JSON Lines, in the record encoding of [Write]: every "node" record
 // first, then every "edge" record. It returns the number of records written.
+//
+// It is for graphs that hold nothing else. When g has a label, a property or a
+// relationship type, it writes nothing and fails with [ErrLossy], which names them;
+// [WriteStoreWithProps] carries them.
 //
 // The records are read at one snapshot, pinned for the whole export, so the
 // output is a transactionally consistent image of the store whatever writers
@@ -72,8 +82,10 @@ func WriteStoreCtx(ctx context.Context, w io.Writer, g *paged.Graph[string, int6
 
 // WriteStoreWithProps streams the paged store g to w as JSON Lines, in the
 // record encoding of [WriteWithProps]: every "node" record with its labels
-// (sorted), then every "edge" record, then every "property" record (per node,
-// in ascending key order). It returns the number of records written.
+// (sorted), then every "edge" record with its relationship type, each followed by its
+// "edgeproperty" records, then every "property" record (per node). Properties come in
+// ascending key order. It returns the number of records written. See [WriteWithProps] for
+// what the format does not hold.
 //
 // Ordering, consistency, memory and the [ErrUnkeyedNode] rule are those of
 // [WriteStore]; the three phases read the same snapshot.
@@ -122,9 +134,13 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	}
 	defer src.Close()
 	bw := bufio.NewWriterSize(w, 64*1024)
-	enc := json.NewEncoder(bw)
-	enc.SetEscapeHTML(false)
+	enc := newLineEncoder(bw)
 	sw := &storeWriter{bw: bw, enc: enc, src: src}
+	if !withProps {
+		if err := src.CheckLoss(ctx, true); err != nil {
+			return 0, fmt.Errorf("jsonl: %w (WriteStoreWithProps carries them)", err)
+		}
+	}
 	if err := sw.nodes(ctx, withProps); err != nil {
 		return sw.written, sw.abort(err)
 	}
@@ -172,26 +188,36 @@ func (sw *storeWriter) nodes(ctx context.Context, withLabels bool) error {
 			}
 		}
 		if err := sw.enc.Encode(&sw.rec); err != nil {
-			return err
+			return fmt.Errorf("jsonl: node %s: %w", storeio.Brief(sw.key), err)
 		}
 		sw.written++
 	}
 	return nodes.Err()
 }
 
-// edges emits the edge records.
+// edges emits the edge records, each followed by the records of its properties.
 func (sw *storeWriter) edges(ctx context.Context) error {
+	var props []storeio.Prop
 	nodes := sw.src.Nodes(ctx)
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		sw.key = nodes.Key()
-		err := sw.src.OutRels(ctx, nodes.ID(), func(dst string, weight int64) error {
-			sw.dst = dst
-			sw.rec = Record{Type: "edge", Src: &sw.key, Dst: &sw.dst, Weight: weight}
+		err := sw.src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+			sw.dst = r.Dst
+			sw.rec = Record{Type: "edge", Src: &sw.key, Dst: &sw.dst, Weight: r.Weight, RelType: r.Type}
 			if err := sw.enc.Encode(&sw.rec); err != nil {
-				return err
+				return fmt.Errorf("jsonl: edge from %s to %s: %w", storeio.Brief(sw.key), storeio.Brief(sw.dst), err)
 			}
 			sw.written++
+			var err error
+			if props, err = r.Props(ctx, props); err != nil {
+				return err
+			}
+			for i := range props {
+				if err := sw.property("edgeproperty", nil, &props[i]); err != nil {
+					return fmt.Errorf("jsonl: property %s on the edge from %s to %s: %w", storeio.Brief(props[i].Key), storeio.Brief(sw.key), storeio.Brief(sw.dst), err)
+				}
+			}
 			return nil
 		})
 		if err != nil {
@@ -199,6 +225,20 @@ func (sw *storeWriter) edges(ctx context.Context) error {
 		}
 	}
 	return nodes.Err()
+}
+
+// property emits one property record of type typ.
+func (sw *storeWriter) property(typ string, id *string, p *storeio.Prop) error {
+	kind, text, err := encodePropertyValue(p.Value)
+	if err != nil {
+		return err
+	}
+	sw.rec = Record{Type: typ, ID: id, Key: &p.Key, Value: text, Kind: kind}
+	if err := sw.enc.Encode(&sw.rec); err != nil {
+		return err
+	}
+	sw.written++
+	return nil
 }
 
 // props emits the property records.
@@ -215,16 +255,9 @@ func (sw *storeWriter) props(ctx context.Context) error {
 			return err
 		}
 		for i := range props {
-			p := &props[i]
-			kindStr, valStr, perr := encodePropertyValue(p.Value)
-			if perr != nil {
-				return fmt.Errorf("jsonl: property %q on node %q: %w", p.Key, sw.key, perr)
+			if err := sw.property("property", &sw.key, &props[i]); err != nil {
+				return fmt.Errorf("jsonl: property %s on node %s: %w", storeio.Brief(props[i].Key), storeio.Brief(sw.key), err)
 			}
-			sw.rec = Record{Type: "property", ID: &sw.key, Key: &p.Key, Value: valStr, Kind: kindStr}
-			if err := sw.enc.Encode(&sw.rec); err != nil {
-				return err
-			}
-			sw.written++
 		}
 	}
 	return nodes.Err()
@@ -232,11 +265,17 @@ func (sw *storeWriter) props(ctx context.Context) error {
 
 // ImportStore reads a JSON Lines stream from r — the record shapes and every
 // guard of [ReadWithPropsCappedCtx]: the maxBytes cap (zero or less disables
-// it), the 16 MiB line cap, the list-nesting guard and the ctx check every
+// it), the [MaxLineBytes] line cap, the list-nesting guard and the ctx check every
 // 4096 rows — and imports it into the open paged store g: "node" records with
-// their labels, "edge" records as one relationship of type
-// paged.DefaultRelType each (missing endpoints created), "property" records as
+// their labels, "edge" records as one relationship each with its type, or without one
+// when the record names none (missing endpoints created), the "edgeproperty" records after
+// it as its properties, "property" records as
 // node properties.
+//
+// A node of the input whose key the store has is merged with it: the labels are added, and
+// a property replaces the one of its name. A key that Cypher generated (`__cx_...`) is not
+// merged, because it names another node in every graph: the import fails with
+// [ErrGeneratedKey]. Import such a file into an empty store.
 //
 // The import runs in one write transaction and is atomic: on success every
 // record is committed at once; on any error — a reader guard, a write
@@ -248,6 +287,12 @@ func (sw *storeWriter) props(ctx context.Context) error {
 // RAM) — nothing is committed and
 // the returned count is 0. RAM is independent of the input's size. It
 // returns the number of rows imported.
+//
+// A file that lost its end at the end of a line cannot be told from a whole one: it
+// is imported without an error. Compare the returned number with the one that
+// [WriteStoreWithProps] returned for the export. The rows are committed by then, so
+// for a store that holds other data count the lines of the file before the import: an
+// export has one for each record.
 //
 // Concurrency: ImportStore is safe to call concurrently with any reader or
 // writer of g; the import is serialisable against them.
@@ -274,7 +319,8 @@ func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64]
 // guard of [ReadWithPropsCappedCtx] — and writes it as a new paged store at
 // dir through the bulk builder (store/bulk.Build). dir must be absent or an
 // empty directory whose parent exists. The store is published atomically: on
-// any error nothing remains at dir. It returns the number of rows read.
+// any error nothing remains at dir. It returns the number of rows read; compare it
+// with the number of records of the export, as for [ImportStore].
 //
 // Node keys are encoded with txn.NewStringCodec and weights with
 // txn.NewInt64WeightCodec; open the store with those codecs. Nodes with their
@@ -305,9 +351,9 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 	if maxBytes > 0 {
 		r = newLimitReader(r, maxBytes)
 	}
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	sc := newLineScanner(r)
 	rows := 0
+	onEdge := false // the record before was an edge or a property of one
 	for sc.Scan() {
 		if rows&0xFFF == 0 {
 			if err := ctx.Err(); err != nil {
@@ -319,13 +365,14 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 		if len(line) == 0 {
 			continue
 		}
-		var rec Record
+		var rec lineRecord
 		if err := decodeLine(sc, line, rows, &rec); err != nil {
 			return rows, err
 		}
-		if err := applyRecord(ctx, &rec, rows, sink); err != nil {
+		if err := applyRecord(ctx, &rec, rows, onEdge, sink); err != nil {
 			return rows, err
 		}
+		onEdge = rec.Type == "edge" || rec.Type == "edgeproperty"
 	}
 	if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return rows, translateScanErr(err)
@@ -334,8 +381,8 @@ func readRecords(ctx context.Context, r io.Reader, maxBytes int64, sink storeio.
 }
 
 // applyRecord dispatches one decoded record to sink, with the validation of
-// [ReadWithPropsCappedCtx].
-func applyRecord(ctx context.Context, rec *Record, row int, sink storeio.Sink) error {
+// [ReadWithPropsCappedCtx]. onEdge tells that the record before belongs to an edge.
+func applyRecord(ctx context.Context, rec *lineRecord, row int, onEdge bool, sink storeio.Sink) error {
 	switch rec.Type {
 	case "node":
 		if rec.ID == nil {
@@ -344,16 +391,20 @@ func applyRecord(ctx context.Context, rec *Record, row int, sink storeio.Sink) e
 		if err := sink.AddNode(ctx, *rec.ID); err != nil {
 			return fmt.Errorf("jsonl row %d: AddNode: %w", row, err)
 		}
-		for _, lbl := range rec.Labels {
+		err := rec.eachLabel(func(lbl string) error {
 			if err := sink.AddLabel(ctx, *rec.ID, lbl); err != nil {
-				return fmt.Errorf("jsonl row %d: SetNodeLabel(%q): %w", row, lbl, err)
+				return fmt.Errorf("SetNodeLabel(%s): %w", storeio.Brief(lbl), err)
 			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("jsonl row %d: %w", row, err)
 		}
 	case "edge":
 		if rec.Src == nil || rec.Dst == nil {
 			return fmt.Errorf("jsonl row %d: edge missing src/dst", row)
 		}
-		if err := sink.AddEdge(ctx, *rec.Src, *rec.Dst, rec.Weight); err != nil {
+		if err := sink.AddEdge(ctx, *rec.Src, *rec.Dst, rec.RelType, rec.Weight); err != nil {
 			return fmt.Errorf("jsonl row %d: AddEdge: %w", row, err)
 		}
 	case "property":
@@ -366,6 +417,22 @@ func applyRecord(ctx context.Context, rec *Record, row int, sink storeio.Sink) e
 		}
 		if err := sink.SetProperty(ctx, *rec.ID, *rec.Key, pv); err != nil {
 			return fmt.Errorf("jsonl row %d: SetNodeProperty: %w", row, err)
+		}
+	case "edgeproperty":
+		// The record has no name for its edge: parallel ones have none. So its place is
+		// all there is, and a file whose lines were moved must not pass.
+		if !onEdge || rec.ID != nil || rec.Src != nil || rec.Dst != nil {
+			return fmt.Errorf("jsonl row %d: %w", row, ErrStrayEdgeProperty)
+		}
+		if rec.Key == nil {
+			return fmt.Errorf("jsonl row %d: edgeproperty missing key", row)
+		}
+		pv, err := decodePropertyValue(rec.Kind, rec.Value)
+		if err != nil {
+			return fmt.Errorf("jsonl row %d: property %s of an edge: %w", row, storeio.Brief(*rec.Key), err)
+		}
+		if err := sink.SetEdgeProperty(ctx, *rec.Key, pv); err != nil {
+			return fmt.Errorf("jsonl row %d: SetEdgeProperty: %w", row, err)
 		}
 	default:
 		return fmt.Errorf("jsonl row %d: %w %q", row, ErrUnknownType, rec.Type)

@@ -4,14 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -32,14 +37,13 @@ import (
 //     build waits until no snapshot older than F is registered: every
 //     writer that decided its purge flag without the building set has
 //     ended.
-//  2. Bulk phase: one sequential scan at one pinned snapshot S through the
-//     kernel's scan cursors (store/kernel NodeCursor/RelCursor.Scan, which
-//     read through the page cache's BulkRead ring), the entries externally
-//     sorted under the shared memory budget (indexsort.go), the tree built
-//     bottom-up (btree.Tree.BulkLoad, PostgreSQL REL_18_7 nbtsort.c).
+//  2. Bulk phase: one scan at one pinned snapshot S (see "Scans" below), the
+//     entries externally sorted under the shared memory budget (indexsort.go),
+//     the tree built bottom-up (btree.Tree.BulkLoad, PostgreSQL REL_18_7
+//     nbtsort.c).
 //  3. The index is registered as populating (index.Indexes.RegisterPopulating):
 //     every writer whose maintenance runs after this maintains it
-//     (indexmaint.go); no reader seeks it (store/kernel FindIndex). S stays
+//     (indexmaint.go), unless the definition was dropped meanwhile; no reader seeks it (store/kernel FindIndex). S stays
 //     pinned until the registration returns, then the index leaves the
 //     building set.
 //  4. A state transaction (POPULATING → POPULATING) commits at ts B; the
@@ -50,9 +54,13 @@ import (
 //  5. Catch-up: a second scan, in bounded id-range transactions, inserts the
 //     entry of every value the newest committed state holds; an entry the
 //     bulk phase already wrote is not written again (PropIndex.Insert finds
-//     it). This covers every write committed after S that step 3 did not
+//     it), and one a transaction in flight wrote is looked at again when that
+//     transaction has ended ([Graph.addEntries]). This covers every write committed after S that step 3 did not
 //     reach; PostgreSQL CREATE INDEX CONCURRENTLY's validation scan is the
-//     prior art (insight only).
+//     prior art (insight only). The scan is left out when no commit timestamp but
+//     that of step 4 was given out after S: whoever began before B has ended
+//     without a commit, whoever began later maintains the index, and what the
+//     newest committed state holds is what the bulk phase read (rmp #4019).
 //  6. DDL transaction: the definition becomes ONLINE at commit ts O; once it
 //     commits the populating mark is cleared and O is recorded
 //     (index.Indexes.MarkOnline). Only readers whose snapshot starts at or
@@ -67,6 +75,22 @@ import (
 // BulkLoad must not run beside the tree's writers, and step 5 inserts
 // everything; a tree that is not empty makes BulkLoad refuse
 // (btree.ErrNotEmpty) and is likewise left to step 5.
+//
+// # Scans
+//
+// A build reads the entities that carry its label or relationship type at one
+// snapshot, in ascending id order, in one of two ways that give the same
+// entities ([Graph.byToken] takes the cheaper one, rmp #3583):
+//
+//   - through the token index (kernel.LabelScanCursor): the cost follows the
+//     number of carriers. An entry of that index is only a candidate, which
+//     the cursor rechecks against the version the snapshot sees; the index
+//     holds an entry for every carrier at any snapshot in the horizon, because
+//     a transaction adds it before it commits and only purge, or the rollback
+//     of that transaction, removes it;
+//   - through every entity (kernel NodeCursor/RelCursor.Scan, which read
+//     through the page cache's BulkRead ring), testing the token of each: the
+//     cost follows the size of the store, but each entity is read once.
 //
 // # Stale entries
 //
@@ -91,7 +115,14 @@ import (
 // Graph.Update, which then re-runs the batch), NOT NULL and PROPERTY TYPE by
 // index.Constraints.CheckEntity. The definition then becomes ONLINE. A
 // violation, or any failure, drops the definition: a failed CREATE leaves no
-// constraint and no index.
+// constraint and no index. When even the drop fails, the next schema statement or
+// open drops it (resume.go).
+//
+// # A DROP during a build
+//
+// A build holds no transaction while it reads and waits, so another one can drop the
+// definition. The DROP waits for a step of the build that is being committed and then
+// commits; the build fails at its next step.
 //
 // # Bounds and blocking
 //
@@ -117,16 +148,28 @@ var (
 )
 
 const (
-	// buildBatchIDs bounds the entity ids one catch-up or validation
-	// transaction scans: its undo is at most that many index inserts.
+	// buildBatchIDs bounds the entity ids, or the carriers of the token, one
+	// catch-up or validation transaction scans: its undo is at most that many
+	// index inserts.
 	buildBatchIDs = 1024
+	// tokenScanFactor is how many times the carriers of a token must fit in
+	// the entities of their kind for a build to read them through the token
+	// index: an entity costs up to about twice as much there, where it is read
+	// for the recheck and again for its properties.
+	tokenScanFactor = 2
+	// maxAside bounds the entities a build puts aside before it waits for their writers,
+	// give or take one batch: 512 KiB of ids.
+	maxAside = 1 << 16
 	// buildCheckEvery is the scan stride between two ctx checks.
 	buildCheckEvery = 1024
 	// buildAdmissionWait bounds the wait for the build's memory admission.
 	buildAdmissionWait = 5 * time.Second
 	// snapshotWaitFloor and snapshotWaitCeiling bound the back-off of
 	// [Graph.awaitSnapshotsFrom].
-	snapshotWaitFloor   = 50 * time.Microsecond
+	snapshotWaitFloor = 50 * time.Microsecond
+	// asidePauseFloor and asidePauseCeiling bound the pauses of [Graph.settleAside].
+	asidePauseFloor     = time.Millisecond
+	asidePauseCeiling   = 100 * time.Millisecond
 	snapshotWaitCeiling = 10 * time.Millisecond
 )
 
@@ -181,23 +224,29 @@ type ConstraintSpec struct {
 // transaction of g.
 func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32, err error) {
 	defer func() { err = g.stopIfFatal(err) }() // token creation, the bulk build and its registration run outside a Tx operation
+	g.dropLeftovers(ctx)
 	def, err := g.indexDef(ctx, &spec)
 	if err != nil {
 		return 0, err
 	}
 	var id uint32
-	if err := g.Update(ctx, func(tx *Tx[N, W]) error {
+	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		var cerr error
 		id, cerr = tx.CreateSchema(ctx, def)
 		return cerr
-	}); err != nil {
-		return 0, err
+	})
+	if err != nil {
+		if ts == 0 {
+			return 0, err
+		}
+		// Committed, but not put in force: drop it.
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	if def.State == record.SchemaOnline {
 		return id, nil
 	}
 	if err := g.PopulateIndex(ctx, id); err != nil {
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
 }
@@ -258,8 +307,12 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 // ErrNotPopulating for any other definition, with ErrBuildInProgress while another PopulateIndex of the same index runs,
 // and with the errors of the scan, the sort, the budget, the tree and the
 // transactions; the definition then stays POPULATING (unused by readers) for
-// the caller to drop or populate again. A store-level failure fail-stops the
+// the caller to drop. A store-level failure fail-stops the
 // store, as in [Graph.CreateIndex].
+//
+// After an error drop the definition and create it again, as [Graph.CreateIndex] does: a batch of
+// the failed call may still be rolled back in the background, and it would remove entries that
+// a second call on the same definition adds.
 func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) {
 	defer func() { err = g.stopIfFatal(err) }() // the bulk build and its registration run outside a Tx operation
 	c := g.c
@@ -267,15 +320,25 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 	if err != nil {
 		return err
 	}
+	if !ok {
+		return fmt.Errorf("%w: %w", ErrNotPopulating, errDropped(id))
+	}
 	pd, hasTree := treeDefOf(&def)
-	if !ok || def.Kind != record.SchemaIndex || def.State != record.SchemaPopulating || !hasTree {
+	if def.Kind != record.SchemaIndex || def.State != record.SchemaPopulating || !hasTree {
 		return fmt.Errorf("%w: schema id %d", ErrNotPopulating, id)
 	}
 	p, registered := c.Indexes.Property(pd.TreeID)
-	if !registered {
-		if p, err = g.buildAndRegister(ctx, id, pd); err != nil {
+	var from uint64 // the snapshot the tree was loaded at, when loaded
+	loaded := false
+	switch {
+	case !registered:
+		if p, from, loaded, err = g.buildAndRegister(ctx, id, pd); err != nil {
 			return err
 		}
+	case p.Def() != pd:
+		// A tree id is used again once its tree is released, so the id alone does not say
+		// that the registered index is this one (rmp #4040).
+		return fmt.Errorf("%w: tree %d is registered as %+v, definition %d is %+v", index.ErrInvalidConfig, pd.TreeID, p.Def(), id, pd)
 	}
 	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
@@ -286,10 +349,13 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 	if err := g.awaitSnapshotsFrom(ctx, ts); err != nil {
 		return err
 	}
-	if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-		return tx.buildEntry(ctx, p, v, ent)
-	}); err != nil {
-		return err
+	// Every commit takes the next timestamp. When the state transaction took the first one after
+	// the snapshot, and still nobody has taken another, nothing was committed that the bulk
+	// phase did not read (step 5).
+	if !loaded || ts != from+1 || c.Clock.Allocated() != ts {
+		if err := g.addEntries(ctx, id, pd, p); err != nil {
+			return err
+		}
 	}
 	return g.Update(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaOnline)
@@ -297,29 +363,50 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 }
 
 // buildAndRegister runs steps 1a–3 of the file comment for the unregistered
-// index pd of definition id and returns the registered, populating index.
-func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.PropDef) (*index.PropIndex, error) {
+// index pd of definition id and returns the registered, populating index, and the timestamp of
+// the snapshot its tree was loaded at; loaded is false when the bulk phase left the tree to the
+// catch-up.
+func (g *Graph[N, W]) buildAndRegister(ctx context.Context, id uint32, pd index.PropDef) (p *index.PropIndex, from uint64, loaded bool, err error) {
 	if err := g.addBuilding(pd); err != nil {
-		return nil, fmt.Errorf("%w: schema id %d", err, id)
+		return nil, 0, false, fmt.Errorf("%w: schema id %d", err, id)
 	}
 	defer g.removeBuilding(pd.TreeID)
+	// Before the fence, which fails when the definition is dropped already.
+	g.enter(id)
+	defer g.leave(id)
 	fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	// S stays pinned until the index is registered: no transaction that
 	// committed after S is purged before purge can see the index.
 	slot, snap := g.pin()
 	defer g.unpin(slot)
-	if err := g.bulkPhase(ctx, pd, snap); err != nil {
-		return nil, err
+	// Nothing held the tree before S: a definition dropped by then has lost it, and its tree
+	// id may name the tree of another index already (rmp #4040).
+	if !g.isEntering(id) {
+		return nil, 0, false, errDropped(id)
 	}
-	return g.c.Indexes.RegisterPopulating(ctx, pd)
+	if loaded, err = g.bulkPhase(ctx, pd, snap); err != nil {
+		return nil, 0, false, err
+	}
+	tree, err := g.c.Indexes.OpenTree(ctx, pd)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	registered, err := g.register(id, func() (err error) {
+		p, err = g.c.Indexes.EnrolPopulating(pd, tree)
+		return err
+	})
+	if err == nil && !registered {
+		err = errDropped(id)
+	}
+	return p, snap.StartTS, loaded, err
 }
 
 // addBuilding adds pd to the building set; it fails with ErrBuildInProgress
@@ -366,12 +453,12 @@ func (g *Graph[N, W]) removeBuilding(treeID uint32) {
 
 // bulkPhase fills the empty tree of pd from one scan at snapshot snap, which
 // the caller keeps pinned, sorted and bulk-loaded. A tree that is not empty
-// is left to the catch-up.
-func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc.Snapshot) (err error) {
+// is left to the catch-up, and loaded is then false.
+func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc.Snapshot) (loaded bool, err error) {
 	c := g.c
 	tree, err := c.Directory.Open(ctx, pd.TreeID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var (
 		mem  *memtrack.Local
@@ -383,7 +470,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		chunk = sortChunk(pool)
 		bctx, stmt, berr := pool.Begin(ctx, chunk, buildAdmissionWait, 0)
 		if berr != nil {
-			return fmt.Errorf("paged: index build memory: %w", berr)
+			return false, fmt.Errorf("paged: index build memory: %w", berr)
 		}
 		defer stmt.Close()
 		ctx = bctx
@@ -398,7 +485,7 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 		}
 	}()
 	var key []byte
-	err = g.scanEntities(ctx, pd, snap, 0, 0, func(id uint64, v value.PropertyValue) error {
+	add := func(id uint64, v value.PropertyValue) error {
 		var flags btree.EntryFlags
 		var kerr error
 		key, flags, kerr = index.AppendEntryKey(key[:0], v, id)
@@ -406,18 +493,30 @@ func (g *Graph[N, W]) bulkPhase(ctx context.Context, pd index.PropDef, snap mvcc
 			return fmt.Errorf("paged: index entry of entity %d: %w", id, kerr)
 		}
 		return s.add(key, flags)
-	})
+	}
+	byToken, err := g.byToken(ctx, pd)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if byToken {
+		_, err = g.scanCarriers(ctx, pd, snap, 0, 0, 0, add)
+	} else {
+		err = g.scanEntities(ctx, pd, snap, 0, 0, add)
+	}
+	if err != nil {
+		return false, err
 	}
 	entries, err := s.sorted(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := tree.BulkLoad(ctx, entries); err != nil && !errors.Is(err, btree.ErrNotEmpty) {
-		return fmt.Errorf("paged: bulk load index tree %d: %w", pd.TreeID, err)
+	switch err := tree.BulkLoad(ctx, entries); {
+	case errors.Is(err, btree.ErrNotEmpty):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("paged: bulk load index tree %d: %w", pd.TreeID, err)
 	}
-	return nil
+	return true, nil
 }
 
 // sortChunk returns the in-memory chunk an index build admits from pool: what
@@ -436,6 +535,94 @@ func sortChunk(pool *memtrack.Pool) int64 {
 	return min(max(limit-pool.Used(), sortMinChunkBytes), sortChunkBytes)
 }
 
+// byToken reports whether a build reads the entities of pd through the token
+// index: when the durable counters give them as at most one in tokenScanFactor
+// of the entities of their kind. It is a choice of cost alone, so the counters
+// are read at the newest commit, whatever snapshot the scan has, and a counter
+// that declines chooses the scan of every entity.
+func (g *Graph[N, W]) byToken(ctx context.Context, pd index.PropDef) (bool, error) {
+	cc := g.c.Kernel.Counts(mvcc.Snapshot{StartTS: g.c.Clock.ReadTS()}, nil)
+	read := func(token uint32) (int64, bool, error) {
+		if pd.Entity == index.EntityNode {
+			return cc.Nodes(ctx, token)
+		}
+		return cc.Relationships(ctx, count.AnyLabel, token, count.AnyLabel)
+	}
+	carriers, exact, err := read(pd.Token)
+	if err != nil || !exact {
+		return false, err
+	}
+	all, exact, err := read(count.AnyLabel) // the same word as count.AnyType
+	return exact && carriers <= all/tokenScanFactor, err
+}
+
+// scanCarriers calls fn as [Graph.scanEntities] does, reading only the entities
+// the token index names. It stops after limit carriers of the token (0: no
+// limit), with or without the property, and returns the id from which another
+// call goes on, or to when no carrier is left.
+func (g *Graph[N, W]) scanCarriers(ctx context.Context, pd index.PropDef, s mvcc.Snapshot, from, to uint64, limit int, fn func(id uint64, v value.PropertyValue) error) (next uint64, err error) {
+	k := g.c.Kernel
+	pc := k.PropertyCursor()
+	defer pc.Close()
+	lc := k.LabelScanCursor()
+	defer lc.Close()
+	var read func(id uint64) (bool, error) // positions pc on the properties of id
+	if pd.Entity == index.EntityNode {
+		nc := k.NodeCursor()
+		defer nc.Close()
+		lc.InitLabel(ctx, s, pd.Token, from, to)
+		read = func(id uint64) (bool, error) {
+			ok, err := nc.Single(ctx, s, id)
+			if err != nil || !ok {
+				return false, err
+			}
+			return true, nc.Properties(pc)
+		}
+	} else {
+		rc := k.RelCursor()
+		defer rc.Close()
+		lc.InitRelType(ctx, s, pd.Token, from, to)
+		read = func(id uint64) (bool, error) {
+			ok, err := rc.Single(ctx, s, id)
+			if err != nil || !ok {
+				return false, err
+			}
+			return true, rc.Properties(pc)
+		}
+	}
+	for n := 1; lc.Next(); n++ { // Next checks ctx
+		id := lc.ID()
+		ok, err := read(id)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("%w: entity %d of the token index is absent at the snapshot that admitted it", record.ErrCorrupt, id)
+		}
+		if err := visitProperty(pc, pd.PropKey, id, fn); err != nil {
+			return 0, err
+		}
+		if n == limit {
+			return id + 1, nil
+		}
+	}
+	return to, lc.Err()
+}
+
+// visitProperty calls fn with the value of property key of entity id, whose
+// properties pc holds, when it has one.
+func visitProperty(pc *kernel.PropertyCursor, key uint32, id uint64, fn func(id uint64, v value.PropertyValue) error) error {
+	found, err := pc.Find(key)
+	if err != nil || !found {
+		return err
+	}
+	v, err := pc.Value()
+	if err != nil {
+		return err
+	}
+	return fn(id, v)
+}
+
 // scanEntities calls fn for every entity of pd's kind, with id in
 // [from, to) (to = 0: no bound), that carries pd's token and holds pd's
 // property at snapshot s, in ascending id order. Nodes and relationships
@@ -444,17 +631,6 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 	k := g.c.Kernel
 	pc := k.PropertyCursor()
 	defer pc.Close()
-	visit := func(id uint64) error {
-		found, err := pc.Find(pd.PropKey)
-		if err != nil || !found {
-			return err
-		}
-		v, err := pc.Value()
-		if err != nil {
-			return err
-		}
-		return fn(id, v)
-	}
 	n := 0
 	tick := func() error {
 		n++
@@ -481,7 +657,7 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 			if err := nc.Properties(pc); err != nil {
 				return err
 			}
-			if err := visit(nc.ID()); err != nil {
+			if err := visitProperty(pc, pd.PropKey, nc.ID(), fn); err != nil {
 				return err
 			}
 		}
@@ -500,42 +676,176 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 		if err := rc.Properties(pc); err != nil {
 			return err
 		}
-		if err := visit(rc.ID()); err != nil {
+		if err := visitProperty(pc, pd.PropKey, rc.ID(), fn); err != nil {
 			return err
 		}
 	}
 	return rc.Err()
 }
 
-// eachEntityBatch calls fn, inside bounded write transactions of
-// [Graph.Update], for every entity of pd's kind that carries pd's token and
-// holds pd's property at the transaction's snapshot: ids in ranges of
-// buildBatchIDs from 0 to the id high-water read now (an id allocated later
-// belongs to a transaction that started after the caller's wait, whose own
-// maintenance covers it). A batch Update re-runs scans its range again at
-// its new snapshot.
-func (g *Graph[N, W]) eachEntityBatch(ctx context.Context, pd index.PropDef, fn func(ctx context.Context, tx *Tx[N, W], id uint64, v value.PropertyValue) error) error {
+// addEntries inserts into p, registered for schema definition id, the entry of every value
+// of pd the newest committed state holds, up to the id high-water read now (an id allocated
+// later belongs to a transaction that maintains p itself): the catch-up of an index and the validation of a UNIQUE
+// constraint. The scan runs in bounded write transactions of [Graph.Update], each over at
+// most buildBatchIDs ids, or carriers of the token, at its own snapshot; a transaction that
+// conflicts runs its range again.
+//
+// An entry that is there because a transaction in flight wrote the same value is not
+// relied on, since the rollback of that transaction removes it (rmp #4035). Its entity is
+// put aside, and read again once every transaction of that time has ended
+// ([Graph.settleAside]).
+func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex) error {
 	hw := g.c.Kernel.NodeIDHighWater()
 	if pd.Entity == index.EntityRel {
 		hw = g.c.RelIDs.HighWater()
 	}
-	for from := uint64(0); from < hw; from += buildBatchIDs {
-		to := min(from+buildBatchIDs, hw)
-		if err := g.Update(ctx, func(tx *Tx[N, W]) error {
-			return g.scanEntities(ctx, pd, tx.Snapshot(), from, to, func(id uint64, v value.PropertyValue) error {
-				return fn(ctx, tx, id, v)
-			})
+	byToken, err := g.byToken(ctx, pd)
+	if err != nil {
+		return err
+	}
+	mem, release, err := g.asideMemory(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	var aside []uint64
+	for from := uint64(0); from < hw; {
+		var next uint64
+		if err := g.entryBatch(ctx, id, p, &aside, func(s mvcc.Snapshot, visit entryVisitor) (err error) {
+			if byToken {
+				next, err = g.scanCarriers(ctx, pd, s, from, hw, buildBatchIDs, visit)
+				return err
+			}
+			next = min(from+buildBatchIDs, hw)
+			return g.scanEntities(ctx, pd, s, from, next, visit)
 		}); err != nil {
 			return err
 		}
+		from = next
+		if err := chargeAside(mem, cap(aside)); err != nil {
+			return err
+		}
+		if len(aside) >= maxAside {
+			if aside, err = g.settleAside(ctx, id, pd, p, aside); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = g.settleAside(ctx, id, pd, p, aside)
+	return err
+}
+
+// asideMemory returns the account of the entities a build puts aside, and what closes it. It
+// reserves nothing: a build without such entities is not held up.
+func (g *Graph[N, W]) asideMemory(ctx context.Context) (*memtrack.Local, func(), error) {
+	mem := new(memtrack.Local)
+	if g.c.Budget == nil {
+		return mem, func() {}, nil
+	}
+	_, stmt, err := g.c.Budget.Pool().Begin(ctx, 0, buildAdmissionWait, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("paged: index build memory: %w", err)
+	}
+	mem.Bind(stmt)
+	return mem, func() { mem.Close(); stmt.Close() }, nil
+}
+
+// chargeAside charges mem for a list with room for n ids, and for as much again:
+// settleAside makes a second list, of the entities another round is left for.
+func chargeAside(mem *memtrack.Local, n int) error {
+	need := 2 * 8 * int64(n)
+	if need <= mem.Used() {
+		return nil
+	}
+	if err := mem.Grow(need - mem.Used()); err != nil {
+		return fmt.Errorf("paged: index build memory: %w", err)
 	}
 	return nil
+}
+
+// entryVisitor receives the value of an entity a build reads.
+type entryVisitor = func(id uint64, v value.PropertyValue) error
+
+// entryBatch runs scan in one transaction, inserts the entry of each value it visits into
+// p, and appends to aside the entities whose entry is not settled ([Tx.buildEntry]).
+//
+// Between two batches a build holds no snapshot, so definition id can be dropped, its tree
+// released and the tree id given to another index. Each batch therefore begins with a look at
+// the registry: p still there means that no drop was published before the snapshot of the
+// batch, and that snapshot then keeps purge from the tree until the batch has ended (rmp #4040).
+func (g *Graph[N, W]) entryBatch(ctx context.Context, id uint32, p *index.PropIndex, aside *[]uint64, scan func(s mvcc.Snapshot, visit entryVisitor) error) error {
+	n := len(*aside)
+	return g.Update(ctx, func(tx *Tx[N, W]) error {
+		*aside = (*aside)[:n] // the transaction may run again
+		if now, ok := g.c.Indexes.Property(p.Def().TreeID); !ok || now != p {
+			return errDropped(id)
+		}
+		return scan(tx.Snapshot(), func(ent uint64, v value.PropertyValue) error {
+			settled, err := tx.buildEntry(ctx, p, v, ent)
+			if err == nil && !settled {
+				*aside = append(*aside, ent)
+			}
+			return err
+		})
+	})
+}
+
+// settleAside adds the entries of the entities addEntries put aside, and returns aside
+// emptied. In each round it commits a fence, waits until every transaction that began
+// before it has ended, the writers of the entities among them, and reads the entities at
+// the newest committed state. Those another writer holds by then go into the next round;
+// writers of other entities do not hold it up. While it waits it holds no transaction,
+// snapshot or lock, so the writers can end; the wait is that of the other steps of a build
+// ([Graph.awaitSnapshotsFrom]), without a limit but ctx.
+//
+// That wait does not cover a writer that is rolling back: a rollback whose context has
+// ended goes on in the pool of the undo store, without a snapshot, and may take long. So a
+// round that leaves entities is followed by a pause, twice as long each time up to
+// asidePauseCeiling: a build commits a few fences beside such a rollback, not one after
+// the other.
+func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex, aside []uint64) ([]uint64, error) {
+	for pause := asidePauseFloor; len(aside) > 0; pause = min(2*pause, asidePauseCeiling) {
+		fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
+			return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := g.awaitSnapshotsFrom(ctx, fence); err != nil {
+			return nil, err
+		}
+		var left []uint64
+		for ids := range slices.Chunk(aside, buildBatchIDs) {
+			if err := g.entryBatch(ctx, id, p, &left, func(s mvcc.Snapshot, visit entryVisitor) error {
+				for _, ent := range ids {
+					if err := g.scanEntities(ctx, pd, s, ent, ent+1, visit); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+		if aside = left; len(aside) == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-g.c.ended:
+			return nil, ErrClosed
+		case <-time.After(pause):
+		}
+	}
+	return aside, nil
 }
 
 // awaitSnapshotsFrom waits until no snapshot that started before ts is
 // registered in the horizon: every transaction that began before the commit
 // at ts was published has ended. It polls the horizon with a bounded
-// back-off and returns ctx's error when ctx ends first.
+// back-off and returns ctx's error when ctx ends first, or [ErrClosed] when Close
+// gives up waiting for them.
 //
 // When ctx carries a waitstate.Session (the isolation harness), the wait is
 // reported parked while the horizon is below ts.
@@ -566,6 +876,8 @@ func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-g.c.ended:
+			return ErrClosed
 		case <-timer.C:
 		}
 		delay = min(2*delay, snapshotWaitCeiling)
@@ -595,6 +907,7 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 		Name: spec.Name, TypeText: spec.TypeText, Kind: record.SchemaConstraint, Entity: spec.Entity,
 		SubKind: uint8(spec.Kind), State: record.SchemaPopulating, PropKeyID: record.NoPropKey,
 	}
+	g.dropLeftovers(ctx)
 	if err := g.schemaTokens(ctx, &def, spec.Token, spec.PropKey); err != nil {
 		return 0, err
 	}
@@ -609,10 +922,10 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 			return 0, err
 		}
 		// Committed, but not put in force: drop it.
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	if err := g.validateConstraint(ctx, id); err != nil {
-		return 0, errors.Join(err, g.dropFailed(ctx, id))
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
 }
@@ -642,9 +955,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	pd := index.PropDef{Token: k.Token, PropKey: k.PropKey, Entity: k.Entity}
 	if k.Kind == index.ConstraintUnique {
 		pd.TreeID = k.Index.Def().TreeID
-		if err := g.eachEntityBatch(ctx, pd, func(ctx context.Context, tx *Tx[N, W], ent uint64, v value.PropertyValue) error {
-			return tx.buildEntry(ctx, k.Index, v, ent)
-		}); err != nil {
+		if err := g.addEntries(ctx, id, pd, k.Index); err != nil {
 			return err
 		}
 	} else if err := g.checkExisting(ctx, k); err != nil {
@@ -696,12 +1007,83 @@ func (g *Graph[N, W]) checkExisting(ctx context.Context, k *index.Constraint) er
 	return cur.Err()
 }
 
-// dropFailed drops definition id after a failed build or validation, whatever
-// ctx's state: a failed CREATE leaves nothing.
-func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
-	ctx = context.WithoutCancel(ctx)
-	if err := g.Update(ctx, func(tx *Tx[N, W]) error { return tx.DropSchema(ctx, id) }); err != nil {
-		return fmt.Errorf("paged: drop failed schema definition %d: %w", id, err)
+// endFailedBuild drops definition id, named name, whose build or validation failed with
+// err, and returns err, joined with the drop's error when that fails too.
+//
+// A CREATE takes several transactions, and err may be of one that committed. What that error says of
+// its own transaction is not true of the statement once the definition is dropped, so it matches
+// neither [ErrCommitted] nor [ErrCommitUnknown] any more. When it is not certain that the definition
+// is gone, the error matches [ErrCommitUnknown].
+func (g *Graph[N, W]) endFailedBuild(ctx context.Context, id uint32, name string, err error) error {
+	ctx = context.WithoutCancel(ctx) // a failed CREATE leaves nothing, whatever ctx's state
+	derr := g.dropFailed(ctx, id)
+	if derr == nil {
+		return withoutFate(err)
 	}
-	return nil
+	dropped := errors.Is(derr, ErrCommitted) // but not taken out of force: the store has failed
+	uncertain := !dropped && (hasFate(err) || hasFate(derr))
+	err = errors.Join(withoutFate(err), fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, withoutFate(derr)))
+	if uncertain {
+		return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
+	}
+	return err
+}
+
+// hasFate reports whether err tells what became of a transaction.
+func hasFate(err error) bool { return errors.Is(err, ErrCommitted) || errors.Is(err, ErrCommitUnknown) }
+
+// withoutFate returns err without what it tells of its transaction.
+func withoutFate(err error) error {
+	if !hasFate(err) {
+		return err
+	}
+	return &fatelessError{err}
+}
+
+// fatelessError is an error that matches all that err does, except [ErrCommitted] and
+// [ErrCommitUnknown]. It has no Unwrap, which would show them.
+type fatelessError struct{ err error }
+
+func (e *fatelessError) Error() string {
+	return strings.NewReplacer(ErrCommitted.Error()+": ", "", ErrCommitUnknown.Error()+": ", "").Replace(e.err.Error())
+}
+
+func (e *fatelessError) Is(target error) bool {
+	return target != ErrCommitted && target != ErrCommitUnknown && errors.Is(e.err, target)
+}
+
+func (e *fatelessError) As(target any) bool { return errors.As(e.err, target) }
+
+// dropFailed drops definition id after a failed build or validation, unless another
+// transaction has dropped it. The drop is not refused for undo space
+// ([Tx.pastLimit]): what filled the space is often what failed the build. When it fails for
+// another reason, such as commit-status rings that an open snapshot keeps full, the
+// definition joins those that [Graph.DropUnacknowledgedSchema] drops (rmp #4038).
+func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
+	if _, live, err := g.c.Schema.Committed(ctx, id); err == nil && !live {
+		return nil
+	}
+	err := g.Update(ctx, func(tx *Tx[N, W]) error {
+		if _, live, err := g.c.Schema.Committed(ctx, id); err != nil || !live {
+			return err
+		}
+		tx.pastLimit = true
+		return tx.DropSchema(ctx, id)
+	})
+	if err != nil {
+		g.unackedMu.Lock()
+		g.unacked = append(g.unacked, populatingDef{id: id})
+		g.unackedMu.Unlock()
+	}
+	return err
+}
+
+// dropLeftovers drops the definitions whose own CREATE failed and could not drop them. A
+// failure leaves them listed for the next schema statement; the one that calls goes on, as
+// it does not need them gone. The counter paged.schema.leftover.drop_failures counts it, and
+// [Graph.DropUnacknowledgedSchema] returns the error to a caller that wants it.
+func (g *Graph[N, W]) dropLeftovers(ctx context.Context) {
+	if err := g.DropUnacknowledgedSchema(ctx); err != nil {
+		cmetrics.IncCounter(metricLeftoverFailures, 1)
+	}
 }

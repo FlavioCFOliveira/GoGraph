@@ -42,7 +42,7 @@ func (s *reopenStore) options() *Options {
 // create creates the store's files and opens it.
 func (s *reopenStore) create(ctx context.Context, t *testing.T) *Graph[int, int64] {
 	t.Helper()
-	c, err := createAndAssemble(ctx, s.dir, s.weight, s.options())
+	c, err := createAndAssemble(ctx, s.dir, s.weight, codecNames(codec.Int(), codec.Int64Weight()), s.options())
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}

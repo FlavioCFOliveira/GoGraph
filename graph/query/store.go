@@ -35,6 +35,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -49,6 +51,9 @@ var (
 	// evaluate: one not built by [WithLabel], [WithProperty] or [WithRange],
 	// whose semantics the pattern cannot evaluate against its snapshot.
 	ErrUnsupportedPredicate = errors.New("query: predicate cannot be evaluated against a paged store")
+	// ErrUnorderedBound reports a [WithRange] with a bound of a kind that has no order, so
+	// that no value could match.
+	ErrUnorderedBound = errors.New("query: range bound of a kind without an order")
 	// ErrPatternClosed reports a step of a [StorePattern] after Close.
 	ErrPatternClosed = errors.New("query: pattern closed")
 )
@@ -139,7 +144,7 @@ func (p *StorePattern[N, W]) Close() {
 // fail latches err as the pattern's error; the first error wins.
 func (p *StorePattern[N, W]) fail(err error) {
 	if p.err == nil && err != nil {
-		p.err = err
+		p.err = storeerr.Map(err)
 	}
 }
 
@@ -173,6 +178,11 @@ func (p *StorePattern[N, W]) resolve(ctx context.Context, preds []Predicate[N, W
 		case withProperty[N, W]:
 			sp.kind, kind, name, sp.lo = predEqual, record.TokenPropKey, pred.key, pred.expected
 		case withRange[N, W]:
+			for _, b := range []lpg.PropertyValue{pred.lo, pred.hi} {
+				if !ordered(b) {
+					return nil, fmt.Errorf("%w: property %q", ErrUnorderedBound, pred.key)
+				}
+			}
 			sp.kind, kind, name, sp.lo, sp.hi = predRange, record.TokenPropKey, pred.key, pred.lo, pred.hi
 		default:
 			return nil, fmt.Errorf("%w: %T", ErrUnsupportedPredicate, pr)
@@ -431,7 +441,7 @@ func matchAll(nc *kernel.NodeCursor, pc *kernel.PropertyCursor, sps []storePred)
 			return false, err
 		}
 		if sp.kind == predEqual {
-			if !equalValue(v, sp.lo) {
+			if !propeq.Equal(v, sp.lo) {
 				return false, nil
 			}
 		} else if !valueInRange(v, sp.lo, sp.hi) {
@@ -508,7 +518,7 @@ func (p *StorePattern[N, W]) Collect(ctx context.Context) ([]N, error) {
 		}
 		key, ok, err := keys.KeyOf(ctx, it.Next())
 		if err != nil {
-			return nil, err
+			return nil, storeerr.Map(err)
 		}
 		if ok {
 			out = append(out, key)
@@ -518,8 +528,9 @@ func (p *StorePattern[N, W]) Collect(ctx context.Context) ([]N, error) {
 }
 
 // NodeIDs returns an iterator over the node ids of the working set, in
-// ascending order. It yields nothing once the pattern has failed; check
-// [StorePattern.Err].
+// ascending order. It reads the set when it is ranged over: a sequence kept over
+// a later step of the pattern yields the ids that step left. It yields nothing
+// once the pattern has failed; check [StorePattern.Err].
 func (p *StorePattern[N, W]) NodeIDs() iter.Seq[uint64] {
 	return func(yield func(uint64) bool) {
 		if p.err != nil || p.bm == nil {

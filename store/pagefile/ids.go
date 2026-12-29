@@ -158,7 +158,7 @@ var (
 	// would exceed [IDKind.MaxID].
 	ErrIDsExhausted = errors.New("pagefile: id space exhausted")
 	// ErrIDAllocatorClosed reports a call after [IDAllocator.Close].
-	ErrIDAllocatorClosed = errors.New("pagefile: id allocator closed")
+	ErrIDAllocatorClosed = fmt.Errorf("pagefile: id allocator closed: %w", ErrStoreClosed)
 	// ErrInvalidStream reports a stream index outside the allocator's range.
 	ErrInvalidStream = errors.New("pagefile: invalid undo stream for id allocation")
 )

@@ -101,15 +101,27 @@ func (c binderClause) fill(text string, a, b binder, va, vb string) string {
 	return strings.NewReplacer("$WA", a.want, "$WB", b.want, "$A", a.with(va), "$B", b.with(vb)).Replace(text)
 }
 
-// TestLocalNames_Siblings puts every pair of binders in every clause, both binding the
-// name m.
+// TestLocalNames_Siblings puts pairs of binders in every clause, both binding the name
+// m: every pair in the soak layer, and a random fourth of them in the short one, in
+// which every binder still stands first and second in every clause.
 func TestLocalNames_Siblings(t *testing.T) {
-	testfw.Begin(t)
+	env := testfw.Begin(t)
+	env.Parallel()
 	e := linearEngine(t)
-	for _, c := range binderClauses {
+	every := 4
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	taken := func(clause, i, j int) bool { return (clause+i+j)%every == 0 }
+	first := env.Rand().IntN(every)
+	for k, c := range binderClauses {
 		t.Run(c.name, func(t *testing.T) {
-			for _, a := range allBinders() {
-				for _, b := range allBinders() {
+			t.Parallel()
+			for i, a := range allBinders() {
+				for j, b := range allBinders() {
+					if !taken(first+k, i, j) {
+						continue
+					}
 					want := c.fill(c.want, a, b, "m", "m")
 					if want == "" { // UNION: two rows, in the order of the helper
 						want = fmt.Sprintf("[%s]|\n[%s]|", min(a.want, b.want), max(a.want, b.want))
@@ -119,10 +131,13 @@ func TestLocalNames_Siblings(t *testing.T) {
 			}
 		})
 	}
-	for _, c := range binderWrites {
+	for k, c := range binderWrites {
 		t.Run(c.name, func(t *testing.T) {
-			for _, a := range allBinders() {
-				for _, b := range allBinders() {
+			for i, a := range allBinders() {
+				for j, b := range allBinders() {
+					if !taken(first+k, i, j) {
+						continue
+					}
 					query := c.fill(c.text, a, b, "m", "m")
 					runWrite(t, e, query)
 					checkLocal(t, e, a.name+" beside "+b.name+": "+query, `MATCH (c:C) RETURN c.a, c.b`, `true|true|`)
@@ -168,7 +183,7 @@ func localRows(t *testing.T, e *Engine, query string) (rows string, err error) {
 // TestLocalNames_Columns names the column of the first binder after the name the second
 // one binds, and after a variable the second one reads: neither may see the column.
 func TestLocalNames_Columns(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, a := range allBinders() {
 		for _, b := range allBinders() {
@@ -188,7 +203,7 @@ func TestLocalNames_Columns(t *testing.T) {
 // TestLocalNames_Shadowing gives the iterating binders the name of a variable of the
 // row, which must be what it was beside them and after them.
 func TestLocalNames_Shadowing(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, a := range iteratingBinders {
 		for _, b := range iteratingBinders {
@@ -208,7 +223,7 @@ func TestLocalNames_Shadowing(t *testing.T) {
 // TestLocalNames_BoundEnds gives the pattern binders the name of a variable of the row:
 // it is then the bound end of the pattern, for both of two siblings.
 func TestLocalNames_BoundEnds(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	const out, in = `(n)-->(m)`, `(n)<--(m)`
 	for _, c := range []struct{ name, form, hit, miss string }{
@@ -229,7 +244,7 @@ func TestLocalNames_BoundEnds(t *testing.T) {
 // TestLocalNames_Nested puts an iterating binder inside constructs that bind the same
 // name: it hides their variable, which is intact beside it.
 func TestLocalNames_Nested(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, b := range iteratingBinders {
 		for _, c := range []binderClause{
@@ -248,7 +263,7 @@ func TestLocalNames_Nested(t *testing.T) {
 
 // TestLocalNames_Clauses reuses the names that the bodies of FOREACH and CALL bind.
 func TestLocalNames_Clauses(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const read = `MATCH (c:C) RETURN c.k, c.v`
 	for _, c := range []struct{ write, want string }{
 		{`MATCH (n:N {k: 3}) FOREACH (m IN [1, 2] | CREATE (:C {k: m})) FOREACH (m IN [3] | CREATE (:C {k: m, v: n.k}))`, "1|null|\n2|null|\n3|3|"},
@@ -283,7 +298,7 @@ func localRowsOfWrite(t *testing.T, e *Engine, query string) (string, error) {
 // evaluator answers it, inside UNWIND, with the one it binds as an item of RETURN,
 // where it is a subplan: every node and relationship, with their properties.
 func TestLocalNames_PathValue(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	runWrite(t, e, `MATCH (n:N {k: 3}) CREATE (n)-[:S {w: 9}]->(n)`)
 	const parts = `[length(p), [x IN nodes(p) | x.k], [x IN relationships(p) | [type(x), x.w, startNode(x).k]]]`
@@ -330,7 +345,7 @@ func TestLocalNames_PathValue(t *testing.T) {
 // TestLocalNames_GroupingKeys uses a subquery as a grouping key: its value is the
 // group's, for every row and whatever else the projection holds.
 func TestLocalNames_GroupingKeys(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, c := range []struct{ query, want string }{
 		{`MATCH (n:N {k: 3}) RETURN COUNT { (n)-->(m) } AS a, count(*) AS c`, `1|1|`},
@@ -347,7 +362,7 @@ func TestLocalNames_GroupingKeys(t *testing.T) {
 // TestLocalNames_AfterAggregation names a later column after a grouping key, or after an
 // aggregate, of an earlier projection: it holds its own value.
 func TestLocalNames_AfterAggregation(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	const head = `MATCH (n:N {k: 3}) WITH n.k AS x, count(*) AS c `
 	for _, c := range []struct{ query, want string }{
@@ -381,7 +396,7 @@ func TestLocalNames_AfterAggregation(t *testing.T) {
 // TestLocalNames_ColumnNames checks the names of the columns of unaliased
 // comprehensions, beside an aggregate and without one, and that ORDER BY finds them.
 func TestLocalNames_ColumnNames(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, c := range []struct{ query, columns string }{
 		{`MATCH (n:N {k: 3}) RETURN [(n)-->(m) | m.k], size([(n)<--(m) WHERE m.k > 0 | m.k])`, `[(n)-[]->(m) | m.k]; size([(n)<--(m) WHERE m.k > 0 | m.k])`},

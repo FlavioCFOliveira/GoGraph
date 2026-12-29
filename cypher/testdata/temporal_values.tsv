@@ -1,6 +1,6 @@
 # Values of the temporal functions, measured on Neo4j 5.26.35 (rmp #3921).
 # expression <TAB> result of GoGraph, ERR for an error [<TAB> result of Neo4j, where it differs]
-# GoGraph leaves out seconds that are zero, and the name of a zone without a slash; that is no difference.
+# GoGraph leaves out seconds that are zero; that is no difference.
 date('202')	ERR
 date('20201')	ERR
 date('202001')	2020-01-01
@@ -404,7 +404,7 @@ time({hour: 12, timezone: '[europe/stockholm]'})	ERR
 datetime({year: 2020, timezone: '[europe/stockholm]'})	ERR
 datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[europe/stockholm]'})	ERR
 time('12:30[GMT]')	ERR
-datetime('2020-01-01T12:30:15[GMT]')	2020-01-01T12:30:15Z
+datetime('2020-01-01T12:30:15[GMT]')	2020-01-01T12:30:15Z[GMT]
 time({hour: 12, timezone: '[GMT]'})	ERR
 datetime({year: 2020, timezone: '[GMT]'})	ERR
 datetime.truncate('day', datetime('2020-01-01T12:30Z'), {timezone: '[GMT]'})	ERR
@@ -1522,9 +1522,9 @@ datetime('2019-03-31T02:30[America/New York]')	2019-03-31T02:30-04:00[America/Ne
 datetime('1818-07-21T21:40[America/New York]')	1818-07-21T21:40-04:56:02[America/New_York]
 datetime({year: 2020, timezone: 'America/New York'})	2020-01-01T00:00-05:00[America/New_York]
 datetime('2020-07-01T12:30+01:00[CET]')	ERR
-datetime('2019-10-27T02:30+01:00[CET]')	2019-10-27T02:30+01:00
+datetime('2019-10-27T02:30+01:00[CET]')	2019-10-27T02:30+01:00[CET]
 datetime('2019-03-31T02:30+01:00[CET]')	ERR
-datetime('2020-07-01T12:30[EST5EDT]')	2020-07-01T12:30-04:00
+datetime('2020-07-01T12:30[EST5EDT]')	2020-07-01T12:30-04:00[EST5EDT]
 datetime('2020-01-01T12:30[PST]')	ERR
 datetime('2020-07-01T12:30[PST]')	ERR
 datetime('2019-10-27T02:30[PST]')	ERR
@@ -1979,7 +1979,7 @@ date({year: 999999999, month: 12, day: 31})	+999999999-12-31
 date('+999999999-W53-7')	ERR
 datetime({year: 2020, timezone: 'EST'})	ERR
 datetime({year: 2020, timezone: 'GMT+0'})	ERR
-datetime({year: 2020, timezone: 'GMT0'})	2020-01-01T00:00Z
+datetime({year: 2020, timezone: 'GMT0'})	2020-01-01T00:00Z[GMT0]
 datetime({year: 2020, timezone: 'localtime'})	ERR
 datetime({year: 2020, timezone: 'posixrules'})	ERR
 datetime({year: 2020, timezone: 'SystemV/EST5'})	ERR	2020-01-01T00:00:00-05:00[SystemV/EST5]

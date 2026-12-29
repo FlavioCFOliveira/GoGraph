@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -70,7 +71,10 @@ const (
 	// reclaimBatch bounds the pages one SYS PAGE_FREE record frees.
 	reclaimBatch = 256
 	// reclaimPassPages bounds the pages one worker pass frees.
-	reclaimPassPages  = 4096
+	reclaimPassPages = 4096
+	// maxHeld bounds the pages of props.bin that Recover keeps until purge has passed
+	// the open (16 GiB); one beyond it stays RETIRED until the next open.
+	maxHeld           = 1 << 20
 	reclaimMinBackoff = time.Millisecond
 	reclaimMaxBackoff = 100 * time.Millisecond
 )
@@ -79,10 +83,10 @@ const (
 // image, or at most reclaimBatch MAP_SET ops, both below a page plus 64
 // bytes), its reference, the record header, the main data and the frame
 // header.
-const pageFreeCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 8 + wal.HeaderSizeV2
+const pageFreeCredits = pagefile.PageSize + 64 + wal.BlockRefBytes + wal.RecordHeaderBytes + 8 + wal.PagedHeaderSize
 
 // ErrReclaimClosed reports a call after [PageReclaimer.Close].
-var ErrReclaimClosed = errors.New("record: page reclaimer closed")
+var ErrReclaimClosed = fmt.Errorf("record: page reclaimer closed: %w", pagefile.ErrStoreClosed)
 
 // PageReclaimerConfig configures [NewPageReclaimer].
 //
@@ -122,8 +126,9 @@ type retiredPage struct {
 // ReclaimStats is a point-in-time view of a [PageReclaimer]. It is a plain
 // value.
 type ReclaimStats struct {
-	// Queued is the number of pages waiting; Capacity its bound.
-	Queued, Capacity int
+	// Queued is the number of pages waiting; Capacity its bound. Held is the number of
+	// pages of props.bin that wait for purge to pass the open.
+	Queued, Capacity, Held int
 	// Retired counts pages handed in; Freed pages returned to FREE; Dropped
 	// retirements not queued because the queue was full (they stay RETIRED
 	// and are found by the next Recover); Recovered RETIRED pages queued by
@@ -155,6 +160,12 @@ type PageReclaimer struct {
 
 	mu    sync.Mutex
 	queue []retiredPage // FIFO; guarded by mu
+	// held are the RETIRED pages of props.bin that Recover found, ascending, and 0 for one
+	// that purge took over (forgetHeld). From heldAt on they go to the queue once purge has
+	// passed heldUntil. All guarded by mu; heldUntil is set by Recover, before Start.
+	held      []uint64
+	heldAt    int
+	heldUntil uint64
 
 	wake        chan struct{}
 	wakePending atomic.Bool
@@ -166,23 +177,23 @@ type PageReclaimer struct {
 	done    chan struct{}
 	running atomic.Bool
 
-	failed atomic.Pointer[error]
+	failed   atomic.Pointer[error]
+	retrying atomic.Pointer[error] // the transient error of the last pass
 
 	// beforeScan, when set, runs in pass after the reader horizon was sampled
 	// and before the queue is locked. Test-only seam (rmp #3949).
 	beforeScan atomic.Pointer[func()]
+	passFault  atomic.Pointer[func() error] // ends a pass with its error; tests only
 
 	// Worker scratch: used by the worker, or by Close after the worker
 	// stopped.
-	batch   []retiredPage
-	keep    []retiredPage
-	ops     wal.OpBuffer
-	log     pagecache.LogBuffer
-	main    []byte
-	credits wal.Credits
-	changes [1]pagecache.PageChange
+	batch []retiredPage
+	keep  []retiredPage
+	group []uint64
+	free  freeScratch
 
 	retired, freed, dropped, recovered, records, busy atomic.Uint64
+	purged                                            atomic.Uint64 // the last PurgedThrough
 }
 
 // NewPageReclaimer returns the reclaimer over cfg. It fails with an error
@@ -254,7 +265,30 @@ func (r *PageReclaimer) IDReleased(pagefile.IDKind, uint64) {}
 
 // PurgedThrough implements [undo.PurgeHook]: a purge pass moved the horizon,
 // so retired pages may have become free.
-func (r *PageReclaimer) PurgedThrough(uint64) { r.Notify() }
+func (r *PageReclaimer) PurgedThrough(ts uint64) {
+	r.purged.Store(ts)
+	r.Notify()
+}
+
+// forgetHeld drops pages, sorted, from the held ones: purge has finished the version that
+// named them and frees them itself. It is called before the first of them is freed, and
+// before purge passes the transaction of that version, so none has left for the queue.
+func (r *PageReclaimer) forgetHeld(pages []uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.heldAt == len(r.held) {
+		return
+	}
+	taken := make(map[uint64]struct{}, len(pages))
+	for _, p := range pages {
+		taken[p] = struct{}{}
+	}
+	for i, p := range r.held {
+		if _, ok := taken[p]; ok {
+			r.held[i] = 0
+		}
+	}
+}
 
 // Notify wakes the worker. It never blocks.
 func (r *PageReclaimer) Notify() {
@@ -283,14 +317,25 @@ func (r *PageReclaimer) Start(ctx context.Context) error {
 	done := r.done
 	r.running.Store(true)
 	go pprof.Do(lctx, pprof.Labels("gograph", "page-reclaim", "store", r.label), func(ctx context.Context) {
+		returned := false
 		defer func() {
+			if !returned {
+				// Code of the host, its metrics backend for example, has ended this goroutine with
+				// runtime.Goexit: [PageReclaimer.Err] tells, and the next open frees the pages
+				// (rmp #4150). A panic ends the process, so it is not looked for.
+				r.failed.CompareAndSwap(nil, &errReclaimEnded)
+			}
 			r.running.Store(false)
 			close(done)
 		}()
 		r.run(ctx)
+		returned = true
 	})
 	return nil
 }
+
+// errReclaimEnded is the cause when something ended the worker with runtime.Goexit.
+var errReclaimEnded = errors.New("record: the goroutine of the page reclaimer was ended by runtime.Goexit")
 
 // Close stops the worker, then frees every queued page the reuse gate
 // allows, bounded by ctx; the store calls it after every reader ended (format
@@ -330,13 +375,22 @@ func (r *PageReclaimer) Err() error {
 	return nil
 }
 
+// Retrying returns the transient error that ended the last pass, or nil. The worker
+// repeats the pass until it succeeds.
+func (r *PageReclaimer) Retrying() error {
+	if e := r.retrying.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
 // Stats returns a point-in-time view of r.
 func (r *PageReclaimer) Stats() ReclaimStats {
 	r.mu.Lock()
-	q := len(r.queue)
+	q, held := len(r.queue), len(r.held)-r.heldAt
 	r.mu.Unlock()
 	return ReclaimStats{
-		Queued: q, Capacity: r.max,
+		Queued: q, Capacity: r.max, Held: held,
 		Retired: r.retired.Load(), Freed: r.freed.Load(), Dropped: r.dropped.Load(),
 		Recovered: r.recovered.Load(), Records: r.records.Load(), Busy: r.busy.Load(),
 		Running: r.running.Load(),
@@ -347,14 +401,15 @@ func (r *PageReclaimer) Stats() ReclaimStats {
 // after a backoff that doubles from reclaimMinBackoff to reclaimMaxBackoff
 // between passes that freed nothing.
 func (r *PageReclaimer) run(ctx context.Context) {
-	backoff := reclaimMinBackoff
+	backoff, retry := reclaimMinBackoff, pagecache.RetryMinBackoff
 	timer := time.NewTimer(backoff)
 	defer timer.Stop()
+	wake := r.wake // nil while the worker waits after a transient error
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-r.wake:
+		case <-wake:
 			r.wakePending.Store(false)
 		case <-timer.C:
 		}
@@ -370,12 +425,23 @@ func (r *PageReclaimer) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			r.failed.CompareAndSwap(nil, &err)
-			return
-		}
-		if n > 0 {
+			if !pagecache.Transient(err) {
+				r.failed.CompareAndSwap(nil, &err)
+				metrics.IncCounter("store.record.reclaim.failures", 1)
+				return
+			}
+			// The pages not freed are back in the queue (rmp #3948).
+			r.retrying.Store(&err)
+			metrics.IncCounter("store.record.reclaim.retries", 1)
+			wake, backoff = nil, retry
+			retry = min(2*retry, pagecache.RetryMaxBackoff)
+		} else if n > 0 {
+			r.retrying.Store(nil)
+			wake, retry = r.wake, pagecache.RetryMinBackoff
 			backoff = reclaimMinBackoff
 		} else {
+			r.retrying.Store(nil)
+			wake, retry = r.wake, pagecache.RetryMinBackoff
 			backoff = min(2*backoff, reclaimMaxBackoff)
 		}
 		if !timer.Stop() {
@@ -402,13 +468,29 @@ func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 	// and queued before the sample, and a reader that registers after it
 	// cannot reach them. Sampled before the lock, it freed pages retired in
 	// between under readers registered in between (rmp #3949).
+	if f := r.passFault.Load(); f != nil {
+		if err := (*f)(); err != nil {
+			return 0, err
+		}
+	}
 	frontier := r.clock.ReadTS()
 	oldest := r.horizon.Oldest(frontier)
 	if f := r.beforeScan.Load(); f != nil {
 		(*f)() // test seam (rmp #3949); nil in production
 	}
 	r.mu.Lock()
-	idle := r.horizon.Active() == 0 && r.horizon.Unregistered() == 0
+	idle := r.horizon.Active() == 0
+	if r.purged.Load() >= r.heldUntil {
+		// No version that was there at the open can name them now.
+		for ; r.heldAt < len(r.held) && len(r.queue) < limit; r.heldAt++ {
+			if page := r.held[r.heldAt]; page != 0 {
+				r.queue = append(r.queue, retiredPage{page: page, kind: pagefile.FileKindProps})
+			}
+		}
+		if r.heldAt == len(r.held) {
+			r.held, r.heldAt = nil, 0
+		}
+	}
 	n := 0
 	for n < len(r.queue) && n < limit && (idle || oldest > r.queue[n].ts) {
 		n++
@@ -451,7 +533,13 @@ func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 			}
 			j++
 		}
-		if err = r.freeGroup(ctx, k, mapPage, r.batch[i:j]); err == nil {
+		r.group = r.group[:0]
+		for _, p := range r.batch[i:j] {
+			r.group = append(r.group, p.page)
+		}
+		if err = freeRetiredGroup(ctx, &r.io, r.logger, r.wal, r.allocs[k], &r.free, mapPage, r.group); err == nil {
+			r.records.Add(1)
+			r.freed.Add(uint64(j - i))
 			freed += j - i
 			i = j
 		}
@@ -466,32 +554,41 @@ func (r *PageReclaimer) pass(ctx context.Context, limit int) (int, error) {
 	return freed, err
 }
 
-// freeGroup frees pages, all on the SPACE_MAP page mapPage of file k, in one
+// freeScratch is the working memory of [freeRetiredGroup], owned by one goroutine.
+type freeScratch struct {
+	ops     wal.OpBuffer
+	log     pagecache.LogBuffer
+	main    []byte
+	credits wal.Credits
+	changes [1]pagecache.PageChange
+}
+
+// freeRetiredGroup frees pages, all RETIRED and on the SPACE_MAP page mapPage of
+// alloc's file, at most reclaimBatch of them, in one
 // SYS PAGE_FREE record: credits first, then the map page's exclusive latch,
-// every field checked ALLOCATED before any change, then the MAP_SET ops
+// every field checked RETIRED before any change, then the MAP_SET ops
 // applied through the allocator (whose RAM hint learns the free page) and
 // logged.
-func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapPage uint64, pages []retiredPage) error {
-	alloc := r.allocs[k]
-	ext := alloc.Extent()
+func freeRetiredGroup(ctx context.Context, io *frameIO, logger *pagecache.PageLogger, log *wal.Writer, alloc *pagefile.Allocator, sc *freeScratch, mapPage uint64, pages []uint64) error {
+	k, ext := alloc.Kind(), alloc.Extent()
 	for _, p := range pages {
-		if p.page >= ext || pagefile.IsReservedPage(k, p.page) {
-			return &pagefile.CorruptError{File: k, Page: p.page, Reason: "retired page is reserved or beyond the file"}
+		if p >= ext || pagefile.IsReservedPage(k, p) {
+			return &pagefile.CorruptError{File: k, Page: p, Reason: "retired page is reserved or beyond the file"}
 		}
 	}
-	if err := r.wal.AcquireCredits(ctx, &r.credits, pageFreeCredits); err != nil {
+	if err := log.AcquireCredits(ctx, &sc.credits, pageFreeCredits); err != nil {
 		return fmt.Errorf("record: page-free record credits: %w", err)
 	}
-	defer r.wal.ReleaseCredits(&r.credits)
-	mf, err := r.io.latchX(ctx, k, mapPage)
+	defer log.ReleaseCredits(&sc.credits)
+	mf, err := io.latchX(ctx, k, mapPage)
 	if err != nil {
 		return err
 	}
-	defer r.io.frames.ExclusiveRelease(mf)
-	w := r.io.arena.Words(mf)
+	defer io.frames.ExclusiveRelease(mf)
+	w := io.arena.Words(mf)
 	var group uint64
 	for i, p := range pages {
-		g, _, idx, _ := pagefile.SpaceMapLocate(k, p.page)
+		g, _, idx, _ := pagefile.SpaceMapLocate(k, p)
 		if i == 0 {
 			group = g
 			if err := checkMapHeader(w, k, mapPage, g); err != nil {
@@ -503,36 +600,34 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 			return &pagefile.CorruptError{File: k, Page: mapPage, Reason: "retired page is not RETIRED in the space map"}
 		}
 	}
-	r.logger.BeginChange(mf)
-	r.ops.Reset()
+	logger.BeginChange(mf)
+	sc.ops.Reset()
 	for _, p := range pages {
-		ferr := alloc.Free(p.page, func(al pagefile.Allocation) error {
+		ferr := alloc.Free(p, func(al pagefile.Allocation) error {
 			if al.MapPage != mapPage || al.Group != group {
-				return &pagefile.CorruptError{File: k, Page: p.page, Reason: "space-map location changed"}
+				return &pagefile.CorruptError{File: k, Page: p, Reason: "space-map location changed"}
 			}
 			word, shift, _ := pagefile.SpaceMapField(al.PageInGroup)
 			atomic.StoreUint64(&w[word], pagefile.WithSpaceCode(atomic.LoadUint64(&w[word]), shift, pagefile.SpaceFree))
-			r.ops.MapSet(al.PageInGroup, uint8(pagefile.SpaceFree))
+			sc.ops.MapSet(al.PageInGroup, uint8(pagefile.SpaceFree))
 			return nil
 		})
 		if ferr != nil {
 			// Fields already changed are in the frame but not in the log:
 			// fail-stop (pagecache.PageLogger.Log contract).
-			return fmt.Errorf("record: free retired %s page %d: %w", k, p.page, ferr)
+			return fmt.Errorf("record: free retired %s page %d: %w", k, p, ferr)
 		}
 	}
-	ops, err := r.ops.Bytes()
+	ops, err := sc.ops.Bytes()
 	if err != nil {
 		return err
 	}
-	r.main = wal.AppendSysMain(r.main[:0], wal.SysPageFree, nil)
-	r.changes[0] = pagecache.PageChange{Frame: mf, Ops: ops}
-	rec := pagecache.PageRecord{Type: wal.RecSys, Main: r.main, Changes: r.changes[:]}
-	if _, err := r.logger.LogWith(&r.credits, &r.log, &rec); err != nil {
+	sc.main = wal.AppendSysMain(sc.main[:0], wal.SysPageFree, nil)
+	sc.changes[0] = pagecache.PageChange{Frame: mf, Ops: ops}
+	rec := pagecache.PageRecord{Type: wal.RecSys, Main: sc.main, Changes: sc.changes[:]}
+	if _, err := logger.LogWith(&sc.credits, &sc.log, &rec); err != nil {
 		return fmt.Errorf("record: log page free: %w", err)
 	}
-	r.records.Add(1)
-	r.freed.Add(uint64(len(pages)))
 	return nil
 }
 
@@ -548,7 +643,13 @@ func (r *PageReclaimer) freeGroup(ctx context.Context, k pagefile.FileKind, mapP
 // survives), up to the queue bound; pages beyond it stay RETIRED for the next
 // Recover and are counted in [ReclaimStats.Dropped]. It returns the number of
 // pages queued.
+//
+// A RETIRED page of props.bin may belong to a version whose purge the crash
+// interrupted (recpurge.go, "Large versions"): purge still has to find it there. Such
+// pages are held, up to maxHeld, until purge has passed every transaction committed by
+// now, so the clock must have its restored value.
 func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
+	r.heldUntil = r.clock.ReadTS()
 	r.mu.Lock()
 	queued := make(map[retiredKey]struct{}, len(r.queue))
 	for _, q := range r.queue {
@@ -564,7 +665,7 @@ func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
 		kind := pagefile.FileKind(k)
 		ext := alloc.Extent()
 		groups := (ext + pagefile.SpaceMapGroupPages - 1) / pagefile.SpaceMapGroupPages
-		for g := range groups {
+		for g := range min(groups, alloc.MapGroups()) { // no page of a later group was ever allocated
 			if err := ctx.Err(); err != nil {
 				return total, err
 			}
@@ -576,7 +677,7 @@ func (r *PageReclaimer) Recover(ctx context.Context) (int, error) {
 				return total, err
 			}
 			if pagefile.HeaderFromWords([4]uint64(img[:4])).Type != pagefile.PageTypeSpaceMap {
-				continue // never written: every page of the group is FREE
+				return total, &pagefile.CorruptError{File: kind, Page: mapPage, Reason: "space-map page has another page type"}
 			}
 			base := g * pagefile.SpaceMapGroupPages
 			limit := min(uint64(pagefile.SpaceMapGroupPages), ext-base)
@@ -620,8 +721,12 @@ func (r *PageReclaimer) recoverGroup(kind pagefile.FileKind, img *[pagefile.Page
 			continue
 		}
 		r.mu.Lock()
-		full := len(r.queue) >= r.max
-		if !full {
+		var full bool
+		if kind == pagefile.FileKindProps {
+			if full = len(r.held) >= maxHeld; !full {
+				r.held = append(r.held, page)
+			}
+		} else if full = len(r.queue) >= r.max; !full {
 			r.queue = append(r.queue, retiredPage{page: page, ts: 0, kind: kind})
 		}
 		r.mu.Unlock()

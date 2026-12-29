@@ -25,6 +25,7 @@ Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page
 * **Write**: under the exclusive latch the change is applied and logged (format §15.1); no wait happens inside an exclusive latch, and no metrics call is made while a page latch is held (D658).
 * **Write-back**: copy the frame under the shared latch, release it, compute the CRC on the copy, wait until the WAL is durable up to the copy's page LSN (`WALGate`), then write. A page that a cancelled allocation left zeroed waits for the last change of the content it replaced, and is written without a CRC, as an empty page (format §1.8). A background write-back worker does not wait for a latched frame: it leaves it dirty for a later lap. Data files are fsynced by `Pager.SyncFile` (checkpoint and Close).
 * **CLOCK**: each access increments a frame's usage counter up to `UsageMax` = 4; sweepers claim 64 frames per step; a faulting goroutine examines at most `UsageMax + 1` laps, then waits for the evictor and the write-back workers. It returns `ErrCacheExhausted` when an evictor pass begun after that found no frame to evict or write back, or after 16 wake-ups in a row without a frame written back or evicted; while write-back advances it keeps waiting, until its context ends.
+* **Full device**: a page that cannot be written because the device has no space stays dirty. The write-back workers then pause, from 10 ms, doubled up to 250 ms, and try one page after each pause; the first write that succeeds ends this. A fault that needs a frame meanwhile gives up after two failed writes in a row, and its error carries that of the device (rmp #4045): reads of pages outside the cache fail too. A rollback is repeated until there is room. Once the Pager has failed, no page is queued for write-back.
 * **Background eviction**: the evictor goroutine is woken when the total number of free frames falls below `EvictionReserve` (or the free list is empty), and a pass refills the free list to min(`EvictionReserve` + 64, max(`EvictionReserve`, frames/2)) frames. `EvictionReserve` is the floor; the 64-frame gap above it lets one wake serve a batch of faults instead of one.
 
 ## 3. Configuration
@@ -33,7 +34,7 @@ Set through `store.Options` / `paged.Options` ([`persistence.md`](persistence.md
 
 | Option | Default | Bound |
 |---|---|---|
-| `PageCacheBytes` | `store.OpenCtx` / `OpenPagedCtx`: 1.2 × the data files at open, at least 64 MiB, at most a ceiling — (`MemoryBudgetBytes` − `WALBufferBytes`) / 2 with a budget, else half of min(physical RAM, cgroup limit), or 64 MiB when neither is readable ([`persistence.md`](persistence.md) §3.2). `lpg.New` and `paged.Options` used directly: 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames; fixed while the store is open |
+| `PageCacheBytes` | `store.OpenCtx` / `OpenPagedCtx`: 1.2 × the data files at open, at least 64 MiB, at most a ceiling — (`MemoryBudgetBytes` − `WALBufferBytes`) / 2 with a budget, else half of min(physical RAM, cgroup limit), or 64 MiB when neither is readable ([`persistence.md`](persistence.md) §3.2). `lpg.New`: a quarter of min(physical RAM, cgroup limit), at least 64 MiB, at most 4 GiB ([`persistence.md`](persistence.md) §4). `paged.Options` used directly: 64 MiB (`paged.DefaultPageCacheBytes`) | ≥ 64 frames (`paged.MinPageCacheBytes`), rounded down to whole frames; fixed while the store is open |
 | `EvictionReserve` (free frames kept; wake level) | `pagecache.DefaultEvictionReserve`: 5 % of the frames, at least min(frames/2, 30), at most 100 000, at least 1 | ≤ max(1, frames/2) |
 | `WriteBackWorkers` | 4 (`pagecache.DefaultWriteBackWorkers`) | ≤ 8 |
 | `PrefetchWorkers` | 4 | ≤ 8 |
@@ -57,11 +58,11 @@ The write-admission limit is derived from the shared remainder ([`persistence.md
 
 | Condition | Result |
 |---|---|
-| No frame, and no progress of eviction or write-back (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient |
+| No frame, and no progress of eviction or write-back (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient. On a full device the error also wraps `store.ErrDiskFull` and the error of the operating system |
 | Page fails its checksum or structural checks on read; data-file write or fsync fails; WAL reports its sticky failure | the Pager fail-stops (`pagecache.ErrFailed`, wraps `pagefile.ErrStoreUnavailable`) |
 | Panic in the page logger | the Pager fail-stops, so no unlogged change reaches disk (D658) |
-| Panic in a write-back goroutine (metrics backend) | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |
+| Panic in a write-back goroutine | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |
 
 ## 6. Concurrency
 
-`Pager`, `Evictor`, `Prefetcher`, `FrameTable`, `PageTable` and `PageLogger` are safe for concurrent use, except their lifecycle calls: `Pager.Close` must not run concurrently with any other method, and `Evictor` / `Prefetcher` `Start` and `Close` are called once each by the store's owner goroutine. A fault of a resident page is lock-free: a page-table lookup and two atomic loads. Frame memory is unmapped only by `Arena.Close`, last in the store's Close, after every snapshot and transaction has been drained through the MVCC horizon (format §15.8).
+`Pager`, `Evictor`, `Prefetcher`, `FrameTable`, `PageTable` and `PageLogger` are safe for concurrent use, except their lifecycle calls: `Evictor` / `Prefetcher` `Start` and `Close` are called once each by the store's owner goroutine. The store calls `Pager.Close` and `Arena.Retire` last, and a reader or a writer that did not end in time may still run then. A fault of a resident page is lock-free: a page-table lookup and two atomic loads. `Arena.Retire` detaches every frame that nobody holds, which makes each optimistic section on it fail its validation, and gives its memory back; the addresses stay mapped until nothing refers to the arena (format §15.8, rmp #4010).

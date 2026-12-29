@@ -201,6 +201,18 @@ func carriesLabels(ctx context.Context, nc *kernel.NodeCursor, snap mvcc.Snapsho
 	if !ok {
 		return false, nil
 	}
+	const few = 12 // up to here one test for each label costs less than the list of the node
+	if len(labels) > few {
+		// One read of the list for each label took time with the product of the two (rmp #4131).
+		have, herr := nc.Labels(make([]uint32, 0, nc.LabelCount()))
+		if herr != nil {
+			return false, fmt.Errorf("exec: paged label recheck of node %d: %w", id, herr)
+		}
+		return !slices.ContainsFunc(labels, func(l uint32) bool {
+			_, has := slices.BinarySearch(have, l)
+			return !has
+		}), nil
+	}
 	for _, l := range labels {
 		has, herr := nc.HasLabel(l)
 		if herr != nil {
@@ -239,7 +251,11 @@ func (p *PagedPropIndex) LookupAppendContext(ctx context.Context, value expr.Val
 	if !ok {
 		return dst, nil
 	}
-	return p.appendSeek(ctx, true, pv, nil, nil, dst)
+	out, err := p.appendSeek(ctx, true, pv, nil, nil, dst)
+	if errors.Is(err, index.ErrUnsupportedSeek) {
+		return p.scanSeek(ctx, newSeekMatch(true, pv, nil, nil), dst, nil)
+	}
+	return out, err
 }
 
 // rangeBound converts an inclusive expression bound to an index bound; nil is
@@ -291,8 +307,9 @@ func (p *PagedPropIndex) SeekRangeAppend(ctx context.Context, lo, hi *index.Boun
 	return p.appendSeek(ctx, false, lpg.PropertyValue{}, lo, hi, dst)
 }
 
-// CountRange counts the entities between lo and hi at the current snapshot,
-// stopping past budget; see index.PropIndex.CountRange. A missing token
+// CountRange returns an upper bound of the number of entities between lo and hi at the
+// current snapshot, stopping past budget; see index.PropIndex.CountRangeBound. It serves
+// the choice of a plan, never an answer. A missing token
 // counts zero; an index not usable at the snapshot reports an inexact count
 // and no error.
 func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, budget uint64) (uint64, bool, error) {
@@ -305,14 +322,14 @@ func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, bu
 	if err != nil || !ok {
 		return 0, err == nil, err
 	}
-	return idx.CountRange(ctx, lo, hi, p.src.PagedSnapshot(), budget)
+	return idx.CountRangeBound(ctx, lo, hi, p.src.PagedSnapshot(), budget)
 }
 
 // Candidates implements [MergeIndexProbe] for a node index: the ids whose value
 // equals v at the transaction's current snapshot, which sees its own earlier
 // writes (index entries are written with the records, D9a) — a complete
 // candidate set, so ok is true. A value the index cannot seek
-// ([index.ErrUnsupportedSeek]: a list holding numbers) declines (ok false), which
+// ([index.ErrUnsupportedSeek]: a list holding numbers, DateTime or Time) declines (ok false), which
 // leaves MERGE on its label walk (rmp #3779). A read failure is recorded on the
 // source and declines too.
 func (p *PagedPropIndex) Candidates(v lpg.PropertyValue, dst []uint64) ([]uint64, bool) {
@@ -354,6 +371,12 @@ func (n PagedNumericPoint) LookupAppendContext(ctx context.Context, value float6
 	return n.idx.appendSeek(ctx, true, lpg.Float64Value(value), nil, nil, dst)
 }
 
+// lookupValue is [PagedNumericPoint.LookupAppendContext] for a key of any kind: the ids
+// whose value equals key under openCypher equality.
+func (n PagedNumericPoint) lookupValue(ctx context.Context, key expr.Value, dst []uint64) ([]uint64, error) {
+	return n.idx.LookupAppendContext(ctx, key, dst)
+}
+
 // RelHitsEqual returns the relationships of a relationship property index whose
 // value equals v, with their stored endpoints, at the current snapshot.
 func (p *PagedPropIndex) RelHitsEqual(ctx context.Context, v lpg.PropertyValue) ([]RelIndexHit, error) {
@@ -386,6 +409,11 @@ func (p *PagedPropIndex) relHits(ctx context.Context, eq bool, v lpg.PropertyVal
 		err = rc.SeekEqual(ctx, idx, v, snap)
 	} else {
 		err = rc.SeekRange(ctx, idx, lo, hi, snap)
+	}
+	if eq && errors.Is(err, index.ErrUnsupportedSeek) {
+		var hits []RelIndexHit
+		_, err = p.scanSeek(ctx, newSeekMatch(true, v, nil, nil), nil, &hits)
+		return hits, err
 	}
 	if err != nil {
 		return nil, fmt.Errorf("exec: paged relationship seek of %s(%s): %w", p.token, p.prop, err)

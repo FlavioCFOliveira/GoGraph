@@ -11,9 +11,8 @@ package exec
 //  3. If no row is found → "ON CREATE" branch: create the node (using the
 //     graphMutator), then apply on-create property mutations.
 //
-// In the current IR, on-create and on-match actions are opaque SET-item
-// strings of the form `n.key = "value"`. They are parsed as single-property
-// SET operations.
+// The engine gives the operator no mutations: it runs the items of ON CREATE SET and ON
+// MATCH SET with [MergeActions], for each row this operator gives.
 //
 // # Concurrency
 //
@@ -81,7 +80,7 @@ type Merge struct {
 	// onCreateEvals / onMatchEvals map an action's target (via
 	// [MergeActionEvalKey]) to a per-row RHS evaluator for a non-literal
 	// ON CREATE / ON MATCH SET expression (e.g. `SET n.num = n.num + 1`).
-	// nil when every action's RHS is a literal. See [Merge.applyAction].
+	// nil when every action's RHS is a literal. See [Merge.applyItems].
 	onCreateEvals map[string]ValueEvalFn
 	onMatchEvals  map[string]ValueEvalFn
 
@@ -90,6 +89,8 @@ type Merge struct {
 
 	labels          []string
 	props           []propLiteral
+	propScratch     []PropEntry // the buffer of addNodeWith
+	batch           writeBatch  // of the ON CREATE and ON MATCH items
 	onCreateActions []mergeAction
 	onMatchActions  []mergeAction
 	// onCreateSetAll / onMatchSetAll carry whole-entity ON CREATE / ON MATCH
@@ -98,7 +99,6 @@ type Merge struct {
 	// they are applied separately via [applyWholeEntityValueToNode] (#2031).
 	onCreateSetAll []MergeSetAllAction
 	onMatchSetAll  []MergeSetAllAction
-	checkTarget    MergeTargetCheck
 	// outerRelCols carries the endpoint/handle triplet an [Expand] leaves in the
 	// row for each relationship variable a PRECEDING clause bound. An action
 	// naming one is a legitimate target — `MATCH ()-[rr:U]->() MERGE (z:P)
@@ -109,10 +109,12 @@ type Merge struct {
 	// iteration state, reset on each Init call
 	matched    []Row
 	createdRow Row
+	mem        rowMemory // of matched
 
 	matchedIdx int
 
 	created   bool
+	gaveNew   bool // the last row given is a created one
 	done      bool
 	firedOnce bool // tracks whether at least one merge cycle has run
 	// leadingClause records that this MERGE is the LEADING clause of its query —
@@ -147,52 +149,14 @@ type mergeAction struct {
 	ord int
 }
 
-// MergeItem is one ON CREATE / ON MATCH SET item in structured form: a property
-// item sets Key and Value, a label item sets Labels. The names are the query's
-// identifiers verbatim, whatever characters they hold (rmp #3780).
-type MergeItem struct {
-	// TargetVar is the variable the item writes.
-	TargetVar string
-	// Key is the property key, and Value the printed right-hand side: parsed when
-	// it is a literal, otherwise computed by the evaluator registered under
-	// [MergeActionEvalKey].
-	Key, Value string
-	// Labels are the labels to add.
-	Labels []string
-	// Ord is the item's position in its list.
-	Ord int
-}
-
-// mergeActionsOf converts items to the operators' internal form.
-func mergeActionsOf(items []MergeItem) []mergeAction {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]mergeAction, len(items))
-	for i := range items {
-		it := &items[i]
-		out[i] = mergeAction{nodeVar: it.TargetVar, key: it.Key, value: it.Value, setLabels: it.Labels, ord: it.Ord}
-	}
-	return out
-}
-
-// WithActionItems attaches the ON CREATE / ON MATCH property and label items in
-// structured form, replacing any that [NewMerge] parsed from text. Returns op for
-// chaining.
-func (op *Merge) WithActionItems(onCreate, onMatch []MergeItem) *Merge {
-	op.onCreateActions = mergeActionsOf(onCreate)
-	op.onMatchActions = mergeActionsOf(onMatch)
-	return op
-}
-
 // NewMerge creates a Merge operator.
 //
 // nodeVar is the variable bound to the merged node. labels and properties are
 // the node-pattern components used when creating a new node; properties is the
 // parsed property map (a *ast.MapLiteral, nil when absent), whose keys are used
 // verbatim. onCreateStrs and
-// onMatchStrs are SET items as text (see [parseMergeActions] for its limits; the
-// engine passes none and uses [Merge.WithActionItems]). searchFn
+// onMatchStrs are SET items as text, of which every form but `var.key = value` and
+// `var:Label` is skipped; the engine passes none, and runs them with [MergeActions]. searchFn
 // executes the read side of the match. schema maps variable names to column
 // indices. mutator is the graph write surface.
 func NewMerge(
@@ -264,16 +228,13 @@ func (op *Merge) WithConstraints(reg *ConstraintRegistry, mgr *index.Manager) *M
 // (keyed by [MergeActionEvalKey]). Without these, a self-referential
 // assignment such as `ON MATCH SET n.num = n.num + 1` fails to parse as a
 // literal and is silently dropped (#1965). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithActionEvals(onCreate, onMatch map[string]ValueEvalFn) *Merge {
 	op.onCreateEvals = onCreate
 	op.onMatchEvals = onMatch
-	return op
-}
-
-// WithTargetCheck attaches the check of the action targets a preceding clause
-// computed; see [MergeTargetCheck]. Returns op for chaining.
-func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
-	op.checkTarget = check
 	return op
 }
 
@@ -281,6 +242,10 @@ func (op *Merge) WithTargetCheck(check MergeTargetCheck) *Merge {
 // (`SET n = <expr>` / `SET n += <expr>`), which the per-property action path
 // cannot represent. Each is evaluated per row and applied via
 // [applyWholeEntityValueToNode] (#2031). Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *Merge {
 	op.onCreateSetAll = onCreate
 	op.onMatchSetAll = onMatch
@@ -291,6 +256,10 @@ func (op *Merge) WithSetAllActions(onCreate, onMatch []MergeSetAllAction) *Merge
 // clause, the (src, edge, dst) column triplet the [Expand] operator writes into
 // the row, so an action targeting one can be resolved (rmp #2511). May be nil.
 // Returns op for chaining.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func (op *Merge) WithOuterRelCols(cols map[string]RelCols) *Merge {
 	op.outerRelCols = cols
 	return op
@@ -360,19 +329,24 @@ func (op *Merge) resolveActionRel(targetVar string, row Row) (entityBinding, boo
 // ([refreshRowEntityValue]), so a later item that reads it through a projected
 // node or relationship value sees the write too.
 func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn, setAll []MergeSetAllAction, row Row) error {
-	return applyMergeItemsInOrder(actions, setAll,
+	b := &op.batch
+	b.op = "Merge"
+	b.start(op.mutator, row)
+	err := applyMergeItemsInOrder(actions, setAll,
 		func(a *mergeAction) error {
-			if err := op.checkTarget.check(a.nodeVar, row); err != nil {
-				return err
+			if err := op.ctx.Err(); err != nil {
+				return err // the list can be as long as the statement
 			}
-			if err := op.applyAction(a, evals, row); err != nil {
-				return err
-			}
-			refreshRowEntityValue(op.mutator, op.schema, a.nodeVar, row)
-			return nil
+			return b.action(a, mergeActionOf{
+				bind:    func() (entityBinding, Row, bool) { return op.actionTarget(a.nodeVar, row) },
+				refresh: func(row Row, _ entityBinding) { refreshRowEntityValue(op.mutator, op.schema, a.nodeVar, row) },
+				value: func(evalRow Row) (lpg.PropertyValue, bool, bool, error) {
+					return op.resolveActionValue(a, evals, evalRow)
+				},
+			})
 		},
 		func(a MergeSetAllAction) error {
-			if err := op.checkTarget.check(a.TargetVar, row); err != nil {
+			if err := b.flush(); err != nil {
 				return err
 			}
 			if err := op.applySetAllAction(a, row); err != nil {
@@ -382,10 +356,14 @@ func (op *Merge) applyItems(actions []mergeAction, evals map[string]ValueEvalFn,
 			return nil
 		},
 	)
+	if err != nil {
+		return b.fail(err)
+	}
+	return b.flush()
 }
 
 // applySetAllAction applies one whole-entity SET action to the node it names,
-// resolved from row exactly as [Merge.applyAction] resolves a property action,
+// resolved from row exactly as [Merge.applyItems] resolves a property action,
 // falling back to a relationship bound by a preceding clause (rmp #2511).
 func (op *Merge) applySetAllAction(a MergeSetAllAction, row Row) error {
 	nodeKey, ok := op.resolveActionNodeKey(a.TargetVar, row)
@@ -489,6 +467,7 @@ func (op *Merge) WithIndexProber(prober MergeIndexProber) *Merge {
 // already holds rests on [mintNodeKey]'s probe (rmp #3015).
 func (op *Merge) Init(ctx context.Context) error {
 	op.resetRunState(ctx)
+	op.mem.begin(ctx)
 	seedNodeKeySequence(op.mutator)
 	return op.child.Init(ctx)
 }
@@ -508,7 +487,8 @@ func (op *Merge) Init(ctx context.Context) error {
 // predicate and the ON CREATE writes — the path that powers row-driven
 // MERGE shapes such as `MERGE (p:Person {login: prop.login})`.
 func (op *Merge) runMergeForChild(childRow Row) error {
-	op.matched = op.matched[:0]
+	op.matched = nil
+	op.mem.drop()
 	op.matchedIdx = 0
 	op.created = false
 	op.createdRow = nil
@@ -538,7 +518,11 @@ func (op *Merge) runMergeForChild(childRow Row) error {
 		// downstream projection sees both bindings.
 		combined := make([]Row, 0, len(rows))
 		for _, mr := range rows {
-			combined = append(combined, op.combineRows(childRow, mr))
+			row := op.combineRows(childRow, mr)
+			if err := op.mem.keep(row); err != nil {
+				return err
+			}
+			combined = append(combined, row)
 		}
 		return op.runOnMatchPath(combined)
 	}
@@ -607,22 +591,14 @@ func (op *Merge) runOnCreatePathWithProps(childRow Row, props []propLiteral) err
 	// Reserved inside SetNodeProperty (rmp #2358); the labels are attached before
 	// any property is written, below, so the reservation sees the full label set.
 	nodeKey := op.freshNodeKey()
-	nodeID, err := op.mutator.AddNode(nodeKey)
+	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)
 	if err != nil {
-		return fmt.Errorf("exec: Merge: ON CREATE AddNode: %w", err)
-	}
-	for _, lbl := range op.labels {
-		if serr := op.mutator.SetNodeLabel(nodeKey, lbl); serr != nil {
-			return fmt.Errorf("exec: Merge: ON CREATE SetNodeLabel: %w", serr)
+		// A refusal of the pattern's own key by a holder this snapshot cannot
+		// see is the concurrent-MERGE creation race, not a violation (rmp #2987).
+		for _, p := range props {
+			err = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, op.probe, op.labels, p, err)
 		}
-	}
-	for _, p := range props {
-		if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-			// A refusal of the pattern's own key by a holder this snapshot cannot
-			// see is the concurrent-MERGE creation race, not a violation (rmp #2987).
-			serr = classifyMergeUniqueViolation(op.ctx, op.mutator, op.labelSrc, op.probe, op.labels, p, serr)
-			return fmt.Errorf("exec: Merge: ON CREATE SetNodeProperty: %w", serr)
-		}
+		return fmt.Errorf("exec: Merge: ON CREATE: %w", err)
 	}
 
 	createdRow := op.combineRows(childRow, Row{expr.IntegerValue(int64(nodeID))})
@@ -645,10 +621,12 @@ func (op *Merge) Next(out *Row) (bool, error) {
 		if op.matchedIdx < len(op.matched) {
 			*out = op.matched[op.matchedIdx]
 			op.matchedIdx++
+			op.gaveNew = false
 			return true, nil
 		}
 		if op.created {
 			op.created = false
+			op.gaveNew = true
 			*out = op.createdRow
 			return true, nil
 		}
@@ -690,8 +668,15 @@ func (op *Merge) Next(out *Row) (bool, error) {
 	}
 }
 
+// branch implements mergeSource.
+func (op *Merge) branch() (created, more bool) {
+	return op.gaveNew, op.matchedIdx < len(op.matched)
+}
+
 // Close closes the child operator.
 func (op *Merge) Close() error {
+	op.matched = nil
+	op.mem.end()
 	return op.child.Close()
 }
 
@@ -704,104 +689,35 @@ func (op *Merge) freshNodeKey() string {
 	return mintNodeKey(op.mutator, mergeKeyInfix)
 }
 
-// applyAction applies one mergeAction to a row. The row is expected to
-// carry an IntegerValue NodeID at column 0 when op.nodeVar is involved.
-//
-// evals maps an action's target (via [MergeActionEvalKey]) to a per-row
-// evaluator for a non-literal RHS expression; it is the ON CREATE or ON MATCH
-// evaluator set depending on which branch is running. When a property-set
-// action's RHS is not a literal, the evaluator computes its value against row
-// so `ON MATCH SET n.num = n.num + 1` reads the node's current value instead
-// of being silently dropped (#1965).
-func (op *Merge) applyAction(a *mergeAction, evals map[string]ValueEvalFn, row Row) error {
-	var nodeKey string
-	var nodeID graph.NodeID
-	var resolved bool
-
+// actionTarget returns the entity the variable name of an action holds in row, and the row
+// its values are evaluated over: that of a node has the node pinned at its column, so that
+// `ON MATCH SET n.num = n.num + 1` reads the matched or created node (#1965).
+func (op *Merge) actionTarget(name string, row Row) (ent entityBinding, evalRow Row, ok bool) {
 	// Try to resolve via schema first — unless the target is a relationship
 	// bound by a preceding clause, whose column carries a handle rather than a
 	// node id and must not be read as one ([Merge.isOuterRelVar], rmp #2515).
-	if !op.isOuterRelVar(a.nodeVar) {
-		id, schemaErr := resolveNodeIDFromRow(a.nodeVar, op.schema, row)
-		if schemaErr == nil {
-			if nodeKey, resolved = op.mutator.ResolveNodeLabel(id); resolved {
-				nodeID = id
+	if !op.isOuterRelVar(name) {
+		if id, err := resolveNodeIDFromRow(name, op.schema, row); err == nil {
+			if key, ok := op.mutator.ResolveNodeLabel(id); ok {
+				return entityBinding{nodeKey: key}, op.actionEvalRow(row, name, id), true
 			}
 		}
 	}
-
 	// Fall back: if the action targets op.nodeVar and the created row has
 	// a NodeID at column 0.
-	if !resolved && a.nodeVar == op.nodeVar && len(row) > 0 {
-		if iv, ok := row[0].(expr.IntegerValue); ok {
-			if nodeKey, resolved = op.mutator.ResolveNodeLabel(graph.NodeID(iv)); resolved {
-				nodeID = graph.NodeID(iv)
+	if name == op.nodeVar && len(row) > 0 {
+		if iv, isID := row[0].(expr.IntegerValue); isID {
+			if key, ok := op.mutator.ResolveNodeLabel(graph.NodeID(iv)); ok {
+				return entityBinding{nodeKey: key}, op.actionEvalRow(row, name, graph.NodeID(iv)), true
 			}
 		}
 	}
-
-	if !resolved {
-		// Not a node in scope. A relationship bound by a preceding clause is
-		// still a legitimate target; resolveNodeIDFromRow only understands node
-		// values, so such an action used to be skipped and lost (rmp #2511).
-		if ent, isRel := op.resolveActionRel(a.nodeVar, row); isRel {
-			if err := op.applyRelAction(ent, a, evals, row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	// Label-set action (`SET a:Foo:Bar`): add every label to the node.
-	if len(a.setLabels) > 0 {
-		// Attaching a label puts the node under every UNIQUE constraint declared
-		// on that label. SetNodeLabel reserves for it, at the mutator choke point
-		// (rmp #2358) — this was one of the three label-write sites that had to be
-		// found and fixed one by one when enforcement lived in the operators
-		// (rmp #2352), which is the reason it no longer lives here.
-		for _, lbl := range a.setLabels {
-			if serr := op.mutator.SetNodeLabel(nodeKey, lbl); serr != nil {
-				if isConstraintViolation(serr) {
-					return serr
-				}
-				return fmt.Errorf("exec: Merge: action SetNodeLabel %q: %w", lbl, serr)
-			}
-		}
-		return nil
-	}
-
-	// Property-set action. Resolve the value: literal fast path first,
-	// then the per-row expression evaluator for a non-literal RHS. The
-	// evaluator sees the row with the target's NodeID pinned at its schema
-	// column, so `a.nodeVar.<key>` reads the matched/created node.
-	pv, ok, remove, err := op.resolveActionValue(a, evals, op.actionEvalRow(row, a.nodeVar, nodeID))
-	if err != nil {
-		return err
-	}
-	if remove {
-		// The RHS evaluated to null → openCypher removes the property.
-		// DelNodeProperty releases (rmp #2358).
-		if err := op.mutator.DelNodeProperty(nodeKey, a.key); err != nil {
-			return err
-		}
-		return nil
-	}
-	if !ok {
-		// A non-literal RHS with no evaluator, or an evaluator no-op (eval
-		// error / unstorable type — matching regular SET). No write.
-		return nil
-	}
-	// Released-then-reserved inside SetNodeProperty (rmp #2358), which is what
-	// stops the replaced value leaking as a permanent phantom reservation
-	// (#1904) and an idempotent MERGE self-set being rejected as its own
-	// duplicate.
-	if serr := op.mutator.SetNodeProperty(nodeKey, a.key, pv); serr != nil {
-		if isConstraintViolation(serr) {
-			return serr
-		}
-		return fmt.Errorf("exec: Merge: action SetNodeProperty: %w", serr)
-	}
-	return nil
+	// Not a node in scope. A relationship bound by a preceding clause is
+	// still a legitimate target; resolveNodeIDFromRow only understands node
+	// values, so such an action used to be skipped and lost (rmp #2511). The row
+	// carries it already.
+	ent, ok = op.resolveActionRel(name, row)
+	return ent, row, ok
 }
 
 // resolveActionValue resolves the value for a MERGE property-set action.
@@ -854,36 +770,6 @@ func (op *Merge) resolveActionValue(a *mergeAction, evals map[string]ValueEvalFn
 	}
 }
 
-// applyRelAction applies one per-property mergeAction to the relationship
-// instance ent names — a relationship bound by a clause preceding the MERGE
-// (rmp #2511). ent.relHandle is the row's own stable handle, so the write pins
-// the bound parallel instance rather than the pair's first edge; 0 means the
-// storage carries no stable handle and only the per-pair store exists.
-//
-// A label-set action cannot occur on a relationship (sema rejects `SET r:Foo`),
-// so it is a defensive no-op. Value resolution reuses [Merge.resolveActionValue]
-// with the row unchanged, which is where a relationship RHS such as `rr.n + 1`
-// reads the bound relationship's current properties.
-func (op *Merge) applyRelAction(ent entityBinding, a *mergeAction, evals map[string]ValueEvalFn, row Row) error {
-	if len(a.setLabels) > 0 {
-		return nil
-	}
-	pv, ok, remove, err := op.resolveActionValue(a, evals, row)
-	if err != nil {
-		return err
-	}
-	if remove {
-		if err := delEdgeProp(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, a.key); err != nil {
-			return err
-		}
-		return nil
-	}
-	if !ok {
-		return nil
-	}
-	return setEdgeProp(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle, a.key, pv)
-}
-
 // actionEvalRow returns a row for a per-row RHS evaluator: a copy of row with
 // targetVar's NodeID pinned at its schema column so `targetVar.<key>` resolves
 // to the matched/created node's current stored value regardless of how the
@@ -917,6 +803,10 @@ func (op *Merge) actionEvalRow(row Row, targetVar string, nodeID graph.NodeID) R
 // in a Cypher identifier, so the composed key is unambiguous. The physical
 // builder ([cypher] package) and the operators here must agree on this
 // encoding, so it is defined once and exported.
+//
+// Deprecated: the engine no longer uses it: it runs the items of ON CREATE SET and ON MATCH SET with
+// [MergeActions]. The items given here are skipped when their target has another form than
+// a variable or `variable.key`.
 func MergeActionEvalKey(ord int, targetVar, key string) string {
 	return strconv.Itoa(ord) + "\x00" + targetVar + "\x00" + key
 }
@@ -931,7 +821,7 @@ func MergeActionEvalKey(ord int, targetVar, key string) string {
 //
 // The text does not mark where a name ends, so a variable, key or label holding
 // `=`, `.`, `:` or edge whitespace is misread. The engine therefore never
-// parses query text here: it passes [MergeItem]s (rmp #3780).
+// parses query text here (rmp #3780).
 func parseMergeActions(strs []string) ([]mergeAction, error) {
 	out := make([]mergeAction, 0, len(strs))
 	for ord, s := range strs {

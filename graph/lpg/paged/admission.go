@@ -3,6 +3,8 @@ package paged
 import (
 	"container/list"
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -48,6 +50,20 @@ func admissionLimit(streams int, shared int64) int {
 	return int(min(int64(streams), max(1, n)))
 }
 
+// DefaultAdmissionWait is how long a writer waits for a slot of the write admission
+// while no write transaction ends. The wait starts again whenever one ends, so writers
+// that queue because the store is busy are served in their turn however long the queue
+// is; only transactions that all stay open, such as those of silent clients, use the
+// bound up. It is the bound of a Cypher statement's memory admission as well
+// (cypher.EngineOptions.MemoryAdmissionWait).
+const DefaultAdmissionWait = 5 * time.Second
+
+// ErrNoWriteSlot is returned to a write transaction, or the first write of an explicit
+// one, that found every slot of the write admission held and saw no write transaction
+// end for [DefaultAdmissionWait]. Nothing was written. It is transient: a retry succeeds
+// once one of the transactions that hold the slots ends.
+var ErrNoWriteSlot = errors.New("paged: no write slot available: every slot is held by a write transaction that stays open")
+
 // Metrics of the write-admission gate (task 3522), published by the store's
 // metrics publisher ([Components.Publisher]) and once more by
 // [Components.Close] after every transaction has ended, so that the in-use and
@@ -59,21 +75,26 @@ func admissionLimit(streams int, shared int64) int {
 //   - paged.admission.blocked (counter): acquisitions that had to queue,
 //     counted when they queue;
 //   - paged.admission.wait (latency): the time a queued acquisition waited,
-//     whether it ended admitted or by its context.
+//     whether it ended admitted, refused or by its context;
+//   - paged.admission.refused (counter): writers refused with [ErrNoWriteSlot].
 const (
 	metricAdmissionCapacity = "paged.admission.capacity"
 	metricAdmissionInUse    = "paged.admission.in_use"
 	metricAdmissionWaiting  = "paged.admission.waiting"
 	metricAdmissionBlocked  = "paged.admission.blocked"
 	metricAdmissionWait     = "paged.admission.wait"
+	metricAdmissionRefused  = "paged.admission.refused"
 )
 
 // admission is the write-admission gate: at most its limit of slots are held
 // at once. A writer past the limit waits for a slot in arrival order (first
-// in, first out), bounded only by its context: saturation is backpressure,
-// never an error. A goroutine that holds a slot and waits for another (two
-// write transactions of its own open at once) waits until a slot frees or
-// its context ends; it holds no lock while it waits.
+// in, first out), bounded by its context, for as long as slots are given back:
+// saturation is backpressure. Once none has been given back for wait, every writer
+// that has waited that long is refused with [ErrNoWriteSlot] (rmp #4013): idle
+// explicit transactions held every slot, and the other writers waited without an
+// error. A goroutine that holds a slot and waits for another (two write transactions
+// of its own open at once) is bounded in the same way; it holds no lock while it
+// waits.
 //
 // The waiting queue holds one entry per blocked caller goroutine; its length
 // is the caller's own concurrency and costs one small element per waiter.
@@ -81,15 +102,21 @@ const (
 // Safe for concurrent use. Acquire and release take one short mutex hold.
 type admission struct {
 	limit   int
+	ended   <-chan struct{} // closed when the store stops waiting for its transactions; nil for never
+	wait    time.Duration   // the longest wait while no slot is given back
 	mu      sync.Mutex
 	free    int
 	waiters list.List // of chan struct{}, oldest first
+	back    uint64    // slots given back, the progress a waiter looks at
+	// refusedAt is back+1 when the last writer was refused, 0 before the first
+	// refusal: writers are refused now while no slot has been given back since.
+	refusedAt uint64
 }
 
 // newAdmission returns a gate of n slots, n ≥ 1.
 func newAdmission(n int) *admission {
 	n = max(n, 1)
-	return &admission{limit: n, free: n}
+	return &admission{limit: n, free: n, wait: DefaultAdmissionWait}
 }
 
 // held returns the number of slots held now.
@@ -99,9 +126,55 @@ func (a *admission) held() int {
 	return a.limit - a.free
 }
 
+// refusing reports whether writers are refused now: every slot is held, and none has
+// been given back since the last refusal.
+func (a *admission) refusing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.free == 0 && a.refusedAt == a.back+1
+}
+
 // acquire takes a slot, waiting in arrival order while none is free. It
-// returns ctx's error, holding no slot, when ctx ends first.
+// returns ctx's error, holding no slot, when ctx ends first, [ErrClosed] when
+// Close gives up waiting for the transactions that hold the slots, and
+// [ErrNoWriteSlot] once no slot has been given back for a.wait.
 func (a *admission) acquire(ctx context.Context) error {
+	if a.tryAcquire() {
+		return nil
+	}
+	// The host's code, run before the writer is queued: a panic of either leaves
+	// no waiter behind that a slot would be handed to (rmp #3969).
+	metrics.IncCounter(metricAdmissionBlocked, 1)
+	done := ctx.Done()
+	start := time.Now()
+	err := a.queue(ctx, done)
+	told := false
+	defer func() {
+		if !told && err == nil { // the host's code did not return: nobody holds the slot
+			a.release()
+		}
+	}()
+	metrics.ObserveLatency(metricAdmissionWait, time.Since(start))
+	told = true
+	if errors.Is(err, ErrNoWriteSlot) {
+		metrics.IncCounter(metricAdmissionRefused, 1)
+	}
+	return err
+}
+
+// tryAcquire takes a free slot when nobody waits for one.
+func (a *admission) tryAcquire() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.free == 0 || a.waiters.Len() > 0 {
+		return false
+	}
+	a.free--
+	return true
+}
+
+// queue is acquire past its first attempt. done is ctx's Done channel.
+func (a *admission) queue(ctx context.Context, done <-chan struct{}) error {
 	a.mu.Lock()
 	if a.free > 0 && a.waiters.Len() == 0 {
 		a.free--
@@ -110,27 +183,58 @@ func (a *admission) acquire(ctx context.Context) error {
 	}
 	ready := make(chan struct{})
 	elem := a.waiters.PushBack(ready)
+	seen := a.back
 	a.mu.Unlock()
-	metrics.IncCounter(metricAdmissionBlocked, 1)
-	start := time.Now()
-	defer func() { metrics.ObserveLatency(metricAdmissionWait, time.Since(start)) }()
 
-	select {
-	case <-ready:
-		return nil
-	case <-ctx.Done():
-	}
-	a.mu.Lock()
-	select {
-	case <-ready:
-		// Granted while ctx ended: hand the slot on.
+	timer := time.NewTimer(a.wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ready:
+			return nil
+		case <-done:
+			if a.giveUp(elem, ready) {
+				a.release() // granted while ctx ended: hand the slot on
+			}
+			return ctx.Err()
+		case <-a.ended:
+			if a.giveUp(elem, ready) {
+				a.release()
+			}
+			return ErrClosed
+		case <-timer.C:
+		}
+		a.mu.Lock()
+		if a.back != seen {
+			// Transactions end: this writer's turn comes.
+			seen = a.back
+			a.mu.Unlock()
+			timer.Reset(a.wait)
+			continue
+		}
 		a.mu.Unlock()
-		a.release()
+		if a.giveUp(elem, ready) {
+			return nil // granted at the last moment
+		}
+		a.mu.Lock()
+		a.refusedAt = a.back + 1
+		a.mu.Unlock()
+		return fmt.Errorf("%w: %d slots, and none was given back for %v", ErrNoWriteSlot, a.limit, a.wait)
+	}
+}
+
+// giveUp takes the waiter elem out of the queue and reports false, or reports true when
+// it was granted a slot already, through ready.
+func (a *admission) giveUp(elem *list.Element, ready <-chan struct{}) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case <-ready:
+		return true
 	default:
 		a.waiters.Remove(elem)
-		a.mu.Unlock()
+		return false
 	}
-	return ctx.Err()
 }
 
 // publish sets the gate's gauges.
@@ -146,6 +250,7 @@ func (a *admission) publish() {
 // release returns a slot: the oldest waiter takes it, else it becomes free.
 func (a *admission) release() {
 	a.mu.Lock()
+	a.back++
 	if front := a.waiters.Front(); front != nil {
 		a.waiters.Remove(front)
 		ready, _ := front.Value.(chan struct{}) // only chan struct{} is queued

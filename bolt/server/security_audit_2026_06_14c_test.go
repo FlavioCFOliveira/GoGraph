@@ -275,8 +275,7 @@ func TestSecC_BasicAuth_NoneSchemeRejected(t *testing.T) {
 // TestSecC_UnknownStructTagFailsCleanly verifies that a post-handshake frame
 // carrying an unknown PackStream struct tag is answered with a fixed,
 // non-sensitive FAILURE ("malformed Bolt message") and does NOT crash the
-// process or leak internal framing detail (task #1435, CWE-209). The connection
-// survives for a follow-up message.
+// process or leak internal framing detail (task #1435, CWE-209).
 func TestSecC_UnknownStructTagFailsCleanly(t *testing.T) {
 	t.Parallel()
 	addr := startTestServer(t, server.Options{Auth: server.NoAuthHandler{}, ConnTimeout: 3 * time.Second})

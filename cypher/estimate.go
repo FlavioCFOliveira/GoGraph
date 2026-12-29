@@ -203,9 +203,8 @@ func labelCardinalityEstimate(src labelResolverIface, label string) estimate {
 }
 
 // labelPlanCounter is the plan-choice count a resolver may offer: the label's
-// count and whether it is exact, exact whenever that is cheap
-// ([planExactBacklog]) and otherwise the O(1) upper bound. It never fails: a
-// cancelled exact count falls back to the bound, which is sound for a plan
+// count and whether it is exact. It never fails: a count that fails or is
+// cancelled is reported as inexact and unbounded, which is sound for a plan
 // choice, and the cancelled statement then stops before its plan is initialised.
 type labelPlanCounter interface {
 	ResolveLabelCountPlan(name string) (n int64, exact bool)

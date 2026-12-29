@@ -1,14 +1,17 @@
 // Package jsonl reads and writes graphs in newline-delimited JSON
 // (NDJSON / JSON Lines) format.
 //
-// Records have one of three shapes:
+// Records have one of four shapes:
 //
-//	{"type": "node", "id": "alice"}
-//	{"type": "edge", "src": "alice", "dst": "bob", "weight": 7}
+//	{"type": "node", "id": "alice", "labels": ["Person"]}
+//	{"type": "edge", "src": "alice", "dst": "bob", "weight": 7, "reltype": "KNOWS"}
+//	{"type": "edgeproperty", "key": "since", "value": "2020", "kind": "int64"}
 //	{"type": "property", "id": "alice", "key": "age", "value": "30", "kind": "int64"}
 //
-// The 'weight' field is optional and defaults to 0.
-// Property records are produced and consumed by [WriteWithProps] / [ReadWithProps].
+// The 'weight' field is optional and defaults to 0; without 'reltype' the relationship has
+// no type. An edgeproperty record belongs to the edge record before it, with only other
+// edgeproperty records between them. Labels, types and
+// property records are produced and consumed by [WriteWithProps] / [ReadWithProps].
 package jsonl
 
 import (
@@ -25,6 +28,8 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -35,9 +40,22 @@ import (
 // ("node", "edge", "property").
 var ErrUnknownType = errors.New("jsonl: unknown record type")
 
+// MaxLineBytes is the size of the longest line, its line feed excluded, that the writers
+// write and the readers accept: 128 MiB. A writer refuses a longer one with
+// [ErrLineTooLong], so an import never refuses the line of an export (rmp #4062). A
+// reader holds one line and its decoded values, a small multiple of this; a lower
+// byte cap lowers it.
+const MaxLineBytes = 128 << 20
+
+// ErrStrayEdgeProperty is returned by [ReadWithProps] and the store importers for an
+// "edgeproperty" record that does not follow its "edge" record, or that names a node.
+// Nothing tells which edge it belongs to, so it is never given to one (rmp #4069).
+var ErrStrayEdgeProperty = errors.New("jsonl: edgeproperty record does not follow its edge")
+
 // DefaultMaxBytes is the default ceiling, in bytes, on the amount of
-// input the default read entry points will consume before failing with
-// [ErrInputTooLarge]. It guards against memory exhaustion from untrusted
+// input that [ReadInto] and [ReadIntoCtx] consume before failing with
+// [ErrInputTooLarge]. They build the whole graph in memory, so its size bounds
+// theirs. [ReadWithProps] builds a graph on disk and has no such ceiling. It guards against memory exhaustion from untrusted
 // files (a crafted multi-gigabyte line, for example). The capped
 // variants ([ReadIntoCappedCtx], [ReadWithPropsCappedCtx]) accept an
 // explicit ceiling; a value of zero or less disables the cap.
@@ -45,7 +63,7 @@ var ErrUnknownType = errors.New("jsonl: unknown record type")
 // # Why 1 GiB (8x the CSV/GraphML default)
 //
 // Unlike a struct-per-element DOM parser, this reader is streaming: it
-// consumes one line at a time under a per-line 16 MiB token cap and folds each
+// consumes one line at a time, of at most [MaxLineBytes], and folds each
 // record straight into the graph, so peak transient memory tracks the output
 // graph plus one record — there is no small-input-to-huge-heap amplification
 // class here (contrast the GraphML full-DOM amplification that motivated its
@@ -61,9 +79,10 @@ const DefaultMaxBytes int64 = 1 << 30 // 1 GiB
 // so allocation stays bounded.
 var ErrInputTooLarge = errors.New("jsonl: input exceeds maximum size")
 
-// ErrLineTooLong is returned when a single JSON-Lines record exceeds the
-// 16 MiB scanner token limit. It wraps the underlying [bufio.ErrTooLong]
-// so callers can distinguish a single over-long line (this sentinel) from
+// ErrLineTooLong is returned when a single JSON-Lines record exceeds
+// [MaxLineBytes], by a reader for a line of the input and by a writer for a record
+// it would have to write. A reader's wraps [bufio.ErrTooLong].
+// Callers can distinguish a single over-long line (this sentinel) from
 // the aggregate byte cap ([ErrInputTooLarge]) with [errors.Is]; the
 // condition is bounded and non-silent.
 var ErrLineTooLong = errors.New("jsonl: line exceeds maximum size")
@@ -107,10 +126,33 @@ type Record struct {
 	Value  string  `json:"value,omitempty"`  // property value serialised as a string
 	Kind   string  `json:"kind,omitempty"`   // property kind: "string","int64","float64","bool","time","bytes"
 
+	// RelType is the relationship type on "edge" records (rmp #4069). It is omitted for a
+	// relationship without a type, as in files written before.
+	RelType string `json:"reltype,omitempty"`
+
 	// Labels carries the node's labels on "node" records (#1793). Omitted
 	// when empty so label-less files stay byte-identical and older files
 	// (which never wrote the field) decode to a nil slice — back-compatible.
 	Labels []string `json:"labels,omitempty"`
+}
+
+// lineRecord is a [Record] as the readers decode it. The labels stay JSON text: a slice of
+// them would take several times the memory of the line.
+type lineRecord struct {
+	Record
+	Labels json.RawMessage `json:"labels"`
+}
+
+// eachLabel calls fn with each label of rec.
+func (rec *lineRecord) eachLabel(fn func(label string) error) error {
+	return surrogateErr(jsontext.EachString(rec.Labels, fn))
+}
+
+// newLineScanner returns a Scanner over the lines of r, of at most [MaxLineBytes].
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), MaxLineBytes+3) // the line, its CR LF and a byte that shows its end
+	return sc
 }
 
 // decodeLine decodes line, the non-empty row-th line of sc, into rec.
@@ -118,7 +160,8 @@ type Record struct {
 // A line that is not valid UTF-8 is refused with [ErrInvalidUTF8] before it
 // is decoded: [encoding/json] replaces each invalid byte inside a string with
 // U+FFFD, which would alter an imported key or value silently (rmp #3766);
-// outside a string the line is not JSON anyway. [utf8.Valid] reads the
+// outside a string the line is not JSON anyway. A lone surrogate escape
+// ("\ud800") would become U+FFFD too and is refused alike (rmp #4000). [utf8.Valid] reads the
 // scanner's buffer in place, so the line is not copied.
 //
 // When the byte cap trips or the source fails mid-line the scanner delivers the
@@ -126,11 +169,11 @@ type Record struct {
 // either check (a cut multi-byte rune, a cut JSON value), so the cap error is
 // returned instead, and a failure of the source is wrapped with the error of the
 // line, which may also be a complete one read before the failure (rmp #3974).
-func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
+func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *lineRecord) error {
 	var err error
 	if !utf8.Valid(line) {
 		err = fmt.Errorf("jsonl row %d: %w", row, ErrInvalidUTF8)
-	} else if uerr := json.Unmarshal(line, rec); uerr != nil {
+	} else if uerr := unmarshal(line, rec); uerr != nil {
 		err = fmt.Errorf("jsonl row %d: %w", row, uerr)
 	}
 	if err != nil {
@@ -144,9 +187,23 @@ func decodeLine(sc *bufio.Scanner, line []byte, row int, rec *Record) error {
 	return err
 }
 
+// unmarshal is [json.Unmarshal], but a lone surrogate escape is an error wrapping
+// [ErrInvalidUTF8].
+func unmarshal(data []byte, v any) error { return surrogateErr(jsontext.Unmarshal(data, v)) }
+
+// surrogateErr makes an error for a lone surrogate match [ErrInvalidUTF8].
+func surrogateErr(err error) error {
+	if errors.Is(err, jsontext.ErrLoneSurrogate) {
+		return fmt.Errorf("%w: %w", ErrInvalidUTF8, err)
+	}
+	return err
+}
+
 // ReadInto consumes a JSON Lines stream from r and builds an
 // adjacency list. Node records pre-intern endpoints; edge records
-// add the edge with optional weight.
+// add the edge with optional weight. An adjacency list holds nothing else:
+// labels and relationship types are left out, and a property record is refused
+// with [ErrUnknownType]. [ReadWithProps] reads them.
 func ReadInto(r io.Reader, cfg adjlist.Config) (*adjlist.AdjList[string, int64], int, error) {
 	a, n, err := ReadIntoCtx(context.Background(), r, cfg)
 	if err != nil {
@@ -182,8 +239,8 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 		r = newLimitReader(r, maxBytes)
 	}
 	a := adjlist.New[string, int64](cfg)
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	var declared storeio.Declared
+	sc := newLineScanner(r)
 	rows := 0
 	for sc.Scan() {
 		if rows&0xFFF == 0 {
@@ -197,8 +254,12 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 		if len(line) == 0 {
 			continue
 		}
-		var rec Record
-		if err := decodeLine(sc, line, rows, &rec); err != nil {
+		var rec lineRecord
+		err := decodeLine(sc, line, rows, &rec)
+		if err == nil {
+			err = rec.eachLabel(func(string) error { return nil }) // this graph has none
+		}
+		if err != nil {
 			metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
 			return nil, rows, err
 		}
@@ -209,6 +270,10 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 			if rec.ID == nil {
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
 				return nil, rows, fmt.Errorf("jsonl row %d: node missing id", rows)
+			}
+			if err := declared.Add(*rec.ID); err != nil {
+				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
+				return nil, rows, fmt.Errorf("jsonl row %d: %w", rows, err)
 			}
 			if err := a.AddNode(*rec.ID); err != nil {
 				metrics.IncCounter("graph.io.jsonl.ReadIntoCtx.errors", 1)
@@ -236,9 +301,8 @@ func ReadIntoCappedCtx(ctx context.Context, r io.Reader, cfg adjlist.Config, max
 }
 
 // ReadWithProps consumes a JSON Lines stream from r and builds a
-// labelled property graph. It handles "node", "edge", and "property"
-// record types. Property records must appear after the "node" record
-// for the referenced ID.
+// labelled property graph. It handles all record types. An "edgeproperty" record must
+// follow its "edge" record ([ErrStrayEdgeProperty]).
 func ReadWithProps(r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r, cfg)
 	if err != nil {
@@ -248,9 +312,9 @@ func ReadWithProps(r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int,
 }
 
 // ReadWithPropsCtx is the context-aware variant of [ReadWithProps].
-// ctx.Err() is checked every 4096 rows. The input is capped at
-// [DefaultMaxBytes]; use [ReadWithPropsCappedCtx] for an explicit
-// ceiling.
+// ctx.Err() is checked every 4096 rows. The graph is built in a private
+// directory under the temporary directory and memory does not grow with the
+// input, so the input has no ceiling; use [ReadWithPropsCappedCtx] for one.
 //
 // On any error — a parse error, context cancellation, or the
 // [ErrInputTooLarge] cap — the returned graph is nil; the import is
@@ -260,7 +324,7 @@ func ReadWithProps(r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int,
 // fails). On success the caller owns the returned graph and must close it
 // ([lpg.Graph.Close]).
 func ReadWithPropsCtx(ctx context.Context, r io.Reader, cfg lpg.Config) (*lpg.Graph[string, int64], int, error) {
-	return ReadWithPropsCappedCtx(ctx, r, cfg, DefaultMaxBytes)
+	return ReadWithPropsCappedCtx(ctx, r, cfg, 0)
 }
 
 // ReadWithPropsCappedCtx is [ReadWithPropsCtx] with an explicit
@@ -270,96 +334,17 @@ func ReadWithPropsCtx(ctx context.Context, r io.Reader, cfg lpg.Config) (*lpg.Gr
 // disables the cap.
 //
 // JSONL decode + node/edge/property dispatch + kind decode + ctx tick
-func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg lpg.Config, maxBytes int64) (_ *lpg.Graph[string, int64], _ int, err error) {
+func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, cfg lpg.Config, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
 	defer metrics.Time("graph.io.jsonl.ReadWithProps").Stop()
-	if maxBytes > 0 {
-		r = newLimitReader(r, maxBytes)
-	}
 	g, err := newPropsGraph(ctx, cfg)
 	if err != nil {
 		metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
 		return nil, 0, err
 	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		if cerr := g.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-	}()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	rows := 0
-	for sc.Scan() {
-		if rows&0xFFF == 0 {
-			if err := ctx.Err(); err != nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, err
-			}
-		}
-		rows++
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var rec Record
-		if err := decodeLine(sc, line, rows, &rec); err != nil {
-			metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-			return nil, rows, err
-		}
-		switch rec.Type {
-		case "node":
-			// A nil ID is an absent field (malformed); a non-nil pointer to ""
-			// is a present empty id, which the engine accepts (rmp #2043).
-			if rec.ID == nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: node missing id", rows)
-			}
-			if err := g.AddNode(*rec.ID); err != nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: AddNode: %w", rows, err)
-			}
-			// Restore node labels (#1793). Absent on label-less / older files.
-			for _, lbl := range rec.Labels {
-				if err := g.SetNodeLabel(*rec.ID, lbl); err != nil {
-					metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-					return nil, rows, fmt.Errorf("jsonl row %d: SetNodeLabel(%q): %w", rows, lbl, err)
-				}
-			}
-		case "edge":
-			if rec.Src == nil || rec.Dst == nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: edge missing src/dst", rows)
-			}
-			if err := g.AddEdge(*rec.Src, *rec.Dst, rec.Weight); err != nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: AddEdge: %w", rows, err)
-			}
-		case "property":
-			// nil id or key is an absent field (malformed); a present empty id
-			// or key is accepted and round-trips (rmp #2043).
-			if rec.ID == nil || rec.Key == nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: property missing id/key", rows)
-			}
-			pv, err := decodePropertyValue(rec.Kind, rec.Value)
-			if err != nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: property %q: %w", rows, *rec.Key, err)
-			}
-			if err := g.SetNodeProperty(*rec.ID, *rec.Key, pv); err != nil {
-				metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-				return nil, rows, fmt.Errorf("jsonl row %d: SetNodeProperty: %w", rows, err)
-			}
-		default:
-			metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-			return nil, rows, fmt.Errorf("jsonl row %d: %w %q", rows, ErrUnknownType, rec.Type)
-		}
-	}
-	if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
+	rows, err := storeio.Fill(ctx, g, func(sink storeio.Sink) (int, error) { return readRecords(ctx, r, maxBytes, sink) })
+	if err != nil {
 		metrics.IncCounter("graph.io.jsonl.ReadWithPropsCtx.errors", 1)
-		return nil, rows, translateScanErr(err)
+		return nil, rows, errors.Join(err, g.Close())
 	}
 	return g, rows, nil
 }
@@ -383,7 +368,8 @@ func newPropsGraph(ctx context.Context, cfg lpg.Config) (*lpg.Graph[string, int6
 // guard: depth was bounded only implicitly by the ~2x-per-level JSON-escaping
 // growth against the input byte cap — fragile, and it would relax if the byte
 // cap were raised. This explicit ceiling fail-stops a crafted payload before it
-// can exhaust the stack. 64 is far above any legitimate nesting.
+// can exhaust the stack. 64 is far above any legitimate nesting: the text of a list
+// doubles with each level, so none of 64 levels fits a line. The writer has the same bound.
 const maxListNestingDepth = 64
 
 // ErrListTooDeep is returned when a "list" property value nests deeper than
@@ -453,17 +439,17 @@ func decodePropertyValueDepth(kind, value string, depth int) (lpg.PropertyValue,
 			return lpg.PropertyValue{}, ErrListTooDeep
 		}
 		// The value is a JSON array of [kindString, encodedValueString] pairs.
-		var pairs [][2]string
-		if err := json.Unmarshal([]byte(value), &pairs); err != nil {
-			return lpg.PropertyValue{}, fmt.Errorf("list: %w", err)
-		}
-		elems := make([]lpg.PropertyValue, len(pairs))
-		for i, p := range pairs {
-			elem, err := decodePropertyValueDepth(p[0], p[1], depth+1)
+		var elems []lpg.PropertyValue
+		err := jsontext.EachPair([]byte(value), func(i int, kind, text string) error {
+			elem, err := decodePropertyValueDepth(kind, text, depth+1)
 			if err != nil {
-				return lpg.PropertyValue{}, fmt.Errorf("list[%d]: %w", i, err)
+				return fmt.Errorf("[%d]: %w", i, err)
 			}
-			elems[i] = elem
+			elems = append(elems, elem)
+			return nil
+		})
+		if err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("list: %w", surrogateErr(err))
 		}
 		return lpg.ListValue(elems), nil
 	default:

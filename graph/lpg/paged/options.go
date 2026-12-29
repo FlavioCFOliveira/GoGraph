@@ -19,7 +19,7 @@ import (
 // batch, WAL buffer) stay with that component and are named on the field.
 const (
 	// DefaultPageCacheBytes is the page-cache arena of a store opened without
-	// a size: 64 MiB.
+	// a size: 64 MiB. [OpenInMemory] may take more.
 	DefaultPageCacheBytes int64 = 64 << 20
 	// MinPageCacheBytes is the smallest arena accepted: 64 frames.
 	MinPageCacheBytes int64 = 64 * pagefile.PageSize
@@ -79,9 +79,10 @@ type Options struct {
 	// selects it and any other value is refused.
 	PageSize int
 	// PageCacheBytes is the page-cache arena size in bytes, fixed at open and
-	// rounded down to whole frames; zero selects [DefaultPageCacheBytes]; at
-	// least [MinPageCacheBytes] after rounding. Read by the arena and the
-	// memory budget.
+	// rounded down to whole frames; zero selects [DefaultPageCacheBytes], or in
+	// [OpenInMemory] a share of the host's memory; at least
+	// [MinPageCacheBytes] after rounding. Read by the arena and the memory
+	// budget.
 	PageCacheBytes int64
 	// MemoryBudgetBytes is the one memory budget in bytes (D17a, task 3406):
 	// the arena plus the remainder shared by query memory and RAM metadata.
@@ -124,6 +125,13 @@ type Options struct {
 	// selects undo.DefaultUndoSpaceLimit (8 GiB); at least one page and at
 	// least MaxTxUndoBytes.
 	UndoSpaceLimit int64
+	// AssertNotCopied states that nobody has copied or restored the directory of the store
+	// since the store last ran. The first open of a copy reads every page before it uses
+	// one, because the files may have been copied while the store was open. On a file
+	// system that gives no stable inode or birth time, every open looks like that one
+	// (docs/persistence.md); this option skips the reading. A false statement can give
+	// wrong answers without an error.
+	AssertNotCopied bool
 	// UndoRetentionBytes is the live undo above which the oldest revocable
 	// reader is revoked (mvcc.ErrSnapshotTooOld, task 3429): positive sets
 	// it, zero selects the undo space limit, negative disables revocation.
@@ -155,9 +163,8 @@ type Options struct {
 	// WALBufferBytes is the size of the in-memory WAL buffer, allocated once
 	// at open and charged to the memory budget (task 3448); zero selects
 	// wal.DefaultBufferBytes (16 MiB); otherwise in
-	// [wal.MinBufferBytes, wal.MaxBufferBytes]. It also bounds the size of
-	// one transaction: a COMMIT record must fit half of it, else the commit
-	// is refused with [ErrTxTooLarge] (D654).
+	// [wal.MinBufferBytes, wal.MaxBufferBytes]. A COMMIT record above half of
+	// it is written by the committer while the other commits wait.
 	WALBufferBytes int64
 	// SyncLatency, when non-nil, delays every WAL fsync by a seeded random
 	// duration (wal.SyncLatency, rmp #3022). It is a TESTING instrument that
@@ -174,6 +181,10 @@ type Options struct {
 	// Weight is the weight encoding the caller opens the store with; a store
 	// created with another one is refused. Nil accepts the store's.
 	Weight *pagefile.WeightEncoding
+	// Codecs are the names of the codecs the caller opens the store with
+	// (codec.Named); a store created with others is refused with a
+	// *pagefile.CodecMismatchError. Nil accepts the store's.
+	Codecs *pagefile.CodecNames
 	// Label names the store in goroutine labels; empty selects "paged".
 	Label string
 }

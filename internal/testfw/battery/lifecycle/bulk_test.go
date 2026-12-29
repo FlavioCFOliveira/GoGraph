@@ -22,6 +22,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storetest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -140,6 +141,7 @@ func buildOptions(t testing.TB, d *simdisk.Disk) bulk.BuildOptions {
 		t.Fatalf("weight encoding: %v", err)
 	}
 	return bulk.BuildOptions{
+		Codecs: pagefile.CodecNames{Key: "gograph/string-u32", Weight: "gograph/varint"},
 		Weight: we, MemoryBytes: 2 * bulk.MinBuildPageCacheBytes, PageCacheBytes: bulk.MinBuildPageCacheBytes,
 		FS: d.PageFS(), WALFS: d.WALFS(),
 	}

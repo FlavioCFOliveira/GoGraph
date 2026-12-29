@@ -9,46 +9,63 @@ require.
 ## Quick start
 
 ```go
+package main
+
 import (
-    "context"
-    "github.com/FlavioCFOliveira/GoGraph/cypher"
-    "github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-    "github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
-    "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// Weightless: true drops the per-node edge-weight column, which carries no
-// information for the engine (see "Graph configuration" below).
-g   := lpg.New[string, float64](adjlist.Config{Weightless: true})
-eng := cypher.NewEngine(g)
-
-res, err := eng.RunInTx(context.Background(),
-    "CREATE (n:Person {name: $name}) RETURN n",
-    map[string]expr.Value{"name": expr.StringValue("Alice")},
-)
-if err != nil {
-    // handle
+func main() {
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
-defer res.Close()
-for res.Next() {
-    rec := res.Record() // map[string]expr.Value
-    _ = rec
+
+func run(ctx context.Context) error {
+	// Cypher has no edge weights; see "Graph configuration" below.
+	g, err := lpg.New[string, float64](lpg.Config{Weightless: true}, codec.String(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = g.Close() }() // stops the engine and deletes its files
+	eng := cypher.NewEngine(g)
+
+	res, err := eng.RunInTx(ctx,
+		"CREATE (n:Person {name: $name}) RETURN n.name AS name",
+		map[string]expr.Value{"name": expr.StringValue("Alice")},
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = res.Close() }()
+	for res.Next() {
+		fmt.Println(res.Record()["name"]) // Record returns a map[string]expr.Value
+	}
+	return res.Err() // an error that ended the rows early
 }
 ```
 
+It prints `"Alice"`. The graph of `lpg.New` is gone when it is closed. For a
+graph on disk, open a store and build the engine with
+`cypher.NewEngineWithOpened`
+([persistence.md §3](persistence.md#3-opening-a-store)).
+
 Write queries must use `RunInTx`; read queries may use `Run` directly.
 
-A single `Engine` is safe for concurrent use: any number of `Run` readers may
-execute alongside concurrent `RunInTx` writers. Both the physical-plan build
-and execution run under the graph's visibility barrier, so a writer that grows
-the node space can never tear a concurrent reader's plan build, and readers
-never observe a partially-applied write transaction. Concurrent `RunInTx`
-calls do **not** serialise against one another on a WAL-backed engine either:
-since rmp #2306 the store's single-writer lock is gone, and `txn.Store.BeginCtx`
-registers a writer without excluding any other. A genuine write-write collision
-is *refused* at the conflicting statement with a retriable serialization error
-rather than prevented by exclusion. The returned `Result` is not safe for
-concurrent use.
+A single `Engine` is safe for concurrent use by any number of readers and writers.
+Every statement reads one snapshot and never sees part of another transaction.
+Writers do not wait for one another: a write to an item that a concurrent
+transaction has written is refused at that statement with a serialization error,
+and the caller runs its transaction again
+([persistence.md §5.3](persistence.md#53-conflicts-and-waits)). The returned
+`Result` is not safe for concurrent use.
 
 To classify a query as read or write without running it (for example, to route
 writers to `RunInTx`), call `cypher.QueryHasWritingClause(query)`; this is the
@@ -57,7 +74,7 @@ same textual heuristic `RunAny`/`RunInTxAny` use to dispatch.
 ### Graph configuration
 
 Every graph is a directed multigraph, which is openCypher's data model, so no
-`adjlist.Config` field is needed for openCypher semantics: every relationship has
+`lpg.Config` field is needed for openCypher semantics: every relationship has
 one stored direction, and two `CREATE` statements between the same ordered pair
 yield two relationships. Undirected patterns are resolved by the engine:
 
@@ -66,19 +83,16 @@ yield two relationships. Undirected patterns are resolved by the engine:
 - `MERGE (a)-[r:T]-(b)` matches a relationship in either direction and, when none
   exists, creates one from `a` to `b`.
 
-`Weightless: true` is an optimisation. Cypher has no edge-weight concept: the
-engine records the zero weight for every relationship, and the one path that
-reads a weight back (transaction undo, restoring an edge a rolled-back write had
-removed) therefore only ever reads that same zero. The per-node `[]float64`
-weight column carries no information, and dropping it removes one heap object
-per node that has outgoing relationships — measured at 32 B/node for a degree-4
-graph and 64 B/node for degrees 5–8, the geometric capacity buckets the column
-is allocated in.
+`Weightless: true`, with a nil weight codec, is an optimisation. Cypher has no
+edge-weight concept: the engine records the zero weight for every relationship,
+so a stored weight carries no information. `lpg.New` refuses `Weightless` with a
+weight codec, and a nil codec without it (`lpg.ErrInvalidConfig`). For a store on
+disk, a nil `store.Options.WeightCodec` at creation has the same effect; it is
+fixed for the life of the store.
 
-`Weightless` carries one exclusion: do not set it on a graph you also
-intend to query with a weight-consuming `search/` algorithm (Dijkstra, A\*,
-Bellman-Ford, and the rest), which would then see every edge as weight 0. See
-`adjlist.Config.Weightless` for that contract in full.
+Do not set it on a graph you also intend to query with a weight-consuming
+`search/` algorithm (Dijkstra, A\*, Bellman-Ford, and the rest), which would then
+see every edge as weight 0.
 
 ---
 
@@ -101,21 +115,21 @@ MATCH (a)-[r:KNOWS]->(b) RETURN r
 ```
 
 `MATCH` without a relationship pattern performs a node scan. With a
-relationship pattern it drives an `Expand` operator from a bound start node.
+relationship pattern it drives a `PagedExpand` operator from a bound start node.
 
 **Bound destinations use a seek, shown as `ExpandInto`.** When a hop's destination
 variable is *already* bound — a pattern that closes a cycle, a triangle, or detects
 a mutual relationship — the operator does not enumerate the source's neighbours and
-discard the ones that miss. The CSR neighbour run is ordered by destination, so it
-binary-searches the bound destination's contiguous run and walks only the matching
-edges: `O(log d + r)` for multiplicity `r`, instead of `Θ(d)`.
+discard the ones that miss. The relationships of a node are ordered by type and then
+by neighbour, so it seeks the bound destination and walks only the matching
+relationships: `O(log d + r)` for multiplicity `r`, instead of `Θ(d)`.
 
 ```cypher
 MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(a) RETURN a, b
 ```
 
-`EXPLAIN` renders such a hop as `Expand [ExpandInto seek]`, distinguishing it from
-an ordinary `Expand`. The name is what openCypher implementations conventionally
+`EXPLAIN` renders such a hop as `PagedExpand [ExpandInto seek]`, distinguishing it from
+an ordinary `PagedExpand`. The name is what openCypher implementations conventionally
 call this access path; it appears as the operator's *detail* rather than its name
 because a rendered physical name is the concrete operator type and must stay
 incapable of disagreeing with the operator that ran.
@@ -201,6 +215,23 @@ MATCH p = allShortestPaths((a)-[*]-(b))
 RETURN p
 ```
 
+A condition of the `MATCH` that reads the path or its list of relationships, in the
+`WHERE` or in the property map of the pattern, is part of the search: the result is the
+shortest path that satisfies it. The `WHERE` of a later `WITH` filters the paths found.
+`all(…)` and `none(…)` over `nodes(p)` or `relationships(p)`, with a condition that reads neither the path nor its list,
+end the search at the elements they refuse. Any other condition is tested on whole paths, one after the other; when it
+holds for none of the first ones on a dense graph, the statement ends with `variable-length expand safety cap exceeded`.
+
+From a node to itself, as in `(a)-[*1..]->(a)`, the result is a shortest cycle through the node, which uses no
+relationship twice, also in a pattern without a direction. With a lower bound of 0 it is the path
+without a relationship, unless a condition refuses that one.
+
+The variable of the relationships must be new: `shortestPath` does not match a list that is bound already.
+
+Both stand wherever a `MATCH` does, in `CALL { … }`, `EXISTS { … }`, `COUNT { … }`, `COLLECT { … }` and
+`UNION` too, and in the pattern of `EXISTS { p = shortestPath(…) }` and `COUNT { … }`. `CREATE`, `MERGE`, a pattern
+comprehension and an expression do not take them. The two words are not reserved.
+
 The hop count is the only metric (unweighted). The lower hop bound must be
 `0` or `1`. When no path exists, `MATCH` produces no row and `OPTIONAL MATCH`
 produces one row with the path variable set to `null`. Over a multigraph,
@@ -241,10 +272,21 @@ Supported predicates:
 | `COUNT { … }` | `WHERE COUNT { (n)-[:KNOWS]->() } > 2` |
 | `COLLECT { … }` | `WHERE size(COLLECT { MATCH (n)-[:KNOWS]->(m) RETURN m }) > 2` |
 
+From the loosest to the tightest, the operators are `OR`; `XOR`; `AND`; `NOT`; the comparisons `=`, `<>`, `<`, `>`,
+`<=`, `>=`; the predicates `IS NULL`, `IS NOT NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~`; `+`, `-`,
+`||`; `*`, `/`, `%`; `^`; the sign `-`, `+`; and `.name`, `[…]`, `:Label`: `a + b IS NULL` is `(a + b) IS NULL`.
+
+A predicate is true, false or null, and null keeps no row. Any other value, as in `WHERE n.name` over a string,
+raises `InvalidArgumentType`: in a `WHERE`, wherever it stands, in `any(x IN list WHERE …)` and its kin, and after
+the `WHEN` of a `CASE` without a subject. Neo4j takes a list for true when it is not empty.
+
 An operator over a value of a type it is not defined for raises `InvalidArgumentType`, and an invalid
 pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAINS`, `STARTS WITH` and
 `ENDS WITH` with a left operand that is no string. An error does not hide a result that another operand
 decides: `error OR true` is true, and `error AND false` is false.
+
+A slice `list[from..to]` needs a list and Integer bounds. `'abc'[0..1]` and `[1, 2][0.5..2]` raise
+`InvalidArgumentType`, before the statement runs when the text shows the type. A null list and a null bound give null.
 
 The engine pushes predicates through the plan tree; a filter on a labelled
 property that has an index is converted automatically into an index access path
@@ -369,6 +411,10 @@ when both appear on the same projection, which avoids materialising all M rows.
 
 `SKIP` discards the first N rows from the child operator's output.
 
+`SKIP` and `LIMIT` are evaluated once, so their expression reads no variable of the row, wherever it stands: `LIMIT n.v`
+and `LIMIT CASE WHEN n.v IS NULL THEN 1 ELSE 2 END` are refused with `SyntaxError.InvalidArgumentType`. The same holds
+for the percentile of `percentileCont()` and `percentileDisc()`, which is refused with `ArgumentError.NumberOutOfRange`.
+
 ### DISTINCT
 
 Eliminates duplicate rows from the result.
@@ -472,6 +518,9 @@ RETURN count(*) AS items
   Over Bolt the failure is reported as
   `Neo.DatabaseError.Statement.ExecutionFailed`, never as a transient error, so
   a driver does not retry a statement whose earlier batches are committed.
+- **Schema changes.** A `DROP INDEX` or `DROP CONSTRAINT` of another client can
+  take effect between two batches; it does not wait for the statement. Each
+  batch runs and commits under the schema of its own time.
 - **Autocommit only.** The statement runs through `RunInTx`, `RunAny`, the
   `Session` forms of both, or a Bolt autocommit `RUN`. `Run` and every
   statement of an explicit transaction (`BeginTx`, `BeginReadTx`, Bolt
@@ -485,8 +534,10 @@ RETURN count(*) AS items
   are not kept.
 - **What each part reads.** The clauses before the `CALL` read one snapshot,
   taken when the statement starts; a value they pass into the body is the
-  value at that instant. The body reads, in each batch, the graph as of that
-  batch, which includes the earlier batches. The clauses after the `CALL` read
+  value at that instant. A node, a relationship or a path is no such copy, also
+  inside a list or a map: each batch reads it again, once for the batch, so a
+  large list costs that read in every batch. The body reads, in each batch, the
+  graph as of that batch, which includes the earlier batches. The clauses after the `CALL` read
   the graph after the last batch, so a node the body created or a property it
   set is visible there. The rows the batches return are kept until the
   statement ends and count against `MaxResultRows` and `MaxResultBytes`.
@@ -515,6 +566,14 @@ Those ten names are the whole set: `cypher/ir/aggregation.go` recognises
 `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP`,
 `percentileCont` and `percentileDisc`, case-insensitively, and any other
 function is planned as a scalar.
+
+`DISTINCT` in a call is accepted only for these aggregates. In the call of any other function,
+functions of the host included, the statement is refused at compile time with
+`SyntaxError.InvalidAggregation`: `Invalid use of DISTINCT with function 'size'`.
+
+Each aggregate takes the arguments of the table, no fewer and no more: `max(x, 0)`, `count()` and
+`percentileDisc(x, 0.5, 9)` are refused at compile time with `SyntaxError.InvalidNumberOfArguments`.
+For the largest of two values write `CASE WHEN x > 0 THEN x ELSE 0 END`.
 
 Every aggregate skips null. `sum()` and `avg()` accept numbers or durations, not both
 in one group; `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()` accept
@@ -556,8 +615,31 @@ rows before emitting any output. The number of distinct groups is bounded by
   `max()` do.
 - `ORDER BY` places maps with fewer entries first, then orders by the smallest key that differs.
   Maps equal up to Integer or Float representation share one position.
-- A sign that follows another sign must stand next to its operand: write `- -1` or `--1`, not `- - 1`,
-  which is a syntax error.
+- `all`, `any`, `none` and `single` are written `any(x IN list WHERE predicate)`. As a function of a
+  list, `any([x IN list | x > 5])`, they are refused with `SyntaxError.UnknownFunction`, unless the host
+  has a function of that name.
+- `reduce(s = 0, x IN list | s + x)` has no `WHERE`: filter the list,
+  `reduce(s = 0, x IN [x IN list WHERE x > 1] | s + x)`.
+- `nodes()` and `relationships()` take a path; a list, as any other value, is a type error.
+- `toString()` of a Float writes all its digits, without an exponent, and ends a whole number with `.0`, whatever its
+  size: `toString(1e21)` is `1000000000000000000000.0`. Neo4j writes `1.0E21`.
+
+### Functions of the host
+
+A program can give the engine functions of its own: an `expr.FunctionRegistry` in
+`EngineOptions.Registry`, or as an argument of `NewEngineWithRegistry`. The engine evaluates such a function once for
+each row, where the query writes it. A registry that implements `expr.PureFunctionRegistry` names
+the functions that have no effect and give the same value for the same arguments; the planner may
+move those, or evaluate them twice.
+
+A host function should have no side effects. When a page of the store cannot be read, a function can
+still be called with a stand-in for the value that was not read, before the statement is refused with
+the error of the read. The result of that call is never given out or stored, but what the function did
+elsewhere is not undone. Neither is it undone when a transaction rolls back.
+
+A host function must not write through the engine that calls it. The write is a transaction of its own. When it
+is called by a writing statement and a schema change waits for that statement to end, the inner write waits
+behind the schema change, and the statement waits for the function: nothing goes on until a context ends.
 
 ## Writing data
 
@@ -581,6 +663,39 @@ rows carry after every row of the preceding updating clauses: over two `:P` node
 itself, so `MATCH (n:P) SET n.x = 1 RETURN n` streams. An inserted `Eager` does not
 change the error a statement fails with.
 
+**Values that read the graph.** The same holds for the values of an updating clause. A
+value that holds a pattern or a subquery (`EXISTS`, `COUNT`, `COLLECT`, a pattern
+comprehension, a pattern predicate) is computed for every row before the clause writes
+anything (rmp #4139). Over three `:A` nodes without a property `c`,
+`MATCH (n:A) SET n.c = COUNT { (m:A) WHERE m.c IS NULL }` stores 3 on each, and
+`CREATE (a:A)-[:R]->(b:A {c: COUNT { (:A) }})` in an empty graph stores 0. In a statement
+where the clause can change what the value reads, the plan shows an `Unwind` that computes
+the value and an `Eager` above it. This applies to:
+
+- the property values of `CREATE`, each on its own;
+- the values, the computed targets and the computed keys of `SET` and `REMOVE`, and the
+  targets of `DELETE`. Such a value does not see what another item of the clause writes:
+  `SET n.a = 1, n.b = COUNT { (m:A) WHERE m.a = 1 }` counts the nodes that had `a = 1` before;
+- the list of a `FOREACH`.
+
+The value is taken as a whole, so in `SET n.a = 1, n.b = n.a + COUNT { (m:A) WHERE m.a = 1 }`
+both reads precede the write. A value of a `CREATE` that names an element of the same
+`CREATE` cannot be: its parts that do not name one are taken before the clause, and the rest is
+computed when the element that holds it is created.
+
+These read what the rows and items before wrote:
+
+- a value without a pattern or a subquery: `SET n.a = 1, n.b = n.a` stores 1 in both;
+- every value of a `MERGE`, `ON CREATE SET` and `ON MATCH SET` included;
+- the clauses in the body of a `FOREACH`, which run for one element after the other: the first
+  clause for an element reads what all clauses left for the elements before it. Within one
+  element, each clause follows the rule above;
+- the body of a `CALL`, which runs for one row after the other, in the same way.
+
+Neo4j 2025.12.1 does the same for `CREATE`, `REMOVE` and `DELETE`, `MERGE`, and `FOREACH`. Its `SET` differs: it
+computes each value while it writes, so the first example stores 3, 2 and 1 there, in the
+order of the rows.
+
 ### CREATE
 
 Creates one or more nodes or relationships.
@@ -598,6 +713,16 @@ CREATE (a)-[:KNOWS]->(b)
 ```
 
 `CREATE` always produces a new element; it never reuses an existing one.
+
+A parameter may hold the whole property map: `CREATE (n:Person $props)`, and the
+same in a relationship pattern. **A `null` parameter there is an empty map**: the
+element is created with its labels or its type and no property, as if each of its
+properties were `null`. This is a deliberate divergence from Neo4j (rmp #2036). A
+caller that must not create an empty element checks the parameter first. A
+parameter that is not passed raises `ParameterMissing`, and a value that is
+neither a map nor `null` a `TypeError`.
+`MATCH` and `MERGE` accept no parameter as a whole property map; write
+`MERGE (n:Person {id: $props.id})`.
 
 A relationship at a node that is null, as one an `OPTIONAL MATCH` did not find is, ends the
 statement with an `ArgumentError`, in `CREATE` and in `MERGE`.
@@ -617,6 +742,12 @@ MERGE (n:Person {email: 'alice@example.com'})
 self-loop matches. A list of numbers on an indexed key is matched by a label scan, because no
 index seek answers it.
 
+`ON CREATE SET` runs for a row for which the pattern was created, `ON MATCH SET` for each match. Their
+items are those of [`SET`](#set), with every target, value, error and counter it has: `ON MATCH SET
+n[$key] = 1, l[0].seen = true, n += {a: 1}, n:Known`. They may write any variable in scope, the ones of
+earlier clauses too, and read the path the `MERGE` names. All matches of a row are written before the
+row goes on, and the next row finds what they wrote.
+
 ### SET
 
 Sets node properties or adds a label.
@@ -630,6 +761,9 @@ SET   n.age = 31
 MATCH (n {name: 'Alice'})
 SET   n:Employee
 ```
+
+A node has at most 65,535 labels. A `CREATE` or `SET` that would give it more fails with
+`lpg.ErrTooManyLabels`, whose text names the limit, and changes nothing.
 
 The target of a property `SET` is any expression that evaluates to a node or
 a relationship, followed by a property lookup, as openCypher's
@@ -681,9 +815,14 @@ and `[x IN l | x.age]` return the new value.
 ### DELETE / DETACH DELETE
 
 `DELETE` removes a node or relationship. A node with existing relationships
-cannot be deleted unless `DETACH DELETE` is used. The relationships are looked for when the `DELETE`
-clause has processed all its rows, or, in the body of a `FOREACH` or a `CALL`, those of one run of the
-body; Neo4j looks when the transaction ends. Delete the relationships in an earlier clause.
+cannot be deleted unless `DETACH DELETE` is used. The relationships are looked for
+when all rows have passed the `DELETE` clause; in the body of a `FOREACH` or a `CALL`, all rows of one
+run of the body. Neo4j looks when the transaction ends.
+
+`DELETE` and `DETACH DELETE` clauses that name variables and follow one another directly run together, so
+a later one may still remove the relationships: `MATCH (n) DELETE n DETACH DELETE n` and
+`MATCH (n)-[r]->() DELETE n DELETE r` succeed, as in Neo4j. With another clause between the two, the
+statement can fail where Neo4j's succeeds: delete the relationships first.
 
 ```cypher
 // delete a relationship
@@ -696,19 +835,39 @@ DETACH DELETE n
 ```
 
 Expressions evaluated before the clause see the graph as it was before any row was deleted.
-After it, `id()` of a deleted node still answers; reading its properties or labels raises
-`EntityNotFound: DeletedEntityAccess`. `DETACH DELETE r` on a relationship deletes only that
-relationship.
-`properties()`, `keys()` and `labels()` of a deleted entity raise the same error.
+`DETACH DELETE r` on a relationship deletes only that relationship.
+
+openCypher 9 leaves the reads of a deleted entity undefined, except those the TCK fixes. GoGraph
+answers them as follows, `x` being the deleted entity, wherever it is held: in a variable, a list, a map
+or a path.
+
+| Read | Deleted node | Deleted relationship |
+|---|---|---|
+| `id(x)`, `x = y`, `x IS NULL` | answers | answers |
+| `x:A` | `false` for every label, as in Neo4j | tests its type |
+| `labels(x)` | error | |
+| `x` itself in a result | its id, no labels and no properties | its id, type and endpoints, no properties |
+| `type(x)`, `startNode(x)`, `endNode(x)` | | answers |
+| `x.p`, `x['p']`, `x {.p}`, `x {.*}`, `properties(x)`, `keys(x)` | error | error |
+| `x.p IS NULL`, `x.p IS NOT NULL`, `exists(x.p)` | error | error |
+| `x` in a pattern, also in `EXISTS`, `COUNT` or `COLLECT` | finds nothing | finds nothing |
+
+The error is `EntityNotFound: DeletedEntityAccess`.
+
+A pattern finds no deleted node in any form: `MATCH (x)`, a path of length zero such as
+`(x)-[*0..1]->(y)`, `shortestPath((x)-[*0..]-(y))`, and a pattern with a property map such as
+`(x {i: 2})-->(y)` give no row, and `OPTIONAL MATCH` gives nulls (rmp #4139). Only what an earlier
+clause deleted counts: `MATCH (n)-[*0..1]-(m) DETACH DELETE m` deletes on every row the pattern
+finds in the graph before the clause.
 
 A property or label write to an entity that the statement deleted does nothing. A copy of all
 properties from one (`SET a = b`, `SET a += b`) raises `EntityNotFound: DeletedEntityAccess`, and a
 relationship cannot be created at a deleted node.
 
-`type()`, `id()`, `startNode()` and `endNode()` of a relationship deleted earlier in the statement,
-by `DELETE` or by `DETACH DELETE` of one of its nodes, still answer; reading one of its properties
-raises the same error. A relationship deleted by a committed batch of `CALL { … } IN TRANSACTIONS`
-is not covered: its `type()` is an empty string in the outer query.
+The same holds in `CALL { … } IN TRANSACTIONS` for an entity of the outer query that an earlier batch, or
+another transaction, deleted before the batch or the clause that reads it. Neo4j treats an entity that
+another transaction deleted otherwise: its properties are `null` and its labels an empty list, without an
+error.
 
 ### FOREACH
 
@@ -767,7 +926,8 @@ SET    p.price = item.price
 ### CREATE INDEX
 
 Creates a property index on a label. The index name is optional; when omitted
-it is derived as `<label>_<property>_<type>`.
+it is derived as `<label>_<property>_<type>`. The name, the label and the property of a schema
+statement have at most 4,096 bytes each; a longer one is refused before anything runs.
 
 ```cypher
 // named
@@ -893,24 +1053,16 @@ above, because their elements cannot be enumerated when the plan is built:
 a key drawn from the graph (`MATCH (q:Q) WITH q.email AS k …`), or a key list
 supplied at runtime (`UNWIND $keys AS k …`).
 
-**Such a key can still be seeked, per row, and whether it is depends on its TYPE
-and not on row-invariance.** A previous edition of this section said the
-distinction was row-invariance and named `UNWIND $keys AS k` as a form that does
-not seek. That is false for a **numeric** key: the **index nested-loop join**
-seeks the numeric B-tree companion once per outer row whenever the inner
-population is at least `indexNestedLoopMinPopulation` (64), and
-`cypher/unwind_bound_key_inlj_shape_test.go` asserts exactly that for
-`UNWIND $keys AS k MATCH (b:P {age: k})`. The real discriminator is the operator's
-capability: `exec.NumericPointLookup` is
-`LookupAppend(value float64, dst []uint64) []uint64` — **numeric only**
-(`cypher/exec/join_index_nested_loop.go`). A **string** key above the same floor
-renders `NodeByLabelScan` plus a `HashJoin` instead, and the same test asserts
-that. rmp #2813 established this by measurement; the remaining half of the
-question — that no index makes `MERGE` stop scanning its label posting list — is
-rmp #2812 and is not fixed in this release.
+**Such a key can still be sought, once per row, when it is a number.** The index
+nested-loop join reads a numeric index for each outer row when the label has at
+least 64 nodes. A string key gives a label scan under a `HashJoin` instead.
+
+`MERGE` of a node finds its match through an index on one of its properties, for
+numbers and for strings, also when the transaction has written to that index
+before. Without an index it reads every node of the label once per row.
 
 The seek is chosen for the same reasons in all cases, so it can also decline.
-There are four reasons it does:
+There are three reasons it does:
 
 - **The key's type is one the index cannot serve** — an integer against a
   string-keyed hash index. The plan falls back to a scan carrying the original
@@ -919,20 +1071,9 @@ There are four reasons it does:
   cost-gated on its exact merged posting count: a set covering more than 10 % of
   the label is answered by a scan, because probing that many keys costs more than
   the scan it would replace.
-- **The transaction has already written the coordinates being sought.** Since rmp
-  #2814 the planner declines **every** node index access path for a
-  `(label, property)` pair the current transaction has dirtied, and falls back to
-  the label scan. The committed index does not carry the statement's own pending
-  writes, so seeking it would both lose rows the statement wrote and return rows
-  that no longer match; declining turns a wrong answer into a slower correct one.
-  The decline is keyed per coordinate, so a query touching one indexed property
-  keeps the index on every other. The predicate is `blocksNodeIndex` in
-  `cypher/index_pending_delta.go`, applied in `cypher/api.go`,
-  `cypher/range_seek_plan.go` and `cypher/seek_set_plan.go`.
 - **The caller turned it off.** `EngineOptions.DisableIndexSeek` disables the
-  equality hash seek outright. It exists so the guard above can be exercised from
-  outside the package; turning it on changes the **access path** and never the
-  answer, which `TestPendingIndexDelta_DisableIndexSeekOption` asserts.
+  equality seek and the search of `MERGE`. It changes the access path and never the
+  answer (`TestPendingIndexDelta_DisableIndexSeekOption`).
 
 A multi-label pattern combined with a property equality — `MATCH (a:A:B {p: v})`,
 its `WHERE` form, or an `UNWIND` key set — reaches the **property** index (rmp
@@ -1048,7 +1189,9 @@ CREATE CONSTRAINT person_email_unique
     ON (n:Person) ASSERT n.email IS UNIQUE
 ```
 
-Both types enforce the constraint on every future write. `CREATE CONSTRAINT`
+Both types enforce the constraint on every future write, also on one that does not go
+through Cypher: `lpg.Graph`, `store/txn`, `paged.Graph` and the `ImportStore` functions.
+`NOT NULL` is checked at the commit, on what the transaction leaves. `CREATE CONSTRAINT`
 also validates the **existing** data: it fails (rejecting the constraint, with
 nothing registered) if a `UNIQUE` property already has duplicate values, or if a
 `NOT NULL` property is already absent on some node carrying the label.
@@ -1076,6 +1219,22 @@ commit, and `SHOW CONSTRAINTS` reports the type in its `propertyType` column.
 The following forms are **not supported** and are rejected with a specific
 error: relationship constraints (`FOR ()-[r:T]-() REQUIRE …`), composite
 (multi-property) constraints, and `NODE KEY` / relationship key.
+
+A schema statement is about one label or relationship type and one property of
+the variable that its pattern declares. Every other form is a syntax error that
+names its place: a label expression (`n:A|B`, `n:!A`), several labels, a
+property map, a path (`n.a.b`), an undeclared variable, an unknown option, text
+after the end. A name is written as in a query; one with other characters than
+letters, digits and `_` needs backticks, also after `DROP`.
+
+> **Constraints of earlier versions.** v0.19.0 accepted such forms, reported
+> success, and protected nothing: `FOR (n:A|B)` made a constraint on a label
+> with the name `A|B`, and `REQUIRE n.a.b` one on the property `b`. A store keeps
+> what it has. Find a constraint on such a label with
+> `SHOW CONSTRAINTS YIELD name, labelsOrTypes, properties WHERE any(l IN labelsOrTypes WHERE l =~ '.*[^\\p{L}\\p{N}_].*')`,
+> compare the `properties` of the others with what you declared, drop the wrong
+> ones (`` DROP CONSTRAINT `a|b_i_unique` ``) and declare one constraint for each
+> label. `SHOW INDEXES` shows the same for indexes.
 
 ### DROP CONSTRAINT
 
@@ -1130,10 +1289,10 @@ indexes exist. Output is ordered deterministically by `name`.
 |---|---|---|
 | `name` | `STRING` | the index name |
 | `state` | `STRING` | always `ONLINE` (indexes are built synchronously) |
-| `type` | `STRING` | `hash` or `btree` |
-| `entityType` | `STRING` | always `NODE` |
-| `labelsOrTypes` | `LIST<STRING>` | the single label |
-| `properties` | `LIST<STRING>` | the single property |
+| `type` | `STRING` | `hash`, `btree`, `bsi` or `lookup` |
+| `entityType` | `STRING` | `NODE` or `RELATIONSHIP` |
+| `labelsOrTypes` | `LIST<STRING>` | the single label or relationship type; `null` for a `lookup` index |
+| `properties` | `LIST<STRING>` | the single property; `null` for a `lookup` index |
 
 The backing index of a `UNIQUE` constraint (named `__uniq__<Label>.<prop>`) is
 listed by `SHOW INDEXES`, matching `db.indexes()`; because it is not a
@@ -1149,11 +1308,12 @@ faithful to what GoGraph is and consistent with `db.constraints()` /
 - Constraint `type` is `UNIQUE` / `NOT_NULL` / `PROPERTY_TYPE`, not the
   `NODE_PROPERTY_UNIQUENESS` / `NODE_PROPERTY_EXISTENCE` / `NODE_PROPERTY_TYPE`
   values the Neo4j Cypher Manual lists.
-- Index `type` is `hash` / `btree` (GoGraph's real index kinds), not Neo4j's
+- Index `type` is `hash`, `btree`, `bsi` or `lookup` (GoGraph's own index kinds), not Neo4j's
   `RANGE` — a hash index is equality-only and reporting it as `RANGE` would be
   incorrect.
-- `state` is always `ONLINE` and `entityType` always `NODE`, because GoGraph
-  builds every index synchronously and supports node-scoped schema only.
+- `state` is always `ONLINE`, because GoGraph builds every index synchronously. The
+  `entityType` of a constraint is always `NODE`: relationship constraints are not
+  supported.
 
 Columns that Neo4j reports for data GoGraph does not track — `id`,
 `populationPercent`, `indexProvider`, `owningConstraint`, `ownedIndex`,
@@ -1242,6 +1402,8 @@ SHOW CONSTRAINTS YIELD toUpper(name)
 ## Built-in procedures (CALL)
 
 Procedures are invoked with `CALL proc()` and yield one or more columns.
+`YIELD` may name only columns that the procedure declares, spelled as declared: any other name is refused at
+compile time with `SyntaxError.UndefinedVariable`, also when nothing reads it.
 
 A procedure resolves identically on every entry point — `Run`, `RunAny`,
 `RunInTx` and `RunInTxAny` — so a statement that mixes a write clause with a
@@ -1324,12 +1486,20 @@ Yields: `propertyKey STRING`
 
 ### db.schema.visualization()
 
-Intended to return the schema as two lists (node labels and relationship
-types) for schema introspection tooling.
+Returns the schema of the data as a small graph, in one row: `nodes` holds one
+virtual node for each label in use, with that label and the property `name`;
+`relationships` holds one virtual relationship for each distinct combination of start
+label, type and end label, between the virtual nodes of those labels. A node with several
+labels counts for each of them, and one without labels appears nowhere. An empty graph
+gives one row of two empty lists.
 
-> **Not yet implemented.** This procedure is registered but currently returns
-> an empty result set. It is documented here for forward compatibility; do not
-> rely on its output until it is implemented.
+The ids are negative, start at -1 in each list, and hold for one call: no virtual entity
+can be mistaken for one of the graph, and `MATCH` finds none of them.
+
+> **Divergence from Neo4j.** Neo4j combines every start label of a type with every end
+> label of it, so it can report a combination that no relationship has; GoGraph reports
+> only those that exist. The properties `indexes` and `constraints` of Neo4j's nodes are
+> absent: use `db.indexes()` and `db.constraints()`.
 
 ```cypher
 CALL db.schema.visualization()
@@ -1344,7 +1514,7 @@ Yields: `nodes LIST`, `relationships LIST`
 Use `$paramName` in a query and pass a `map[string]expr.Value` (or
 `map[string]any` via `RunAny`/`RunInTxAny`) at call time.
 
-```go
+```go gate:given=ctx,eng
 res, err := eng.Run(ctx,
     "MATCH (n:Person {name: $name}) RETURN n",
     map[string]expr.Value{"name": expr.StringValue("Alice")},
@@ -1353,7 +1523,7 @@ res, err := eng.Run(ctx,
 
 Alternatively, use the convenience wrapper:
 
-```go
+```go gate:given=ctx,eng
 res, err := eng.RunAny(ctx,
     "CREATE (n:Person {name: $name, age: $age})",
     map[string]any{"name": "Alice", "age": 30},
@@ -1364,11 +1534,28 @@ res, err := eng.RunAny(ctx,
 whether the query contains a writing clause.
 
 `BindParams` converts native Go types to `expr.Value`. The supported
-conversions are: `nil` (→ `expr.Null`), `bool`, every signed and unsigned
-integer width (`int`, `int8`…`int64`, `uint`…`uint64`; unsigned values are
-truncated to `int64`), `float32`/`float64`, `string`, `[]any` (recursively),
-`map[string]any` (recursively), and any `expr.Value` (passed through
-unchanged). Other types return an error.
+conversions are:
+
+| Go value | Cypher value |
+|---|---|
+| `nil`, a nil pointer | `null` |
+| `bool`, `string` | the same value; a string keeps its bytes, invalid UTF-8 included |
+| every signed and unsigned integer width | INTEGER, the same number; an unsigned value above `math.MaxInt64` is refused |
+| `float32`, `float64` | FLOAT, exact, NaN and the infinities included |
+| `time.Time` | DATETIME: the instant, the offset, and the zone when it is one of the time zone database (`time.Local` and a `time.FixedZone` keep the offset only, but a zone called `GMT` at offset 0 its name); the monotonic reading is dropped |
+| `time.Duration` | DURATION of seconds and nanoseconds |
+| any slice or array, any map with string keys | LIST, MAP, recursively; a nil one is empty, not `null` |
+| a pointer; a named type over a scalar | the value it points to; the value of its underlying type |
+| an `expr.Value` | passed through unchanged |
+
+Every other value is refused with an error that matches `cypher.ErrUnsupportedParamType` and names
+the parameter and the position in it (`key "rows": list[1]: …`): bytes, a struct, a map with other
+keys, a channel, a function, a complex number. Nesting beyond 32 levels is refused with
+`cypher.ErrParamNestedTooDeep`.
+
+A write refuses an `expr.DateValue` that is no day of the calendar and an `expr.LocalDateTimeValue`
+whose clock is not in UTC, with `exec.ErrUnsupportedPropertyValue`: no constructor builds them, and the
+store could only keep another value.
 
 A property-vs-parameter equality (`n.prop = $p` or `$p = n.prop`, with `n`
 scanned by a label) is type-checked at plan time only when a property-type
@@ -1396,18 +1583,16 @@ clears the plan cache, so the next run checks against the current schema.
 statements** in one all-or-nothing transaction, open an explicit transaction
 with `Engine.BeginTx`:
 
-```go
+```go gate:skip=the signature of a method
 func (e *Engine) BeginTx(ctx context.Context) (*cypher.ExplicitTx, error)
 ```
 
-`BeginTx` acquires **no lock at all**. Since rmp #2305 and rmp #2306 concurrency
-control is MVCC alone: an open explicit transaction blocks neither readers nor
-writers, and two clients may hold open write transactions simultaneously and both
-make progress. What the transaction holds is its own unpublished **commit record**,
-published exactly once at `COMMIT` — which is what makes a multi-statement
-transaction become visible at a single instant and a rolled-back one leave no trace.
-Each statement takes the graph's schema barrier *shared* for its own duration and
-releases it before returning, so nothing is held across client think-time.
+An open explicit transaction blocks neither readers nor writers: two clients may
+hold open write transactions at once and both make progress. Its writes are
+invisible to all others until `COMMIT`, which makes them visible at one instant; a
+transaction that is rolled back leaves no trace. `CREATE INDEX` and `CREATE CONSTRAINT`
+wait until every transaction that was open before them has ended, read-only ones too,
+bounded by their context.
 
 A write-write collision between two open transactions is **refused at the
 conflicting statement** with a retriable serialization error (`Exec` fails), not
@@ -1415,18 +1600,13 @@ deferred to `COMMIT`: detection is first-updater-wins on the version chain, so t
 loser is known the moment it tries to install its version. Over Bolt the error maps
 to a `TransientError`, so the official driver's managed transactions retry it.
 
-An abandoned transaction no longer causes an outage, but it still pins the
-reclamation horizon — no version it could read is freed while it lives, and it
-holds one of the horizon's fixed slots. **`server.Options.MaxTxIdleTime` no longer
-bounds that by default.** Its default was 5 s, then 30 minutes under rmp #2806, and
-is **`0` — disabled — since rmp #2807**, matching PostgreSQL's
-`idle_in_transaction_session_timeout`. `Options.ConnTimeout` no longer reclaims a
-silent client either, for the same reason. So under the default configuration an
-abandoned transaction pins the horizon for as long as its connection lives, and an
-operator who needs the bound must set `Options.MaxTxIdleTime` explicitly. The full
-cost, and what TCP keep-alive does and does not reclaim, is on
-`DefaultMaxTxIdleTime` in `bolt/server/serve.go` and in
-[bolt.md](bolt.md).
+An open transaction holds back purge: no version its snapshot can still reach is
+freed while it lives, and after its first write it also holds one of the store's
+write admission slots. **A transaction that is never finished can therefore end in
+every write being refused**, when the undo space reaches its limit
+([persistence.md §5.5](persistence.md#55-undo-space-and-retention)). Always finish the
+handle. Over Bolt no timeout does it by default; the server's `Options.MaxTxIdleTime`
+does when it is set ([bolt.md](bolt.md#abandoned-transactions)).
 
 If `ctx` is already cancelled or its deadline has elapsed, `BeginTx` returns
 promptly, wrapping the context error.
@@ -1447,16 +1627,12 @@ longer commit. `Commit` on a poisoned transaction rolls it back and releases it,
 then returns `cypher.ErrTxPoisoned`, so none of its writes survive and nothing
 stays open even if the caller only checks the error; a `Rollback` after it is a
 no-op that returns nil.
-Leaving it open holds no lock — a concurrent writer neither blocks nor is blocked
-— but it does pin the reclamation horizon, and on a WAL-backed engine it keeps
-the store's writer registration, which holds a quiesce off. Each `Exec` applies
-its writes eagerly to the in-memory graph and records the inverse into a
-transaction-wide undo log; `Commit` fsyncs the WAL
-**once** for the whole transaction (durable-then-visible) and discards the undo
-log, while `Rollback` replays the undo log in reverse to restore the
-pre-transaction state.
+Leaving it open blocks no other transaction, but it holds undo space and a write
+admission slot (above). Each `Exec` writes to the pages of the store and logs how to
+undo the change; `Commit` syncs the write-ahead log **once** for the whole
+transaction, before it becomes visible, and `Rollback` applies the undo records.
 
-```go
+```go gate:given=ctx,eng
 tx, err := eng.BeginTx(ctx)
 if err != nil {
     // handle
@@ -1476,7 +1652,8 @@ if _, err := tx.Exec(
     // handle
 }
 if err := tx.Commit(); err != nil {
-    // both CREATEs were rolled back; handle the durability error
+    // Both CREATEs were rolled back, unless the error wraps cypher.ErrCommitted (they are
+    // stored) or cypher.ErrCommitUnknown (look for them once the store is open again).
 }
 ```
 
@@ -1489,91 +1666,79 @@ Notes on behaviour, all enforced by the implementation:
 - **Read statements are permitted** and observe the transaction's current
   state.
 - A statement that raises a runtime error is returned directly from `Exec`,
-  wrapped in `*cypher.ErrStatementPipeline`; the partial writes remain in the
-  undo log, so the caller decides whether to `Rollback`.
+  wrapped in `*cypher.ErrStatementPipeline`, and poisons the transaction: it can
+  only be rolled back.
 - After `Commit` or `Rollback` the handle is finished; any further `Exec`,
   `Commit`, or `Rollback` returns `cypher.ErrTxFinished`.
-- If the `Commit` WAL fsync fails, the transaction is rolled back and the fsync
-  error is returned: a transaction whose durability cannot be guaranteed is
-  reported as failed, never acknowledged.
+- If the sync of the log fails at `Commit`, its error is returned, the commit is not
+  acknowledged, and the store refuses all further writes until it is opened again
+  ([persistence.md §5.4](persistence.md#54-commit)). The error wraps
+  `cypher.ErrCommitUnknown`: the next open finds out whether the writes are stored.
+- **What an error says about the writes.** An error of `Commit`, or of an autocommit
+  statement (`RunInTx` and its other forms), that wraps `cypher.ErrCommitted` was met
+  after the commit: the writes are stored, and whoever repeats them writes them twice.
+  One that wraps `cypher.ErrCommitUnknown` leaves it open. `*cypher.InTransactionsError`
+  counts the batches that stay. After any other error nothing is stored, also when the
+  context has ended.
 
 **Concurrency contract.** An `ExplicitTx` is **not** safe for concurrent use: it
 is owned by a single caller and its methods must be called in sequence. Distinct
 `ExplicitTx` handles — and an `ExplicitTx` running alongside autocommit
-`RunInTx` calls on the same engine — are safe to use concurrently, and they do
-**not** serialise against one another: `Engine.writeMu` was retired outright by
-rmp #2306 and no writer mutex exists. `Closing` a `Result` returned by `Exec`
-releases only that result's iterator state; it never commits or rolls the
-transaction back.
+`RunInTx` calls on the same engine — are safe to use concurrently, and do not wait
+for one another. Closing a `Result` returned by `Exec` releases only that result; it
+never commits or rolls the transaction back.
 
 This API is the engine substrate for the Bolt `BEGIN` / `RUN` / `COMMIT` /
 `ROLLBACK` protocol (see [docs/bolt.md](bolt.md)).
 
 ### Read-only explicit transactions
 
-For read-only work, prefer `Engine.BeginReadTx`. It opens an explicit
-transaction that acquires **neither** the writer serialisation, **nor** the
-visibility barrier, **nor** a WAL transaction, so it never serialises behind, or
-blocks, a concurrent writer — roughly doubling concurrent read throughput. What
-it does acquire is one MVCC read snapshot, held for the transaction's lifetime.
+For read-only work, prefer `Engine.BeginReadTx`. It takes no write admission slot
+and writes no log; it holds one snapshot for its lifetime.
 
-```go
+```go gate:skip=the signature of a method
 func (e *Engine) BeginReadTx(ctx context.Context) (*cypher.ExplicitTx, error)
 ```
 
 It returns the same `*ExplicitTx` handle, with these differences from `BeginTx`:
 
 - **Writes are rejected before execution.** A statement containing a writing
-  clause, or any DDL, is rejected with the exported sentinel
-  `cypher.ErrWriteInReadOnlyTx` **before** it runs. This guard is what keeps the
-  lock-free read path safe: a write would otherwise execute with no writer lock,
-  no barrier, and no WAL.
+  clause, or any DDL, is rejected with `cypher.ErrWriteInReadOnlyTx` **before** it
+  runs.
 - **Snapshot isolation across the whole transaction.** `BeginReadTx` pins ONE
   read instant and every `Exec` on the handle executes at it, so a commit made by
   anyone else between two statements is invisible to the second. This is
   stronger than Neo4j's documented multi-statement read-transaction behaviour
-  and matches Memgraph's default. Until rmp #2307 each `Exec` took its own
-  per-statement snapshot — read-committed across statements — which made an
-  explicit read transaction weaker than a single autocommit statement.
+  and matches Memgraph's default.
 - **It holds back purge while it is open.** Undo history the transaction could
   still reach is not purged until it finishes, so a long-lived read transaction
   holds undo space; the gauge `undo.space.live_bytes` reports the live undo
   space. Finish the handle promptly; over Bolt, the idle and total transaction timeouts
-  bound an abandoned one.
-- **Read-your-own-writes across transactions needs a `Session`.** The commit
-  frontier is contiguous, so a commit is acknowledged at an instant that may not
-  have published yet, and the same caller's next transaction can begin *below its
-  own commit*. A write followed by a separate read may therefore miss the write,
-  and a caller writing repeatedly to one key may see a retriable serialization
-  error with nothing else contending for it.
+  bound an abandoned one when they are set.
+- **It sees every commit acknowledged before it began**, as every statement and every
+  transaction does (rmp #4148): the snapshot of `Run`, `RunStreamed`, `RunInTx`, `BeginTx`
+  and `BeginReadTx` holds each commit that was acknowledged to anybody before the call,
+  by whatever goroutine, `Session` or Bolt connection, because no commit is
+  acknowledged before it is visible. For that a commit waits until the commits before it
+  have reached the disk; a reader never waits. Inside the transaction the snapshot then stays as it is.
 
-  `Engine.NewSession()` closes it (rmp #2329). A `cypher.Session` carries the
-  instant it committed at and waits for the frontier to reach it before its next
-  operation takes a snapshot, so `Session.Run`, `RunInTx`, `RunAny`, `BeginTx` and
-  `BeginReadTx` all observe every commit that session has made. Over Bolt this is
-  automatic: the server binds one per connection.
+  `Engine.NewSession()` returns a `cypher.Session`, one logical caller with the same
+  guarantee; the Bolt server has one for each connection. No program needs it to see its
+  own writes any more.
 
-  The `Engine`'s own methods deliberately keep the weaker contract, so an unrelated
-  reader pays no wait — the guarantee is asked for by name. It costs nothing when it
-  is not needed (32.06 µs against 32.13 µs sessionless on a read-after-write loop;
-  see [`benchmarks/session-ryow-2026-08-06.md`](benchmarks/session-ryow-2026-08-06.md)),
-  because the wait returns after one atomic load whenever the frontier has already
-  passed the session's floor.
-
-  ```go
-  s := eng.NewSession()
-  if _, err := s.RunInTx(ctx, "CREATE (:Person {name: 'ada'})", nil); err != nil {
+  ```go gate:given=ctx,eng
+  if _, err := eng.RunInTx(ctx, "CREATE (:Person {name: 'ada'})", nil); err != nil {
       // handle
   }
-  // Guaranteed to see the write above, even under concurrent unrelated commits.
-  res, err := s.Run(ctx, "MATCH (p:Person) RETURN count(p)", nil)
+  // Sees the write above, also while others write.
+  res, err := eng.Run(ctx, "MATCH (p:Person) RETURN count(p)", nil)
   ```
 - **Teardown-only finish.** The caller must still finish the handle with exactly
   one `Commit` or `Rollback`. On a read-only handle neither makes anything
   durable — but both release the transaction's read snapshot, so skipping them
-  leaks a horizon slot for the life of the process.
+  holds back purge until the graph is closed.
 
-```go
+```go gate:given=ctx,eng
 tx, err := eng.BeginReadTx(ctx)
 if err != nil {
     // handle
@@ -1599,11 +1764,12 @@ Over the Bolt protocol, `BEGIN` with `mode="r"` routes through `BeginReadTx`, an
 
 ## Resource budgets
 
-A single `Run` / `RunInTx` (and each `ExplicitTx.Exec`) materialises its result
-under the graph's visibility barrier. To stop an unintentional whole-graph scan
-or Cartesian-product query from exhausting memory, the engine applies **finite
-default caps** to every result. These caps are configured through
-`cypher.EngineOptions` and wired by `cypher.NewEngineWithOptions`.
+To stop an unintentional whole-graph scan or Cartesian product from filling the
+memory, the engine applies **finite default caps** to every result. They limit what a
+statement returns and collects, not what a sort, a grouping or a join holds:
+[Statement memory budget](#statement-memory-budget) does that, and it is off by
+default. The caps are fields of `cypher.EngineOptions`, taken by
+`cypher.NewEngineWithOptions`.
 
 | Option | Default constant | Default value | Unbounded sentinel |
 |---|---|---|---|
@@ -1620,16 +1786,23 @@ the cap entirely.
   `cypher.ErrResultRowsExceeded`.
 - **`MaxResultBytes`** is a coarse aggregate-byte budget complementing the row
   cap: a handful of rows carrying very large values (a node with megabyte-scale
-  string properties) can dwarf a high row count. The estimate is intentionally
-  cheap (`O(columns)` per row, no allocation, no serialisation). When the
-  cumulative estimated encoded size exceeds the budget, `Result.Err` reports
+  string properties) can dwarf a high row count. In a result that is kept a value counts
+  with the memory it takes ([Statement memory budget](#statement-memory-budget)). A streamed
+  result (`RunStreamed`) keeps no row: the budget bounds what it gives over its whole length,
+  and a value counts with its size as data, 16 bytes and the bytes of its strings, keys,
+  labels and types. When the sum exceeds the budget, `Result.Err` reports
   `cypher.ErrResultBytesExceeded`.
+
+  `MaxResultBytes` also bounds what each sort, `DISTINCT`, grouping and hash join of the
+  statement keeps, counted with its memory: one that needs more ends the statement with the
+  error of that operator (`... memory cap exceeded`). The rows a scan reads, and those an
+  operator reads and does not keep, count for neither limit.
 - **`MaxCollectItems`** bounds the number of values a single buffering
   aggregator — `collect()`, `collect(DISTINCT …)`, `percentileCont()`,
   `percentileDisc()` — retains in one group. When exceeded the aggregator
   returns `funcs.ErrCollectItemsExceeded`, surfaced through `Result.Err`.
 
-```go
+```go gate:given=g
 eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
     MaxResultRows:   1_000_000,                  // override the default cap
     MaxResultBytes:  cypher.MaxResultBytesUnlimited, // opt out of the byte budget
@@ -1637,24 +1810,81 @@ eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{
 })
 ```
 
-**Behavioural implication.** Because the defaults are *finite*, a query that
-previously appeared to stream an unbounded result now stops with a typed error
-once it crosses `DefaultMaxResultRows` (or `DefaultMaxResultBytes`, or
-`funcs.DefaultMaxCollectItems`). A caller that genuinely needs an unbounded
-result must opt out explicitly with the relevant `-1` sentinel, and must then
-bound memory by another means (for example, streaming and closing the `Result`
-promptly), because an unbounded `MATCH` otherwise materialises every row under
-the graph's visibility barrier. All three caps trip **inside** the barrier
-during materialisation, before the surplus reaches the caller.
+A caller that needs a larger result raises the cap or opts out with `-1`, and then
+bounds the memory by other means.
+
+### Statement size
+
+The parser refuses a statement whose size or shape could fill the goroutine stack, which
+would end the host process. The error wraps `cypher.ErrStatementTooComplex` and is a
+`*parser.ParseError`; no part of the statement has run, and an explicit transaction goes
+on as after a syntax error.
+
+| Bound | Default | Option |
+|---|---|---|
+| Text | 1 MiB | Fixed |
+| Nested brackets; `CASE` keywords | 256 each | Fixed |
+| Infix operators: in the text; nested | 512; 1,000 | Fixed |
+| Different places the parser reads ahead more than 4 brackets deep, to tell two rules apart | 6,000, and 1 more for each 8 tokens of the text | Fixed |
+| Steps: queries, clauses (two for `WITH`) and their `WHERE`, `DISTINCT`, `ORDER BY`, `SKIP` and `LIMIT`, pattern parts, relationships, items of `SET`, `REMOVE` and `DELETE`, and levels of lists and maps a projection builds | 20,000 | `MaxStatementSteps`, at most 30,000 |
+| Levels of an expression: each `.name` and `[index]` of a chain is one | 2,000 | `MaxExpressionDepth`, at most 10,000 |
+
+Zero or a negative value selects the default, and a value above the maximum selects the
+maximum: neither limit can be switched off. The elements of a list, the entries of a map
+and the items of a `RETURN` are not steps, so a script that creates many nodes is better
+written as `UNWIND $rows AS row CREATE …`. `SHOW` commands use the defaults. The nested
+operators are refused by the semantic analysis, with a `*sema.SemanticError`.
+
+A `[`, a `(` or a `{` whose meaning only its end decides makes the parser read ahead, and
+brackets inside one another are read again at each level, so the places it reads ahead bound
+the time of a parse. Equal parts count once: neither a long list of nested documents, nor
+lists, maps, comprehensions and parentheses nested to 256, nor the conditions of a query
+builder reach the limit. Brackets of many kinds mixed some hundred levels deep do, and so do
+subqueries inside subqueries: `EXISTS` with a `MATCH` and conditions at about 80 levels, `CALL`
+with a `MATCH` and an `EXISTS` in it at about 20. Spaces, comments, `EXPLAIN`,
+`PROFILE` and the `$` of a parameter do not count. A statement that is refused for it passes
+when its data are parameters instead of literals, or when it nests fewer brackets.
+The measurements behind the numbers are in [design-statement-limits.md](design-statement-limits.md).
+
+### Regular expressions
+
+`=~` runs in time proportional to the size of the pattern times the length of the
+subject. `MaxRegexSize` bounds the size, in instructions of the compiled pattern: about
+one for each letter, times the repetitions around it, so `(?:ab){100}` has 200. The
+default is 20,000 and the maximum 200,000; zero or a negative value selects the default.
+The text of a pattern may have at most four bytes for each instruction of the limit. A
+larger pattern is an error of the expression that wraps `cypher.ErrRegexTooLarge`.
+Subjects have no limit of their own: a long match ends with the context of its
+statement. The compilation counts for the memory of the statement, and the process keeps
+at most 1,024 compiled patterns and about 32 MiB of them.
+
+### Time of an expression
+
+A statement that is inside one expression ends soon after its context
+does: every loop of an expression looks at the context after a fixed amount of work,
+nested loops, membership tests, comparisons of lists and maps, `sort()` and regular
+expressions included. One call of a string function over one string is not interrupted;
+its input is at most the 1 GiB of strings an evaluation may build. Two bounds on values
+belong to this. An element of a list or map holds at most 1,000 nested levels and
+20,000,000 values, where a list inside two others counts twice: `WITH [a, a] AS a`
+repeated 30 times names 1,000,000,000 values in a few kilobytes, and is refused. The
+lists inside a list that `collect()`, `COLLECT { … }` or a pattern comprehension builds
+hold at most ten times `MaxCollectItems` values together.
 
 ### Statement memory budget
 
 `MemoryBudget`, `MaxStatementMemory` and `MemoryAdmissionWait` bound the memory
 that executing statements retain (rmp #3378): the rows a Sort, Top, Distinct,
 Eager or hash join buffers, the groups and DISTINCT/collect state of an
-aggregation, the lists a pattern comprehension builds, and the rows a result
-materialises while its statement runs. Sizes are heap-oriented estimates, not
-exact heap accounting.
+aggregation, the matches of a `MERGE`, the rows of a procedure, the lists a pattern comprehension builds, the rows a result
+materialises while its statement runs, and what one evaluation of an expression
+builds. The size of a value is what the Go runtime allocates for it (`expr.HeapSize`):
+16 bytes for the slot of any value, and behind it 8 for a number (none for an Integer from 0 to 255), 8 to 32 for a
+temporal value, 176 more when it has an offset of its own, 32 for a point,
+16 and its length for a string, 24 and its slots for a list, and 336 for a map of one to eight entries. A node is
+48 bytes, its labels and its map of properties. The memory that is charged is 0.8 to 1.5 times the live heap (rmp #4123).
+A string, a map, a node or a relationship that several rows or values share counts in each of them, so a statement that
+shares many is charged with more than it holds, and may be refused below the limit it would fit in.
 
 | Option | Zero (default) | Positive | Negative | Refusal |
 |---|---|---|---|---|
@@ -1669,9 +1899,46 @@ exact heap accounting.
   refused at once. A plan with no learned peak is admitted at once. `MemoryAdmissionWait` has effect only when `MemoryBudget`
   is positive.
 - **Exempt statements.** A statement whose plan retains nothing (an index point
-  lookup, a plain projection) is never admitted, accounted or refused. Such a
-  plan becomes accounted on its next executions once one execution returns at
-  least 1024 rows.
+  lookup, a plain projection) is neither admitted nor accounted, unless its
+  text is longer than 2 KiB. Its result counts from 256 KiB on, and so does what one evaluation
+  of an expression holds. Such a plan becomes accounted on its next executions
+  once one execution returns at least 1024 rows.
+- **Long plans.** Every operator keeps the row it emits, with a column for each
+  variable so far, and a scan or a hop keeps a cursor of 56 or 112 KiB, so a plan
+  of thousands of clauses holds memory whatever the graph contains. The amount is
+  estimated from the plan. A statement whose plan needs more than
+  `MaxStatementMemory`, or more than 1 GiB when no statement limit is set, is
+  refused with `ErrStatementMemoryExceeded` before it runs, also with tracking off;
+  from 8 MiB the amount is charged to the statement. 1 GiB is about 5,500 `MATCH`
+  of one node, or 11,000 `CREATE` of one node, in one statement.
+- **Long texts.** A parse holds the tokens, the syntax tree and the AST of its text at
+  once, up to about 1,400 bytes for each byte of the text. A text of more than 2 KiB
+  is read once for an estimate, and the statement reserves that before the parse takes
+  it. It waits for room as an admission does, and gives the memory back before its
+  plan is admitted to run. An estimate over `MaxStatementMemory`, or over the whole
+  pool, is refused at once with `ErrStatementMemoryExceeded`. The estimate is an upper
+  bound: 1.1 to 1.3 times what a list of values holds, and up to 5 times what other
+  texts do. A limit of 64 MiB admits a list of about 23,000 numbers written in the text; a
+  parameter has no such cost. A parse of a shorter text holds at most about 3 MiB and
+  is not counted. This applies to every way to run or explain a statement, and to
+  those of the schema.
+- **Columns of `*`.** `WITH *` and `RETURN *` are written out as the columns they stand
+  for, so a statement that repeats `*` over many variables can need far more memory than
+  its text suggests. Each column counts 768 bytes while the statement is compiled. A
+  statement whose columns need more than `MaxStatementMemory` is refused with
+  `ErrStatementMemoryExceeded`, also with tracking off. When no statement limit is set,
+  the limit is 128 MiB, which is 174,762 columns: about 590 clauses `WITH *, 1 AS a1`,
+  `WITH *, 1 AS a2`, … in one statement. To raise it, set `MaxStatementMemory` above
+  128 MiB, or name the variables a clause needs in place of the `*`. From 1 MiB the
+  columns are charged to the pool. A `WITH *` directly over another projection changes
+  nothing and costs nothing.
+- **Parallel scans.** The rows that the workers of a parallel scan make ahead of their
+  consumer, and the expressions they evaluate, have an account of their own: a quarter of
+  `MaxStatementMemory`, or of the pool when that is smaller, for all scans of a statement. It
+  is drawn from the pool, and does not count against `MaxStatementMemory`. The workers wait for
+  the consumer at half of it. When it does not suffice, or the pool has no room, the scan goes
+  on without workers and holds one row, as the serial plan does. So a parallel scan is slower
+  for large rows under a small limit, and ends no statement that the serial plan completes.
 - **Growth never waits.** A statement that grows past what the pool or its
   per-statement bound can supply during execution fails at once.
 - **Atomicity.** A write that fails with either error is rolled back completely.
@@ -1684,12 +1951,43 @@ exact heap accounting.
   tracking cannot be switched off, and a zero `MaxStatementMemory` selects half
   of that remainder. With `MemoryBudgetBytes` 0 (the default) the store only
   tracks, and the options above apply to a pool that holds query memory only.
+- **Expressions.** The strings and lists an expression builds count for the
+  statement while it is evaluated, before they are allocated: concatenations,
+  comprehensions, `reduce()`, slices, and the results of `split`, `replace`,
+  `toLower`, `toUpper`, `reverse`, `substring`, `left`, `right`, `range`, `tail`,
+  `sort` and the list conversions, with their working copies. A loop is charged for
+  what it keeps, not for what it drops. The first 256 KiB of an evaluation are free
+  and not reported. Apart from this, one evaluation builds at most 1 GiB of strings
+  and 10,000,000 list elements in total, with every option. That is the sum of all
+  intermediate values, dropped ones included, not memory in use: a `reduce()` that
+  appends 1 KiB a thousand times builds about 500 MiB and holds 2 MiB. To bound the
+  memory, set `MaxStatementMemory`.
 - **What the budget does not cover.** It counts the estimated bytes held by the
   structures listed above; garbage not yet collected and memory held outside
   those structures are not counted, so it is not a bound on the process heap.
   The bound is also approximate: each operator, and each worker of a parallel
-  operator, may hold up to 32 KiB unreported plus up to one 8 MiB granted but
-  unused chunk (`internal/memtrack`).
+  operator, may hold up to 32 KiB unreported. It may also be charged for up to
+  twice what it holds, but never for more than 8 MiB beyond it
+  (`internal/memtrack`).
+
+**Counters of a transaction.** The engine keeps a counter for each label, each
+relationship type, and each combination of a label or a pair of labels with a type. A
+transaction holds one entry, 72 bytes, for each counter it changes, charged to its running
+statement and to the store's budget. A statement that needs more than its limit fails with
+`ErrStatementMemoryExceeded` or `ErrMemoryPoolExhausted`, and one whose transaction changes more than
+524,288 counters with `paged.ErrTxTooLarge`; the text says to split the work. Data that
+many transactions made can need this, for example a node with relationships of a hundred thousand
+types. Run `MATCH ()-[r]->() WITH r LIMIT 10000 DELETE r` until no relationship is left,
+with the pattern of the relationships in question, and delete the nodes then.
+
+The plan cache is not part of the budget. It keeps at most `PlanCacheCapacity` plans, and
+at most 256 MiB of them, in 16 equal parts, by an estimate that counts the text, the
+operators and the columns of each projection. A plan estimated
+above a part, 16 MiB, is not cached: its statement is compiled at every run.
+
+The parser remembers how it read each shape of statement, for all engines of the process
+and outside every budget. It keeps at most about 128 MiB of that; statements of ever new
+nestings make it start again, which costs time and changes no result.
 
 `ErrMemoryPoolExhausted` is transient (the same statement can succeed once others
 release memory); `ErrStatementMemoryExceeded` is deterministic for the same
@@ -1710,6 +2008,12 @@ are also reachable from Cypher itself, as the `EXPLAIN` and `PROFILE` statement
 prefixes; see
 [The `EXPLAIN` and `PROFILE` statement prefixes](#the-explain-and-profile-statement-prefixes)
 below.
+
+A line more than 100 levels deep is not indented: it begins with `…` and its level, as in
+`…101 └─ Filter`. A cell of a table shows at most 500 characters and ends with `…` when it
+is cut. So the text grows with the length of the statement. A text over
+`MaxStatementMemory`, or that the pool has no room for, is refused with the errors of
+[the memory budget](#statement-memory-budget).
 
 ### `Engine.Explain` — what runs
 
@@ -1757,6 +2061,22 @@ planning when `ctx` is cancelled or its deadline passes; it then returns no plan
 and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
 `ExplainCtx` with `context.Background()`.
 
+### Nodes with more than 32 labels
+
+The planner reads exact counts of the relationships of a type, of those with a label at one
+end, and of those with a label at both ends. The counts with labels leave out nodes that
+carry more than 32 labels. While one such node exists, the counts that involve any of its
+labels, with any type, give no answer, in the whole store. Results are not affected. The
+planner then uses its default plan for a choice that needs such a count, which can be a
+slower plan: it can start a pattern at the larger of two labels, and
+`db.schema.visualization` reads every relationship. One node with 33 labels among a million
+is enough for that, for its 33 labels.
+
+`Explain` then shows a derived estimate or none in place of an exact count, and the counter
+`cypher.countstore.lookup.veto` grows. Counts without a label, and the count of the nodes of
+a label, stay exact. When the last such node loses its labels or is deleted, the counts
+answer again. Put values that differ from node to node in a property, not in labels.
+
 ### `Engine.ExplainLogical` — what the planner thought
 
 Returns the **logical** plan with each operator's cardinality **estimate** and its
@@ -1783,8 +2103,8 @@ Two operators are **synthesised during the build**: the `NodeByIndexRangeScan` a
 range seek substitutes for a scan child, and the re-anchored scan the
 minimum-cardinality multi-label rewrite chooses. This surface synthesises a line
 for both, and the physical plans carry the same figure on the operator, computed
-by the same estimate helper. The count-store leaves (`LabelCountScan`,
-`AllNodesCountScan`) carry `est. rows=1 exact` on the physical plans — they emit
+by the same estimate helper. The count-store leaves (`PagedNodeCount`,
+`PagedRelCount`) carry `est. rows=1 exact` on the physical plans — they emit
 one row by construction — while the logical aggregation they replace carries no
 estimate. A `ParallelScanProject` that fuses a `WHERE` filter carries that
 filter's estimate on the physical plans, because it emits exactly the filter's
@@ -1859,15 +2179,15 @@ build in which profiling does not exist.
 > - **Measured** — a variable-length expansion (`-[*m..n]->`) reports the
 >   relationship slots its BFS actually read, from the counter its traversal budget
 >   already maintains. That number is not its row count and is usually far larger.
->   A **single-hop expand** reports the same kind of figure: the adjacency slots it
->   walked, whatever became of each one. So `-->` and `-[:KNOWS]->` over a node
->   with 100 out-edges both report 100 db-hits, while emitting 100 rows and 1 row.
+>   A **single-hop expand** reports the same kind of figure: the relationships it
+>   read, whatever became of each one. The relationships of a node are grouped by
+>   type, so over a node with 100 out-edges of which one is a `KNOWS`, `-->` reports
+>   100 db-hits and `-[:KNOWS]->` reports 1.
 >   Its counter is not a per-slot increment — the expansion cursors already advance
 >   one position per slot, so the count is recovered from them in O(1) per input
 >   row, never per slot. The `OPTIONAL MATCH` and columnar forms of the expand
->   report the same figure: `OptionalExpand` forwards the count of the inner
->   `Expand` it drives — an operator that is private to it and never a node of the
->   rendered plan — and the columnar expand inherits the counter it embeds.
+>   report the same figure: an `OPTIONAL MATCH` shows its
+>   `PagedExpand` under an `OptionalApply`, and the columnar expand has the same counter.
 >
 >   The **morsel-parallel leaves** measure too: each reports the node references its
 >   workers consumed, so the same query reports the same figure whether the planner
@@ -1878,13 +2198,11 @@ build in which profiling does not exist.
 >
 >   **`shortestPath` and `allShortestPaths`** measure too, and their rows say even
 >   less about the walk: on a node with a 100-way fan of which one edge continues to
->   the destination, `shortestPath` reports 101 db-hits for **one** row. Both count
+>   the destination, `shortestPath` reports 102 db-hits for **one** row. Both count
 >   the adjacency slots every one of their searches read — the two-sided BFS, the
 >   forward-only search it falls back to, the two cycle searches, and the exhaustive
 >   search a `WHERE` over the path variable triggers — so the figure does not move on
->   an internal choice you cannot see in the output. As for a single-hop expand, a
->   slot the relationship-type filter rejects is counted: it had to be read before it
->   could be judged. The charge is one add per adjacency **run**, never per slot;
+>   an internal choice you cannot see in the output. The charge is one add per adjacency **run**, never per slot;
 >   the loop's own bound is the charge.
 >   The **count-store leaves** measure too. A count-store read is charged **one
 >   db-hit**, the charge Neo4j makes for `NodeCountFromCountStore`.
@@ -1896,6 +2214,13 @@ build in which profiling does not exist.
 >   live node id instead and reports one db-hit per node — the same figure a plain
 >   `MATCH (n) RETURN n` reports over the same graph. So the same count query can
 >   honestly report `1` or a full walk, and the cell tells you which happened.
+>   A count of the relationships of one or more types over a directed pattern with
+>   nothing else in it, `MATCH ()-[r:KNOWS|LIKES]->() RETURN count(r)`, is answered
+>   by `PagedRelCount`: one counter, and one db-hit, per type that exists. When a
+>   counter cannot answer for a snapshot, the operator counts that type from the
+>   relationship-type index and adds one db-hit per relationship. An undirected
+>   pattern, a label or property on an end, a `WHERE`, or a pattern without a type
+>   keeps the expansion.
 > - **A known `0`** — an operator that opens no access path at all: `Limit`, `Skip`,
 >   `Distinct`, `Eager`, `Union`, `UnionAll`, `CountRows`, the aggregations, the
 >   row sources (`Argument`, `SingleRow`, `StaticRows`), and the `Apply` family,
@@ -1969,10 +2294,10 @@ build in which profiling does not exist.
 >
 > - `Filter` and `ColumnarFilter` count the rows their predicate rejected. NULL and
 >   FALSE both count, because both drop the row (openCypher 9 §4.1.3).
-> - `Expand`, `OptionalExpand` and the columnar expand count the adjacency slots
->   they consumed and discarded — by the relationship-type filter, by
+> - `PagedExpand` and the columnar expand count the relationships
+>   they read and discarded — by
 >   cyphermorphism, by the undirected self-loop deduplication, or by the
->   expand-into destination comparison. Two of those four are not "filters" in
+>   expand-into destination comparison. Some of these are not "filters" in
 >   PostgreSQL's sense; the figure's contract here is "candidate rows read and
 >   discarded", which is the question a reader of an expensive expansion is asking.
 >
@@ -2155,6 +2480,8 @@ The two are syntactically identical and differ in **execution**:
   graph untouched; the prefix diverts before any transaction is opened.
 - **`PROFILE` executes the statement.** It returns the query's real rows, plus
   each operator's measured rows, db-hits, rows removed by its filter, and time.
+  Inside an explicit transaction it reads what the transaction reads, its own
+  uncommitted writes included.
 
 #### Where the plan comes back
 
@@ -2192,7 +2519,7 @@ Render a captured tree with `exec.RenderPlanNode`, which prints exactly what
 `Engine.Explain` prints for the same statement — the prefix and the Go APIs share
 one captured tree and one set of renderers.
 
-```go
+```go gate:given=ctx,eng
 r, err := eng.Run(ctx, "EXPLAIN MATCH (n:Person) RETURN n", nil)
 // ...
 fmt.Println(exec.RenderPlanNode(r.Plan()))
@@ -2306,7 +2633,7 @@ CRS by `x`, then `y`, then `z`. (The manual lists the SRID order as
 rule it states.)
 
 **Storage and Bolt.** A point is a property value (`lpg.PropPoint`), alone or in a
-list, and survives the WAL, snapshots and recovery (see
+list, durable like any other value (see
 [persistence.md](persistence.md)). Over Bolt a point is the `Point2D` structure
 (tag `0x58`, fields `srid`, `x`, `y`) or the `Point3D` structure (tag `0x59`,
 fields `srid`, `x`, `y`, `z`), both in results and as a `RUN` parameter.
@@ -2355,8 +2682,9 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
 **Time zones.**
 
 - A value without a zone is in UTC.
-- `timezone` takes an offset `±HH:MM[:SS]`, the same after `UTC`, or a name of the time zone database in any
-  case. An unknown name is an error, and so are null, `EST`, `HST`, `MST` and `ROC`, which Neo4j does not know,
+- `timezone` takes an offset `±HH:MM[:SS]`, the same after `UTC`, `GMT` or `UT`, or a name of the time zone database in
+  any case. An unknown name is an error, and so are null, `EST`, `HST`, `MST`, `ROC`, `GMT+0` and `GMT-0`, which Neo4j does
+  not know (`Etc/GMT+0` and `GMT0` are names),
   and an offset that the named zone does not have at that time (`+05:00[Europe/Lisbon]`).
 - A time that a clock change skips moves forward by the length of the gap, and a time that it repeats is the
   first of the two, unless an offset selects the second.
@@ -2370,10 +2698,64 @@ a shorter month: `date({date: date('2020-01-31'), month: 2})` is 2020-02-29.
 (`localtime('10:00').year`, `d.foo`) is an error, and so is one that does not fit in an Integer, such as the
 `milliseconds` of a duration of 9e18 seconds, where Neo4j wraps.
 
-**Differences from Neo4j.** A null date component gives null, and a null time component counts as left out.
+**Differences from Neo4j.** The names `UTC` and `UT` are not kept: `datetime({year: 2020, timezone: 'UTC'})` is written
+`2020-01-01T00:00Z`, not `2020-01-01T00:00Z[UTC]`; the other names of UTC, such as `GMT` and `Zulu`, are. An offset
+after `UTC` or `GMT` is kept without that prefix. A null date component gives null, and a null time component counts as left out.
 `dayOfYear` is another name of `ordinalDay`, and `duration()` accepts `quarters`. Component names are
 case-sensitive in the constructors. A `datetime` base keeps its instant in the hour that a zone repeats. After a
 truncation to a part of a second, every given part of a second counts.
+
+## Declared divergence: DateTime and Time are equal by instant
+
+Two `DateTime` values, or two `Time` values, are **equal when they are the same instant**, whatever their offsets
+and zone names. The adopted CIP2016-06-14 says so: zoned instants compare as if normalised to UTC, and are equal
+when neither is before the other. **Neo4j 5 differs:** there another offset or zone is another value.
+
+```cypher
+RETURN datetime('2020-01-01T13:00:00+01:00') = datetime('2020-01-01T12:00:00Z') AS a,  // true; Neo4j: false
+       time('13:00:00+01:00') = time('12:00:00Z') AS b,                                // true; Neo4j: false
+       time('00:30:00+01:00') = time('23:30:00Z') AS c                                 // false
+```
+
+The offset of a `Time` is subtracted without wrapping at midnight, so the last two are a day apart.
+
+* **One rule everywhere:** `=`, `IN`, a property map, a join, a seek in an index, `DISTINCT`, grouping, `MERGE` and
+  UNIQUE constraints take the two for one value, inside lists too. `<=` and `>=` are true for them, and they tie in
+  `ORDER BY`. A stored value keeps the offset and the zone it was written with.
+* **`min` and `max`** of such values return the one with the smallest offset.
+* **Values stored before:** a UNIQUE constraint of an earlier version accepted two such values side by side
+  (rmp #4025). The creation of a UNIQUE constraint over them fails and names two of them, and so does a bulk load
+  or a migration of such data. To find such pairs, in the old store with `v0.19.0` or in a store without
+  the constraint:
+
+```cypher
+MATCH (n:Person) WITH n.born AS v, collect(id(n)) AS ids WHERE size(ids) > 1 RETURN v, ids
+```
+
+## Order of lists and durations
+
+`x < y` over lists is `x[0] < y[0] OR (x[0] = y[0] AND` the same over the rest`)`: the first pair of elements that is
+not equal decides, for `<`, `<=`, `>` and `>=`, and nothing after it is read. The shorter of two lists that are equal
+so far is less.
+
+* **A pair with null, or of values without an order** (`1` and `'a'`, two different maps) gives null:
+  `[null, 1] < [1, 3]` and `[1, 5] < ['a', 3]` are null, `[1, null] < [2, null]` is true.
+* **A number and NaN, or NaN and NaN,** are neither less nor equal, so all four are false: `[1] < [0.0/0.0]` and
+  `[0.0/0.0] <= [0.0/0.0]` are false, `[1, 0.0/0.0] < [2, 0.0/0.0]` is true.
+
+**Two durations have no order,** as in Neo4j, because a month and a day have no fixed length: the four operators over
+two that differ are null, so a filter keeps no row. Over two that are equal `<=` and `>=` are true and `<` and `>` are
+null. Durations are equal when their months, days, seconds and nanoseconds are, so `duration('P1D')` and
+`duration('PT24H')` differ. To order durations by length, compare what `duration.inSeconds(a, a + d)` gives from a date
+`a` of your choice:
+
+```cypher
+WITH datetime('2020-01-01T00:00Z') AS a, duration('P1D') AS x, duration('PT36H') AS y
+RETURN duration.inSeconds(a, a + x).seconds < duration.inSeconds(a, a + y).seconds AS less    // true
+```
+
+`ORDER BY`, `min` and `max` have a total order: a duration by its months, then days, then seconds; null the last; NaN
+the largest number. `DISTINCT` and grouping hold NaN to be equal to itself. All of it holds in lists too.
 
 ## Declared divergence: string ordering is by code point
 
@@ -2475,6 +2857,10 @@ silently matched exactly the `:A` nodes — the precise opposite of the intent, 
 both cases with no error. The same applies to `#`, `&`, `?`, `@`, `~` and `\`
 outside a string literal, and to an unterminated string literal.
 
+In a string literal a backslash begins one of the escapes `\\`, `\'`, `\"`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX` (two
+of them for a surrogate pair) and `\UXXXXXXXX`; any other is a syntax error, so the regular expression `\d+` is
+written `'\\d+'`. A line break in a string literal is part of the string.
+
 An unrecognised character inside a string literal, a backtick-quoted identifier
 or a comment is ordinary content and is unaffected:
 
@@ -2511,8 +2897,8 @@ RETURN 'd' + date('2024-01-02')      // → 'd2024-01-02'
 RETURN 't' + null                    // → null
 ```
 
-`toString(v) = '' + v` holds for every kind `toString()` accepts. A map, node,
-relationship, path or point operand yields `null`. A list operand keeps the list
+`toString(v) = '' + v` holds for every kind `toString()` accepts. With a map, node,
+relationship, path or point the statement fails with `InvalidArgumentType`. A list operand keeps the list
 rule: `'x' + [1]` is `['x', 1]` and `[1] + 'x'` is `[1, 'x']`. The result is
 charged against the per-evaluation string byte budget before it is allocated,
 like string + string. Before rmp #3365 a mixed string + non-string expression
@@ -2548,31 +2934,24 @@ RETURN 'Neo' || null                 // → null
 
 ### Element identity: `id()` and `elementId()`
 
-`id()` returns an integer identifier for a node or relationship, with an
-important stability asymmetry between the two:
+`id()` returns an integer identifier for a node or relationship, and `elementId()`
+returns the same number as a decimal string: the openCypher and Neo4j replacement for
+the deprecated `id()`. `null` in yields `null` out, and an argument that is neither a
+node nor a relationship raises a typed error.
 
-- **Node `id()` is stable across a store reopen** — it is the node's interned
-  `NodeID`, persisted via the snapshot/WAL mapper, so a node resolves to the
-  same `id()` after recovery.
-- **Relationship `id()` is stable only *within* a single graph snapshot** — it
-  is the relationship's positional index in the current CSR adjacency (the same
-  value the engine uses as the relationship-isomorphism key to reject a repeated
-  edge within a query). It is **not** guaranteed to survive a store reopen or a
-  CSR rebuild (for example, a relationship delete can renumber positions). Do
-  **not** persist a relationship `id()` and expect to resolve the same
-  relationship after a restart.
-- **`elementId()` returns that identifier as a decimal string** — the
-  openCypher/Neo4j-recommended replacement for the deprecated `id()`. It is
-  backed by the same underlying integer `id()` returns (a node's interned
-  `NodeID`, a relationship's CSR positional index), so it inherits the same
-  stability asymmetry: a node's `elementId()` survives a store reopen, a
-  relationship's does not. `null` in yields `null` out, and a non-node,
-  non-relationship argument raises a typed error.
+- The store gives each node and each relationship its identifier when it is created. It
+  keeps it for its whole life, also when the store is opened again and when others are
+  deleted.
+- **An identifier is used again** for a new element some time after the deletion of the
+  old one. Do not keep it beyond the transaction that read it: a later `WHERE id(n) = $id`
+  can find another element, and a write then changes that one. The same holds for a node or
+  relationship value that a Go program passes back as a parameter, because it stands for
+  its identifier. To find an element again, give it a property with a UNIQUE constraint.
+- A migration from v0.19.0 and an import give new identifiers.
+- Node and relationship identifiers are counted apart: a node and a relationship can have
+  the same number.
 
-Both values are valid identifiers *within* a query — `id(r)` is unique per
-relationship in a result and consistent whether the edge is traversed forwards
-or backwards. openCypher treats the concrete `id()` value, and its cross-reopen
-stability, as implementation-defined; the TCK does not constrain it.
+openCypher leaves the value of `id()` to the implementation; the TCK does not constrain it.
 
 ---
 
@@ -2598,6 +2977,19 @@ undocumented:
 Pay particular attention to changes that alter *observed behaviour* — new APIs,
 new default limits, and new typed errors — since a user who hits such a change
 consults the reference first.
+
+### Every Go example here is compiled
+
+`TestGuideGoBlocksCompile` (`internal/docscheck`) type-checks the ` ```go ` blocks of
+this document and of the other guides against the module. A block must compile as a
+reader copies it: a whole program, or statements that follow their own imports.
+Mark a fragment that takes names from the text around it:
+
+- ` ```go gate:given=ctx,eng ` declares the names; `givenTypes` in
+  `internal/docscheck/go_blocks_test.go` holds their types, and packages need no
+  import.
+- ` ```go gate:skip=<reason> ` leaves the block unchecked, for a bare signature or
+  code against another release.
 
 ### Every Cypher example here is executed
 
@@ -2625,4 +3017,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-09-08 against commit `efd32fb9`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the text that changed since `b581f3d6` was read again, and most of its examples were run; what the text says about commits and their errors, the size of values, the limit of streamed results and the memory of parallel scans was compared with the code. The other sections were not read again since `b581f3d6`. The gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

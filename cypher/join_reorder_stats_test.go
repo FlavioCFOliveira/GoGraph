@@ -31,22 +31,22 @@ import (
 func buildSkewGraph(t testing.TB, nA, nB, hits int) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	for i := 0; i < nA; i++ {
-		k := fmt.Sprintf("a%d", i)
-		mustNode(t, g, k, "A", "x", int64(i+2))
-		if i < hits {
-			if err := g.SetNodeProperty(k, "x", lpg.Int64Value(1)); err != nil {
-				t.Fatal(err)
+	fillGraph(t, g, func(w nodeWriter) {
+		for i := range nA {
+			x := int64(i + 2)
+			if i < hits {
+				x = 1
 			}
+			mustNode(t, w, fmt.Sprintf("a%d", i), "A", "x", x)
 		}
-	}
-	for i := 0; i < nB; i++ {
-		mustNode(t, g, fmt.Sprintf("b%d", i), "B", "y", int64(i))
-	}
+		for i := range nB {
+			mustNode(t, w, fmt.Sprintf("b%d", i), "B", "y", int64(i))
+		}
+	})
 	return g
 }
 
-func mustNode(t testing.TB, g *lpg.Graph[string, float64], key, label, prop string, v int64) {
+func mustNode(t testing.TB, g nodeWriter, key, label, prop string, v int64) {
 	t.Helper()
 	if err := g.AddNode(key); err != nil {
 		t.Fatal(err)
@@ -146,11 +146,15 @@ func sortedRows(t testing.TB, e *Engine, q string) []string {
 }
 
 // TestJoinReorderStats_FilteredComponentDrives is the core differential: the
-// written order drives the 100-row :B and re-drains a 20 000-row filtered :A once
+// written order drives the 100-row :B and re-drains a 2 000-row filtered :A once
 // per row; the statistics say the filter emits 3, so the reorder drives with the
 // filtered component instead. The result bag must be identical either way.
 func TestJoinReorderStats_FilteredComponentDrives(t *testing.T) {
-	g := buildSkewGraph(t, 20000, 100, 3)
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
+	g := buildSkewGraph(t, 2000, 100, 3)
 	on, off := statsReorderPair(t, g)
 	const q = "MATCH (b:B), (a:A {x: 1}) RETURN a.x AS ax, b.y AS bv"
 
@@ -231,7 +235,7 @@ func containsSubstr(hay, needle string) bool {
 // Layer: soak (rmp #3152). Every assertion here — the reorder fires, the
 // filtered component drives the rendered plan, the default plan drives with :B,
 // the exact row bag — is also made by TestJoinReorderStats_FilteredComponentDrives
-// on the same shape at 20 000 :A, and the statistics it reads are exact (no
+// on the same shape at 2 000 :A, and the statistics it reads are exact (no
 // sampling path depends on the label's size). What only this test adds is the
 // literal #2766 scale, which cost 45 s under -race in the short layer.
 func TestJoinReorderStats_AcceptanceScale(t *testing.T) {
@@ -305,6 +309,7 @@ func TestJoinReorderStats_NoStatistics_PlanUnchanged(t *testing.T) {
 // in [reorderSwapWins]: refreshing statistics changes NO plan that has no filtered
 // component, because every such component still has drain == rows.
 func TestJoinReorderStats_BareShapesUnchangedByRefresh(t *testing.T) {
+	t.Parallel()
 	g := buildReorderGraph(t, map[string]int{"Big": 80, "Med": 12, "Small": 4})
 	before := NewEngine(g)
 	after := NewEngine(g)
@@ -420,6 +425,7 @@ func TestJoinReorderStats_StaleStatistic_NoSwap(t *testing.T) {
 // same predicate written as a literal and as a bound parameter must produce the
 // same plan and the same rows.
 func TestJoinReorderStats_ParameterAndLiteralAgree(t *testing.T) {
+	t.Parallel()
 	g := buildSkewGraph(t, 2000, 50, 3)
 	on, _ := statsReorderPair(t, g)
 	const qLit = "MATCH (b:B), (a:A) WHERE a.x = 1 RETURN a.x AS ax, b.y AS bv"
@@ -462,6 +468,7 @@ func TestJoinReorderStats_ParameterAndLiteralAgree(t *testing.T) {
 // bind resolves to null, which matches nothing under three-valued logic and is not
 // a row count any statistic describes. It must not drive a swap.
 func TestReorderFilteredScan_UnboundParameterStillRecognisedStructurally(t *testing.T) {
+	t.Parallel()
 	sel := ir.NewSelectionExpr("(a.x = $p)", &ast.BinaryOp{
 		Operator: "=",
 		Left:     &ast.Property{Receiver: &ast.Variable{Name: "a"}, Key: "x"},
@@ -478,6 +485,7 @@ func TestReorderFilteredScan_UnboundParameterStillRecognisedStructurally(t *test
 // see a predicate that reaches
 // into the other arm. The shape recogniser is what forbids it, and this pins that.
 func TestReorderFilteredScan_RejectsForeignVariable(t *testing.T) {
+	t.Parallel()
 	scan := &ir.NodeByLabelScan{NodeVar: "a", Label: "A"}
 	cases := map[string]ast.Expression{
 		"other variable's property on the right": &ast.BinaryOp{
@@ -540,6 +548,7 @@ func TestReorderFilteredScan_RejectsForeignVariable(t *testing.T) {
 // TestReorderFilteredScan_RejectsNonLabelScanChild: an unlabelled AllNodesScan has
 // no (label, property) statistic, and a deeper child is not the recognised shape.
 func TestReorderFilteredScan_RejectsNonLabelScanChild(t *testing.T) {
+	t.Parallel()
 	pred := &ast.BinaryOp{
 		Operator: "=",
 		Left:     &ast.Property{Receiver: &ast.Variable{Name: "a"}, Key: "x"},
@@ -564,6 +573,7 @@ func TestReorderFilteredScan_RejectsNonLabelScanChild(t *testing.T) {
 // into a nested Apply component, because the product drain model is only exact for
 // arms whose drain equals their rows.
 func TestIsReorderBareComponent_ExcludesFilteredArms(t *testing.T) {
+	t.Parallel()
 	filtered := ir.NewSelectionExpr("(a.x = 1)", &ast.BinaryOp{
 		Operator: "=",
 		Left:     &ast.Property{Receiver: &ast.Variable{Name: "a"}, Key: "x"},
@@ -590,6 +600,7 @@ func TestIsReorderBareComponent_ExcludesFilteredArms(t *testing.T) {
 // [reorderSwapWins], asserted directly rather than inferred: for arms whose drain
 // equals their rows, the two-rule gate admits exactly `rows(inner) < rows(outer)`.
 func TestReorderSwapWins_ReducesToTheRowRule(t *testing.T) {
+	t.Parallel()
 	mk := func(n float64) componentCost {
 		e := estimate{rows: n, source: estExact}
 		return componentCost{drain: e, rows: e}
@@ -610,6 +621,7 @@ func TestReorderSwapWins_ReducesToTheRowRule(t *testing.T) {
 // TestReorderSwapWins_MinimaxOverRealisations pins BOTH conjuncts of the gate, each
 // with the case the other one alone gets wrong.
 func TestReorderSwapWins_MinimaxOverRealisations(t *testing.T) {
+	t.Parallel()
 	exact := func(n float64) estimate { return estimate{rows: n, source: estExact} }
 
 	// Rule 1 alone would admit this and be wrong under scan-and-filter: an outer
@@ -641,6 +653,7 @@ func TestReorderSwapWins_MinimaxOverRealisations(t *testing.T) {
 // other arm's cardinality must not drive a swap even though its POINT estimate
 // clears the rule comfortably.
 func TestReorderSwapWins_CertifiedIntervalIsOneSided(t *testing.T) {
+	t.Parallel()
 	outer := componentCost{drain: estimate{rows: 1000, source: estExact}, rows: estimate{rows: 1000, source: estExact}}
 	point := componentCost{
 		drain:   estimate{rows: 1e6, source: estExact},
@@ -657,30 +670,37 @@ func TestReorderSwapWins_CertifiedIntervalIsOneSided(t *testing.T) {
 	}
 }
 
+// rangeSkewA and rangeSkewB are the populations of the range tests: the selective
+// predicate keeps 2 % of the :A nodes, and 19 rows are still far more than the one :B
+// node. Every node costs a millisecond to write under -race (rmp #3623).
+const rangeSkewA, rangeSkewB = 1000, 400
+
 // buildRangeSkewGraph creates nA :A nodes with x = 0..nA-1 (a uniform integer
 // column the equi-depth histogram summarises well) and nB :B nodes with a distinct
 // y, so `b.y = <one value>` is an MCV-exact single row.
 func buildRangeSkewGraph(t testing.TB, nA, nB int) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	for i := 0; i < nA; i++ {
-		mustNode(t, g, fmt.Sprintf("a%d", i), "A", "x", int64(i))
-	}
-	for i := 0; i < nB; i++ {
-		mustNode(t, g, fmt.Sprintf("b%d", i), "B", "y", int64(i))
-	}
+	fillGraph(t, g, func(w nodeWriter) {
+		for i := range nA {
+			mustNode(t, w, fmt.Sprintf("a%d", i), "A", "x", int64(i))
+		}
+		for i := range nB {
+			mustNode(t, w, fmt.Sprintf("b%d", i), "B", "y", int64(i))
+		}
+	})
 	return g
 }
 
 // TestJoinReorderStats_HistogramRangeDrivesASwap exercises the estStats half: the
-// written order drives a range-filtered :A emitting ~98 of 5000, and the reorder
-// promotes the 1-row MCV-exact :B arm so the 5000-row scan is paid once instead of
-// 98 times. The estStats estimate is consumed over its certified interval and under
+// written order drives a range-filtered :A emitting 19 of 1000, and the reorder
+// promotes the 1-row MCV-exact :B arm so the 1000-row scan is paid once instead of
+// 19 times. The estStats estimate is consumed over its certified interval and under
 // the 3x stats margin, and the result bag is identical to the default plan's.
 func TestJoinReorderStats_HistogramRangeDrivesASwap(t *testing.T) {
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, off := statsReorderPair(t, g)
-	const q = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
+	const q = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
 
 	lg, err := on.ExplainLogical(q, nil)
 	if err != nil {
@@ -696,8 +716,8 @@ func TestJoinReorderStats_HistogramRangeDrivesASwap(t *testing.T) {
 		t.Fatalf("expected the histogram-driven reorder to fire:\n%s", lg)
 	}
 	gotOff := sortedRows(t, off, q)
-	if len(gotOn) != 99 {
-		t.Fatalf("row count = %d, want 99 (x in 4901..4999 crossed with one b)", len(gotOn))
+	if len(gotOn) != 19 {
+		t.Fatalf("row count = %d, want 19 (x in 981..999 crossed with one b)", len(gotOn))
 	}
 	if len(gotOn) != len(gotOff) {
 		t.Fatalf("row-count mismatch: reorder=%d default=%d", len(gotOn), len(gotOff))
@@ -717,20 +737,20 @@ func TestJoinReorderStats_HistogramRangeDrivesASwap(t *testing.T) {
 // scan, promoting the bare arm would pay the 5000-row scan 2000 times. The gate
 // must decline, and the plan must equal the reorder-disabled plan exactly.
 func TestJoinReorderStats_SelectiveRangeOuterStaysPut(t *testing.T) {
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, off := statsReorderPair(t, g)
-	const q = "MATCH (a:A) WHERE a.x >= 4900 MATCH (b:B) RETURN a.x AS ax, b.y AS bv"
+	const q = "MATCH (a:A) WHERE a.x >= 980 MATCH (b:B) RETURN a.x AS ax, b.y AS bv"
 
 	before := joinReorderBuildCount.Load()
 	got := sortedRows(t, on, q)
 	if joinReorderBuildCount.Load() != before {
-		t.Fatal("promoted a 2000-row bare scan over a selective filtered driver")
+		t.Fatal("promoted a 400-row bare scan over a selective filtered driver")
 	}
 	if tbl, ref := mustExplainTable(t, on, q, nil), mustExplainTable(t, off, q, nil); tbl != ref {
 		t.Fatalf("plan deviated from the default:\n%s", tbl)
 	}
-	if len(got) != 100*2000 {
-		t.Fatalf("row count = %d, want %d", len(got), 100*2000)
+	if len(got) != 20*rangeSkewB {
+		t.Fatalf("row count = %d, want %d", len(got), 20*rangeSkewB)
 	}
 }
 

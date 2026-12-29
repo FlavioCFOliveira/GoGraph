@@ -53,7 +53,6 @@ package cypher
 
 import (
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 
@@ -357,10 +356,17 @@ func (w *idListWalk) note(v reflect.Value) {
 		// as it is, and gives it the same name.
 		pj, _ := v.Interface().(*ir.Projection)
 		if agg, ok := pj.Child.(*ir.EagerAggregation); ok {
+			outputs := make(map[string]struct{}, len(agg.Aggregates))
+			for i := range agg.Aggregates {
+				outputs[agg.Aggregates[i].OutputName] = struct{}{}
+			}
 			for i := range pj.Items {
 				it := &pj.Items[i]
 				v, isVar := it.Expr.(*ast.Variable)
-				if isVar && v.Name == it.Name && slices.ContainsFunc(agg.Aggregates, func(a ir.AggregateExpr) bool { return a.OutputName == v.Name }) {
+				if !isVar || v.Name != it.Name {
+					continue
+				}
+				if _, ok := outputs[v.Name]; ok {
 					w.safe[v.Name] += 2 // the alias and the reference
 				}
 			}

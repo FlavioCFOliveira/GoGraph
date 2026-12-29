@@ -25,7 +25,7 @@ func degreeCardinalityEstimate(src any, label, relType string, dir count.Directi
 		return estimate{rows: 0, source: estFallback}
 	}
 	if dir == count.In {
-		return pagedRelCountEstimate(ps, "", relType, label)
+		return pagedRelCountEstimate(resolverContext(src), ps, "", relType, label)
 	}
-	return pagedRelCountEstimate(ps, label, relType, "")
+	return pagedRelCountEstimate(resolverContext(src), ps, label, relType, "")
 }

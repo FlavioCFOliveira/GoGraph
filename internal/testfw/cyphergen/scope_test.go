@@ -132,7 +132,10 @@ func TestScope_Evaluator(t *testing.T) {
 		{"UNWIND [2, 0] AS s WITH 1 / s AS y RETURN count(y) AS n", errScopeFails},
 		{"UNWIND [2, 0] AS s WITH s, 1 / s AS y WHERE s = 2 RETURN y", ErrUnsupported}, // the row may be dropped first
 		{"UNWIND [2, 0] AS s RETURN coalesce(1, 1 / s) AS n", ErrUnsupported},
-		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY 3 SKIP 1", ErrUnsupported}, // the row that fails is dropped
+		{"UNWIND ['q'] AS s MERGE (a {w: 1}) WITH 1 AS x WHERE s =~ 1 AND id(a) = 1 RETURN 1 AS n", ErrUnsupported}, // false for the id an engine chose
+		{"UNWIND ['q'] AS s MERGE (a {w: 1}) WITH 1 AS x WHERE id(a) = 1 OR s =~ 1 RETURN 1 AS n", ErrUnsupported},
+		{"UNWIND ['q'] AS s MATCH (a:B) WITH 1 AS x WHERE s =~ 1 AND id(a) = 2 RETURN 1 AS n", errScopeFails}, // true: the other operand decides
+		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY 3 SKIP 1", ErrUnsupported},                          // the row that fails is dropped
 		{"UNWIND ['a', 1] AS s RETURN s - 1 AS n ORDER BY n IS NULL SKIP 1", errScopeFails},
 		{"MATCH (a:B)-[r]-(c) DELETE a DELETE r RETURN 1 AS n", ErrUnsupported}, // held until the next clause (rmp #3934)
 		{"MATCH (a:B)-[r]-(c) FOREACH (s IN [1] | DELETE a DELETE r) RETURN 1 AS n", ErrUnsupported},

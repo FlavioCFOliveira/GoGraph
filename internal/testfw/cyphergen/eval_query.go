@@ -1613,13 +1613,12 @@ func (e *evaluator) order(res *Rows, out []projected, p *ast.Projection, collaps
 		return 0
 	}
 	slices.SortStableFunc(perm, func(a, b int) int { return cmpKeys(keys[a], keys[b]) })
-	ties := make([]int, len(perm))
-	for i := 1; i < len(perm); i++ {
-		ties[i] = ties[i-1]
-		if !tied(keys[perm[i-1]], keys[perm[i]]) {
-			ties[i]++
-		}
+	sorted := make([][]any, len(perm))
+	for i, j := range perm {
+		sorted[i] = keys[j]
 	}
+	ties := tieGroups(sorted)
+	res.Keys = sortKeys(res.Columns, p.OrderBy)
 	skip, err := e.count(p.Skip, 0)
 	if err != nil {
 		return Rows{}, err
@@ -1685,32 +1684,83 @@ func sortVal(v any) any {
 	return v
 }
 
-// tied reports whether two sort-key tuples may come in either order: every
-// key equal under orderability, or within the tolerance of an Approx.
-func tied(a, b []any) bool {
-	for j := range a {
-		if order(sortVal(a[j]), sortVal(b[j])) == 0 {
-			continue
+// tieGroups numbers the tie group of each row of an ordered result from the
+// rows' sort keys: two rows that may come in either order share a group, and so
+// does every row between them.
+func tieGroups(keys [][]any) []int {
+	ties := make([]int, len(keys))
+	// Exact keys order rows totally, so a tie is always a tie with the next
+	// row. An Approx may reach past a row whose own key is narrower.
+	reach := func(i int) int {
+		for j := len(keys) - 1; j > i; j-- {
+			if tied(keys[i], keys[j]) {
+				return j
+			}
 		}
-		x, xa := a[j].(Approx)
-		y, ya := b[j].(Approx)
-		if !xa && !ya {
-			return false
-		}
-		xv, yv, tol := sortVal(a[j]), sortVal(b[j]), 0.0
-		if xa {
-			tol += x.Tol
-		}
-		if ya {
-			tol += y.Tol
-		}
-		xf, ok1 := toFloat(xv)
-		yf, ok2 := toFloat(yv)
-		if !ok1 || !ok2 || math.Abs(xf-yf) > tol {
-			return false
+		return i
+	}
+	if !slices.ContainsFunc(keys, func(k []any) bool {
+		return slices.ContainsFunc(k, func(v any) bool { _, ok := v.(Approx); return ok })
+	}) {
+		reach = func(i int) int {
+			if i+1 < len(keys) && tied(keys[i], keys[i+1]) {
+				return i + 1
+			}
+			return i
 		}
 	}
+	last := 0 // the last row known to belong to the current group
+	for i := range keys {
+		if i > 0 {
+			ties[i] = ties[i-1]
+			if i > last {
+				ties[i]++
+			}
+		}
+		last = max(last, reach(i))
+	}
+	return ties
+}
+
+// tied reports whether two sort-key tuples may come in either order. The first
+// key that separates them decides, and an Approx within tolerance of the other
+// value may separate them either way whatever keys follow: the engine sorts by
+// the float it accumulated, so two averages equal here may differ there in
+// their last bit. Exact keys tie only when all are equal under orderability.
+func tied(a, b []any) bool {
+	for j := range a {
+		x, xa := a[j].(Approx)
+		y, ya := b[j].(Approx)
+		c := order(sortVal(a[j]), sortVal(b[j]))
+		if !xa && !ya {
+			if c != 0 {
+				return false
+			}
+			continue
+		}
+		xf, ok1 := toFloat(sortVal(a[j]))
+		yf, ok2 := toFloat(sortVal(b[j]))
+		return c == 0 || ok1 && ok2 && math.Abs(xf-yf) <= x.Tol+y.Tol
+	}
 	return true
+}
+
+// sortKeys returns the leading sort keys that name a result column: the keys
+// CompareRows can read from the engine's own rows.
+func sortKeys(columns []string, by []*ast.SortItem) []SortKey {
+	var out []SortKey
+	for _, s := range by {
+		v, ok := s.Expr.(*ast.Variable)
+		if !ok {
+			break
+		}
+		col := slices.Index(columns, v.Name)
+		if col < 0 {
+			break
+		}
+		out = append(out, SortKey{Col: col, Desc: s.Descending})
+	}
+	return out
 }
 
 func toFloat(v any) (float64, bool) {

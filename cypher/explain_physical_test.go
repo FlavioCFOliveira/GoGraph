@@ -44,6 +44,9 @@ func seedPeople(t *testing.T, n, buckets int) *Engine {
 // planner increments, and requires the rendering to agree with it.
 func TestExplainPhysical_AgreesWithRuntimeCounters(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 
 	t.Run("hash join substitution is rendered as a join, never as a product", func(t *testing.T) {
 		t.Parallel()

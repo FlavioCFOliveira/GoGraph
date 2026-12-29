@@ -49,6 +49,7 @@ func newLargeAgedGraph(t *testing.T, n int) *lpg.Graph[string, float64] {
 // TestTopLimitSort_Youngest5 verifies that ORDER BY n.age ASC LIMIT 5 on a
 // 50-node graph returns exactly 5 rows with ages 0, 1, 2, 3, 4.
 func TestTopLimitSort_Youngest5(t *testing.T) {
+	t.Parallel()
 	g := newLargeAgedGraph(t, 50)
 	eng := cypher.NewEngine(g)
 
@@ -89,6 +90,7 @@ func TestTopLimitSort_Youngest5(t *testing.T) {
 // TestTopLimitSort_Oldest3 verifies that ORDER BY n.age DESC LIMIT 3 on the
 // same 50-node graph returns exactly 3 rows with ages 49, 48, 47.
 func TestTopLimitSort_Oldest3(t *testing.T) {
+	t.Parallel()
 	g := newLargeAgedGraph(t, 50)
 	eng := cypher.NewEngine(g)
 
@@ -129,6 +131,7 @@ func TestTopLimitSort_Oldest3(t *testing.T) {
 // TestTopLimitSort_LimitEqualsSize verifies that LIMIT N on a graph with
 // exactly N nodes returns all N rows.
 func TestTopLimitSort_LimitEqualsSize(t *testing.T) {
+	t.Parallel()
 	const n = 10
 	g := newLargeAgedGraph(t, n)
 	eng := cypher.NewEngine(g)

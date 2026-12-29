@@ -181,6 +181,7 @@ var namedPathReciprocalCases = []struct {
 // the fixed-length chain fast path (rmp #2875) and the variable-length path
 // builder's leading hop (rmp #2874).
 func TestNamedPathReciprocal_ReturnPath(t *testing.T) {
+	t.Parallel()
 	eng := newGoAPIReciprocalEngine(t)
 	ids := reciprocalRelIDs(t, eng)
 	for _, tc := range namedPathReciprocalCases {
@@ -199,6 +200,7 @@ func TestNamedPathReciprocal_ReturnPath(t *testing.T) {
 // #2874). The rendering is read from the relationships themselves, not from
 // the pattern variables.
 func TestNamedPathReciprocal_PathExpression(t *testing.T) {
+	t.Parallel()
 	eng := newGoAPIReciprocalEngine(t)
 	ids := reciprocalRelIDs(t, eng)
 	for _, tc := range namedPathReciprocalCases {

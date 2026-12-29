@@ -17,7 +17,7 @@ import (
 )
 
 func TestDeletedEntityContent_3797(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (:A {id: 1})-[:R {num: 7}]->(:B {id: 2}), (:Lone {id: 3})"
 	node := []string{"properties(x)", "keys(x)", "size(keys(x))", "x['id']", "x[toLower('NUM')]", "x {.id}", "x {.*}", "x {k: 1, .num}", "labels(x)"}
 	rel := node[:len(node)-1]
@@ -34,7 +34,7 @@ func TestDeletedEntityContent_3797(t *testing.T) {
 	} {
 		for _, read := range c.reads {
 			t.Run(c.name+", "+read, func(t *testing.T) {
-				testfw.Begin(t)
+				t.Parallel()
 				eng := deletedRelEngine(t, setup)
 				stmt := c.stmt + " RETURN " + read
 				res, err := eng.RunInTx(context.Background(), stmt, nil)

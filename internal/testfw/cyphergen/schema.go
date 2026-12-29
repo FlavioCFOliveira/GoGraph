@@ -34,7 +34,14 @@ type PropKey struct {
 	Name string
 	// Kinds are the kinds of the values stored under Name, ascending.
 	Kinds []value.PropertyKind
+	// Samples are values stored under Name, at most [maxSamples]: a predicate over a
+	// drawn literal is next to never at the boundary of a stored value, one over a
+	// sample or its neighbour is.
+	Samples []value.PropertyValue
 }
+
+// maxSamples bounds the samples of one key.
+const maxSamples = 16
 
 // SchemaOf returns the Schema of model version v: the labels, relationship
 // types and property keys of its live nodes and relationships, the kinds of
@@ -44,12 +51,16 @@ func SchemaOf[N comparable, W any](v *model.View[N, W]) Schema {
 	labels := map[string]struct{}{}
 	types := map[string]struct{}{}
 	keys := map[string]map[value.PropertyKind]struct{}{}
+	samples := map[string][]value.PropertyValue{}
 	addProps := func(props map[string]value.PropertyValue) {
 		for k, pv := range props {
 			if keys[k] == nil {
 				keys[k] = map[value.PropertyKind]struct{}{}
 			}
 			keys[k][pv.Kind()] = struct{}{}
+			if len(samples[k]) < maxSamples {
+				samples[k] = append(samples[k], pv)
+			}
 		}
 	}
 	for _, id := range v.NodeIDs() {
@@ -68,7 +79,7 @@ func SchemaOf[N comparable, W any](v *model.View[N, W]) Schema {
 	s.Labels = sortedKeys(labels)
 	s.RelTypes = sortedKeys(types)
 	for _, k := range sortedKeys(keys) {
-		s.PropKeys = append(s.PropKeys, PropKey{Name: k, Kinds: sortedKeys(keys[k])})
+		s.PropKeys = append(s.PropKeys, PropKey{Name: k, Kinds: sortedKeys(keys[k]), Samples: samples[k]})
 	}
 	for _, ix := range v.Indexes() {
 		if ix.PropKey != "" {

@@ -5,6 +5,7 @@ package exec_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -127,11 +128,10 @@ func TestProcedureCallOp_Standalone_EmptyResult(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. YIELD restricts output columns (test that wider proc emits all cols;
-//    YIELD filtering is a Projection concern)
+// 2. YIELD restricts the output columns (rmp #4023)
 // ─────────────────────────────────────────────────────────────────────────────
 
-func TestProcedureCallOp_ThreeColumnProc_YieldsAll(t *testing.T) {
+func TestProcedureCallOp_EmitsTheYieldedColumns(t *testing.T) {
 	t.Parallel()
 	reg := procs.NewRegistry()
 	_ = reg.Register(procs.Signature{
@@ -147,14 +147,22 @@ func TestProcedureCallOp_ThreeColumnProc_YieldsAll(t *testing.T) {
 			{expr.StringValue("x"), expr.StringValue("y"), expr.StringValue("z")},
 		}, nil
 	})
-	// yieldVars names only a subset; ProcedureCallOp emits all 3 columns.
-	op := exec.NewProcedureCallOp([]string{"test"}, "wide", nil, []string{"a", "b"}, nil, reg)
-	rows := drainProcOp(t, op)
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 row, got %d", len(rows))
-	}
-	if len(rows[0]) != 3 {
-		t.Errorf("expected 3 columns, got %d", len(rows[0]))
+	x, y, z := expr.StringValue("x"), expr.StringValue("y"), expr.StringValue("z")
+	for _, tc := range []struct {
+		yield []string
+		want  exec.Row
+	}{
+		{nil, exec.Row{x, y, z}},
+		{[]string{"a", "b", "c"}, exec.Row{x, y, z}},
+		{[]string{"a", "b"}, exec.Row{x, y}},
+		{[]string{"c", "a"}, exec.Row{z, x}},
+		{[]string{"b", "b"}, exec.Row{y, y}},
+		{[]string{"unknown", "b"}, exec.Row{expr.Null, y}},
+	} {
+		op := exec.NewProcedureCallOp([]string{"test"}, "wide", nil, tc.yield, nil, reg)
+		if rows := drainProcOp(t, op); len(rows) != 1 || !slices.Equal(rows[0], tc.want) {
+			t.Errorf("YIELD %v: %v, want one row %v", tc.yield, rows, tc.want)
+		}
 	}
 }
 

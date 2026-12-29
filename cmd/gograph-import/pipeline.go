@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -110,13 +112,42 @@ type csvFile struct {
 	header []string
 }
 
-// openCSV opens path and reads its header row.
-func openCSV(path string) (*csvFile, error) {
+// maxColumns bounds the cells of a row. encoding/csv needs some 40 bytes for each,
+// whatever it holds, so the limit on the size of a record does not bound them.
+const maxColumns = 1 << 18
+
+// maxNodeLabels is the most labels of a node that bulk.Build accepts. The import stops
+// there, so the rows of one key cannot fill the memory with labels.
+const maxNodeLabels = 1<<16 - 1
+
+// ctxReader fails with the error of ctx once it is done, so that an interrupt takes
+// effect within a row, however long.
+type ctxReader struct {
+	ctx context.Context //nolint:containedctx // it lives as long as the import that owns it
+	r   io.Reader
+}
+
+// Read implements [io.Reader].
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// openCSV opens path and reads its header row. A record of more than maxRecord bytes
+// (0: no limit) or maxColumns cells is refused.
+func openCSV(ctx context.Context, path string, maxRecord int64) (*csvFile, error) {
 	f, err := os.Open(path) //nolint:gosec // path is an operator-supplied CLI argument
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", path, err)
 	}
-	r := csv.NewReader(bufio.NewReaderSize(f, runBufBytes))
+	br := bufio.NewReaderSize(ctxReader{ctx, f}, runBufBytes)
+	// A byte order mark is no part of the first column's name.
+	if bom, _ := br.Peek(3); string(bom) == "\xEF\xBB\xBF" {
+		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
+	}
+	r := csv.NewReader(csvguard.New(br, ',', 0, csvguard.Limits{RecordBytes: maxRecord, Fields: maxColumns}))
 	r.FieldsPerRecord = -1 // tolerate ragged rows; missing cells are treated as absent
 	header, err := r.Read()
 	if err != nil {
@@ -124,7 +155,7 @@ func openCSV(path string) (*csvFile, error) {
 		if errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("%q is empty; a header row is required", path)
 		}
-		return nil, fmt.Errorf("read %q: %w", path, err)
+		return nil, readError(path, err)
 	}
 	r.ReuseRecord = true // rows are copied into sort records; the header was read before
 	return &csvFile{f: f, r: r, path: path, header: header}, nil
@@ -138,9 +169,17 @@ func (c *csvFile) row() (row []string, ok bool, err error) {
 	case errors.Is(err, io.EOF):
 		return nil, false, nil
 	case err != nil:
-		return nil, false, fmt.Errorf("read %q: %w", c.path, err)
+		return nil, false, readError(c.path, err)
 	}
 	return row, true, nil
+}
+
+// readError wraps an error of reading path. It names the flag that lifts the limit.
+func readError(path string, err error) error {
+	if errors.Is(err, csvguard.ErrRecordTooLarge) {
+		return fmt.Errorf("read %q: %w (-max-record sets the limit)", path, err)
+	}
+	return fmt.Errorf("read %q: %w", path, err)
 }
 
 // close closes the file.
@@ -162,16 +201,12 @@ type propNames struct {
 // newPropNames builds the name ids of header.
 func newPropNames(header []string) *propNames {
 	p := &propNames{ids: make([]int, len(header))}
+	known := make(map[string]int, len(header))
 	for i, h := range header {
-		id := -1
-		for j, n := range p.names {
-			if n == h {
-				id = j
-				break
-			}
-		}
-		if id < 0 {
+		id, ok := known[h]
+		if !ok {
 			id = len(p.names)
+			known[h] = id
 			p.names = append(p.names, h)
 		}
 		p.ids[i] = id
@@ -262,7 +297,7 @@ func (p *pipeline) finishSort(ctx context.Context, s *extSorter) (*sortCursor, e
 // sortNodes streams the nodes file into an external sort by key.
 func (p *pipeline) sortNodes(ctx context.Context) (*sortCursor, error) {
 	cfg := p.cfg
-	in, err := openCSV(cfg.nodesPath)
+	in, err := openCSV(ctx, cfg.nodesPath, cfg.maxRecord)
 	if err != nil {
 		return nil, err
 	}
@@ -270,15 +305,15 @@ func (p *pipeline) sortNodes(ctx context.Context) (*sortCursor, error) {
 	header := in.header
 	keyIdx := columnIndex(header, cfg.keyCol)
 	if keyIdx < 0 {
-		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %v)",
-			cfg.nodesPath, cfg.keyCol, header)
+		return nil, fmt.Errorf("nodes file %q has no column %q (columns: %s)",
+			cfg.nodesPath, cfg.keyCol, columnList(header))
 	}
 	p.labelCol = make([]bool, len(header))
 	for _, name := range cfg.labelCols {
 		i := columnIndex(header, name)
 		if i < 0 {
-			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %v)",
-				cfg.nodesPath, name, header)
+			return nil, fmt.Errorf("nodes file %q has no label column %q (columns: %s)",
+				cfg.nodesPath, name, columnList(header))
 		}
 		p.labelCol[i] = true
 	}
@@ -332,7 +367,7 @@ func (p *pipeline) sortEdges(ctx context.Context) (*sortCursor, error) {
 	if cfg.edgesPath == "" {
 		return nil, nil
 	}
-	in, err := openCSV(cfg.edgesPath)
+	in, err := openCSV(ctx, cfg.edgesPath, cfg.maxRecord)
 	if err != nil {
 		return nil, err
 	}
@@ -340,8 +375,8 @@ func (p *pipeline) sortEdges(ctx context.Context) (*sortCursor, error) {
 	header := in.header
 	srcIdx, dstIdx := columnIndex(header, cfg.srcCol), columnIndex(header, cfg.dstCol)
 	if srcIdx < 0 || dstIdx < 0 {
-		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %v)",
-			cfg.edgesPath, cfg.srcCol, cfg.dstCol, header)
+		return nil, fmt.Errorf("edges file %q needs columns %q and %q (columns: %s)",
+			cfg.edgesPath, cfg.srcCol, cfg.dstCol, columnList(header))
 	}
 	typeIdx, weightIdx := columnIndex(header, cfg.typeCol), columnIndex(header, cfg.weightCol)
 	p.edgeCols = newPropNames(header)
@@ -442,7 +477,7 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		cols    = p.nodeCols
 		key     []byte // the current group's key
 		keyEnc  []byte
-		labels  []string
+		labels  labelSet
 		props   []bulk.Property
 		node    bulk.Node
 		pending bool
@@ -456,13 +491,14 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		if keyEnc, err = codec.Encode(keyEnc[:0], string(key)); err != nil {
 			return err
 		}
-		node = bulk.Node{Key: keyEnc, Labels: labels, Props: props}
+		node = bulk.Node{Key: keyEnc, Labels: labels.list, Props: props}
 		if !yield(&node, nil) {
 			stopped = true
 		}
 		cols.reset()
 		clear(props) // drop the values' references until the next node
-		labels, props = labels[:0], props[:0]
+		labels.reset()
+		props = props[:0]
 		return nil
 	}
 	for n := 0; ; n++ {
@@ -490,6 +526,9 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 		if !pending || !bytes.Equal(k, key) {
 			key = append(key[:0], k...)
 			pending = true
+		} else if _, generated := synthkey.Value(string(key)); generated {
+			return fmt.Errorf("nodes file %q has two rows with the key %q, which Cypher generated: every graph numbers its nodes "+
+				"from one, so the rows of two graphs name different nodes and cannot be joined", p.cfg.nodesPath, key)
 		}
 		for cells := rest[seqBytes:]; len(cells) > 0; {
 			col, w := binary.Uvarint(cells)
@@ -502,7 +541,10 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 			}
 			cells = tail
 			if p.labelCol[col] {
-				labels = addLabel(labels, cell)
+				labels.add(cell)
+				if len(labels.list) > maxNodeLabels {
+					return fmt.Errorf("node %q has more than %d labels", key, maxNodeLabels)
+				}
 				continue
 			}
 			props = cols.set(props, int(col), string(cell), p.cfg.stringProps) //nolint:gosec // G115: col < len(cols.ids), checked above
@@ -514,15 +556,42 @@ func (p *pipeline) yieldNodes(ctx context.Context, cur *sortCursor, yield func(*
 	return nil
 }
 
-// addLabel appends label to labels unless it is already there.
-func addLabel(labels []string, label []byte) []string {
-	for _, l := range labels {
-		if l == string(label) {
-			return labels
-		}
-	}
-	return append(labels, string(label))
+// labelSet collects the distinct labels of one node, in the order of their first
+// appearance.
+type labelSet struct {
+	list []string
+	seen map[string]struct{} // the labels of list once they are many, else nil
 }
+
+// fewLabels is the number of labels up to which a set compares a label with each: for
+// so few that is faster than a map.
+const fewLabels = 16
+
+// add adds label unless it is already there.
+func (s *labelSet) add(label []byte) {
+	if s.seen == nil {
+		if slices.ContainsFunc(s.list, func(l string) bool { return l == string(label) }) {
+			return
+		}
+		if len(s.list) == fewLabels {
+			s.seen = make(map[string]struct{}, 4*fewLabels)
+			for _, l := range s.list {
+				s.seen[l] = struct{}{}
+			}
+		}
+	} else if _, ok := s.seen[string(label)]; ok {
+		return
+	}
+	l := string(label)
+	s.list = append(s.list, l)
+	if s.seen != nil {
+		s.seen[l] = struct{}{}
+	}
+}
+
+// reset empties the set for the next node. It drops the map, whose clearing would cost
+// its size again for each later node.
+func (s *labelSet) reset() { s.list, s.seen = s.list[:0], nil }
 
 // keyReader reads the key file: the distinct node keys in ascending order,
 // the n-th (from 0) being node pagefile.FirstID+n.

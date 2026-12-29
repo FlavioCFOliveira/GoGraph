@@ -35,16 +35,20 @@ import (
 // it can become an index seek: every alias it reads is replaced by its source
 // expression. [filterAboveWith] says when it is not the same.
 func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan, error) {
-	if p := t.expandStar(w.Projection, child); p != w.Projection {
+	proj, err := t.expandStar(w.Projection, child)
+	if err != nil {
+		return nil, err
+	}
+	if proj != w.Projection {
 		expanded := *w
-		expanded.Projection = p
+		expanded.Projection = proj
 		w = &expanded
 	}
 	if w.Where != nil {
 		// A predicate that repeats a projected expression reads its column, whatever
 		// its variables are called above: `WITH NOT a AS a WHERE NOT a` keeps the
 		// rows whose new a is true.
-		if cols, _ := projectedColumns(w.Projection); len(cols) > 0 {
+		if cols, _ := projectedColumns(w.Projection); !cols.empty() {
 			if name, ok := cols.column(w.Where.Predicate); ok {
 				where := *w.Where
 				where.Predicate = &ast.Variable{Name: name}
@@ -68,7 +72,6 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 			child = NewArgument(nil)
 		}
 		pred := rewriteWithProjectionAliases(w.Where.Predicate, w.Projection)
-		var err error
 		child, err = t.translateExistsPredicate(pred, child)
 		if err != nil {
 			return nil, err
@@ -79,8 +82,14 @@ func (t *translator) translateWith(w *ast.With, child LogicalPlan) (LogicalPlan,
 	if whereAbove && !collapses {
 		above = w.Where.Predicate
 	}
-	plan, items, tail, err := t.project(w.Projection, child, above, false)
-	if err != nil {
+	var (
+		plan  LogicalPlan
+		items []ProjectionItem
+		tail  *ast.Projection
+	)
+	if w.Projection.All && len(w.Projection.Items) == 0 && t.facts(child).whole {
+		plan, tail = child, orderByOverProjection(w.Projection)
+	} else if plan, items, tail, err = t.project(w.Projection, child, above, false); err != nil {
 		return nil, err
 	}
 	plan = applyProjectionTail(plan, tail)
@@ -120,7 +129,11 @@ func (t *translator) project(proj *ast.Projection, child LogicalPlan, where ast.
 		return NewProjection(items, agg), items, tail, nil
 	}
 	if len(items) == 0 {
-		items = projectionItems(proj, t.starProjectionVars(below))
+		vars := t.starProjectionVars(below)
+		if err := t.writeOut(len(vars)); err != nil {
+			return nil, nil, nil, err
+		}
+		items = projectionItems(proj, vars)
 	}
 	live := t.facts(below).live
 	if where != nil {
@@ -716,7 +729,7 @@ func orderByOverProjection(proj *ast.Projection) *ast.Projection {
 		return proj
 	}
 	cols, parts := projectedColumns(proj)
-	if len(cols) == 0 {
+	if cols.empty() {
 		return proj
 	}
 	var keys []*ast.SortItem
@@ -751,34 +764,43 @@ type projectedColumn struct {
 	name string
 }
 
-// columnSubst holds the columns of projected expressions, by the head of the expression
-// ([headOf]). An expression is found by its structure, never by its text: the variable
-// `n.k` in backticks and the property n.k are written alike.
-type columnSubst map[exprHead][]projectedColumn
-
-// exprHead is what tells most expressions apart at a glance: the kind of the outermost
-// node and its name.
-type exprHead struct {
-	kind reflect.Type
-	name string
+// columnSubst holds the columns of projected expressions. An expression is found by its
+// structure, never by its text: the variable `n.k` in backticks and the property n.k are written
+// alike.
+//
+// A copy made by [columnSubst.without] or [columnSubst.withoutColumn] shares the entries and only
+// notes which it hides: an expression with a list of comprehensions asks for one copy for each
+// (rmp #4131). A columnSubst is not safe for concurrent use.
+type columnSubst struct {
+	t      *columnTable
+	hidden *hiddenColumns
 }
 
-func headOf(e ast.Expression) exprHead {
-	h := exprHead{kind: reflect.TypeOf(e)}
-	switch n := e.(type) {
-	case *ast.Variable:
-		h.name = n.Name
-	case *ast.Property:
-		h.name = n.Key
-	case *ast.FunctionInvocation:
-		h.name = n.Name
-	case *ast.BinaryOp:
-		h.name = n.Operator
-	case *ast.UnaryOp:
-		h.name = n.Operator
-	}
-	return h
+// columnTable is the entries that the copies of a [columnSubst] share.
+type columnTable struct {
+	byHash map[uint64][]projectedColumn
+	byName map[string][]projectedColumn
+	hashes map[ast.Expression]uint64 // of the expressions with parts, for [columnTable.hash]
 }
+
+// hiddenColumns is one step of the restriction of a [columnSubst]: the entries that read one of
+// locals, or the column of the given name.
+type hiddenColumns struct {
+	outer  *hiddenColumns
+	locals map[string]struct{}
+	column string
+}
+
+func newColumnSubst(n int) columnSubst {
+	return columnSubst{t: &columnTable{
+		byHash: make(map[uint64][]projectedColumn, n),
+		byName: make(map[string][]projectedColumn, n),
+		hashes: map[ast.Expression]uint64{},
+	}}
+}
+
+// empty reports whether no entry was added.
+func (c columnSubst) empty() bool { return c.t == nil || len(c.t.byHash) == 0 }
 
 // add records that column name holds the value of e. The first column of an expression
 // stays, and a variable under its own name needs no entry.
@@ -787,19 +809,34 @@ func (c columnSubst) add(e ast.Expression, name string) {
 		return
 	}
 	if _, dup := c.column(e); !dup {
-		h := headOf(e)
-		c[h] = append(c[h], projectedColumn{expr: e, name: name})
+		h, col := c.t.hash(e), projectedColumn{expr: e, name: name}
+		c.t.byHash[h] = append(c.t.byHash[h], col)
+		c.t.byName[name] = append(c.t.byName[name], col)
 	}
 }
 
 // column returns the name of the column that holds the value of e.
 func (c columnSubst) column(e ast.Expression) (string, bool) {
-	for _, col := range c[headOf(e)] {
-		if sameExpr(reflect.ValueOf(col.expr), reflect.ValueOf(e)) {
+	for _, col := range c.t.byHash[c.t.hash(e)] {
+		if sameExpr(reflect.ValueOf(col.expr), reflect.ValueOf(e)) && c.shows(col) {
 			return col.name, true
 		}
 	}
 	return "", false
+}
+
+// shows reports whether c does not hide col.
+func (c columnSubst) shows(col projectedColumn) bool {
+	for h := c.hidden; h != nil; h = h.outer {
+		if h.locals == nil {
+			if col.name == h.column {
+				return false
+			}
+		} else if referencesOuterVar(col.expr, func(name string) bool { _, ok := h.locals[name]; return ok }) {
+			return false
+		}
+	}
+	return true
 }
 
 var positionType = reflect.TypeFor[ast.Position]()
@@ -864,7 +901,7 @@ func projectedColumns(proj *ast.Projection) (cols, parts columnSubst) {
 			aliases[name] = struct{}{}
 		}
 	}
-	cols = make(columnSubst, len(proj.Items))
+	cols = newColumnSubst(len(proj.Items))
 	for _, it := range proj.Items {
 		if it == nil || it.Expr == nil {
 			continue
@@ -890,41 +927,22 @@ func readColumns(e ast.Expression, cols, parts columnSubst) ast.Expression {
 
 // targets reports whether name is the column of some entry.
 func (c columnSubst) targets(name string) bool {
-	for _, bucket := range c {
-		if slices.ContainsFunc(bucket, func(col projectedColumn) bool { return col.name == name }) {
-			return true
-		}
-	}
-	return false
+	return c.t != nil && slices.ContainsFunc(c.t.byName[name], c.shows)
 }
 
 // without returns the entries whose expression does not read any of locals:
 // inside an expression that binds locals, such an expression names the local
 // variable, not the projected one.
 func (c columnSubst) without(locals map[string]struct{}) columnSubst {
-	isLocal := func(name string) bool { _, ok := locals[name]; return ok }
-	out := make(columnSubst, len(c))
-	for h, bucket := range c {
-		for _, col := range bucket {
-			if !referencesOuterVar(col.expr, isLocal) {
-				out[h] = append(out[h], col)
-			}
-		}
+	if len(locals) == 0 {
+		return c
 	}
-	return out
+	return columnSubst{t: c.t, hidden: &hiddenColumns{outer: c.hidden, locals: locals}}
 }
 
 // withoutColumn returns the entries whose column is not name.
 func (c columnSubst) withoutColumn(name string) columnSubst {
-	out := make(columnSubst, len(c))
-	for h, bucket := range c {
-		for _, col := range bucket {
-			if col.name != name {
-				out[h] = append(out[h], col)
-			}
-		}
-	}
-	return out
+	return columnSubst{t: c.t, hidden: &hiddenColumns{outer: c.hidden, column: name}}
 }
 
 // patternNames reports whether a pattern or a subquery in e names the variable name.
@@ -954,7 +972,7 @@ func patternNames(e ast.Expression, name string) bool {
 // predicate or an EXISTS / COUNT / COLLECT subquery are left as they are: a
 // pattern names graph elements, which an expression cannot stand in for.
 func (c columnSubst) subst(e ast.Expression) ast.Expression { // case-per-AST-node dispatch
-	if e == nil || len(c) == 0 {
+	if e == nil || c.empty() {
 		return e
 	}
 	if name, ok := c.column(e); ok {

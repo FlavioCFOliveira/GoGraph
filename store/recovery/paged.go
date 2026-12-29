@@ -168,7 +168,7 @@ type PagedConfig struct {
 	// passes every allocator it built.
 	Allocators []*pagefile.Allocator
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
-	// tracking, undo-page positions, kept count deltas) and released when
+	// tracking, undo-page positions) and released when
 	// RecoverPaged returns.
 	Acct *memtrack.Account
 }
@@ -223,10 +223,17 @@ type PagedStats struct {
 //
 // A PagedOutcome is read-only once returned: it is safe for concurrent reads.
 type PagedOutcome struct {
-	// TailErr is why the log scan stopped before a clean end: nil, a benign
-	// torn final frame ([wal.ErrTornFrame]), or a CRC-failed, unreadable
-	// final frame ([wal.ErrCRCMismatch] and peers) — see [PagedOutcome.IsClean].
+	// TailErr is why the log scan stopped before a clean end: nil, an end that no
+	// fsync had covered ([wal.ErrTornFrame]), or damage of durable bytes
+	// ([wal.LogDamageError]) — see [PagedOutcome.IsClean].
 	TailErr error
+	// DiscardedTail describes the end of the log that no fsync had covered and that the
+	// open cut off, or nil. After a stop that was not a power failure or a killed process
+	// it can be damage: close the store and check it (docs/persistence.md).
+	DiscardedTail *wal.DiscardedRange
+	// CopyCheck says why the open took the directory for a copy and read every page
+	// before redo (wal.CopyReason), or is empty.
+	CopyCheck string
 	// Losers are the transactions recovery queued for rollback, as recorded
 	// ABORTING in the active-transaction table.
 	Losers []wal.ATTEntry
@@ -261,10 +268,9 @@ type PagedOutcome struct {
 }
 
 // IsClean reports whether the log ended cleanly: no tail error, or a benign
-// torn final frame (an interrupted append never acknowledged, which the paged
-// writer discards on open). It is false when the scan stopped at a frame that
-// failed its checksum or could not be decoded: frames after it, if any, are
-// lost, and the store open applies its read-only policy (AllowUnclean).
+// unsynced end (records never acknowledged, which the paged writer discards on
+// open). It is false when durable bytes of the log are damaged or missing: records
+// after them are lost, and the store open refuses the store.
 func (o *PagedOutcome) IsClean() bool {
 	return o.TailErr == nil || errors.Is(o.TailErr, wal.ErrTornFrame)
 }
@@ -293,12 +299,13 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		err error
 	)
 	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
-	if cfg.LogFS != nil {
-		log, err = wal.OpenLogFSWithOptions(cfg.LogFS, cfg.WALPath, opts)
-	} else {
-		log, err = wal.OpenLogWithOptions(cfg.WALPath, opts)
+	openLog := func() (*wal.Log, error) {
+		if cfg.LogFS != nil {
+			return wal.OpenLogFSCtx(ctx, cfg.LogFS, cfg.WALPath, opts)
+		}
+		return wal.OpenLogCtx(ctx, cfg.WALPath, opts)
 	}
-	if err != nil {
+	if log, err = openLog(); err != nil {
 		if isContainerCorruption(err) {
 			return nil, fmt.Errorf("%w: open WAL: %w", ErrPagedCorrupt, err)
 		}
@@ -320,6 +327,9 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		return nil, err
 	}
 	if err := coverRedone(cfg.Allocators, sc.rd); err != nil {
+		return nil, err
+	}
+	if err := raiseBounds(ctx, cfg.Pager, cfg.Allocators); err != nil {
 		return nil, err
 	}
 	out.End = sc.end
@@ -355,7 +365,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err != nil {
 		return nil, fmt.Errorf("recovery: open count store: %w", err)
 	}
-	if err := sc.replayCounts(ctx, counts); err != nil {
+	if err := sc.replayCounts(ctx, counts, openLog); err != nil {
 		return nil, err
 	}
 	// Step 7: losers.
@@ -381,15 +391,41 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	sc.stats.ReclaimQueued = n
 	out.Stats = sc.stats
 
-	metrics.IncCounter("store.recovery.paged.records", sc.stats.Records)
-	metrics.IncCounter("store.recovery.paged.images", sc.stats.Images)
-	metrics.IncCounter("store.recovery.paged.applied", sc.stats.Applied)
-	metrics.IncCounter("store.recovery.paged.skipped", sc.stats.Skipped)
-	metrics.IncCounter("store.recovery.paged.losers", uint64(len(losers)))
+	metrics.IncCounterContext(ctx, "store.recovery.paged.records", sc.stats.Records)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.images", sc.stats.Images)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.applied", sc.stats.Applied)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.skipped", sc.stats.Skipped)
+	metrics.IncCounterContext(ctx, "store.recovery.paged.losers", uint64(len(losers)))
 	if !out.IsClean() {
-		metrics.IncCounter("store.recovery.paged.unclean", 1)
+		metrics.IncCounterContext(ctx, "store.recovery.paged.unclean", 1)
 	}
 	return out, nil
+}
+
+// raiseBounds tells the pager and the allocators which pages must have been written, from
+// the meta pages as redo left them (storage format §1.8). Until then a page of zeros is
+// accepted: the log may still initialise it.
+func raiseBounds(ctx context.Context, p *pagecache.Pager, allocs []*pagefile.Allocator) error {
+	var page [pagefile.PageSize / 8]uint64
+	for _, k := range pagefile.FileKinds() {
+		if err := p.ReadPage(ctx, k, pagefile.MetaPageNo, &page); err != nil {
+			return fmt.Errorf("recovery: read %s meta page: %w", k, err)
+		}
+		if h := pagefile.HeaderFromWords([4]uint64(page[:4])); h.Type != pagefile.PageTypeMeta {
+			return fmt.Errorf("%w: %w", ErrPagedCorrupt, &pagefile.CorruptError{File: k, Page: pagefile.MetaPageNo, Reason: "page 1 is not a meta page"})
+		}
+		word, ok := pagefile.MetaSlotWord(pagefile.BoundSlot(k))
+		if !ok {
+			return fmt.Errorf("recovery: meta slot %d of %s out of range", pagefile.BoundSlot(k), k)
+		}
+		p.RaiseBound(k, page[word])
+		for _, a := range allocs {
+			if a != nil && a.Kind() == k {
+				a.RaiseMapGroups(page[word])
+			}
+		}
+	}
+	return nil
 }
 
 // coverRedone raises the extent of every allocator in allocs to cover the
@@ -439,6 +475,7 @@ func isContainerCorruption(err error) bool {
 		errors.Is(err, wal.ErrTornSegment) ||
 		errors.Is(err, wal.ErrSegmentGap) ||
 		errors.Is(err, wal.ErrSegmentHeader) ||
+		errors.Is(err, wal.ErrSegmentLength) ||
 		errors.Is(err, wal.ErrFramePosition) ||
 		errors.Is(err, wal.ErrPrevLink) ||
 		errors.Is(err, wal.ErrForeignStore) ||
@@ -450,7 +487,10 @@ func isContainerCorruption(err error) bool {
 // a checksum mismatch, a bad magic, an unsupported version or an oversized
 // length — which ends the log not cleanly.
 func isUncleanTail(err error) bool {
-	return errors.Is(err, wal.ErrCRCMismatch) ||
+	if _, damaged := errors.AsType[*wal.LogDamageError](err); damaged {
+		return true
+	}
+	return errors.Is(err, wal.ErrCRCMismatch) || errors.Is(err, wal.ErrHeaderCRC) ||
 		errors.Is(err, wal.ErrBadMagic) ||
 		errors.Is(err, wal.ErrUnsupportedVersion) ||
 		errors.Is(err, wal.ErrFrameTooLarge)

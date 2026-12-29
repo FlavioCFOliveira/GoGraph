@@ -62,7 +62,7 @@ func runRead(eng *cypher.Engine, query string) error {
 //
 // A concurrent reader loop runs MATCH queries that trigger an index seek;
 // the main goroutine creates an index. Because the registration and any
-// future self-maintenance now happen inside the ApplyAtomically barrier,
+// future self-maintenance now happen inside one exclusive section,
 // a reader cannot observe the index in a partially-registered state: it
 // either sees no index (before the barrier commits) or the fully-registered
 // index (after the barrier commits).

@@ -185,8 +185,8 @@ func TestEvalWith_NestedEvaluationGetsFreshBudget(t *testing.T) {
 
 	sub := &budgetProbeSubEval{reg: reg, elems: nested}
 	st := &evalCallState{
-		ctx: context.Background(),
-		sub: sub,
+		work: Work{ctx: context.Background()},
+		sub:  sub,
 		budget: evalBudget{
 			remaining:      DefaultMaxListElements,
 			limit:          DefaultMaxListElements,

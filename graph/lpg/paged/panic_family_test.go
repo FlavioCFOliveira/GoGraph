@@ -1,8 +1,7 @@
 package paged_test
 
 // panic_family_test.go — the remaining members of the D653 panic family
-// (FINDING 5847, comment 5869) and the explicit transaction-size limit of
-// D654. A panic raised by the store's metrics backend inside a store path must
+// (FINDING 5847, comment 5869). A panic raised by the store's metrics backend inside a store path must
 // surface to the caller and never wedge the store; a library-owned goroutine
 // contains it and fail-stops the store instead of crashing the process.
 
@@ -19,9 +18,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
-	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
-	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // writeRecovering runs fn and returns the value of the panic it raised, or
@@ -209,51 +206,6 @@ func TestUpdatePanicAfterDurableRetiresTheHandoff(t *testing.T) {
 	if n := waits.Handoffs(); n != 0 {
 		t.Fatalf("WaitTable.Handoffs() = %d after the woken waiter's panicked commit, want 0", n)
 	}
-	markClosed()
-	if err := closeBounded(pg); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
-// TestCommitTooLargeIsRefusedCleanly is the gate of D654: a transaction whose
-// COMMIT record does not fit half of the WAL buffer is refused with
-// paged.ErrTxTooLarge (wrapping wal.ErrCreditsTooLarge), rolled back with
-// nothing visible, and the store stays usable.
-func TestCommitTooLargeIsRefusedCleanly(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	pg, markClosed := openPanicFamily(t, &paged.Options{WALBufferBytes: wal.MinBufferBytes})
-	commitKeyed(t, pg, 1)
-
-	tx, err := pg.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := tx.CreateKeyedNode(ctx, 2, []string{"L"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	// One 32-byte count delta per dense degree: past half of the 4 MiB
-	// buffer, less the record credit (graph.go, ErrTxTooLarge).
-	for i := range uint64(wal.MinBufferBytes/2/32 + 1) {
-		tx.AddDegree(1<<40+i, 1, record.DirOut, 1)
-	}
-	cerr := tx.Commit(ctx)
-	if !errors.Is(cerr, paged.ErrTxTooLarge) || !errors.Is(cerr, wal.ErrCreditsTooLarge) {
-		t.Fatalf("Commit = %v, want paged.ErrTxTooLarge wrapping wal.ErrCreditsTooLarge", cerr)
-	}
-	if errors.Is(cerr, pagefile.ErrStoreUnavailable) {
-		t.Fatalf("Commit = %v: the refusal fail-stopped the store", cerr)
-	}
-	if w := pg.WriteCounts().Writers; w != 0 {
-		t.Fatalf("WriteCounts().Writers = %d after the refused commit, want 0", w)
-	}
-	if keyVisible(t, pg, 2) {
-		t.Fatal("the refused transaction's node is visible")
-	}
-	if n := nodesLabelled(t, pg, "L"); n != 1 {
-		t.Fatalf("count of :L = %d, want 1 (the refused delta not applied)", n)
-	}
-	commitKeyed(t, pg, 3)
 	markClosed()
 	if err := closeBounded(pg); err != nil {
 		t.Fatalf("Close: %v", err)

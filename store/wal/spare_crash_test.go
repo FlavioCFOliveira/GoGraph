@@ -99,7 +99,7 @@ func TestOpen_CrashWithUnusedSpareRecovers(t *testing.T) {
 			}
 			imgWAL := filepath.Join(img, "wal")
 			if surplus {
-				hdr := encodeSegmentHeader(storeID, 3)
+				hdr := encodeSegmentHeader(familyCurrent, storeID, 3)
 				if err := os.WriteFile(SegmentPath(imgWAL, 3), hdr[:], 0o600); err != nil {
 					t.Fatal(err)
 				}

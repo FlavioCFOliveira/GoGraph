@@ -9,6 +9,7 @@ import (
 // The path of a pattern comprehension has its value wherever the comprehension stands
 // (rmp #3875).
 func TestComprehensionPath_3875(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "UNWIND [p = ()-[]-() | length(p)] AS x RETURN collect(x)", want: "[1, 1, 1, 1]"},
 		{query: "UNWIND [p = (a)-[r]->(b) | length(p)] AS x RETURN collect(x)", want: "[1, 1]"},
@@ -35,7 +36,7 @@ func TestComprehensionPath_3875(t *testing.T) {
 
 // A comprehension that UNWIND evaluates gives the list a projection of it plans.
 func TestComprehensionPathMatchesPlanned_3875(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	mustRun3040(t, eng, "CREATE (a:A {k: 1})-[:R {w: 1}]->(b:B {k: 2})-[:R {w: 2}]->(c:C {k: 3})-[:S {w: 3}]->(a), (b)-[:S {w: 4}]->(b), (a)-[:R {w: 5}]->(b), (:D {k: 4})")
 	for _, pattern := range []string{

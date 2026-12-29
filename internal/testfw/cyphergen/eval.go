@@ -76,12 +76,22 @@ type Rows struct {
 	// sequence where rows whose sort keys orderability does not separate
 	// share a group, and may come in any order among themselves.
 	Ties []int
+	// Keys are the leading sort keys that are result columns. The engine's
+	// rows must be in order by the engine's own values of them, which a tie
+	// group alone does not say when the tie comes from an Approx.
+	Keys []SortKey
 	// Head and Tail hold, when SKIP or LIMIT cut the first or last tie group,
 	// every row of that group before the cut: the engine may keep any of them.
 	Head, Tail [][]any
 	// UnorderedList reports, per column, a list built by collect(), whose
 	// element order openCypher leaves unspecified.
 	UnorderedList []bool
+}
+
+// SortKey is a sort key of an ordered result that is one of its columns.
+type SortKey struct {
+	Col  int
+	Desc bool
 }
 
 // NodeState is one node of an Outcome: its identity, labels (ascending) and

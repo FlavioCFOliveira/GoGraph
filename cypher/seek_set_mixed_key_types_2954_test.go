@@ -112,6 +112,7 @@ func scanRef2954(t *testing.T) *cypher.Engine {
 }
 
 func TestSeekSetMixedKeyTypes_2954(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"hash", "btree"} {
 		ddl := `CREATE INDEX l_s FOR (n:L) ON (n.s) OPTIONS {indexType: '` + kind + `'}`
 		t.Run(kind+"/memory", func(t *testing.T) {

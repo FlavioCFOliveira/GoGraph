@@ -18,6 +18,7 @@ import (
 
 func TestDurationRange_3929(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	value := func(x string) (string, error) {
 		// Through a row and from a constant: both evaluators must agree.

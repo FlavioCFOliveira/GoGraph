@@ -39,6 +39,17 @@ type SingleQuery struct {
 	LeadingCountSet bool
 }
 
+// OtherWith returns the WITH clauses ReadingClauses does not hold. A parsed query has its
+// WITH clauses in both lists, so a walk that follows both visits each twice, and those of
+// nested subqueries twice as often at every level: follow ReadingClauses and OtherWith
+// (rmp #4046).
+func (q *SingleQuery) OtherWith() []*With {
+	if q.LeadingCountSet {
+		return nil
+	}
+	return q.With
+}
+
 func (*SingleQuery) astNode()   {}
 func (*SingleQuery) queryNode() {}
 
@@ -53,10 +64,8 @@ func (q *SingleQuery) String() string {
 	// skip q.With here to avoid printing them twice.  For manually-constructed
 	// ASTs (LeadingCountSet == false), q.With holds the WITH clauses and must
 	// be printed.
-	if !q.LeadingCountSet {
-		for _, w := range q.With {
-			parts = append(parts, w.String())
-		}
+	for _, w := range q.OtherWith() {
+		parts = append(parts, w.String())
 	}
 	for _, u := range q.UpdatingClauses {
 		parts = append(parts, u.String())

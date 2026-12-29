@@ -6,8 +6,8 @@ package mvcc
 //
 // # Responsibility and boundaries
 //
-// [WaitTable] is the successor of graph/lpg/txwait.go's txWaitTable, which the
-// current engine keeps using unchanged (D16a). It owns: one entry per in-flight
+// [WaitTable] took over from the wait table of the previous in-memory engine
+// (D16a). It owns: one entry per in-flight
 // bounded transaction, keyed by txid, for exactly that transaction's lifetime;
 // the FIFO queue of writers parked on each entry; the hand-off of a queue to
 // its first live waiter when the transaction ends; and the bounded wait for a
@@ -96,8 +96,8 @@ import (
 // DefaultWaitBudget bounds how long one writer keeps waiting out blockers
 // and re-running before it gives up with an error wrapping
 // [ErrWaitBudgetExceeded] and its last refusal; [WaitTable.Wait] applies it
-// to a zero deadline. It is the current engine's direct-write budget
-// (graph/lpg directWaitBudget, measured there).
+// to a zero deadline. It is the direct-write budget of the
+// previous in-memory engine, measured there.
 const DefaultWaitBudget = time.Second
 
 // ErrWaitBudgetExceeded reports a writer that kept being refused by other
@@ -137,8 +137,8 @@ const (
 	// before it sleeps.
 	pollSpins = 4
 	// pollMinSleep and pollMaxSleep bound the sleeps between re-reads of a
-	// blocker without an entry; the cap is the current engine's backoff cap
-	// (graph/lpg directBackoff, 256 µs, measured there).
+	// blocker without an entry; the cap, 256 µs, was measured on the
+	// previous in-memory engine.
 	pollMinSleep = time.Microsecond
 	pollMaxSleep = 256 * time.Microsecond
 )
@@ -438,8 +438,34 @@ func (t *WaitTable) wait(ctx context.Context, status *CommitStatus, head uint64,
 	}
 	sh.m[key] = q
 	sh.mu.Unlock()
-	metrics.IncCounter("lpg.mvcc.commit_waits", 1)
 	return t.park(ctx, w, deadline)
+}
+
+// abandon withdraws w, which its goroutine no longer waits on: a panic of the
+// context or of the metrics backend. A hand-off that chose w already is passed
+// on, so that no waiter behind it is stranded (rmp #3969).
+func (t *WaitTable) abandon(w *txWaiter) {
+	if w.state.CompareAndSwap(waiterWaiting, waiterAbandoned) {
+		return
+	}
+	<-w.ch
+	t.HandoffDone()
+	t.HandOff(w.inherit)
+}
+
+// parkDone counts the wait of the queued w and returns ctx's Done channel. Both
+// calls run code of the host: a panic of either abandons w and goes on.
+func (t *WaitTable) parkDone(ctx context.Context, w *txWaiter) <-chan struct{} {
+	returned := false
+	defer func() {
+		if !returned {
+			t.abandon(w)
+		}
+	}()
+	metrics.IncCounter("lpg.mvcc.commit_waits", 1)
+	done := ctx.Done()
+	returned = true
+	return done
 }
 
 // park waits for w's wake, deadline or ctx (see [WaitTable.Wait]).
@@ -450,12 +476,13 @@ func (t *WaitTable) park(ctx context.Context, w *txWaiter, deadline time.Time) (
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+	done := t.parkDone(ctx, w)
 	cancelled := false
 	select {
 	case <-w.ch:
 		return w.inherit, true, true, nil
 	case <-timer.C:
-	case <-ctx.Done():
+	case <-done:
 		cancelled = true
 	}
 	if w.state.CompareAndSwap(waiterWaiting, waiterAbandoned) {
@@ -538,7 +565,7 @@ func (t *WaitTable) poll(ctx context.Context, status *CommitStatus, head uint64,
 // Backoff paces attempt+1 of a writer whose refusal it may wait out but that
 // has nothing to wait on ([AbortedTS]: a version being withdrawn): a yield for
 // the first four attempts, then a sleep doubling from 1 µs to at most 256 µs —
-// the current engine's directBackoff, measured there. It returns ctx's error
+// measured on the previous in-memory engine. It returns ctx's error
 // when ctx finishes first.
 func (t *WaitTable) Backoff(ctx context.Context, attempt int) error {
 	if attempt < 4 {

@@ -98,6 +98,7 @@ func rawSeedSeekAll(t *testing.T, eng *cypher.Engine) int {
 // TestRawSeedAfterIndexIsMaintained: a raw seed after CREATE INDEX is
 // applied, and the index seek returns what the label scan returns.
 func TestRawSeedAfterIndexIsMaintained(t *testing.T) {
+	t.Parallel()
 	eng, g := rawSeedGraph(t)
 	rawSeedCreateIndex(t, eng)
 	rawSeedSupported(t, g)
@@ -114,6 +115,7 @@ func TestRawSeedAfterIndexIsMaintained(t *testing.T) {
 // TestRawSeedBeforeIndexBackfills pins the supported ordering: the raw API
 // populates an UNINDEXED graph, and CREATE INDEX afterwards backfills from it.
 func TestRawSeedBeforeIndexBackfills(t *testing.T) {
+	t.Parallel()
 	eng, g := rawSeedGraph(t)
 	rawSeedSupported(t, g)
 	rawSeedCreateIndex(t, eng)
@@ -127,6 +129,7 @@ func TestRawSeedBeforeIndexBackfills(t *testing.T) {
 // removal, label removal, property deletion — are applied with index
 // maintenance, so the seek still agrees with the scan.
 func TestRawRetireAfterIndexIsMaintained(t *testing.T) {
+	t.Parallel()
 	eng, g := rawSeedGraph(t)
 	rawSeedSupported(t, g)
 	rawSeedCreateIndex(t, eng)

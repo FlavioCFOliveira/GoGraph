@@ -104,8 +104,10 @@ type ChunkProducer interface {
 	// NewOutputChunk returns a Chunk sized for this operator's output columns.
 	NewOutputChunk(capacity int) *Chunk
 	// FillChunk appends up to maxRows more output rows into dst (column-major) and
-	// returns the number of complete rows appended (0 at end-of-stream). dst must
-	// have been obtained from NewOutputChunk on the same operator.
+	// returns the number of complete rows appended (0 at end-of-stream). Fewer than
+	// maxRows are the end too, unless [Chunk.TakePartial] says that dst was large
+	// enough before. dst must have been obtained from NewOutputChunk on the same
+	// operator.
 	FillChunk(dst *Chunk, maxRows int) (int, error)
 }
 
@@ -129,6 +131,9 @@ type NodeIDColumnProducer interface {
 // prefers the columnar drain when this returns true; otherwise it drains
 // row-at-a-time via [ResultSet.Next].
 func (rs *ResultSet) ColumnarProducer() (ChunkProducer, bool) {
+	if rs.err != nil {
+		return nil, false // Init failed: the plan has no rows, and Err says why
+	}
 	cp, ok := rs.drive.(ChunkProducer)
 	return cp, ok
 }
@@ -163,7 +168,16 @@ func Run(ctx context.Context, plan Operator, cols []string) *ResultSet {
 		rs.closed = true
 		return rs
 	}
-	if err := plan.Init(ctx); err != nil {
+	initialised := false
+	defer func() {
+		if !initialised { // Init panicked: close what it opened, and keep its panic
+			defer func() { _ = recover() }()
+			_ = plan.Close()
+		}
+	}()
+	err := plan.Init(ctx)
+	initialised = true
+	if err != nil {
 		// A partially-initialised plan may already hold resources: a child
 		// operator whose own Init succeeded (e.g. ParallelScanProject, which
 		// has registered with the governor and spawned workers) must still receive Close,

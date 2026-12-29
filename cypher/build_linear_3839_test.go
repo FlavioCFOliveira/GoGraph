@@ -16,7 +16,7 @@ import (
 // TestBuildLinear_BodyRows checks the bodies: what they read of the outer row, what
 // they shadow, and that the outer row is intact after them.
 func TestBuildLinear_BodyRows(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e := linearEngine(t)
 	for _, c := range []struct{ name, query, want string }{
 		{"exists reads two outer variables", wide + `MATCH (n:N) WHERE EXISTS { MATCH (n)-->(m) WHERE m.k = x4 } RETURN n.k, x0, x11`, `3|0|11|`},
@@ -90,7 +90,7 @@ func TestBuildLinear_HashJoinRows(t *testing.T) {
 // TestBuildLinear_MoreWideWrites is TestBuildLinear_WideWrites for MERGE, DELETE, SET of
 // a map, FOREACH and a CALL that writes.
 func TestBuildLinear_MoreWideWrites(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const c1 = `MATCH (c:C) RETURN c.k, c.v, c.w`
 	const pairs = `MATCH (n:N) RETURN count(n), sum(n.k)`
 	for _, c := range []struct{ name, write, read, want string }{

@@ -58,6 +58,7 @@ func (t *translator) translatePatternComprehension(
 	// matcher registers the path metadata that buildIRProjection /
 	// buildRowCtx rely on to reconstruct a PathValue.
 	var inner LogicalPlan
+	where := pc.Predicate
 	if pc.Pattern != nil {
 		pp := pc.Pattern
 		if pc.Variable != nil && pp.Variable == nil {
@@ -68,7 +69,7 @@ func (t *translator) translatePatternComprehension(
 		pat := &ast.Pattern{Paths: []*ast.PathPattern{pp}}
 		var err error
 		leave := t.enterPerRow()
-		inner, err = t.matchPattern(pat, pc.Predicate, arg, false)
+		inner, where, err = t.matchPattern(pat, pc.Predicate, arg, false)
 		leave()
 		if err != nil {
 			return nil, err
@@ -87,8 +88,8 @@ func (t *translator) translatePatternComprehension(
 	// for as long as the hoist has existed; the same comprehension in a WHERE
 	// clause was right all along, because that path never goes through the
 	// RollUpApply. Same defect family as rmp #2242 for COUNT { … WHERE … }.
-	if pc.Predicate != nil {
-		inner = NewSelectionExpr(pc.Predicate.String(), pc.Predicate, inner)
+	if where != nil {
+		inner = NewSelectionExpr(where.String(), where, inner)
 	}
 
 	// Project the comprehension's projection expression. The collected

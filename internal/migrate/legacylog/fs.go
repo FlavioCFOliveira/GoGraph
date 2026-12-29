@@ -1,6 +1,7 @@
 package legacylog
 
 import (
+	"context"
 	"io/fs"
 	"os"
 
@@ -20,7 +21,7 @@ import (
 // in-memory backend to recover a snapshot + WAL image entirely from an
 // in-memory disk and crash across the snapshot-promote boundary.
 //
-// LoadSnapshot is a method on the backend (rather than recovery forwarding a
+// Loading a snapshot is the backend's (rather than recovery forwarding a
 // snapshot filesystem itself) so the unexported-interface satisfaction check
 // for the snapshot package's own seam happens inside the package that owns the
 // concrete backend, exactly as wal.OpenWith resolves the backend's file type
@@ -53,7 +54,9 @@ type recoveryFS interface {
 // delegates verbatim to the os.* call, the build-tagged parentDirFsync,
 // or wal.OpenReader that recovery used before the seam was introduced, and the
 // snapshot load to the streamed loader of internal/snaprestore (rmp #3134).
-type osBackend struct{}
+type osBackend struct {
+	ctx context.Context //nolint:containedctx // it is the context of the one scan that the backend is made for
+}
 
 var _ recoveryFS = osBackend{}
 
@@ -65,6 +68,8 @@ func (osBackend) RemoveAll(path string) error { return os.RemoveAll(path) }
 
 func (osBackend) ParentDirSync(childPath string) error { return parentDirFsync(childPath) }
 
-func (osBackend) OpenWALLog(walPath string) (*wal.Log, error) { return wal.OpenLog(walPath) }
+func (b osBackend) OpenWALLog(walPath string) (*wal.Log, error) {
+	return wal.OpenLogCtx(b.ctx, walPath, wal.LogOptions{})
+}
 
 func (osBackend) WritePrefixMarker(walPath string) error { return wal.WritePrefixMarker(walPath) }

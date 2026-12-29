@@ -40,6 +40,7 @@ import (
 // through a WITH-projection scalar-column passthrough and checks the columnar and
 // row paths agree at the sink.
 func TestColumnarScalarPassthrough_ByteIdentity_Scalars(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		set      bool
@@ -102,6 +103,7 @@ func TestColumnarScalarPassthrough_ByteIdentity_Scalars(t *testing.T) {
 // scan → ColumnarFilter → ColumnarProject → scalar-passthrough ColumnarProject
 // chain — across every kind in the mixed graph.
 func TestColumnarScalarPassthrough_ByteIdentity_Filtered(t *testing.T) {
+	t.Parallel()
 	// One graph for both arms: the paged engine assigns ids in no fixed
 	// order (FINDING 5763), so twin graphs scan in different orders.
 	shared := mixedFilterGraph(t)
@@ -195,6 +197,7 @@ func drainTwoCols(t *testing.T, g *lpg.Graph[string, float64], query, c0, c1 str
 // TestColumnarScalarPassthrough_ReorderRename proves a passthrough that reorders
 // and renames two materialised scalar columns stays byte-identical to the row path.
 func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
+	t.Parallel()
 	// Columnar: inner WITH materialises v and w; outer RETURN reorders to (w, v)
 	// and renames them (b, a). Both items are bare scalar variables → passthrough.
 	const colQ = "MATCH (n) WITH n.v AS v, n.w AS w RETURN w AS b, v AS a"
@@ -228,6 +231,7 @@ func TestColumnarScalarPassthrough_ReorderRename(t *testing.T) {
 // TestColumnarScalarPassthrough_SelectSubset proves selecting a subset of the
 // materialised scalar columns is byte-identical to the row path.
 func TestColumnarScalarPassthrough_SelectSubset(t *testing.T) {
+	t.Parallel()
 	// One graph for both arms: the paged engine assigns ids in no fixed
 	// order (FINDING 5763), so twin graphs scan in different orders.
 	shared := heteroTwoPropGraph(t)

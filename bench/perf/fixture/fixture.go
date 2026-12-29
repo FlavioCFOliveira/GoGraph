@@ -50,6 +50,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
 	"github.com/FlavioCFOliveira/GoGraph/graph/adjlist"
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/shapegen"
@@ -343,7 +344,7 @@ func publish(ctx context.Context, dir string, nodes []Node, edges []Edge) error 
 			}
 		},
 	}
-	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc})
+	_, err = bulk.Build(ctx, dir, in, bulk.BuildOptions{Weight: enc, Codecs: pagefile.CodecNames{Key: codec.Name(keys), Weight: codec.Name(weights)}})
 	return err
 }
 

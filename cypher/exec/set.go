@@ -347,8 +347,8 @@ func resolveRelBinding(rc *RelCols, row Row, mut GraphMutator) (entityBinding, e
 // `(b)-[:R]->(a)` both present, `MATCH (n)-[r:R]-(m {key:'b'}) SET r.stamp = …`
 // bound both edges and counted two property writes, yet both writes were keyed
 // (a, b): one edge was stamped twice and the other never. The read path has
-// always normalised this (see relStoredInverted in package cypher, and
-// removeEdgeEitherDirection for DELETE); SET did not.
+// always normalised this (removeEdgeEitherDirection does it for
+// DELETE); SET did not.
 //
 // The handle is the exact disambiguator and is consulted first: whichever
 // orientation holds a slot carrying it IS the storage orientation — which is
@@ -465,7 +465,7 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 				}
 				return nil
 			}
-			return nil // non-literal expression: no-op for current IR
+			return op.unevaluated(parseErr)
 		}
 		// Released-then-reserved inside SetNodeProperty (rmp #2358).
 		if serr := op.mutator.SetNodeProperty(nodeKey, op.propertyKey, pv); serr != nil {
@@ -477,30 +477,16 @@ func (op *SetProperty) applyToNode(nodeKey string, row Row) error {
 	if op.merge {
 		// SET n += {…}: each SetNodeProperty releases this node's own old value for
 		// its key and reserves the new one, at the mutator choke point (rmp #2358).
-		for _, p := range op.parsedMap {
-			if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-				return serr
-			}
-		}
-		return nil
+		return setProps(op.mutator, &entityBinding{nodeKey: nodeKey}, propEntries(op.parsedMap, new([]PropEntry)))
 	}
-	// SET n = {…}: replace all properties. Every existing value is released by the
-	// DelNodeProperty sweep below, which runs BEFORE any SetNodeProperty, so an
-	// entry in the replacement map equal to the node's current value is not
-	// rejected as its own duplicate (H-C, #1905) — the ordering is what preserves
-	// that, now that enforcement is at the mutator (rmp #2358).
-	// nodeClearKeys, not the raw present: see its rmp #2943 commentary.
-	for k := range nodeClearKeys(op.mutator, nodeKey) {
-		if err := op.mutator.DelNodeProperty(nodeKey, k); err != nil {
-			return err
-		}
-	}
-	for _, p := range op.parsedMap {
-		if serr := op.mutator.SetNodeProperty(nodeKey, p.key, p.value); serr != nil {
-			return serr
-		}
-	}
-	return nil
+	// SET n = {…}: replace all properties, in the one write that sets the new ones.
+	return editProps(op.mutator, &entityBinding{nodeKey: nodeKey}, &PropsEdit{Set: propEntries(op.parsedMap, new([]PropEntry)), Replace: true, CountReplaced: true})
+}
+
+// unevaluated is the error of a value that is no literal and has no evaluator
+// ([SetProperty.WithValueEvalFn]): skipped, the item would leave the old value without a word.
+func (op *SetProperty) unevaluated(err error) error {
+	return fmt.Errorf("exec: SET %s.%s: the value %q has no evaluator: %w", op.entityVar, op.propertyKey, op.valueExpr, err)
 }
 
 // applyToRelationship applies the configured property mutation to the bound
@@ -537,50 +523,18 @@ func (op *SetProperty) applyToRelationship(ent entityBinding, row Row) error {
 				}
 				return nil
 			}
-			return nil // non-literal expression: no-op for current IR
+			return op.unevaluated(parseErr)
 		}
 		return op.setRelProp(ent, op.propertyKey, pv)
 	}
 	if op.merge {
 		// SET r += {…}: mutate — add/overwrite the listed keys, leave keys
 		// absent from the map untouched.
-		for _, p := range op.parsedMap {
-			if serr := op.setRelProp(ent, p.key, p.value); serr != nil {
-				return serr
-			}
-		}
-		return nil
+		return setProps(op.mutator, &ent, propEntries(op.parsedMap, new([]PropEntry)))
 	}
-	// SET r = {…}: true openCypher REPLACE (#1687). Drop every existing
-	// property on the edge that is absent from the map before writing the
-	// new values, in lock-step on the per-pair store and (when a stable
-	// handle is resolvable) the by-handle store — mirroring the node path
-	// (applyToNode) and the SetAllProperties replace path. The deletions go
-	// through delRelProp → DelEdgeProperty / DelEdgePropertyByHandle, each a
-	// write of the statement's storage transaction, so a rolled-back statement
-	// restores the cleared values exactly.
-	keep := make(map[string]struct{}, len(op.parsedMap))
-	for _, p := range op.parsedMap {
-		keep[p.key] = struct{}{}
-	}
-	// The teardown enumerates the keys of the targeted instance's own slot, in
-	// the raw present and in this transaction's view (relClearKeys, #2502,
-	// #2943): the pair aggregate would also name keys only a parallel twin
-	// carries, and reads route to the instance's own slot.
-	for k := range relClearKeys(op.mutator, ent.relSrcKey, ent.relDstKey, ent.relHandle) {
-		if _, ok := keep[k]; ok {
-			continue
-		}
-		if err := op.delRelProp(ent, k); err != nil {
-			return err
-		}
-	}
-	for _, p := range op.parsedMap {
-		if serr := op.setRelProp(ent, p.key, p.value); serr != nil {
-			return serr
-		}
-	}
-	return nil
+	// SET r = {…}: true openCypher REPLACE (#1687). Every property of the relationship
+	// that is absent from the map goes, in the one write that sets the new ones.
+	return editProps(op.mutator, &ent, &PropsEdit{Set: propEntries(op.parsedMap, new([]PropEntry)), Replace: true})
 }
 
 // setRelProp writes key=value to the bound relationship alone: the cell of its
@@ -778,17 +732,15 @@ func (op *SetLabels) Next(out *Row) (bool, error) {
 		return false, fmt.Errorf("exec: SetLabels: cannot resolve NodeID %d", nodeID)
 	}
 
-	for _, lbl := range op.labels {
-		// UNIQUE is reserved inside SetNodeLabel, at the mutator choke point
-		// (rmp #2358). The violation is returned UNWRAPPED so errors.Is / errors.As
-		// reach the typed *ConstraintViolationError, exactly as the property path
-		// does; only a genuine write failure is wrapped.
-		if err := op.mutator.SetNodeLabel(nodeKey, lbl); err != nil {
-			if isConstraintViolation(err) {
-				return false, err
-			}
-			return false, fmt.Errorf("exec: SetLabels SetNodeLabel: %w", err)
+	// UNIQUE is reserved inside the label write, at the mutator choke point
+	// (rmp #2358). The violation is returned UNWRAPPED so errors.Is / errors.As
+	// reach the typed *ConstraintViolationError, exactly as the property path
+	// does; only a genuine write failure is wrapped.
+	if err := setNodeLabels(op.mutator, nodeKey, op.labels); err != nil {
+		if isConstraintViolation(err) {
+			return false, err
 		}
+		return false, fmt.Errorf("exec: SetLabels SetNodeLabel: %w", err)
 	}
 	refreshNodeCells(childRow, op.mutator, nodeKey)
 

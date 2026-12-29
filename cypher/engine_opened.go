@@ -23,3 +23,28 @@ import "github.com/FlavioCFOliveira/GoGraph/store"
 func NewEngineWithOpened(o *store.Opened[string, float64]) *Engine {
 	return NewEngineWithStore(o.Store())
 }
+
+// StoreLineage names the history of the engine's store: a store that is opened again has the same,
+// and a backup, a repaired copy or a new store another one. It is 0 for an engine without a store.
+func (e *Engine) StoreLineage() uint64 {
+	if e == nil {
+		return 0
+	}
+	pg := pagedGraphOf(e.g)
+	if pg == nil {
+		return 0
+	}
+	return pg.Components().WAL.Control().Lineage
+}
+
+// LastAcknowledged returns the instant of the newest commit of the engine's graph that was
+// acknowledged to anybody ([lpg.Graph.LastAcknowledged]). Every statement that begins afterwards
+// sees that commit. Within one [Engine.StoreLineage] it only grows, also from one open to the next.
+//
+// Safe for concurrent use.
+func (e *Engine) LastAcknowledged() uint64 {
+	if e == nil || e.g == nil {
+		return 0
+	}
+	return e.g.LastAcknowledged()
+}

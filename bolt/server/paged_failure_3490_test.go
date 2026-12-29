@@ -418,12 +418,14 @@ func assertAfterFault(t *testing.T, c *boltTestClient, sticky bool, want failure
 	t.Helper()
 	c.sendRequest(t, &proto.Reset{})
 	c.recvSuccess(t)
-	c.run(t, "MATCH (n:First) RETURN n.k AS k", nil)
-	c.sendRequest(t, &proto.Pull{N: -1, QID: -1})
-	if sticky {
+	const query = "MATCH (n:First) RETURN n.k AS k"
+	if sticky { // refused where its plan is chosen, which reads a counter (rmp #4096)
+		c.sendRequest(t, &proto.Run{Query: query, Parameters: map[string]packstream.Value{}, Extra: map[string]packstream.Value{}})
 		checkFailure(t, c.recvRawFailure(t), want)
 		return
 	}
+	c.run(t, query, nil)
+	c.sendRequest(t, &proto.Pull{N: -1, QID: -1})
 	rec, ok := c.recvResponse(t).(*proto.Record)
 	if !ok || len(rec.Data) != 1 || rec.Data[0] != int64(1) {
 		t.Fatalf("after a read error the store must keep serving: got %#v, want RECORD [1]", rec)
@@ -515,8 +517,7 @@ func TestPagedDiskFull_ResourceExhaustion_3490(t *testing.T) {
 
 	s.fs.setDiskFull(true)
 	c.sendRequest(t, &proto.Run{Query: query, Parameters: params, Extra: map[string]any{}})
-	c.recvSuccess(t) // an autocommit write executes during the drain, not at RUN
-	c.sendRequest(t, &proto.Pull{N: -1, QID: -1})
+	// The write has ended before its RUN is answered, so the RUN fails (rmp #4147).
 	checkFailure(t, c.recvRawFailure(t), failureWant{code: "Neo.TransientError.Request.ResourceExhaustion", transient: true})
 	if s.fs.faulted() == 0 {
 		t.Fatal("props.bin was never extended: the statement did not reach the injected disk-full")

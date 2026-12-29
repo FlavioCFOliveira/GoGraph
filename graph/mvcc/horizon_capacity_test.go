@@ -5,7 +5,13 @@ package mvcc
 //
 // Layer: short.
 
-import "testing"
+import (
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+)
 
 // wantHorizonCapacity is the capacity this test enforces, written as a LITERAL and
 // deliberately not as [horizonSlots].
@@ -26,77 +32,134 @@ func TestHorizon_CapacityIsPinned(t *testing.T) {
 	if horizonSlots != wantHorizonCapacity {
 		t.Fatalf("horizon capacity is %d, want %d. Capacity is a MEASURED decision, not a "+
 			"free parameter: see the rationale on horizonSlots and the table in "+
-			"docs/benchmarks/mvcc-horizon-sizing-2026-08-05.md. Lowering it moves the "+
-			"reclamation-suspension cliff closer, and past that cliff version memory has no "+
-			"bound.", horizonSlots, wantHorizonCapacity)
+			"docs/benchmarks/mvcc-horizon-sizing-2026-08-05.md.", horizonSlots, wantHorizonCapacity)
 	}
 	if horizonSlots&(horizonSlots-1) != 0 {
 		t.Fatalf("horizon capacity %d is not a power of two, so Enter's mask is wrong", horizonSlots)
 	}
 }
 
-// TestHorizon_ExhaustionCliffAtCapacity is the behavioural half, and it asserts the
-// three things AC 3 names: at capacity every reader is registered and the watermark
-// advances; one past capacity a reader is unregistered and the watermark collapses to
-// zero; after the readers leave, both recover.
-//
-// It exercises the REAL capacity rather than a scaled-down stand-in, so it fails if the
-// capacity regresses in either direction — too few slots and the cliff arrives early,
-// too many and the "one past capacity" reader still gets a slot.
-func TestHorizon_ExhaustionCliffAtCapacity(t *testing.T) {
+// TestHorizon_ReadersPastCapacityAreTracked is the behavioural half (rmp #3959): the
+// readers past the capacity get slots of their own, hold the watermark at the oldest
+// start and no lower, can be revoked, and are gone when they leave. Before, one such
+// reader made the watermark zero, which stopped reclamation altogether.
+func TestHorizon_ReadersPastCapacityAreTracked(t *testing.T) {
+	testfw.Begin(t)
+	const readers = wantHorizonCapacity + 200 // four overflow words
 	var h Horizon
-
-	// Fill exactly to capacity. Start timestamps 10, 11, 12, … so the oldest is
-	// unambiguous and a wrong watermark is visible rather than plausible.
-	slots := make([]int, 0, wantHorizonCapacity)
-	for i := 0; i < wantHorizonCapacity; i++ {
+	slots := make([]int, 0, readers)
+	taken := make(map[int]bool, readers)
+	for i := range readers {
 		s := h.Enter(uint64(10 + i))
-		if s == unregistered {
-			t.Fatalf("reader %d of %d failed to register: capacity is smaller than the "+
-				"design states, so reclamation suspends earlier than intended",
-				i+1, wantHorizonCapacity)
+		if s < 0 || taken[s] {
+			t.Fatalf("reader %d got slot %d, want one of its own", i+1, s)
 		}
+		if i < wantHorizonCapacity && s >= wantHorizonCapacity {
+			t.Fatalf("reader %d got overflow slot %d below the capacity", i+1, s)
+		}
+		taken[s] = true
 		slots = append(slots, s)
 	}
-	if got := h.Unregistered(); got != 0 {
-		t.Fatalf("at capacity: UnregisteredSnapshots = %d, want 0", got)
-	}
 	if got, want := h.Oldest(1<<40), uint64(10); got != want {
-		t.Fatalf("at capacity: Oldest = %d, want %d — the watermark must still advance "+
-			"with every slot taken, or reclamation is suspended at capacity rather than "+
-			"past it", got, want)
+		t.Fatalf("Oldest = %d, want %d", got, want)
+	}
+	if h.Active() != readers || h.Unregistered() != 0 {
+		t.Fatalf("Active = %d, Unregistered = %d, want %d and 0", h.Active(), h.Unregistered(), readers)
 	}
 
-	// One past capacity: the cliff.
-	over := h.Enter(500)
-	if over != unregistered {
-		t.Fatalf("reader %d got slot %d: capacity is LARGER than the design states, so the "+
-			"measured table and the memory cost in the horizonSlots rationale are both wrong",
-			wantHorizonCapacity+1, over)
-	}
-	if got := h.Unregistered(); got == 0 {
-		t.Fatal("past capacity: UnregisteredSnapshots = 0, want non-zero — an unregistered " +
-			"reader that is not observable is the failure this metric exists to prevent")
-	}
-	if got := h.Oldest(1 << 40); got != 0 {
-		t.Fatalf("past capacity: Oldest = %d, want 0. An unregistered reader's start "+
-			"timestamp is not represented in the slots, so any non-zero watermark could "+
-			"free versions that reader still needs", got)
-	}
-
-	// Recovery, in both quantities.
-	h.Leave(over)
-	if got := h.Unregistered(); got != 0 {
-		t.Fatalf("after the unregistered reader left: UnregisteredSnapshots = %d, want 0", got)
-	}
-	if got, want := h.Oldest(1<<40), uint64(10); got != want {
-		t.Fatalf("after the unregistered reader left: Oldest = %d, want %d — reclamation "+
-			"must resume as soon as the last unregistered reader is gone", got, want)
-	}
-	for _, s := range slots {
+	// The readers of the fixed slots leave: the watermark is that of an overflow slot.
+	for _, s := range slots[:wantHorizonCapacity] {
 		h.Leave(s)
 	}
-	if got, want := h.Oldest(777), uint64(777); got != want {
-		t.Fatalf("fully drained: Oldest = %d, want the fallback %d", got, want)
+	first := slots[wantHorizonCapacity]
+	start := uint64(10 + wantHorizonCapacity)
+	if got := h.Oldest(1 << 40); got != start {
+		t.Fatalf("Oldest = %d with overflow readers only, want %d", got, start)
+	}
+	if ts, held := h.SlotState(first); ts != start || !held {
+		t.Fatalf("SlotState = %d, %t, want %d, true", ts, held, start)
+	}
+	if res, ts := h.RevokeOldest(1 << 40); res != RevokeNotRevocable || ts != start {
+		t.Fatalf("RevokeOldest = %v at %d, want not revocable at %d", res, ts, start)
+	}
+	h.MarkRevocable(first)
+	if res, _ := h.RevokeOldest(1 << 40); res != RevokeDone || !h.SnapshotRevoked(Snapshot{StartTS: start}.WithSlot(first)) {
+		t.Fatalf("RevokeOldest = %v, revoked %t, want the overflow reader revoked", res, h.Revoked(first))
+	}
+	if got := h.Oldest(1 << 40); got != start+1 {
+		t.Fatalf("Oldest = %d after the revocation, want %d", got, start+1)
+	}
+
+	// A claimed slot holds everything back until its start is published.
+	fill := make([]int, 0, wantHorizonCapacity)
+	for range wantHorizonCapacity {
+		fill = append(fill, h.Enter(1<<30))
+	}
+	late := h.EnterHolding()
+	if late < wantHorizonCapacity {
+		t.Fatalf("slot %d, want an overflow slot", late)
+	}
+	if got := h.Oldest(1 << 40); got != 0 {
+		t.Fatalf("Oldest = %d with an unpublished reader, want 0", got)
+	}
+	h.Publish(late, 7)
+	if got := h.Oldest(1 << 40); got != 7 {
+		t.Fatalf("Oldest = %d, want the start just published, 7", got)
+	}
+	for _, s := range append(append(fill, late), slots[wantHorizonCapacity:]...) {
+		h.Leave(s)
+	}
+	if got := h.Oldest(777); got != 777 || h.Active() != 0 || h.StaleLeaves() != 0 {
+		t.Fatalf("drained: Oldest = %d, Active = %d, StaleLeaves = %d, want 777, 0 and 0", got, h.Active(), h.StaleLeaves())
+	}
+	h.Leave(first)
+	h.Leave(1 << 20) // never handed out
+	if got := h.StaleLeaves(); got != 2 {
+		t.Fatalf("StaleLeaves = %d after two releases of slots nobody holds, want 2", got)
+	}
+}
+
+// TestHorizon_OverflowConcurrent: more goroutines than fixed slots register at once.
+// Each has a slot of its own for as long as it is registered, and no watermark passes
+// a registered reader.
+func TestHorizon_OverflowConcurrent(t *testing.T) {
+	testfw.Begin(t)
+	const readers, rounds = wantHorizonCapacity + 300, 4
+	var (
+		h     Horizon
+		clock atomic.Uint64
+		owner [wantHorizonCapacity * 2]atomic.Int64
+		wg    sync.WaitGroup
+	)
+	clock.Store(100)
+	for range rounds {
+		var in sync.WaitGroup // every reader is registered at once, once a round
+		in.Add(readers)
+		for id := range readers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				slot := h.EnterHolding()
+				ts := clock.Add(1)
+				h.Publish(slot, ts)
+				if !owner[slot].CompareAndSwap(0, int64(id)+1) {
+					t.Errorf("slot %d has two owners", slot)
+				}
+				in.Done()
+				in.Wait()
+				if wm := h.Oldest(clock.Load()); wm > ts {
+					t.Errorf("watermark %d passed a reader registered at %d", wm, ts)
+				}
+				owner[slot].Store(0)
+				h.Leave(slot)
+			}()
+		}
+		wg.Wait()
+	}
+	if h.Active() != 0 || h.StaleLeaves() != 0 {
+		t.Errorf("Active = %d, StaleLeaves = %d, want 0 and 0", h.Active(), h.StaleLeaves())
+	}
+	if n := len(h.overflow()); n != (readers-wantHorizonCapacity+63)/64 {
+		t.Errorf("%d overflow words, want as many as the readers need", n)
 	}
 }

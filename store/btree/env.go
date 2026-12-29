@@ -665,19 +665,9 @@ func (pe *pageEdit) metaSet(slot int, v uint64) error {
 }
 
 // mapAllocate marks al.Page ALLOCATED on the image of its SPACE_MAP page
-// (§6), writing the map header first when the page was never written. The
-// field must be FREE: anything else is corruption.
+// (§6). The field must be FREE: anything else is corruption.
 func (pe *pageEdit) mapAllocate(k pagefile.FileKind, al pagefile.Allocation) error {
-	if pe.img[offType] == 0 {
-		if !allZero(pe.img[:]) {
-			return corrupt(k, al.MapPage, "space-map page without a header is not all zero")
-		}
-		if err := pe.note(applyInit(&pe.img, pagefile.PageTypeSpaceMap, al.Group, nil)); err != nil {
-			return err
-		}
-		pe.ops.Init(uint8(pagefile.PageTypeSpaceMap), al.Group, nil)
-		pe.willInit = true
-	} else if pagefile.PageType(pe.img[offType]) != pagefile.PageTypeSpaceMap || le.Uint64(pe.img[offOwner:]) != al.Group {
+	if pagefile.PageType(pe.img[offType]) != pagefile.PageTypeSpaceMap || le.Uint64(pe.img[offOwner:]) != al.Group {
 		return corrupt(k, al.MapPage, "space-map page header mismatch")
 	}
 	w, shift, ok := pagefile.SpaceMapField(al.PageInGroup)
@@ -694,22 +684,6 @@ func (pe *pageEdit) mapAllocate(k pagefile.FileKind, al pagefile.Allocation) err
 	return nil
 }
 
-// allZero reports whether b is all zero.
-func allZero(b []byte) bool {
-	for len(b) >= 8 {
-		if le.Uint64(b) != 0 {
-			return false
-		}
-		b = b[8:]
-	}
-	for _, c := range b {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // ---- structure-modification records ----
 
 // maxSMOBlocks bounds the pages of one SMO: new right sibling and new root,
@@ -723,7 +697,7 @@ const maxSMOBlocks = 12
 // reference, the record header, the SMO main data and the frame header. It is
 // far below wal.MaxSMORecordBytes because SMOs here change one level at a
 // time and merges log the merged page as a rebuild.
-const smoCredits = maxSMOBlocks*(PageSize+64+wal.BlockRefBytes) + wal.RecordHeaderBytes + 16 + wal.HeaderSizeV2
+const smoCredits = maxSMOBlocks*(PageSize+64+wal.BlockRefBytes) + wal.RecordHeaderBytes + 16 + wal.PagedHeaderSize
 
 // smo collects the page edits of one structure modification in latch order
 // and logs them as one SMO record. It is owned by one goroutine.
@@ -858,12 +832,13 @@ func (e *env) newPages(ctx context.Context, hint uint32, n int, fn func(pages []
 			}
 			r := fref{w: e.arena.Words(f), page: al.Page, b: pagecache.MakeBinding(uint8(e.kind), al.Page), f: f, latch: latchX}
 			pages[i] = allocPage{al: al, r: r}
-			err = run(i + 1)
-			if pages[i].r.latch == latchX {
-				// fn did not take ownership of the latch (an error path).
-				e.close(&pages[i].r)
-			}
-			return err
+			defer func() {
+				if pages[i].r.latch == latchX {
+					// fn did not take ownership of the latch (an error or a panic).
+					e.close(&pages[i].r)
+				}
+			}()
+			return run(i + 1)
 		})
 		return err
 	}

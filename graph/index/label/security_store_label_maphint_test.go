@@ -18,7 +18,7 @@ import (
 // untrusted uint32 header field, never clamped. A crafted indexes/<name>.bin
 // reaches this decoder when a hostile snapshot directory is restored: recovery
 // reports the payload and the Cypher engine deserialises it into the index
-// registered under the same name (cypher.Engine.hydrateRecoveredIndex; before
+// registered under the same name (before
 // rmp #2490 the entry point was the since-deleted, and in fact unreachable,
 // store/recovery.applySnapshotIndexes). A 16-byte CRC-valid payload with
 // count == 2^32-1 drives Go to eagerly allocate AND zero ~144 GiB of map

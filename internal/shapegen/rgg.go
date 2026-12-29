@@ -159,9 +159,7 @@ func (s rggBase) record(cfg adjlist.Config) (*recorder[int, int64], error) {
 //     unit square lies within distance 1, which integrates to
 //     pi/3 - sqrt(3)/4 + 1 ~= 0.7965 of C(n, 2). The catalogue's
 //     AC #1 therefore pins the contract at the empirically-bounded
-//     floor 0.85 * C(n, 2) for n <= 20; see the dedicated test
-//     [TestRandom_RGG_NearComplete_AtFullRadius] for the rationale
-//     and the per-seed slack.
+//     floor 0.85 * C(n, 2) for n <= 20.
 //   - Edge count is monotone non-decreasing in radiusPercent: a pair
 //     within distance r is also within any r' >= r. The catalogue
 //     test [TestRandom_RGG_EdgeCountMonotoneInRadius] pins the

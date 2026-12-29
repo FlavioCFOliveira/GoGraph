@@ -33,6 +33,7 @@ func mergeActionRun(t *testing.T, eng *cypher.Engine, stmt string) (outcome stri
 // where that branch runs, with `MERGE … SET x`.
 func TestMergeActionIsSet_3908(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rnd := env.Rand()
 	eng := deletedRelEngine(t, twinRelSetup)
 	compare := func(drive, pattern, branch, items, target string) (failed bool) {

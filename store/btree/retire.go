@@ -385,6 +385,38 @@ func (t *Tree) walkPages(ctx context.Context, root uint64, fn func(pages []uint6
 	return corrupt(e.kind, root, "B+tree deeper than MaxTreeHeight")
 }
 
+// AppendDropped appends to dst the ids of the trees that are DROPPED and whose release has not
+// begun, in ascending order. It reads the root-directory pages.
+func (dir *Directory) AppendDropped(ctx context.Context, dst []uint32) ([]uint32, error) {
+	e := dir.env
+	pe, _ := e.edits.Get().(*pageEdit)
+	if pe == nil {
+		pe = new(pageEdit)
+	}
+	defer e.done(pe)
+	t := Tree{env: e}
+	at := uint64(0) // the page in pe.img
+	for id := uint32(1); id < MaxTrees; id++ {
+		page, w := dirLocation(id)
+		if page >= e.alloc.Extent() {
+			break
+		}
+		if page != at {
+			if err := t.copyPage(ctx, page, &pe.img); err != nil {
+				return dst, err
+			}
+			at = page
+		}
+		if pagefile.PageType(pe.img[offType]) != pagefile.PageTypeRootDirectory {
+			continue
+		}
+		if flags := le.Uint64(pe.img[8*(w+1):]) >> 48; flags&treeDropped != 0 && flags&treeReleasing == 0 {
+			dst = append(dst, id)
+		}
+	}
+	return dst, nil
+}
+
 // ResumeReleases completes every release a crash interrupted: each
 // root-directory entry marked RELEASING is released again
 // ([Directory.Release] is idempotent on such an entry). It then retires the
@@ -574,14 +606,14 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 			e.close(&held[i])
 		}
 	}()
+	release := sync.OnceFunc(func() { e.release(s) })
+	defer release()
 	rpe, err := e.lockPage(ctx, s, root)
 	if err != nil {
-		e.release(s)
 		return false, err
 	}
 	rn := rpe.node()
 	if reason, ok := rn.conforms(sub.desc, sub.owner, -1); !ok || !rn.isRoot() {
-		e.release(s)
 		if !ok && !empty {
 			return false, corrupt(e.kind, root, reason)
 		}
@@ -598,7 +630,6 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 			}
 			r, err := e.openX(ctx, sp.page)
 			if err != nil {
-				e.release(s)
 				return false, err
 			}
 			held = append(held, r)
@@ -607,7 +638,6 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 		if changed {
 			// A page changed since the walk: an insert or a modification
 			// raced the drop. Leave the sub-tree; purge retries later.
-			e.release(s)
 			return false, nil
 		}
 	}
@@ -615,7 +645,6 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	// empty layer means the sub-tree's entry went away since the read.
 	lpe, err := f.layer.lockLeafIn(ctx, key[:], false)
 	if err != nil {
-		e.release(s)
 		if !errors.Is(err, errEmpty) {
 			return false, err
 		}
@@ -626,7 +655,6 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	}
 	if err := e.adopt(s, lpe); err != nil {
 		f.layer.abandon(lpe)
-		e.release(s)
 		return false, err
 	}
 	ln := lpe.node()
@@ -657,7 +685,7 @@ func (f *Forest) drop(ctx context.Context, nodeID uint64, empty bool) (bool, err
 	after := lpe.node()
 	u, uerr := used(lpe, &after)
 	isRoot := after.isRoot()
-	e.release(s)
+	release()
 	if errors.Is(err, errRestartDrop) {
 		// The sub-tree changed between the read and the latch.
 		if empty {

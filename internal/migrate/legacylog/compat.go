@@ -19,7 +19,7 @@ var ErrIDRecordCorrupt = errors.New("recovery: node id control record is corrupt
 // snapshot manifest is older than [snapshot.ManifestVersionSlotProps], or it
 // has no manifest and its WAL is a version-1 control file with segments or a
 // non-empty legacy single-file log.
-func isPreAStore(fsys recoveryFS, walPath string, haveManifest bool, manifestVersion int, ctl wal.Control, segmented bool) bool {
+func isPreAStore(fsys recoveryFS, walPath string, haveManifest bool, manifestVersion int, ctl wal.Control, segmented bool) bool { //nolint:gocritic // hugeParam: read once per open
 	if haveManifest {
 		return manifestVersion < snapshot.ManifestVersionSlotProps
 	}
@@ -33,7 +33,7 @@ func isPreAStore(fsys recoveryFS, walPath string, haveManifest bool, manifestVer
 // needsFormatFinish reports whether a store with a current manifest still has
 // a version-1 control file: a format migration that died after it published
 // its snapshot and before it rewrote the control file.
-func needsFormatFinish(haveManifest bool, manifestVersion int, ctl wal.Control, segmented bool) bool {
+func needsFormatFinish(haveManifest bool, manifestVersion int, ctl wal.Control, segmented bool) bool { //nolint:gocritic // hugeParam: read once per open
 	return haveManifest && manifestVersion >= snapshot.ManifestVersionSlotProps &&
 		segmented && ctl.Version == wal.ControlVersionLegacy
 }

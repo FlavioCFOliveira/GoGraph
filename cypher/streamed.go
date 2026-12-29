@@ -8,9 +8,10 @@ package cypher
 // row when Next is called:
 //
 //   - every row is read at the statement's one instant, and is exposed only after
-//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, so a
-//     revocation ends the iteration with ErrSnapshotTooOld and never delivers an
-//     inexact row;
+//     [lpg.Graph.CheckSnapshot] has proved the reads behind it exact, and the end
+//     of the rows is reported only after the same check, so a revocation ends the
+//     iteration with ErrSnapshotTooOld and never delivers an inexact row or a
+//     result that lacks some;
 //   - the row and byte caps are enforced as rows are produced, so a cap trip ends
 //     the iteration after the rows below the cap (design decision D5);
 //   - the snapshot, the tree and the quota unit are released on exhaustion, on
@@ -27,6 +28,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
 // DefaultMaxDeferredResults is the default of [EngineOptions.MaxDeferredResults]:
@@ -71,7 +73,7 @@ func (e *Engine) acquireDeferred() bool {
 //     a finalizer at an unpredictable time and counted in cypher.result.leaked.
 //   - Err may report an error after rows were returned: the statement's errors
 //     surface as they are met, a row or byte cap ends the iteration after the
-//     rows below it, and a snapshot revoked by the engine's undo retention
+//     rows below it (the byte cap over the size of the values given so far, as data), and a snapshot revoked by the engine's undo retention
 //     budget ([lpg.Graph.BeginReadRevocable]) ends it with an error matching
 //     mvcc.ErrSnapshotTooOld. Every row returned before the error is exact.
 //   - RowAt accepts only the current row's index.
@@ -120,6 +122,9 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	// The statement's memory account (rmp #3378) belongs to the lifecycle, which
 	// returns it after the operator tree closes.
 	life := &stmtLife{g: e.g, quota: &e.deferred, mem: memSt, memEntry: entry}
+	if e.memPool != nil {
+		life.open = (*poolMemory)(e)
+	}
 	life.own(e.g.BeginReadRevocable())
 	handedOff := false
 	defer func() {
@@ -134,8 +139,11 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	}
 	// The tree runs under a context of its own, so releasing the Result cancels
 	// whatever work its operators have in flight.
-	opCtx, cancel := context.WithCancel(ctx)
+	opCtx, cancel := readfail.WithCancel(life.ctx)
 	life.cancel = cancel
+	if e.treeForTest != nil {
+		op = e.treeForTest(op)
+	}
 	rs := exec.Run(opCtx, op, cols)
 	life.rs = rs
 	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
@@ -157,9 +165,15 @@ func (r *Result) nextStreamed() bool {
 	}
 	// No value leaves the statement lazy (rmp #3339): resolve before the
 	// validation below, which then covers the reads behind them too.
-	resolveLazyCells(r.rs.Row())
+	if err := r.resolveRowNodes(); err != nil {
+		r.rowsErr = err
+		r.endStream()
+		return false
+	}
 	if r.maxBytes > 0 {
-		r.streamBytes += estimateRowSize(r.rs.Row())
+		for _, v := range r.rs.Row() {
+			r.streamBytes += streamedValueSize(v)
+		}
 		if r.streamBytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
@@ -175,6 +189,74 @@ func (r *Result) nextStreamed() bool {
 	}
 	r.streamRows++
 	return true
+}
+
+// streamedValueSize returns what v counts for the byte cap of a streamed Result: its size
+// as data, [perValueOverhead] for each value and the bytes of its strings, keys, labels and
+// types. The cap bounds what the consumer is given over the whole stream. The rows are gone
+// by then, so what they took in memory ([expr.HeapSize], which counts for the results that
+// are kept) says nothing here, and would end a stream of maps or nodes several times too
+// early (rmp #4123). It allocates nothing.
+func streamedValueSize(v expr.Value) int64 {
+	switch x := v.(type) {
+	case expr.StringValue:
+		return perValueOverhead + int64(len(x))
+	case expr.ListValue:
+		n := perValueOverhead
+		for _, e := range x {
+			n += streamedValueSize(e)
+		}
+		return n
+	case expr.MapValue:
+		return streamedMapSize(x)
+	case expr.NodeValue:
+		return streamedNodeSize(&x)
+	case expr.RelationshipValue:
+		return streamedRelSize(&x)
+	case expr.PathValue:
+		n := perValueOverhead
+		for i := range x.Nodes {
+			n += streamedNodeSize(&x.Nodes[i])
+		}
+		for i := range x.Relationships {
+			n += streamedRelSize(&x.Relationships[i])
+		}
+		return n
+	}
+	return perValueOverhead
+}
+
+func streamedMapSize(m expr.MapValue) int64 {
+	n := perValueOverhead
+	for k, e := range m {
+		n += int64(len(k)) + streamedValueSize(e)
+	}
+	return n
+}
+
+func streamedNodeSize(v *expr.NodeValue) int64 {
+	n := perValueOverhead + streamedMapSize(v.Properties)
+	for _, l := range v.Labels {
+		n += int64(len(l))
+	}
+	return n
+}
+
+func streamedRelSize(v *expr.RelationshipValue) int64 {
+	return perValueOverhead + int64(len(v.Type)) + streamedMapSize(v.Properties)
+}
+
+// checkEnd validates the end of a streamed Result that its operator tree reports without an
+// error. The check of each row says nothing of the rows that did not come: a revoked snapshot no
+// longer holds what was deleted since, so the tree finds the end too early, and a read that failed
+// can make a filter drop the last rows. Such an end is an error, not a complete result (rmp #4078).
+func (r *Result) checkEnd() {
+	if r.life == nil || r.life.released || r.rowsErr != nil || r.err() != nil {
+		return
+	}
+	if err := r.life.check(); err != nil {
+		r.rowsErr = fmt.Errorf("cypher: %w", err)
+	}
 }
 
 // endStream releases a streamed Result's lifecycle once its iteration has
@@ -263,8 +345,8 @@ func (r *Result) CheckRow() error {
 		return r.rowsErr
 	}
 	if r.maxBytes > 0 {
-		// estimateRowSize counted each cell as one value; the boxed form also
-		// counts its property map and, for a relationship, its type.
+		// Next counted each cell as one value; the boxed form also counts its property
+		// map and, for a relationship, its type.
 		for _, v := range r.rs.Row() {
 			if c, ok := v.(*entityCell); ok {
 				r.streamBytes += perValueOverhead

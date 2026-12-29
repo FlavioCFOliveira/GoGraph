@@ -54,14 +54,18 @@
 // (store/record Visibility): committed before the snapshot's start, or written
 // by the reader's own transaction at a cid below the snapshot's cid (read
 // own writes, statement visibility). Index candidates are rechecked by
-// store/index; counts add the reader's own uncommitted deltas.
+// store/index; counts add the reader's own uncommitted deltas. Once the reader
+// of a snapshot has ended ([mvcc.Snapshot.Ended]), a cursor at it stops with
+// graph.ErrViewClosed: nothing holds back any more what it would read.
 //
 // # Resources and concurrency
 //
 // [Kernel] is immutable after [New] and safe for concurrent use by any number
-// of goroutines; it holds no lock on any read path. Cursors come from
-// per-Kernel pools: a caller takes one, re-initialises it as often as it
-// needs, and closes it once. Each cursor is owned by one goroutine. A cursor
+// of goroutines; it holds no lock on any read path. The state of a
+// cursor comes from a per-Kernel pool: a caller takes a cursor, re-initialises it as often
+// as it needs, and closes it. A second Close does nothing, and a closed cursor reads
+// nothing. A method value (next := c.Next) must not be called after Close: it keeps the
+// state, which another cursor has by then. Each cursor is owned by one goroutine. A cursor
 // reads records as private optimistic copies and holds no page latch or pin
 // between calls; in the steady state (cached pages, inline values) Next and
 // the accessors allocate nothing. Scans recycle frames through a bounded

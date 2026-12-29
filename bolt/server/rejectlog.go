@@ -36,10 +36,9 @@ import (
 // teardownFlushTimeout bounds the final, best-effort flush of a connection's
 // response buffer when its handler exits (see handleConn).
 //
-// It exists because Options.ConnTimeout defaults to zero, which means NO socket
-// deadline: without a bound of its own, a teardown flush to a peer that has
-// stopped reading would pin the handler goroutine and its MaxConnections
-// semaphore slot indefinitely. Two seconds is far longer than a few hundred
+// It exists because Options.StallTimeout is long: without a bound of its own, a
+// teardown flush to a peer that has stopped reading would pin the handler
+// goroutine and its MaxConnections semaphore slot for all of it. Two seconds is far longer than a few hundred
 // buffered bytes need on any working socket and short enough that a wedged peer
 // cannot hold a slot in any way that matters. It is deliberately not
 // configurable: it bounds a teardown, it does not express a delivery policy.

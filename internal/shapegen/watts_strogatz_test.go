@@ -3,6 +3,7 @@ package shapegen
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -446,6 +447,10 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 		lpgtest.Close(t, g)
 		t.Logf("beta=%d: global clustering coefficient = %.4f", beta, coeffs[i])
 	}
+	// The ring lattice before any rewiring has C = 3(k-2) / 4(k-1) (Watts and Strogatz 1998).
+	if want := 3 * float64(k-2) / float64(4*(k-1)); math.Abs(coeffs[0]-want) > 1e-9 {
+		t.Errorf("C(beta=0) = %v, want %v", coeffs[0], want)
+	}
 	for i := 1; i < len(coeffs); i++ {
 		if !(coeffs[i] < coeffs[i-1]) {
 			t.Fatalf("clustering coefficient is not strictly decreasing: C(beta=%d) = %.4f >= C(beta=%d) = %.4f",
@@ -473,12 +478,13 @@ func TestRandom_WattsStrogatz_ClusteringDecreasesMonotonically(t *testing.T) {
 func globalClusteringCoefficient(t fataler, g *lpg.Graph[int, int64]) float64 {
 	maxID := len(nodeKeys(t, g, 0))
 	neigh := make([]map[int]struct{}, maxID)
-	for u := 0; u < maxID; u++ {
-		set := make(map[int]struct{})
+	for u := range neigh {
+		neigh[u] = make(map[int]struct{})
+	}
+	for u := range neigh { // an undirected edge is stored once, in one direction
 		for v := range mustNeighbours(t, g, u) {
-			set[v] = struct{}{}
+			neigh[u][v], neigh[v][u] = struct{}{}, struct{}{}
 		}
-		neigh[u] = set
 	}
 	var sum float64
 	var counted int

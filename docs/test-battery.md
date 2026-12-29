@@ -33,6 +33,7 @@ modelled on PostgreSQL's `src/test/isolation` — see
    - [Algorithm oracles and goldens](#algorithm-oracles-and-goldens)
    - [Isolation harness (`internal/isolationtest`)](#isolation-harness-internalisolationtest)
    - [Anomaly classifier (`internal/anomaly`)](#anomaly-classifier-internalanomaly)
+   - [Second evaluator (`internal/testfw/battery/cypherduel`)](#second-evaluator-internaltestfwbatterycypherduel)
 8. [Test layers quick-reference](#test-layers-quick-reference)
 9. [Add-new-shape recipe](#add-new-shape-recipe)
 
@@ -90,7 +91,8 @@ type Shape[N comparable, W any] interface {
   different `n` share one name and therefore one registry key.
 - **`Build(cfg)`** — constructs and returns a new graph on every call.
   The result must be reproducible given the same parameters and seed.
-  Build is safe for concurrent calls.
+  Build is safe for concurrent calls. `BuildWith` builds a catalogue shape into
+  a graph that a constructor of the caller makes, such as a store on disk.
 - **`Knobs()`** — returns the parameter space as a slice of `Knob` values,
   each with a `Name`, `Min`, `Max`, and `Default`. Used by rapid-based
   property tests to sweep the parameter space.
@@ -176,21 +178,24 @@ three named loaders.
 
 Package-level loader `LoadGraphalytics(name, cacheDir)` and reference
 output accessor `LoadGraphalyticsReference(name, alg, cacheDir)`. Data is
-fetched from the SURF Data Repository and cached under
-`$GOGRAPH_GRAPHALYTICS_DIR`. Because the repository keeps these archives on
-cold storage, a request for a file that has not been staged answers HTTP 409,
-which is surfaced as `ErrGraphalyticsStaging`; `ErrGraphalyticsOffline`,
+fetched from the public mirror of the LDBC Council and cached under
+`$GOGRAPH_GRAPHALYTICS_DIR`; when that is unset, under
+`$HOME/.cache/gograph-graphalytics`, or `$TMPDIR/gograph-graphalytics` without a
+home directory. An answer of HTTP 409, with which the SURF repository reports an
+archive it has not staged, is `ErrGraphalyticsStaging`; `ErrGraphalyticsOffline`,
 `ErrGraphalyticsChecksumMismatch`, `ErrGraphalyticsUnknownDataset` and
 `ErrGraphalyticsUnknownAlgorithm` are the other typed outcomes. Archives are
-verified against the SHA-256 in `GraphalyticsDatasets` when one is recorded,
-and against the repository's published MD5 otherwise — no registered dataset
-carries a SHA-256 yet, so all three currently verify by MD5.
+verified against the SHA-256 in `GraphalyticsDatasets` when one is recorded, which
+is the case for `kgs`, and against an MD5 otherwise: the one the repository
+published, or for the two examples that of the archive as it was fetched.
 
 | Dataset | Nodes | Edges | Algorithms | Layer |
 |---|---|---|---|---|
 | `dota-league` | 61 170 | 50 870 313 | BFS,CDLP,LCC,PR,SSSP,WCC | soak |
 | `kgs` | 832 247 | 17 891 698 | BFS,CDLP,LCC,PR,SSSP,WCC | soak |
 | `cit-Patents` | 3 774 768 | 16 518 947 | BFS,CDLP,LCC,PR,SSSP,WCC | soak |
+| `example-directed` | 10 | 17 | BFS,CDLP,LCC,PR,SSSP,WCC | short, in `internal/testfw/datasets` |
+| `example-undirected` | 9 | 12 | BFS,CDLP,LCC,PR,SSSP,WCC | short, in `internal/testfw/datasets` |
 
 ---
 
@@ -205,6 +210,7 @@ Package: `github.com/FlavioCFOliveira/GoGraph/internal/invariants`
 | `AssertBipartite[N,W](t, g)` | 2-colourable via BFS | offending edge (u, v) |
 | `AssertDistanceBound[W](t, bfs, dijkstra)` | BFS depth ≤ Dijkstra dist | offending node + both distances |
 | `AssertShapeEqual[N,W](t, a, b)` | Order, Size, edge sets identical | first missing/extra edge |
+| `AssertViewShapeEqual[N,W](ctx, t, a, v)` | the same, between a graph and a `graph.View` | the first difference |
 
 All helpers call `t.Errorf` (not `t.Fatalf`) so multiple invariants can
 be checked in a single test body with all failures accumulated.
@@ -275,7 +281,7 @@ breakpoints by importing it directly:
 
 ```go
 // In production library code (store/checkpoint, store/wal, …):
-crashpoint.Breakpoint("checkpoint.p2-snapshot-published-pre-truncate")
+crashpoint.Breakpoint("checkpoint.unlink-partial")
 ```
 
 **`Breakpoint` is gated by two build tags, `gograph_crashinject` (crash) and
@@ -305,23 +311,29 @@ implementation is selected at compile time:
 
 The exported API is identical in every mode, so call sites never change. Run
 the battery with `make test-crashinject`, or `go test -tags=gograph_crashinject`.
-Every crash test is itself headed `//go:build gograph_crashinject`, so without
-the tag those tests are not compiled at all: `go test -list '.*'
-./internal/crashinject/` lists 14 harness unit tests and not one crash
-scenario. A green `go test ./...` therefore says nothing about crash safety.
+Every test that kills a process is headed `//go:build gograph_crashinject`, so
+without the tag those tests are not compiled at all: `go test -list '.*'
+./internal/crashinject/` lists only the unit tests of the harness and the
+[host crashes](#host-crashes). A green `go test ./...` therefore says nothing
+about the crash of a process at a breakpoint.
 
-The breakpoints compiled into production packages are
-`checkpoint.p2-snapshot-published-pre-truncate` (`store/checkpoint`),
-`checkpoint.control-tmp-pre-rename`, `checkpoint.control-renamed-pre-dirfsync`,
-`checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync`,
-`checkpoint.legacy-stub-renamed-pre-dirfsync`,
-`wal.control.tmp-written-pre-rename`, `wal.control.renamed-pre-dirfsync`,
-`wal.segment.spare-created-pre-dirfsync`,
-`wal.migrate.control-written-pre-seal`, `wal.migrate.sealed-pre-first-v2-frame`,
-`wal.rollover.old-flushed-pre-fsync`, `wal.rollover.switched-pre-first-frame`,
-`wal.appendrun.frame-emitted`, `wal.sync.pre-datasync` (`store/wal`),
-`recovery.snapshot-promote-post-rename-pre-fsync` (`store/recovery`) and
-`mvcc.commit.post-fsync-pre-publish` (`cypher`).
+`make test-crashinject` runs all tests of `internal/crashinject`,
+`internal/crashpoint` and `store/recovery`, and the crash tests of `cypher`,
+`internal/migrate`, `store/bulk` and `store/checkpoint`: those with `Crash` in
+their name. A crash test in another package has to be added to the target.
+
+The breakpoints compiled into production packages:
+
+| Package | Breakpoints |
+|---|---|
+| `store/checkpoint` | `checkpoint.paged.flushed`, `.synced`, `.recorded`, `.marked` |
+| `store/wal` | `checkpoint.control-tmp-pre-rename`, `checkpoint.control-renamed-pre-dirfsync`, `checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync`, `wal.control.tmp-written-pre-rename`, `wal.control.renamed-pre-dirfsync`, `wal.segment.spare-created-pre-dirfsync`, `wal.rollover.old-flushed-pre-fsync`, `wal.rollover.switched-pre-first-frame`, `wal.sync.pre-datasync`; for logs of the former engine: `checkpoint.legacy-stub-renamed-pre-dirfsync`, `wal.appendrun.frame-emitted`, `wal.control-v2.tmp-pre-rename`, `wal.control-v2.renamed-pre-dirfsync`, `wal.migrate.control-written-pre-seal`, `wal.migrate.sealed-pre-first-v2-frame` |
+| `store/btree` | `btree.root-layer.meta-opened` (for tests with `gograph_testpoint`) |
+| `store/undo` | `undo.rollback.clr-logged`, `undo.purge.record-purged`, `undo.purge.advance-logged` |
+| `store/bulk` | `bulk.build.nodes`, `.relationships`, `.adjacency`, `.indexes`, `.published` |
+| `store/snapshot` | `snapshot.publish.archived-pre-rename`, `snapshot.publish.renamed-pre-dirfsync` |
+| `cypher` | `cypher.intx.batch-committed` |
+| `internal/migrate` | `migrate.gate`, `.stream`, `.sort`, `.identity`, `.build`, `.replay`, `.publish`, `.renamed` |
 
 #### `internal/crashinject`
 
@@ -346,34 +358,49 @@ artefact `Dir` (default a fresh `t.TempDir()`), extra child `Env`, and a
 `Timeout` (default 30 s). `Out.Killed` reports a genuine breakpoint self-kill
 and is false when the deadline elapsed instead — that case sets `Out.TimedOut`.
 
-**Registered scenarios in `cmd/crashinject-helper`:**
+The helper selects what to run in two ways. Without `GOGRAPH_CRASH_WORKLOAD`, by
+the name in `GOGRAPH_CRASH_AT`:
 
-| Scenario | Breakpoint site | Description |
+| Scenario | Description |
+|---|---|
+| `wal.mid-frame` | Writes one complete WAL frame, appends a partial second-frame header, then SIGKILL; `wal.Reader` must report `ErrTornFrame` |
+| `wal.control.tmp-written-pre-rename`, `wal.control.renamed-pre-dirfsync`, `wal.segment.spare-created-pre-dirfsync` | The first open of an empty directory crashes while creating the control file or the first segment |
+
+With `GOGRAPH_CRASH_WORKLOAD`, that workload drives a paged store into the breakpoint
+that `GOGRAPH_CRASH_AT` names (`cmd/crashinject-helper/paged.go`; tests in
+`internal/crashinject/paged_test.go`):
+
+| Workload | Test | Crashes in |
 |---|---|---|
-| `wal.mid-frame` | helper | Writes one complete WAL frame, appends a partial second-frame header, then SIGKILL; `wal.Reader` must report `ErrTornFrame` |
-| `checkpoint.p2-snapshot-published-pre-truncate` | `store/checkpoint` | Commits an int64-keyed workload, then drives a codec-aware checkpoint that crashes after the self-sufficient snapshot is published and recorded in the WAL control file but before any segment is unlinked; recovery rebuilds state from the snapshot and replays nothing below its redo position |
-| `checkpoint.control-tmp-pre-rename`, `checkpoint.control-renamed-pre-dirfsync` | `store/wal` | A checkpoint of a three-segment log (1 MiB segments) crashes inside its control-file write: before the rename, or after it and before the directory fsync |
-| `checkpoint.unlink-partial`, `checkpoint.unlink-done-pre-dirfsync` | `store/wal` | The same checkpoint crashes after unlinking the first of the segments below the oldest retained position, or after every unlink and before the directory fsync |
-| `checkpoint.legacy-stub-renamed-pre-dirfsync` | `store/wal` | A migrated legacy store's checkpoint crashes after renaming the seal stub over the legacy file, before the directory fsync |
-| `wal.control.tmp-written-pre-rename`, `wal.control.renamed-pre-dirfsync`, `wal.segment.spare-created-pre-dirfsync` | `store/wal` | The first open of an empty directory crashes while creating the control file or the first segment |
-| `wal.migrate.control-written-pre-seal`, `wal.migrate.sealed-pre-first-v2-frame` | `store/wal` | The first writable open of a legacy single-file store crashes inside its migration |
-| `wal.rollover.old-flushed-pre-fsync`, `wal.rollover.switched-pre-first-frame` | `store/wal` | 256 concurrent committers on 1 MiB segments with a seeded fsync latency (`GOGRAPH_CRASH_SEGMENT`, `GOGRAPH_CRASH_SYNCLAT`) crash inside a segment rollover; every acknowledged commit must survive whole |
-| `recovery.snapshot-promote-post-rename-pre-fsync` | `store/recovery` | Stages the interrupted-publish state (the live snapshot archived to `snapshot.bak`) and drives `recovery.Open`, which crashes after promoting `.bak` back onto the live snapshot name via rename but before the parent-directory fsync; a second recovery must still observe the promoted snapshot — guards A1-F4 (#1454) |
-| `constraint.drop.post-wal-sync` | helper | Commits a durable `CREATE CONSTRAINT` (UNIQUE) and a node, then a durable `DROP CONSTRAINT` frame, and crashes after the fsync; recovery must show the constraint and its backing index gone together, with no torn intermediate (#1556) |
-| `edgehandle.setprop.post-wal-sync` | helper | Two parallel edges over one ordered `(src, dst)` pair; a durable `OpSetEdgePropertyByHandle` touches the first handle only, then SIGKILL. Recovery must show the property on that handle alone, the sibling untouched, and still exactly two parallel edges (#1686) |
-| `edgehandle.delprop.post-wal-sync` | helper | The same two edges, with `tag` seeded on the first handle at CREATE; a durable `OpDelEdgePropertyByHandle` then removes it from that handle, and the crash follows the fsync. Recovery must show `tag` gone from handle 1 and the sibling's own state intact |
-| `edgehandle.delete.post-wal-sync` | helper | A durable `OpRemoveEdgeByHandle` retires the second of two parallel edges, then SIGKILL; recovery must land on exactly the first handle, with its own property intact (rmp #2018) |
-| `wal.appendrun.frame-emitted` | `store/wal` | Several writer goroutines commit multi-op transactions concurrently and the crash lands mid-append run, with transactions in flight |
-| `wal.sync.pre-datasync` | `store/wal` | The same concurrent workload, crashing inside `wal.Writer.SyncGroup` before the data fsync |
-| `mvcc.commit.post-fsync-pre-publish` | `cypher` | Commits through the Cypher engine and crashes in the window between the WAL fsync and the MVCC visibility publish (rmp #2309, MVCC C3c) |
+| `paged-writers` | `TestPagedCrashWriters` | a page write-back, whole or torn; every step of a checkpoint; the WAL fsync, rollover and removal of segments, with several writers |
+| `paged-rollback`, `paged-loser`, `paged-reopen` | `TestPagedCrashUndo` | a rollback step, a transaction that never commits, and the rollback that the next open does |
+| `paged-purge`, `paged-abort` | `TestPagedCrashPurge` | a purge step of committed deletes or of rolled-back transactions |
+| `paged-bulk` | `TestPagedCrashBulkBuild` | a step of `bulk.Build` |
 
-The helper also honours a **workload override**, `GOGRAPH_CRASH_WORKLOAD`.
-Every scenario above is selected by its breakpoint name, which works only while
-each breakpoint has one workload worth driving it through. Setting
-`GOGRAPH_CRASH_WORKLOAD=checkpoint-concurrent` runs
-`checkpoint.p2-snapshot-published-pre-truncate` with transactions committing
-*throughout* the checkpoint — a different question at the same crash point,
-and one no second breakpoint name would express honestly (rmp #2310).
+The parent opens the directory and checks it against the lines the helper printed:
+every acknowledged transaction is there in full, no transaction is there in part,
+none that never committed is there, and the counts agree with a scan. A loss of
+unsynced writes is a different fault, which SIGKILL cannot cause:
+
+##### Host crashes
+
+`TestHostCrash` (`internal/crashinject/hostcrash_test.go`, no build tag) takes the power
+away. The store runs in the test process on `internal/testfw/simdisk`, which forgets
+every byte and every name that no completed fsync covers, except for a part, drawn from the
+seed, of the names and of the file whose fsync was in flight. Each scenario stops the store
+before one operation takes effect, and fails when it does not reach it, or lets the
+step end and then takes the power away:
+
+| Path | Operations |
+|---|---|
+| Commit | the log write; the log fsync |
+| Switch to a new log segment | the fsync of the full segment; the fsync of the name of the new one; its first frame and the fsync of that |
+| Checkpoint | the first page write; the page fsync; the fsync of the checkpoint record; the rename of the control file and the fsync of its name; the removal of a segment and its fsync |
+
+After the recovery every acknowledged commit is there, and no commit is there in part.
+`TestHostCrashDetectsALostCommit` proves that the check sees a loss: with a log whose
+fsyncs lie it must fail. `internal/testfw/battery/crash` crashes the host at random
+operations ([test-framework.md](test-framework.md)).
 
 ### `internal/subproc`
 
@@ -448,7 +475,9 @@ transcript** catches a change in behaviour, while **`Runner.Observe`** catches
 incorrect behaviour by asserting an invariant over each step's structured rows.
 A failing permutation is named, and `Runner.Only` replays it alone.
 
-Shipped at the **short** layer: `lost-update`, `write-skew` and
+`internal/isolationtest/catalogue` holds the scenario catalogue
+([docs/mvcc-scenario-catalogue.md](mvcc-scenario-catalogue.md)): 158 specs, each with
+a golden. The package's own specs at the **short** layer are `lost-update`, `write-skew` and
 `bank-transfer`, each two sessions of three steps and therefore C(6,3) = 20
 permutations, plus one *named* `read-only-anomaly` permutation — PostgreSQL's
 own interleaving, run on its own. The exhaustive `read-only-anomaly`
@@ -488,6 +517,32 @@ and the rmp #2336 classification attempt:
 
 ---
 
+### Second evaluator (`internal/testfw/battery/cypherduel`)
+
+The battery draws a graph and a Cypher statement together with the meaning of the statement, evaluates it with that
+meaning, and compares the answer with the engine's: the rows, their order where the statement defines one, and the graph
+that is left. It shares no code with the engine. Its package documentation lists what is drawn, what is not, and what is
+dropped because the language defines no single answer.
+
+| Test | What it compares |
+|---|---|
+| `TestDuel` | reads and writes over small graphs, at eight combinations of store, options and call; the persistent store commits, and loses its power now and then |
+| `TestDuel_Wide` | reads over a graph of several thousand nodes, where a scan has several workers and small limits |
+| `TestDuel_Bulk` | reads and writes of long strings over some thousand nodes, under small limits of the memory |
+| `TestDuel_Concurrent` | many statements at once, beside transactions that write and are rolled back |
+| `TestDuel_Detects`, `TestShrink` | the comparison itself, and the reduction of a failure |
+
+A failure is reported once for each form, as the smallest statement and graph found. The statements run in rounds, each a
+subtest with stores and a seed of its own, so the line `REPRODUCE` repeats one round. The last line of each test, `DUEL …`,
+counts the statements, those with rows, and those dropped by reason; at least 40 % must return a row. The short layer
+takes about 25 seconds on four slow cores.
+
+```bash
+go test -v -run TestDuel ./internal/testfw/battery/cypherduel                 # short layer
+GOGRAPH_DUEL_TIME=20m go test -v -timeout 30m -run 'TestDuel$' \
+  ./internal/testfw/battery/cypherduel                                       # a campaign with a new seed
+```
+
 ## Test layers quick-reference
 
 | Layer | Build tag | Env var | Make target | Budget |
@@ -501,7 +556,7 @@ difference bites. The runtime helpers nest correctly:
 `testlayers.IsSoak` is true under any of `soak`, `nightly`, `soakfull` or
 `stress`, so `RequireSoak` passes under `-tags=nightly`. **Compile-time gating
 does not nest**: a file headed `//go:build soak` is not compiled by
-`-tags=nightly` alone, and 6 such soak-only files exist in the tree (plus one
+`-tags=nightly` alone, and 5 such soak-only test files exist in the tree (plus one
 headed `//go:build soakfull`). That is why `make test-nightly` passes
 `-tags=soak,nightly,soakfull` rather than `-tags=nightly` — use the make
 target, not the bare tag, to get the whole superset.
@@ -521,8 +576,8 @@ Makefile targets.
 
 ### Runnable godoc examples
 
-The public packages ship 101 runnable `Example` functions: `graph/` 36,
-`cypher/` 28, `search/` 18, `store/` 10, `bolt/` 5, `ds/` 3 and `metrics/` 1.
+The public packages ship 91 runnable `Example` functions: `graph/` 30,
+`cypher/` 30, `search/` 18, `bolt/` 5, `store/` 4, `ds/` 3 and `metrics/` 1.
 They carry `// Output:` markers, so the `testing` framework compiles and
 executes them — and verifies their printed output — as part of the
 default **short** layer on plain `go test ./...`. They double as
@@ -563,6 +618,8 @@ Add `internal/shapegen/<family>_test.go`. At minimum:
 - Verify `Order()` and `Size()` against the analytical formula.
 - Verify boundary conditions (`n=0`, `n=1`, `k=0`).
 - Add a `rapid`-based property test that sweeps the knobs.
+- Start every test with `testfw.Begin(t)` and draw randomness only from the `Env` it
+  returns ([test-framework.md](test-framework.md)).
 
 ```go
 func TestMyFamily_OrderSize(t *testing.T) { … }
@@ -591,8 +648,7 @@ Note that the families already in the catalogue do **not** use
 `internal/goldens`. Each has its own copy of an `assertGolden` helper, driven
 by a package-local `-shapegen-update` flag declared in `trivial_test.go`, and
 writes to `testdata/shapegen/<family>/<name>.txt`. `GOGRAPH_UPDATE_GOLDENS=1`
-has no effect on those. New families should use the shared helper as above;
-the migration of the existing ones is tracked as #526.
+has no effect on those. New families should use the shared helper as above.
 
 ### 4. Add invariant assertions (optional but recommended)
 
@@ -647,4 +703,4 @@ and update the "Last reviewed" footer at the bottom of this file.
 
 ---
 
-*Last reviewed: 2026-09-08 against commit `8c83329b`. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-29 against commit `66afa003`, and the section on the second evaluator with its package: the text was read again; the names of tests, files and make targets, the breakpoints, and the counts of examples, isolation specs and soak files were compared with the tree. The 710 goldens were not counted again, and no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

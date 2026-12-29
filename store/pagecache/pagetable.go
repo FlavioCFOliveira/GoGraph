@@ -196,6 +196,13 @@ func (pt *PageTable) entry(file uint8, page uint64) (*atomic.Uint32, error) {
 	return &l[page&leafMask], nil
 }
 
+// covers reports whether the directory of file already reaches page: to map it then
+// allocates at most one leaf.
+func (pt *PageTable) covers(file uint8, page uint64) bool {
+	d := pt.files[file].dir.Load()
+	return d != nil && page>>leafShift < uint64(len(*d))
+}
+
 // installLeaf returns leaf li of ft, allocating it (and a larger directory)
 // under ft.mu after reserving their memory.
 func (pt *PageTable) installLeaf(ft *fileTable, li uint64) (*ptLeaf, error) {
@@ -239,8 +246,8 @@ func (pt *PageTable) growDir(ft *fileTable, old *ptDir, li uint64) (*ptDir, erro
 	for n <= li {
 		n *= 2
 	}
-	// li <= MaxPageNo>>leafShift = 2^36-1, so n <= 2^37 entries. Callers bound
-	// page numbers by the file's page count before use (§1.4 rule 5), so the
+	// li <= MaxPageNo>>leafShift = 2^36-1, so n <= 2^37 entries. The Pager bounds
+	// page numbers by the size of the file (§1.4 rule 5, [Pager.checkFar]), so the
 	// directory stays proportional to the file (8 bytes per 2^12 pages); the
 	// budget and this address-space check refuse the rest.
 	if n > uint64(math.MaxInt)/uint64(dirEntryBytes) {

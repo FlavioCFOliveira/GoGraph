@@ -14,8 +14,7 @@ import (
 // Relationship indexes (sprint 382 task 3439, catalogue need N56;
 // docs/storage-format-v1.md §12.5, §12.6; decisions D9a, D10a).
 //
-// They replace graph/index/relprop, whose structure is rebuilt from the graph
-// on open, with durable B+trees:
+// They are durable B+trees; graph/index/relprop describes them to the planner:
 //
 //   - a relationship-PROPERTY index (hash or btree kind, D10a: one ordered
 //     tree serves both) is a [PropIndex] registered with Entity [EntityRel]:
@@ -163,7 +162,7 @@ func (c *RelCursor) nextLookup() bool {
 	t := c.tc
 	x := t.t.x
 	for !t.done {
-		if err := t.ctx.Err(); err != nil {
+		if err := readable(t.ctx, t.s); err != nil {
 			return c.fail(err)
 		}
 		if t.bits == 0 {
@@ -196,21 +195,21 @@ func (c *RelCursor) nextLookup() bool {
 func (c *RelCursor) nextProp() bool {
 	pc := c.pc
 	for !pc.done {
-		if err := pc.ctx.Err(); err != nil {
+		if err := readable(pc.ctx, pc.s); err != nil {
 			return c.fail(err)
 		}
-		if pc.bc == nil {
+		if !pc.open {
 			if pc.ri >= pc.nr {
 				pc.done = true
 				return c.fail(nil)
 			}
 			r := &pc.ranges[pc.ri]
-			pc.bc = pc.p.tree.Seek(pc.ctx, pc.bytesOf(r.treeLo), pc.bytesOf(r.treeHi))
+			pc.bc, pc.open = *pc.p.tree.Seek(pc.ctx, pc.bytesOf(r.treeLo), pc.bytesOf(r.treeHi)), true
 		}
 		if !pc.bc.Next() {
 			err := pc.bc.Err()
 			pc.bc.Close()
-			pc.bc = nil
+			pc.open = false
 			pc.ri++
 			if err != nil {
 				return c.fail(err)
@@ -295,12 +294,49 @@ func (c *RelCursor) Close() {
 	*c = RelCursor{}
 }
 
+// CountRangeBound returns an upper bound of [PropIndex.CountRange] without a read of any
+// entity: the number of index entries of the range. It counts the old versions that have not
+// been purged, and may count the values equal to an exclusive bound. A seek of the range reads
+// each entry it counts. It stops as [PropIndex.CountRange] does, after budget entries, and
+// reads a few entries of each leaf. It serves the choice of a plan, never an answer. Errors are
+// those of [PropIndex.CountRange].
+//
+// It is for the packages of the engine, not for programs that use a store.
+func (p *PropIndex) CountRangeBound(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot, budget uint64) (uint64, bool, error) {
+	c, err := p.seekRange(ctx, lo, hi, s)
+	if err != nil {
+		return 0, false, err
+	}
+	defer c.release()
+	var n uint64
+	for i := range c.ranges[:c.nr] {
+		r := &c.ranges[i]
+		bc := p.tree.Seek(ctx, c.bytesOf(r.treeLo), c.bytesOf(r.treeHi))
+		for bc.Next() {
+			if err := readable(ctx, s); err != nil {
+				bc.Close()
+				return 0, false, err
+			}
+			if n += 1 + uint64(bc.SkipLeaf()); n > budget { //nolint:gosec // G115: a count of entries of one page
+				bc.Close()
+				return budget + 1, false, nil
+			}
+		}
+		err := bc.Err()
+		bc.Close()
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	return n, true, nil
+}
+
 // CountRange counts the entities whose value of p's property lies between lo
 // and hi at snapshot s (the admission of [PropIndex.SeekRange], every
 // candidate rechecked), stopping once the count exceeds budget. It returns the
 // exact count and true, or budget+1 and false when the count exceeds budget
-// (budget = math.MaxUint64 never stops early). It serves the planner's
-// selectivity gate of node, relationship and BSI range seeks. Errors are those
+// (budget = math.MaxUint64 never stops early). It reads the entity of every entry; the
+// planner's gates take [PropIndex.CountRangeBound]. Errors are those
 // of [PropIndex.SeekRange] and of the scan.
 func (p *PropIndex) CountRange(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot, budget uint64) (uint64, bool, error) {
 	c, err := p.SeekRange(ctx, lo, hi, s)

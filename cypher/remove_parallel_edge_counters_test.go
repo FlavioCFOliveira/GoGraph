@@ -4,14 +4,14 @@ package cypher_test
 // multigraph, REMOVE r.<key> pinned to one parallel-edge instance must report
 // PropertiesRemoved per INSTANCE, not per (src, dst) pair. Before the fix the
 // -properties gate read the per-pair aggregate store
-// (lpgMutatorAdapter.DelEdgeProperty / walMutatorAdapter.DelEdgeProperty), so
+// (DelEdgeProperty), so
 // only the FIRST removal on a pair counted 1 and a later removal of a
 // genuinely present property on a sibling instance counted 0 — while the
 // graph STATE was per-instance and correct throughout. Found by the DST
 // counters oracle (rmp #2448/#2449).
 //
-// Both write paths are covered: the store-less lpgMutatorAdapter and the
-// WAL-backed walMutatorAdapter, which carried the same defect.
+// Both write paths are covered: an engine without a store and an
+// engine on a store, which carried the same defect.
 //
 // Layer: short. goleak-clean (engines/graphs are local; the WAL writer is
 // closed via t.Cleanup).
@@ -23,7 +23,7 @@ import (
 )
 
 // walParallelEdgeEngine returns a WAL-backed engine over a fresh directed
-// multigraph, exercising the walMutatorAdapter write path.
+// multigraph, exercising the Cypher write path.
 func walParallelEdgeEngine(t *testing.T) *cypher.Engine {
 	t.Helper()
 	_, eng := portIOpenTemp(t, nil)
@@ -67,14 +67,14 @@ func removePerInstanceCounters(t *testing.T, eng *cypher.Engine) {
 }
 
 // TestRemoveParallelEdge_InMemory_CountersPerInstance is the #2500 regression
-// gate on the store-less write path (lpgMutatorAdapter).
+// gate on the store-less write path.
 func TestRemoveParallelEdge_InMemory_CountersPerInstance(t *testing.T) {
 	t.Parallel()
 	removePerInstanceCounters(t, counterEngine(t))
 }
 
 // TestRemoveParallelEdge_WalStore_CountersPerInstance is the #2500 regression
-// gate on the durable write path (walMutatorAdapter), which carried the same
+// gate on the durable write path, which carried the same
 // per-pair gate.
 func TestRemoveParallelEdge_WalStore_CountersPerInstance(t *testing.T) {
 	t.Parallel()

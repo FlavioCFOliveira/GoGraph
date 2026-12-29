@@ -143,7 +143,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	inner := ops[0]
 	for _, op := range ops[1:] {
 		if distinct {
-			inner = exec.NewUnion(inner, op, 0)
+			inner = exec.NewUnion(inner, op, 0).WithByteBudget(resultByteBudget(bopts))
 		} else {
 			inner = exec.NewUnionAll(inner, op)
 		}
@@ -356,7 +356,16 @@ func buildInTxRows(schema map[string]int, bopts *buildOpts) (exec.Operator, erro
 	}
 	restoreSchema(schema, st.outSchema)
 	bopts.restoreScopeFacts(st.outFacts)
-	return exec.NewStaticRows(st.rows), nil
+	rows := st.rows
+	if schemaWidth(schema) == 0 {
+		// The column that only counted the rows ([buildInTxBatch]) is none of the
+		// layout: the next clause would read it for its own first column (rmp #4032).
+		rows = make([]exec.Row, len(st.rows))
+		for i := range rows {
+			rows[i] = exec.Row{}
+		}
+	}
+	return exec.NewStaticRows(rows), nil
 }
 
 // positionalColumns returns n placeholder column names, one per row position.

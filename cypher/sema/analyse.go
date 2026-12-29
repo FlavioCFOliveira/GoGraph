@@ -2,7 +2,6 @@ package sema
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -26,21 +25,21 @@ import (
 // Hook for cross-package wiring; set once at init.
 var IsKnownFunction func(qualifiedLowerName string) bool
 
-// knownAggregates is the closed set of aggregate function names that
-// sema accepts even when [IsKnownFunction] returns false. The set
-// mirrors cypher/ir/aggregation.aggFunctions but is duplicated here to
-// avoid an import cycle (sema is upstream of ir).
-var knownAggregates = map[string]bool{
-	"count":          true,
-	"sum":            true,
-	"avg":            true,
-	"min":            true,
-	"max":            true,
-	"collect":        true,
-	"stdev":          true,
-	"stdevp":         true,
-	"percentilecont": true,
-	"percentiledisc": true,
+// aggregateArguments holds the aggregate functions, by lower-cased name, and the number
+// of arguments each takes. `count(*)` has none and is known by its node. The names
+// mirror cypher/ir/aggregation.aggFunctions; they are here too, to
+// keep the dependency direction sema → ast (sema must not import ir).
+var aggregateArguments = map[string]int{
+	"count":          1,
+	"sum":            1,
+	"avg":            1,
+	"min":            1,
+	"max":            1,
+	"collect":        1,
+	"stdev":          1,
+	"stdevp":         1,
+	"percentilecont": 2,
+	"percentiledisc": 2,
 }
 
 // knownQuantifiers is the set of names that look like function calls
@@ -105,6 +104,7 @@ type Catalogue struct {
 func AnalyseWith(q ast.Query, cat Catalogue) []ScopeError {
 	a := &analyser{catalogue: cat}
 	a.query(q)
+	a.checkCalls(q)
 	return a.errs
 }
 
@@ -151,7 +151,7 @@ type analyser struct {
 // in that order; an unset hook short-circuits to "known" so sema does
 // not report false positives when the engine wiring is incomplete.
 func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
-	if knownAggregates[qualifiedLower] {
+	if _, ok := aggregateArguments[qualifiedLower]; ok {
 		return true
 	}
 	if knownQuantifiers[qualifiedLower] {
@@ -164,6 +164,36 @@ func (a *analyser) isKnownFunctionName(qualifiedLower string) bool {
 		return true
 	}
 	return IsKnownFunction(qualifiedLower)
+}
+
+// checkCalls refuses what a call cannot mean, wherever the call is:
+//
+//   - DISTINCT in the call of a function that is not an aggregate (rmp #4099);
+//   - another number of arguments than the aggregate takes (rmp #4106): the engine read
+//     the first ones and dropped the rest;
+//   - any, all, none or single as a function, `any([x IN list | …])`, which was taken for
+//     `any(x IN list WHERE …)` without the part after `|` (rmp #4106).
+//
+// A function of the host, whatever its name, is none of these
+// ([ast.FunctionInvocation.Builtin]).
+func (a *analyser) checkCalls(q ast.Query) {
+	for n := range ast.Walk(q) {
+		fn, ok := n.(*ast.FunctionInvocation)
+		if !ok {
+			continue
+		}
+		name := fn.Builtin()
+		want, aggregate := aggregateArguments[name]
+		switch {
+		case fn.Distinct && !aggregate:
+			name := strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), ".")
+			a.error(distinctFunctionError(name, fn.Pos))
+		case aggregate && !fn.CountStar && len(fn.Args) != want:
+			a.error(argumentCountError(fn.Name, want, len(fn.Args), fn.Pos))
+		case knownQuantifiers[name] && !fn.Quantifier:
+			a.error(quantifierCallError(fn.Name, fn.Pos))
+		}
+	}
 }
 
 // nested returns the analyser of a query inside the one a analyses, over scope.
@@ -320,13 +350,7 @@ func (a *analyser) singleQuery(q *ast.SingleQuery) {
 // [ast.ReadingClause], [ast.UpdatingClause], and *ast.With (each is a
 // distinct sealed interface).
 func orderClauses(q *ast.SingleQuery) []ast.Node {
-	// When LeadingCountSet is true (parser-generated MultiPartQ queries), WITH
-	// clauses are already embedded in q.ReadingClauses in document order, so
-	// q.With must be excluded to avoid processing each WITH clause twice.
-	withClauses := q.With
-	if q.LeadingCountSet {
-		withClauses = nil
-	}
+	withClauses := q.OtherWith()
 	total := len(q.ReadingClauses) + len(withClauses) + len(q.UpdatingClauses)
 	if total == 0 {
 		return nil
@@ -580,6 +604,7 @@ func (a *analyser) withClause(w *ast.With) {
 	a.checkOrderByAggregation(w.Projection)
 	a.checkAmbiguousAggregation(w.Projection)
 	a.checkNestedAggregation(w.Projection)
+	a.checkConstantAggregation(w.Projection)
 
 	// 3. Reset scope: only projected names survive.
 	a.scope.reset()
@@ -676,10 +701,11 @@ func inferListElementType(e ast.Expression) string {
 // quantifier list comprehension is compatible with the source list's
 // element type. The check is intentionally narrow — it only fires when
 // the source is a homogeneously-typed ListLiteral and the predicate uses
-// an arithmetic operator (% / / * + -) on the bound variable. The
-// arithmetic family requires Number; encountering it with a String /
-// Boolean element kind raises InvalidArgumentType per openCypher
-// TCK Quantifier1-4.
+// an arithmetic operator (% / * - ^) on the bound variable. These
+// require a Number; one of them with a String / Boolean element kind raises
+// InvalidArgumentType per openCypher TCK Quantifier1-4. `+` also joins
+// strings, `x + 'b'` and `'b' + x` with a boolean x included, so it is left to
+// the evaluation, which knows both operands (rmp #4110).
 func (a *analyser) checkQuantifierPredicateTypes(lc *ast.ListComprehension, pos ast.Position) {
 	if lc == nil || lc.Predicate == nil {
 		return
@@ -697,14 +723,10 @@ func (a *analyser) checkQuantifierPredicateTypes(lc *ast.ListComprehension, pos 
 }
 
 // quantifierPredicateUsesArithOn reports whether e contains a binary
-// arithmetic operator (% / / * + -) where one operand references the
+// arithmetic operator (% / * - ^) where one operand references the
 // loop-bound variable named varName. The walker descends into BinaryOp,
 // UnaryOp, FunctionInvocation, list/map literals, and case expressions so
-// the typical TCK predicates `x % 2 = 0`, `x + 1 > 0`, `x * 2 = 4` are all
-// caught. String concatenation via "+" is intentionally NOT excluded — if
-// the list element kind is "string" we still flag `x + 'suffix'` because
-// the TCK examples only exercise arithmetic; a future refinement could
-// permit the string-concat case.
+// the typical TCK predicates `x % 2 = 0`, `x * 2 = 4` are all caught.
 func quantifierPredicateUsesArithOn(e ast.Expression, varName string) bool { // structural walker
 	if e == nil {
 		return false
@@ -712,7 +734,7 @@ func quantifierPredicateUsesArithOn(e ast.Expression, varName string) bool { // 
 	switch n := e.(type) {
 	case *ast.BinaryOp:
 		switch n.Operator {
-		case "%", "/", "*", "+", "-", "^":
+		case "%", "/", "*", "-", "^":
 			if isVarRef(n.Left, varName) || isVarRef(n.Right, varName) {
 				return true
 			}
@@ -890,6 +912,7 @@ func (a *analyser) itemsAfterStar(proj *ast.Projection) {
 		}
 	}
 	a.checkNestedAggregation(proj)
+	a.checkConstantAggregation(proj)
 	a.checkOrderByAggregation(proj)
 }
 
@@ -1560,7 +1583,7 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 	// scoping pass (rmp #1691). The check is structural; the variables it
 	// introduces (path, relationship-list) are still bound by the code below.
 	if pp.Shortest != ast.ShortestNone {
-		a.checkShortestPath(pp)
+		a.checkShortestPath(pp, relSeen)
 	}
 	// relSeen tracks named relationship variables already introduced in
 	// this uniqueness scope — this path pattern, or the whole clause when
@@ -1599,15 +1622,17 @@ func (a *analyser) pathPatternIntroduceSeen(pp *ast.PathPattern, relSeen map[str
 // checkShortestPath enforces the openCypher 9 structural rules for a
 // shortestPath() / allShortestPaths() binding (rmp #1691):
 //
-//   - The binding must be named (`p = shortestPath(...)`). The parser only
-//     rewrites the named MATCH form; an unnamed wrapper is rejected here.
+//   - The binding must be named (`p = shortestPath(...)`). The grammar
+//     has the unnamed one too; it is rejected here.
 //   - The inner pattern must be exactly one relationship between two node
 //     patterns (`(a)-[*]-(b)`); a chained multi-segment inner pattern is
 //     rejected.
 //   - When the inner relationship is variable-length, its minimal length must
 //     be 0 or 1 (`[*2..5]` is rejected). An omitted lower bound (default 1) and
 //     an explicit 0 or 1 are accepted.
-func (a *analyser) checkShortestPath(pp *ast.PathPattern) {
+//   - The relationship variable is new, as in Neo4j: the search finds the
+//     list, it does not match one that is given (rmp #4113).
+func (a *analyser) checkShortestPath(pp *ast.PathPattern, relSeen map[string]bool) {
 	if pp.Variable == nil {
 		a.error(invalidShortestPathError(
 			"shortestPath requires a named path binding (p = shortestPath(...))", pp.Pos))
@@ -1631,6 +1656,11 @@ func (a *analyser) checkShortestPath(pp *ast.PathPattern) {
 		if m := *rp.Range.Min; m != 0 && m != 1 {
 			a.error(invalidShortestPathError(
 				"shortestPath does not support a minimal length different from 0 or 1", rp.Pos))
+		}
+	}
+	if rp.Variable != nil && !relSeen[*rp.Variable] { // the caller reports a name of this clause
+		if sym, bound := a.scope.Lookup(*rp.Variable); bound && !relVarConflicts(sym.Type, rp) {
+			a.error(variableAlreadyBoundError(*rp.Variable, rp.Pos))
 		}
 	}
 }
@@ -1831,17 +1861,11 @@ func (a *analyser) projectionCheck(proj *ast.Projection) {
 		seenCols[name] = struct{}{}
 	}
 	for _, item := range proj.Items {
-		// openCypher rejects non-deterministic function calls (rand,
-		// randomUUID) inside an aggregation argument because their value
-		// changes per call, leaving the aggregation result undefined.
-		// Surfaces as SyntaxError(NonConstantExpression) per Return6 [15].
-		if pos, ok := nondetInsideAggArg(item.Expr); ok {
-			a.error(invalidBooleanOperandError("aggregation-argument", "non-constant", pos))
-		}
 		a.checkProjected(item.Expr)
 	}
 	a.checkAmbiguousAggregation(proj)
 	a.checkNestedAggregation(proj)
+	a.checkConstantAggregation(proj)
 	// Introduce projected aliases (and bare-Variable projections) so that
 	// ORDER BY / SKIP / LIMIT references resolve. Redeclaration errors are
 	// suppressed here because the alias often shadows a pre-existing name
@@ -1881,8 +1905,8 @@ func (a *analyser) checkProjectionSkipLimit(clause string, e ast.Expression) {
 	}
 	errsBefore := len(a.errs)
 	a.checkExpr(e)
-	if len(a.errs) == errsBefore && hasVariableReference(e) {
-		a.error(invalidBooleanOperandError(clause, "non-constant", positionOf(e)))
+	if len(a.errs) == errsBefore && a.readsVariable(e) {
+		a.error(variableInCountError(clause, positionOf(e)))
 	}
 	switch v := e.(type) {
 	case *ast.IntLiteral:
@@ -1894,45 +1918,15 @@ func (a *analyser) checkProjectionSkipLimit(clause string, e ast.Expression) {
 	}
 }
 
-// hasVariableReference reports whether e (or any sub-expression) refers
-// to a variable. Used to detect non-constant SKIP / LIMIT expressions
-// per openCypher: both clauses must be constant at compile time.
-// Parameters ($x) are NOT considered variable references — they bind at
-// query-parameter time, before execution, and openCypher classifies
-// them as constants for SKIP/LIMIT purposes.
-func hasVariableReference(e ast.Expression) bool {
-	if e == nil {
-		return false
+// readsVariable reports whether e, which the analysis accepted, reads a variable of the
+// scope. SKIP and LIMIT are evaluated once, not for a row, where a variable has no value. A
+// name that e binds itself, in a comprehension or a subquery, is no such variable.
+func (a *analyser) readsVariable(e ast.Expression) bool {
+	switch e.(type) {
+	case *ast.IntLiteral, *ast.Parameter:
+		return false // almost every SKIP and LIMIT
 	}
-	switch v := e.(type) {
-	case *ast.Variable:
-		return true
-	case *ast.Property:
-		return true
-	case *ast.BinaryOp:
-		return hasVariableReference(v.Left) || hasVariableReference(v.Right)
-	case *ast.UnaryOp:
-		return hasVariableReference(v.Operand)
-	case *ast.FunctionInvocation:
-		for _, a := range v.Args {
-			if hasVariableReference(a) {
-				return true
-			}
-		}
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if hasVariableReference(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if hasVariableReference(val) {
-				return true
-			}
-		}
-	}
-	return false
+	return groupingKeys{props: map[string]struct{}{}}.readsUngrouped(a, e) != ""
 }
 
 // checkProjected analyses e, an item or a sort key of a RETURN or WITH: the only places
@@ -2100,7 +2094,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		// in operations compatible with the inferred element type.
 		// Arithmetic on a String / Boolean / Null list element is the
 		// canonical openCypher TCK InvalidArgumentType (Quantifier1-4).
-		if knownQuantifiers[v.Builtin()] && len(v.Args) == 1 {
+		if v.Quantifier && len(v.Args) == 1 {
 			if lc, ok := v.Args[0].(*ast.ListComprehension); ok && lc != nil {
 				a.checkQuantifierPredicateTypes(lc, v.Pos)
 			}
@@ -2132,6 +2126,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		a.checkExpr(v.Index)
 
 	case *ast.SliceExpr:
+		a.checkSliceTypes(v)
 		a.checkExpr(v.Expr)
 		a.checkExpr(v.From)
 		a.checkExpr(v.To)
@@ -2209,9 +2204,8 @@ func (a *analyser) checkExpr(e ast.Expression) {
 
 	case *ast.PathPattern:
 		// A shortestPath()/allShortestPaths() wrapper in expression context
-		// (WHERE / RETURN / EXISTS{} / COUNT{}) is not supported: the parser
-		// only rewrites the named MATCH binding form, so a stamped wrapper here
-		// is rejected with a clear message rather than mis-evaluated (rmp #1691).
+		// (WHERE / RETURN / EXISTS{} / COUNT{}) is not supported: it is
+		// rejected with a clear message rather than mis-evaluated (rmp #1691).
 		if v.Shortest != ast.ShortestNone {
 			a.error(invalidShortestPathError(
 				"shortestPath is only supported as a named path binding in MATCH / OPTIONAL MATCH", v.Pos))
@@ -2303,6 +2297,9 @@ func (a *analyser) countSubquery(c *ast.CountSubquery) {
 	if c.Pattern != nil {
 		sub.patternIntroduce(c.Pattern)
 		sub.checkNonEmptyRelTypesAndLabels(c.Pattern)
+		if c.Where != nil {
+			sub.whereClause(c.Where)
+		}
 		a.errs = append(a.errs, sub.errs...)
 		return
 	}
@@ -2360,22 +2357,64 @@ func nonBooleanLiteralKind(e ast.Expression) (string, bool) {
 // Neo4j's front end (SemanticExpressionCheck.FilteringExpressions expects
 // CTList(CTAny) for the source) (rmp #3325).
 func (a *analyser) checkListSource(src ast.Expression) {
-	if kind, bad := nonListLiteralKind(src); bad {
-		a.error(nonListSourceError(kind+" literal", positionOf(src)))
-		return
+	if got, bad := a.staticNonList(src); bad {
+		a.error(nonListSourceError(got, positionOf(src)))
 	}
-	v, ok := src.(*ast.Variable)
-	if !ok {
-		return
+}
+
+// staticNonList describes e when it is statically known to be neither a List nor
+// null; see [analyser.checkListSource].
+func (a *analyser) staticNonList(e ast.Expression) (got string, bad bool) {
+	if kind, bad := nonListLiteralKind(e); bad {
+		return kind + " literal", true
 	}
-	sym, ok := a.scope.Lookup(v.Name)
-	if !ok {
-		return
+	if v, ok := e.(*ast.Variable); ok {
+		if sym, ok := a.scope.Lookup(v.Name); ok {
+			switch sym.Type {
+			case "node", "relationship", "path", "scalar", "map":
+				return sym.Type + " variable", true
+			}
+		}
 	}
-	switch sym.Type {
-	case "node", "relationship", "path", "scalar", "map":
-		a.error(nonListSourceError(sym.Type+" variable", v.Pos))
+	return "", false
+}
+
+// checkSliceTypes reports InvalidArgumentType for a slice whose operand is
+// statically known to be no List, or a bound of which is statically known to be
+// no Integer. What is not known here is left to the evaluation, which raises the
+// same error (rmp #4138).
+func (a *analyser) checkSliceTypes(s *ast.SliceExpr) {
+	if got, bad := a.staticNonList(s.Expr); bad {
+		a.error(sliceOperandError(got, positionOf(s.Expr)))
 	}
+	for _, bound := range [...]ast.Expression{s.From, s.To} {
+		if got, bad := a.staticNonInteger(bound); bad {
+			a.error(sliceBoundError(got, positionOf(bound)))
+		}
+	}
+}
+
+// staticNonInteger describes e when it is statically known to be neither an
+// Integer nor null. A "scalar" variable may hold an Integer.
+func (a *analyser) staticNonInteger(e ast.Expression) (got string, bad bool) {
+	switch e := e.(type) {
+	case *ast.IntLiteral:
+		return "", false
+	case *ast.ListLiteral:
+		return "List literal", true
+	case *ast.Variable:
+		if sym, ok := a.scope.Lookup(e.Name); ok {
+			switch sym.Type {
+			case "node", "relationship", "path", "map", "list":
+				return sym.Type + " variable", true
+			case relListType:
+				return "list variable", true
+			}
+		}
+		return "", false
+	}
+	kind, bad := nonListLiteralKind(e)
+	return kind + " literal", bad
 }
 
 // nonListLiteralKind classifies e as a literal expression of a known
@@ -2414,73 +2453,12 @@ func isAggregateFuncName(name string) bool {
 // nestedAggPos returns the position of an aggregate function call that has an
 // aggregate inside one of its arguments (e.g. count(count(*))), if any.
 func nestedAggPos(e ast.Expression) (ast.Position, bool) {
-	var found bool
-	var pos ast.Position
-	var walk func(ast.Expression)
-	walk = func(x ast.Expression) {
-		if x == nil || found {
-			return
-		}
-		if fn, ok := x.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) {
-			for _, arg := range fn.Args {
-				if containsAggregation(arg) {
-					found = true
-					pos = positionOf(fn)
-					return
-				}
-			}
-		}
-		switch v := x.(type) {
-		case *ast.FunctionInvocation:
-			for _, arg := range v.Args {
-				walk(arg)
-			}
-		case *ast.BinaryOp:
-			walk(v.Left)
-			walk(v.Right)
-		case *ast.UnaryOp:
-			walk(v.Operand)
-		case *ast.Property:
-			walk(v.Receiver)
-		case *ast.LabelPredicate:
-			walk(v.Receiver)
-		case *ast.SubscriptExpr:
-			walk(v.Expr)
-			walk(v.Index)
-		case *ast.SliceExpr:
-			walk(v.Expr)
-			walk(v.From)
-			walk(v.To)
-		case *ast.CaseExpression:
-			walk(v.Subject)
-			for _, alt := range v.Alternatives {
-				walk(alt.Condition)
-				walk(alt.Consequent)
-			}
-			walk(v.ElseExpr)
-		case *ast.ListLiteral:
-			for _, el := range v.Elements {
-				walk(el)
-			}
-		case *ast.MapLiteral:
-			for _, val := range v.Values {
-				walk(val)
-			}
-		case *ast.MapProjection:
-			walk(v.Subject)
-			for _, it := range v.Items {
-				if it != nil {
-					walk(it.Value)
-				}
-			}
-		case *ast.ReduceExpr:
-			walk(v.Init)
-			walk(v.Source)
-			walk(v.Projection)
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) && slices.ContainsFunc(fn.Args, containsAggregation) {
+			return fn.Pos, true
 		}
 	}
-	walk(e)
-	return pos, found
+	return ast.Position{}, false
 }
 
 // checkNestedAggregation enforces openCypher's prohibition on an aggregate
@@ -2510,6 +2488,26 @@ func (a *analyser) checkNestedAggregation(proj *ast.Projection) {
 	}
 }
 
+// checkConstantAggregation refuses a call of rand() or randomUUID() in the argument of an
+// aggregate, in an item and in ORDER BY: its value changes with each call, which leaves the
+// result undefined. It is SyntaxError(NonConstantExpression) of Return6 [15].
+func (a *analyser) checkConstantAggregation(proj *ast.Projection) {
+	if proj == nil {
+		return
+	}
+	check := func(e ast.Expression) {
+		if pos, ok := nondetInsideAggArg(e); ok {
+			a.error(nonConstantAggregationError(pos))
+		}
+	}
+	for _, item := range proj.Items {
+		check(item.Expr)
+	}
+	for _, s := range proj.OrderBy {
+		check(s.Expr)
+	}
+}
+
 // checkAmbiguousAggregation enforces openCypher 9 §5.3.3: in an item or a sort key that
 // aggregates, everything a variable reads OUTSIDE the aggregate calls (the `me.age` of
 // `me.age + count(you.age)`) must be a grouping key of the projection; otherwise it has
@@ -2525,7 +2523,7 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 		return
 	}
 	hasAgg := false
-	keys := groupingKeys{vars: map[string]struct{}{}, props: map[string]struct{}{}}
+	keys := groupingKeys{vars: map[string]struct{}{}, props: map[string]struct{}{}, probe: &groupProbe{}}
 	for _, item := range proj.Items {
 		if containsAggregation(item.Expr) {
 			hasAgg = true
@@ -2560,6 +2558,7 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 			keys.vars[*item.Alias] = struct{}{}
 		}
 	}
+	*keys.probe = groupProbe{} // of the keys without the aliases
 	for _, s := range proj.OrderBy {
 		if s != nil {
 			check(s.Expr)
@@ -2569,15 +2568,45 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 
 // groupingKeys are what an expression over a group can read outside an aggregate:
 // variables, and properties by their text.
-type groupingKeys struct{ vars, props map[string]struct{} }
+type groupingKeys struct {
+	vars, props map[string]struct{}
+	// locals are the variables of the comprehensions and reductions around.
+	locals *localVar
+	// probe is shared by the expressions tested against the same vars. It may be nil.
+	probe *groupProbe
+}
+
+// localVar is a variable of a comprehension or a reduce, and those of the ones around it.
+type localVar struct {
+	name  string
+	outer *localVar
+}
+
+// groupProbe is the scope [groupingKeys.readsUngrouped] analyses an expression in, and the first
+// variable the analysis read that is no grouping key. It has a symbol for each name in scope, so it
+// is made once for all expressions of a projection (rmp #4131).
+type groupProbe struct {
+	scope *Scope
+	first string
+}
 
 // with returns k with the variables locals of a comprehension or a reduce.
 func (k groupingKeys) with(locals ...string) groupingKeys {
-	k.vars = maps.Clone(k.vars)
 	for _, name := range locals {
-		k.vars[name] = struct{}{}
+		k.locals = &localVar{name: name, outer: k.locals}
 	}
 	return k
+}
+
+// holds reports whether the variable name can be read.
+func (k groupingKeys) holds(name string) bool {
+	for l := k.locals; l != nil; l = l.outer {
+		if l.name == name {
+			return true
+		}
+	}
+	_, ok := k.vars[name]
+	return ok
 }
 
 // ungrouped returns the first variable e reads outside an aggregate that k does not
@@ -2595,7 +2624,7 @@ func (k groupingKeys) ungrouped(a *analyser, e ast.Expression) (pos ast.Position
 	case nil:
 		return each()
 	case *ast.Variable:
-		if _, ok := k.vars[n.Name]; ok {
+		if k.holds(n.Name) {
 			return each()
 		}
 		return n.Pos, n.Name, true
@@ -2664,28 +2693,38 @@ func (k groupingKeys) ungrouped(a *analyser, e ast.Expression) (pos ast.Position
 // which are its own is for the analysis of e to say: e is analysed again, over symbols
 // that tell when they are read. Its errors are already reported.
 func (k groupingKeys) readsUngrouped(a *analyser, e ast.Expression) string {
-	first := ""
-	read := func(name string) {
-		if first == "" {
-			first = name
+	p := k.probe
+	if p == nil {
+		p = &groupProbe{}
+	}
+	if p.scope == nil {
+		p.scope = newScope()
+		read := func(name string) {
+			if p.first == "" {
+				p.first = name
+			}
+		}
+		for name := range k.vars {
+			p.scope.redefine(name, ast.Position{}, "any")
+		}
+		for _, name := range a.scope.visible() {
+			sym, _ := a.scope.Lookup(name)
+			seen := *sym
+			if _, ok := k.vars[name]; !ok {
+				seen.read = read
+			}
+			p.scope.symbols[name] = &seen
 		}
 	}
-	scope := newScope()
-	for name := range k.vars {
-		scope.redefine(name, ast.Position{}, "any")
-	}
-	for _, name := range a.scope.visible() {
-		sym, _ := a.scope.Lookup(name)
-		seen := *sym
-		if _, ok := k.vars[name]; !ok {
-			seen.read = read
-		}
-		scope.symbols[name] = &seen
+	p.first = ""
+	scope := p.scope.Child()
+	for l := k.locals; l != nil; l = l.outer {
+		scope.redefine(l.name, ast.Position{}, "any")
 	}
 	probe := a.nested(scope)
 	probe.grouped = k.props
 	probe.checkExpr(e)
-	return first
+	return p.first
 }
 
 // positionIn returns where e first names the variable name, but in a property k holds.
@@ -2843,73 +2882,10 @@ func (a *analyser) checkOrderByAfterCollapse(proj *ast.Projection, cols []return
 // insensitive name match against a small canonical set; user-defined
 // aggregations are out of scope for this static check.
 func containsAggregation(e ast.Expression) bool {
-	if e == nil {
-		return false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggregation(v); ok {
+	for n := range ast.WalkRow(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(fn.Builtin()) {
 			return true
 		}
-		for _, arg := range v.Args {
-			if containsAggregation(arg) {
-				return true
-			}
-		}
-	case *ast.BinaryOp:
-		return containsAggregation(v.Left) || containsAggregation(v.Right)
-	case *ast.UnaryOp:
-		return containsAggregation(v.Operand)
-	case *ast.Property:
-		return containsAggregation(v.Receiver)
-	case *ast.LabelPredicate:
-		return containsAggregation(v.Receiver)
-	case *ast.SubscriptExpr:
-		return containsAggregation(v.Expr) || containsAggregation(v.Index)
-	case *ast.SliceExpr:
-		return containsAggregation(v.Expr) || containsAggregation(v.From) || containsAggregation(v.To)
-	case *ast.CaseExpression:
-		if containsAggregation(v.Subject) {
-			return true
-		}
-		for _, alt := range v.Alternatives {
-			if containsAggregation(alt.Condition) || containsAggregation(alt.Consequent) {
-				return true
-			}
-		}
-		return containsAggregation(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if containsAggregation(el) {
-				return true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if containsAggregation(val) {
-				return true
-			}
-		}
-	case *ast.MapProjection:
-		if containsAggregation(v.Subject) {
-			return true
-		}
-		for _, it := range v.Items {
-			if it != nil && containsAggregation(it.Value) {
-				return true
-			}
-		}
-	case *ast.ReduceExpr:
-		return containsAggregation(v.Init) ||
-			containsAggregation(v.Source) ||
-			containsAggregation(v.Projection)
-	case *ast.ListComprehension:
-		return containsAggregation(v.Source) ||
-			containsAggregation(v.Predicate) ||
-			containsAggregation(v.Projection)
-	case *ast.PatternComprehension:
-		return containsAggregation(v.Predicate) ||
-			containsAggregation(v.Projection)
 	}
 	return false
 }
@@ -2920,141 +2896,27 @@ func containsAggregation(e ast.Expression) bool {
 // because their value varies per call, leaving aggregation results undefined.
 // Returns the position of the offending non-deterministic call when found.
 func nondetInsideAggArg(e ast.Expression) (ast.Position, bool) {
-	if e == nil {
-		return ast.Position{}, false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		if _, ok := extractAggregation(v); ok {
-			for _, arg := range v.Args {
+	for n := range ast.WalkRow(e) {
+		if agg, ok := n.(*ast.FunctionInvocation); ok && isAggregateFuncName(agg.Builtin()) {
+			for _, arg := range agg.Args {
 				if pos, ok := containsNonDetCall(arg); ok {
 					return pos, true
 				}
-			}
-		}
-		for _, arg := range v.Args {
-			if pos, ok := nondetInsideAggArg(arg); ok {
-				return pos, true
-			}
-		}
-	case *ast.BinaryOp:
-		if pos, ok := nondetInsideAggArg(v.Left); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.Right)
-	case *ast.UnaryOp:
-		return nondetInsideAggArg(v.Operand)
-	case *ast.Property:
-		return nondetInsideAggArg(v.Receiver)
-	case *ast.LabelPredicate:
-		return nondetInsideAggArg(v.Receiver)
-	case *ast.SubscriptExpr:
-		if pos, ok := nondetInsideAggArg(v.Expr); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.Index)
-	case *ast.SliceExpr:
-		if pos, ok := nondetInsideAggArg(v.Expr); ok {
-			return pos, true
-		}
-		if pos, ok := nondetInsideAggArg(v.From); ok {
-			return pos, true
-		}
-		return nondetInsideAggArg(v.To)
-	case *ast.CaseExpression:
-		if pos, ok := nondetInsideAggArg(v.Subject); ok {
-			return pos, true
-		}
-		for _, alt := range v.Alternatives {
-			if pos, ok := nondetInsideAggArg(alt.Condition); ok {
-				return pos, true
-			}
-			if pos, ok := nondetInsideAggArg(alt.Consequent); ok {
-				return pos, true
-			}
-		}
-		return nondetInsideAggArg(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if pos, ok := nondetInsideAggArg(el); ok {
-				return pos, true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if pos, ok := nondetInsideAggArg(val); ok {
-				return pos, true
 			}
 		}
 	}
 	return ast.Position{}, false
 }
 
-// containsNonDetCall reports whether e contains a call to one of the
-// non-deterministic openCypher functions (rand, randomUUID). The classifier
-// is case-insensitive and unqualified-only.
+// containsNonDetCall reports whether e, the body of a subquery in it included, contains a
+// call to one of the non-deterministic openCypher functions (rand, randomUUID). The
+// classifier is case-insensitive and unqualified-only.
 func containsNonDetCall(e ast.Expression) (ast.Position, bool) {
-	if e == nil {
-		return ast.Position{}, false
-	}
-	switch v := e.(type) {
-	case *ast.FunctionInvocation:
-		switch v.Builtin() {
-		case "rand", "randomuuid":
-			return v.Pos, true
-		}
-		for _, arg := range v.Args {
-			if pos, ok := containsNonDetCall(arg); ok {
-				return pos, true
-			}
-		}
-	case *ast.BinaryOp:
-		if pos, ok := containsNonDetCall(v.Left); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.Right)
-	case *ast.UnaryOp:
-		return containsNonDetCall(v.Operand)
-	case *ast.Property:
-		return containsNonDetCall(v.Receiver)
-	case *ast.LabelPredicate:
-		return containsNonDetCall(v.Receiver)
-	case *ast.SubscriptExpr:
-		if pos, ok := containsNonDetCall(v.Expr); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.Index)
-	case *ast.SliceExpr:
-		if pos, ok := containsNonDetCall(v.Expr); ok {
-			return pos, true
-		}
-		if pos, ok := containsNonDetCall(v.From); ok {
-			return pos, true
-		}
-		return containsNonDetCall(v.To)
-	case *ast.CaseExpression:
-		if pos, ok := containsNonDetCall(v.Subject); ok {
-			return pos, true
-		}
-		for _, alt := range v.Alternatives {
-			if pos, ok := containsNonDetCall(alt.Condition); ok {
-				return pos, true
-			}
-			if pos, ok := containsNonDetCall(alt.Consequent); ok {
-				return pos, true
-			}
-		}
-		return containsNonDetCall(v.ElseExpr)
-	case *ast.ListLiteral:
-		for _, el := range v.Elements {
-			if pos, ok := containsNonDetCall(el); ok {
-				return pos, true
-			}
-		}
-	case *ast.MapLiteral:
-		for _, val := range v.Values {
-			if pos, ok := containsNonDetCall(val); ok {
-				return pos, true
+	for n := range ast.Walk(e) {
+		if fn, ok := n.(*ast.FunctionInvocation); ok {
+			switch fn.Builtin() {
+			case "rand", "randomuuid":
+				return fn.Pos, true
 			}
 		}
 	}
@@ -3174,13 +3036,13 @@ func (a *analyser) checkPathPatternRelTypes(pp *ast.PathPattern, requireDirectio
 			}
 		}
 		if el.Relationship.Range != nil {
-			a.error(invalidBooleanOperandError("relationship", "variable-length", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must not have a variable length", el.Relationship.Pos))
 		}
 		if len(el.Relationship.Types) != 1 {
-			a.error(invalidBooleanOperandError("relationship", "must have exactly one type", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must have exactly one type", el.Relationship.Pos))
 		}
 		if requireDirection && el.Relationship.Direction == ast.RelDirectionNone {
-			a.error(invalidBooleanOperandError("relationship", "must be directed", el.Relationship.Pos))
+			a.error(writtenRelationshipError("must have one direction", el.Relationship.Pos))
 		}
 	}
 }

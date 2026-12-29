@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // holdLockAcrossRename reports whether the source lock may stay held while
@@ -19,7 +21,7 @@ const holdLockAcrossRename = true
 // store and a migration exclude each other. The lock file holds no store
 // data; it is created empty when absent, as the writer creates it.
 func acquireLock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600) //nolint:gosec // G304: the lock file of the store being migrated; O_NOFOLLOW refuses a symbolic link
+	f, err := storefile.OpenFile(path, os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: open lock file %q: %w", path, err)
 	}
@@ -37,20 +39,4 @@ func acquireLock(path string) (*os.File, error) {
 func releaseLock(f *os.File) error {
 	uerr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	return errors.Join(uerr, f.Close())
-}
-
-// syncDir makes the entries of directory path durable.
-func syncDir(path string) error {
-	d, err := os.Open(path) //nolint:gosec // G304: a directory of the migration (the source's parent)
-	if err != nil {
-		return fmt.Errorf("migrate: open directory %q for fsync: %w", path, err)
-	}
-	serr := d.Sync()
-	if cerr := d.Close(); serr == nil {
-		serr = cerr
-	}
-	if serr != nil {
-		return fmt.Errorf("migrate: fsync directory %q: %w", path, serr)
-	}
-	return nil
 }

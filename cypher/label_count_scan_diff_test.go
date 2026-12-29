@@ -282,6 +282,7 @@ func TestLabelCount_OptionalMatchNullDeclines(t *testing.T) {
 // both paths. The pushdown may or may not engage (an unknown label resolves to a
 // zero count directly); either way the answer is 0.
 func TestLabelCount_UnknownLabel(t *testing.T) {
+	t.Parallel()
 	g := buildLabelCountGraph(t, 200)
 	on, off := labelCountEngines(g)
 

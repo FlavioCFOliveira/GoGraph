@@ -153,6 +153,9 @@ type ConstraintError struct {
 	// Holder is the entity that already holds the value (ReasonDuplicate);
 	// 0 otherwise.
 	Holder uint64
+	// EntityKey and HolderKey are the keys of the nodes EntityID and Holder, quoted, and cut
+	// when they are long; "" when the check did not know them, or for a relationship.
+	EntityKey, HolderKey string
 	// Reason is the rule that was violated.
 	Reason ViolationReason
 }
@@ -162,15 +165,23 @@ func (e *ConstraintError) Error() string {
 	c := e.Constraint
 	switch e.Reason {
 	case ReasonDuplicate:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): entity %d holds the value of entity %d",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID, e.Holder)
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): %s holds the value of %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID), entityName(e.HolderKey, e.Holder))
 	case ReasonType:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): entity %d holds a value of type %s, not %s",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID, proptype.ValueTypeName(e.Value), c.Type.String())
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): %s holds a value of type %s, not %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID), proptype.ValueTypeName(e.Value), c.Type.String())
 	default:
-		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): property is null on entity %d",
-			c.Kind, c.Name, c.Token, c.PropKey, e.EntityID)
+		return fmt.Sprintf("index: constraint violation: %s constraint %q (token %d, property key %d): property is null on %s",
+			c.Kind, c.Name, c.Token, c.PropKey, entityName(e.EntityKey, e.EntityID))
 	}
+}
+
+// entityName names an entity by its key, or by its id without one.
+func entityName(key string, id uint64) string {
+	if key != "" {
+		return "node " + key
+	}
+	return fmt.Sprintf("entity %d", id)
 }
 
 // Unwrap returns [ErrConstraintViolation].
@@ -227,7 +238,7 @@ type Constraints struct {
 	cat   atomic.Pointer[constraintCatalog]
 	gen   atomic.Uint64
 
-	values []stripe
+	values []valueLock
 	vmask  uint64
 
 	scratch sync.Pool // *uniqueScratch
@@ -249,7 +260,10 @@ func NewConstraints(cfg ConstraintsConfig) (*Constraints, error) {
 	}
 	c := &Constraints{
 		x: cfg.Indexes, status: cfg.Status, seed: maphash.MakeSeed(),
-		values: make([]stripe, n), vmask: uint64(n - 1),
+		values: make([]valueLock, n), vmask: uint64(n - 1),
+	}
+	for i := range c.values {
+		c.values[i] = make(valueLock, 1)
 	}
 	c.cat.Store(&constraintCatalog{
 		byID:    map[uint32]*Constraint{},
@@ -337,7 +351,7 @@ func (c *Constraints) Add(ctx context.Context, def record.SchemaDef) (*Constrain
 		}
 		return cur, nil
 	}
-	k.gen = c.gen.Add(1)
+	k.gen = c.gen.Load() + 1 // raised below; regMu keeps every other change out
 	next := old.clone()
 	next.byID[k.SchemaID] = k
 	m := next.byToken[e-1]
@@ -351,7 +365,12 @@ func (c *Constraints) Add(ctx context.Context, def record.SchemaDef) (*Constrain
 		next.checked++
 		next.indexCheckTokens(e)
 	}
+	// The catalogue first, then the generation: whoever sees the generation finds the constraint
+	// in [Constraints.Since]. The other way round, a commit in between missed it. A transaction
+	// that starts in between records the older generation, and its commit checks once more than it
+	// must (rmp #4080).
 	c.cat.Store(next)
+	c.gen.Store(k.gen)
 	return k, nil
 }
 

@@ -94,6 +94,7 @@ func TestAnchorSwapSymmetric_OrderSafety(t *testing.T) {
 // cost model consumes it directly, and a wrong depth is not a wrong answer but a
 // wrong DECISION, which no result comparison can detect.
 func TestAnchorSwapSymmetric_ProbeDepthEstimate(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		in   float64
 		want float64
@@ -127,6 +128,7 @@ func TestAnchorSwapSymmetric_ProbeDepthEstimate(t *testing.T) {
 // real guard — a test can be skipped. This case exists so the numbers appear in a
 // failure message rather than only as a type error.
 func TestAnchorSwapSymmetric_ProbePenaltyStaysUnderOneEdge(t *testing.T) {
+	t.Parallel()
 	const maxPenalty = anchorSwapProbeCost*64 + anchorSwapProbeBase
 	if maxPenalty >= anchorSwapEdgeCost {
 		t.Fatalf("the probe penalty ceiling (%d = %d*64 + %d) has reached one edge's cost (%d): "+

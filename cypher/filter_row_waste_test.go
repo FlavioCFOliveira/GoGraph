@@ -15,6 +15,7 @@ package cypher
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"testing"
@@ -119,7 +120,7 @@ func incomingHop(typ, label string) *ast.PathPattern {
 // whole in-neighbour list on every evaluation — over 8 KiB per evaluation at
 // in-degree 1024 — and, with a far-node label, built a label set per source.
 func TestPatternPredicate_IncomingExistenceAllocationFree(t *testing.T) {
-	t.Skip("deferred: paged planner lacks the optimisation, rmp #3535 (D656)")
+	skipPooledAllocationGate(t)
 	// Not parallel: testing.AllocsPerRun and the process-wide byte counter.
 	// The paged engine serves reads only through a view pinned at a registered
 	// snapshot, so the unpinned (present) view the in-memory engine also offered
@@ -136,13 +137,20 @@ func TestPatternPredicate_IncomingExistenceAllocationFree(t *testing.T) {
 		}
 		eval() // the scratch grows to the in-degree once
 		const runs = 20
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		for range runs {
-			eval()
+		// The counters are the process's: purge and the page writer of the graph
+		// just built allocate too, now and then. What an evaluation allocates is
+		// in every round, so the smallest of a few rounds is its cost.
+		bytes = math.Inf(1)
+		for range 5 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				eval()
+			}
+			runtime.ReadMemStats(&after)
+			bytes = min(bytes, float64(after.TotalAlloc-before.TotalAlloc)/runs)
 		}
-		runtime.ReadMemStats(&after)
-		return testing.AllocsPerRun(runs, eval), float64(after.TotalAlloc-before.TotalAlloc) / runs
+		return testing.AllocsPerRun(runs, eval), bytes
 	}
 	for _, tc := range []struct {
 		name string

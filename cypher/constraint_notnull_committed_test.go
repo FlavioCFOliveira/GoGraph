@@ -6,7 +6,7 @@ package cypher
 //
 // # The defect these tests pin
 //
-// [Engine.scanLabelProperty] read the LIVE property bag, which carries an
+// The scan of the DDL read the LIVE property bag, which carries an
 // explicit transaction's EAGER, UNCOMMITTED mutations. An open transaction that
 // had eagerly FILLED the property therefore made a violating node look
 // compliant: the DDL succeeded, and the rollback then left a committed node with
@@ -42,7 +42,7 @@ package cypher
 // write-time reservation: [Engine.BeginTx] allocates the transaction's
 // touched-node set only when a NOT NULL constraint is ALREADY active, so a
 // transaction that began before the constraint existed has none and its
-// commit-time [touchedNodes.checkNotNullConstraints] is a no-op.
+// commit-time check is a no-op.
 //
 // rmp #2798 answered with BOTH views: the DDL was refused when the committed
 // state violated OR when the live state did. rmp #2936 then gave such a

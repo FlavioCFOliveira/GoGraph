@@ -99,6 +99,13 @@ type Options[N comparable, W any] struct {
 	// undo.DefaultMaxTxUndoBytes (2 GiB) or a quarter of a smaller
 	// UndoSpaceLimit; at most UndoSpaceLimit.
 	MaxTxUndoBytes int64
+	// AssertNotCopied states that nobody has copied or restored the directory of the store
+	// since the store last ran. The first open of a copy reads every page before it uses
+	// one, because the files may have been copied while the store was open. On a file
+	// system that gives no stable inode or birth time, every open looks like that one
+	// (docs/persistence.md); this option skips the reading. A false statement can give
+	// wrong answers without an error.
+	AssertNotCopied bool
 	// UndoSpaceLimit bounds the live undo space in bytes: 0 selects
 	// undo.DefaultUndoSpaceLimit (8 GiB); at least one page.
 	UndoSpaceLimit int64
@@ -176,13 +183,25 @@ func (o *Opened[N, W]) Graph() *lpg.Graph[N, W] { return o.store.Graph() }
 // the embedded [DB] owns it through the engine's shutdown.
 func (o *Opened[N, W]) WAL() *wal.Writer { return o.wlog }
 
+// Health reports the state of the store and its background services, for a health check
+// of the host. It returns nil while all is well; an error that wraps
+// [ErrStoreUnavailable] once the store has stopped; one that wraps [ErrDegraded]
+// while the store serves but purge, the page reclaimer or the checkpoints keep failing;
+// and one that wraps [ErrWritesRefused] while it serves reads and refuses new write
+// transactions, because the undo space, the commit-status rings or the slots of the
+// write admission are used up.
+// It costs a few atomic loads and does no I/O. Safe for concurrent use, also after
+// Close, when it returns the error of a closed store.
+func (o *Opened[N, W]) Health() error { return o.pg.Health() }
+
 // Open is [OpenCtx] with a background context.
 func Open[N comparable, W any](dir string, opts Options[N, W]) (*Opened[N, W], error) {
 	return OpenCtx(context.Background(), dir, opts)
 }
 
 // OpenCtx opens the paged store in dir, creating it when dir is absent or
-// empty, exactly as [OpenPagedCtx] with nil paged options does. The format
+// empty, exactly as [OpenPagedCtx] with nil paged options does; [CheckFormat]
+// says before whether there is a store. The format
 // gate (storage format §3.3) runs first and writes nothing; a store in the
 // legacy snapshot + WAL format is refused with a [*LegacyFormatError]
 // wrapping [ErrLegacyFormat], whose message names cmd/gograph-migrate, the

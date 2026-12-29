@@ -21,7 +21,7 @@ import (
 // outer variable, always true, with the subquery alone over a row that holds the whole
 // entity, which the statement returns.
 func TestSubqueryReadsOfOuterEntity_3930(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	run := func(stmt string) string {
 		res, err := eng.RunInTxAny(t.Context(), stmt, nil)

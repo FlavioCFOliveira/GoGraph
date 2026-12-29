@@ -32,7 +32,7 @@ func checkScalarStrings(t *testing.T, cases [][2]string) {
 }
 
 func TestMonthAdditionClamps_3794(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	checkScalarStrings(t, [][2]string{
 		// Date: into months of 28, 29, 30 and 31 days, both ways.
 		{"date('2018-01-31') + duration('P1M')", "2018-02-28"},
@@ -65,7 +65,7 @@ func TestMonthAdditionClamps_3794(t *testing.T) {
 }
 
 func TestDurationBetweenLocalCalendar_3795(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	checkScalarStrings(t, [][2]string{
 		// Equal offsets: the UTC dates are 28 February and 31 March.
 		{"duration.between(datetime('2018-03-01T00:30+05:00'), datetime('2018-04-01T00:30+05:00'))", "P1M"},

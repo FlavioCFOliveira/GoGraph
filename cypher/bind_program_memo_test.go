@@ -16,6 +16,7 @@ import (
 // build returns, the Filter and Projection sites reuse a stored program, and an
 // execution where a swap gate fired never consults the program memo.
 func TestBindProgramMemo_CachedMatchesRebuilt(t *testing.T) {
+	t.Parallel()
 	cached := layoutMemoEngine(t)
 	for i, tc := range layoutMemoShapes {
 		t.Run(tc.q, func(t *testing.T) {
@@ -51,6 +52,7 @@ func TestBindProgramMemo_CachedMatchesRebuilt(t *testing.T) {
 // options would answer one worker with another's rows, and a write to a shared
 // program is reported under -race.
 func TestBindProgramMemo_ConcurrentExecutions(t *testing.T) {
+	t.Parallel()
 	e := layoutMemoEngine(t)
 	const q = "MATCH (n:Big) WHERE n.k > $lo AND n.k < $lo + 4 RETURN n.k AS k, toString(n.k) + '!' AS s"
 	render := func(rows []string) string {
@@ -127,6 +129,7 @@ func TestBindProgramMemo_ConcurrentExecutions(t *testing.T) {
 // that includes a program with an entity binding, reused only when every
 // metadata field and list it carries is equal.
 func TestBindProgram_ReusableForIsExact(t *testing.T) {
+	t.Parallel()
 	rs := newRowSchema(map[string]int{"a": 0, "b": 1})
 	stored := newRowBindPlan(rs, &buildOpts{}, nil, nil).program()
 	if !stored.reusableFor(newRowBindPlan(rs, &buildOpts{}, nil, nil)) {

@@ -15,6 +15,7 @@ import (
 )
 
 func TestNestedAggregation_1804(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	// Seed so the bound-variable forms have rows to (wrongly) aggregate.

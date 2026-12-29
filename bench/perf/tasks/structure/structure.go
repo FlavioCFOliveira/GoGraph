@@ -10,10 +10,13 @@
 // union-find, triangles against a naive count, the MST weight against
 // Kruskal, the order and circuit validity, articulation points and bridges by
 // vertex and edge removal, and the assignment against brute force. Traversal
-// and shortest paths belong to the paths family.
+// and shortest paths belong to the paths family. WCCStore (store.go) runs the
+// components over the paged store instead of a CSR in memory: its Do is the
+// projection of the store and the algorithm, where WCC is the algorithm alone.
 //
 // Concurrency: task instances are per worker (perf.Task); fixtures are
-// immutable and shared (csrfix.Graph).
+// immutable and shared (csrfix.Graph); the store StructureStore opens is only
+// read after it.
 package structure
 
 import (
@@ -36,7 +39,7 @@ var pkgs = []string{"search", "graph/csr"}
 var workersParam = perf.ParamSpec{Name: "workers", Kind: perf.KindInt, Default: "4", Doc: "worker goroutines of the parallel form"}
 
 // Register declares the structure property structure.iters and task types: StructureGraph, StructureSources, WCC,
-// WCCParallel, TarjanSCC, KCore, CountTriangles, CountTrianglesParallel,
+// WCCParallel, StructureStore, WCCStore, TarjanSCC, KCore, CountTriangles, CountTrianglesParallel,
 // PrimMST, TopologicalSort, Hierholzer, HierholzerUndirected, BCC and
 // Hungarian.
 func Register(reg *perf.Registry) error {
@@ -57,6 +60,7 @@ func Register(reg *perf.Registry) error {
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "HierholzerUndirected", Unit: "edge", Packages: pkgs, Graph: csrfix.GenEuler, New: eulerKernel(true)}),
 		f.RegisterAlgo(reg, &csrfix.Algo{Name: "BCC", Unit: "node", Packages: pkgs, Graph: csrfix.GenSimple, New: bccKernel}),
 		reg.Register(hungarianTask()),
+		registerStore(reg, f),
 	)
 }
 
@@ -69,6 +73,23 @@ func countReps(rep []int, mark []bool) int {
 		}
 	}
 	return len(seen)
+}
+
+// wccRef is the digest of the components of g by union-find (ds) over every arc.
+func wccRef(g *csrfix.Graph) (uint64, error) {
+	return csrfix.MemoOf(g, "structure/wcc", func() (uint64, error) {
+		u := ds.NewSlice(g.N)
+		for k := range g.Src {
+			u.Union(int(g.Src[k]), int(g.Dst[k])) //nolint:gosec // G115: ids < n
+		}
+		rep := make([]int, g.N)
+		for v := range rep {
+			rep[v] = u.Find(v)
+		}
+		live := g.LiveMask()
+		can := csrfix.Canonical(rep, live)
+		return csrfix.Fold(csrfix.PartitionDigest(can, live), uint64(countReps(can, live))), nil //nolint:gosec // G115: count >= 0
+	})
 }
 
 func wccKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
@@ -103,20 +124,7 @@ func wccKernel(parallel bool) func(perf.Params) (csrfix.Kernel, error) {
 				return csrfix.Fold(csrfix.PartitionDigest(csrfix.Canonical(comp, live), live), uint64(k)) //nolint:gosec // G115: k >= 0
 			},
 			Check: func(_ context.Context, g *csrfix.Graph, _ csrfix.Query, res perf.Result) error {
-				ref, err := csrfix.MemoOf(g, "structure/wcc", func() (uint64, error) {
-					// Reference: union-find (ds) over every arc.
-					u := ds.NewSlice(g.N)
-					for k := range g.Src {
-						u.Union(int(g.Src[k]), int(g.Dst[k])) //nolint:gosec // G115: ids < n
-					}
-					rep := make([]int, g.N)
-					for v := range rep {
-						rep[v] = u.Find(v)
-					}
-					live := g.LiveMask()
-					can := csrfix.Canonical(rep, live)
-					return csrfix.Fold(csrfix.PartitionDigest(can, live), uint64(countReps(can, live))), nil //nolint:gosec // G115: count >= 0
-				})
+				ref, err := wccRef(g)
 				if err != nil {
 					return err
 				}

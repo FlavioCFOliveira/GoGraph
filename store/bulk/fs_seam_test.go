@@ -86,6 +86,7 @@ func randomSeamInput(env *testfw.Env) *seamInput {
 // walFS: no weights, the creation path's small budget.
 func seamBuildOptions(fsys pagefile.FS, walFS paged.WALFS) bulk.BuildOptions {
 	return bulk.BuildOptions{
+		Codecs:         pagefile.CodecNames{Key: "gograph/string-u32"},
 		Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightNone},
 		MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
 		PageCacheBytes: bulk.MinBuildPageCacheBytes,

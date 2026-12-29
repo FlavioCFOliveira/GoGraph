@@ -69,6 +69,7 @@ func hoistQueryOne(t *testing.T, eng *Engine, query string) string {
 // TestLiteralHoisting_RotatingLiteralSharesOnePlan is the defect this exists to
 // fix: eight distinct literals must not produce eight plans.
 func TestLiteralHoisting_RotatingLiteralSharesOnePlan(t *testing.T) {
+	t.Parallel()
 	for _, shape := range []struct {
 		name  string
 		query func(i int) string
@@ -105,6 +106,7 @@ func TestLiteralHoisting_RotatingLiteralSharesOnePlan(t *testing.T) {
 // rename the column after the parameter and let two queries that must differ
 // share a header.
 func TestLiteralHoisting_ProjectionLiteralIsNotHoisted(t *testing.T) {
+	t.Parallel()
 	eng := hoistTestEngine(t)
 	for _, lit := range []string{"a", "b"} {
 		q := fmt.Sprintf(`RETURN '%s'`, lit)
@@ -127,6 +129,7 @@ func TestLiteralHoisting_ProjectionLiteralIsNotHoisted(t *testing.T) {
 // parameter, and the two must agree. A hoisting bug that bound the wrong value,
 // or bound it under the wrong name, surfaces here as a disagreement.
 func TestLiteralHoisting_AgreesWithTheParameterisedForm(t *testing.T) {
+	t.Parallel()
 	eng := hoistTestEngine(t)
 	ctx := context.Background()
 

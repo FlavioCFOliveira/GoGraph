@@ -99,7 +99,7 @@ func countColumnarBatches(t *testing.T, eng *Engine, query string) uint64 {
 // a small population it declines and the columnar path legitimately claims the shape —
 // correct behaviour, and the reason these tests use the same populations the benchmark
 // does rather than a token fixture.
-const seekGatePopulation = 4000
+const seekGatePopulation = 500
 
 // TestColumnarYieldsToIndexSeek_ScalarProjection pins that a scalar-projecting equality on
 // an indexed property does NOT take the columnar scan: the columnar filter must report
@@ -108,7 +108,7 @@ func TestColumnarYieldsToIndexSeek_ScalarProjection(t *testing.T) {
 	eng := seedIndexedPeople(t, seekGatePopulation)
 
 	// The scalar projection is the shape the columnar chain used to claim.
-	if got := countColumnarBatches(t, eng, `MATCH (p:Person) WHERE p.age = 1000 RETURN p.age`); got != 0 {
+	if got := countColumnarBatches(t, eng, `MATCH (p:Person) WHERE p.age = 100 RETURN p.age`); got != 0 {
 		t.Errorf("scalar-projecting equality on an INDEXED property drained %d columnar "+
 			"batches; it must yield to the index seek (#2204)", got)
 	}
@@ -129,7 +129,7 @@ func TestColumnarYieldsToIndexSeek_ScalarProjection(t *testing.T) {
 		}
 	}
 	unindexed := NewEngine(g)
-	if got := countColumnarBatches(t, unindexed, `MATCH (p:Person) WHERE p.age = 1000 RETURN p.age`); got == 0 {
+	if got := countColumnarBatches(t, unindexed, `MATCH (p:Person) WHERE p.age = 100 RETURN p.age`); got == 0 {
 		t.Error("with NO index the same query did not engage the columnar path, so this " +
 			"test can no longer distinguish the yield from a blanket rejection")
 	}
@@ -142,9 +142,9 @@ func TestColumnarYieldsToIndexSeek_ScalarProjection(t *testing.T) {
 // It compares columnar-batch counts rather than wall-clock time, so it is stable under
 // load and needs no timing threshold.
 func TestColumnarYieldsToIndexSeek_FlatInLabelPopulation(t *testing.T) {
-	for _, n := range []int{seekGatePopulation, 16000} {
+	for _, n := range []int{seekGatePopulation, 4 * seekGatePopulation} {
 		eng := seedIndexedPeople(t, n)
-		got := countColumnarBatches(t, eng, `MATCH (p:Person) WHERE p.age = 500 RETURN p.age`)
+		got := countColumnarBatches(t, eng, `MATCH (p:Person) WHERE p.age = 100 RETURN p.age`)
 		if got != 0 {
 			t.Fatalf("N=%d: drained %d columnar batches; the seek must claim the shape at "+
 				"every population", n, got)
@@ -156,6 +156,7 @@ func TestColumnarYieldsToIndexSeek_FlatInLabelPopulation(t *testing.T) {
 // the physical plan, so the row multiset must be unchanged. It compares the indexed engine
 // against an unindexed one over identical data.
 func TestColumnarYieldsToIndexSeek_ResultsIdentical(t *testing.T) {
+	t.Parallel()
 	const n = seekGatePopulation
 	indexed := seedIndexedPeople(t, n)
 
@@ -196,11 +197,11 @@ func TestColumnarYieldsToIndexSeek_ResultsIdentical(t *testing.T) {
 	}
 
 	for _, q := range []string{
-		`MATCH (p:Person) WHERE p.age = 500 RETURN p.age`,
-		`MATCH (p:Person) WHERE p.age = 500 RETURN p.age`,
-		`MATCH (p:Person) WHERE p.age > 1990 RETURN p.age`,
+		`MATCH (p:Person) WHERE p.age = 100 RETURN p.age`,
+		`MATCH (p:Person) WHERE p.age = 100 RETURN p.age`,
+		`MATCH (p:Person) WHERE p.age > 490 RETURN p.age`,
 		`MATCH (p:Person) WHERE p.age = 999999 RETURN p.age`, // no match
-		`MATCH (p:Person {age: 500}) RETURN p.tag`,
+		`MATCH (p:Person {age: 100}) RETURN p.tag`,
 	} {
 		t.Run(q, func(t *testing.T) {
 			// An index seek and a label scan emit in different orders and

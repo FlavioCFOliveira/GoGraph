@@ -1,7 +1,6 @@
 package packstream
 
 import (
-	"errors"
 	"fmt"
 	"reflect"
 )
@@ -21,11 +20,11 @@ import (
 // The value matches typical Neo4j/driver practice.
 const maxValueDepth = 128
 
-// ErrNestingTooDeep is returned by ReadValue when a composite value
-// (List/Map/Structure) nests deeper than maxValueDepth. It guards against
-// stack-overflow denial-of-service from maliciously crafted messages; see
+// ErrNestingTooDeep is returned by ReadValue and WriteValue when a composite value
+// (List/Map/Structure) nests deeper than maxValueDepth; its text names the limit. It
+// guards against stack-overflow denial-of-service from maliciously crafted messages; see
 // maxValueDepth for the rationale.
-var ErrNestingTooDeep = errors.New("packstream: value nesting too deep")
+var ErrNestingTooDeep = fmt.Errorf("packstream: value nesting too deep: more than %d levels", maxValueDepth)
 
 // Value is a sum type over all PackStream value kinds:
 //

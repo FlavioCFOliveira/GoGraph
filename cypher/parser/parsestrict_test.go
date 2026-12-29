@@ -4,14 +4,13 @@ import (
 	"testing"
 )
 
-// TestParseStrictNormalizerParity verifies that Parse and ParseStrict apply the
-// same normalizer pipeline. Before the fix, ParseStrict omitted
-// normalizeArithmeticMinus, normalizeZeroDotFloat, and normalizeLeadingDotFloat,
-// causing valid Cypher like "RETURN 0.5" or "RETURN .5" to be falsely rejected.
+// TestParseStrictParity verifies that Parse and ParseStrict accept the same
+// statements. ParseStrict once left out a part of the rewriting of the text that rmp
+// #4109 removed, and refused "RETURN 0.5" and "RETURN .5".
 //
 // For each input that Parse accepts, ParseStrict must also accept it (and vice
 // versa). Neither may panic.
-func TestParseStrictNormalizerParity(t *testing.T) {
+func TestParseStrictParity(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {

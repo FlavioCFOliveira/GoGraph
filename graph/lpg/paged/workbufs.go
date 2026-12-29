@@ -72,6 +72,12 @@ func (p *workPool[T]) put(b *T, charged bool) {
 	}
 }
 
+// lentVisBufs lends the version buffers of a pool to the record layer.
+type lentVisBufs struct{ p *workPool[record.VisBuffer] }
+
+func (l lentVisBufs) Lend() (*record.VisBuffer, bool)          { return l.p.get() }
+func (l lentVisBufs) Return(b *record.VisBuffer, charged bool) { l.p.put(b, charged) }
+
 // workBuffers holds the record working buffers of the graph's transactions,
 // one pool per type, all charged to the txBuffersAccount account.
 type workBuffers struct {

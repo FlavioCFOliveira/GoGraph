@@ -151,7 +151,7 @@ type biMeet struct {
 // E=200k. The permissiveness was the real obstacle, and it is not a cost problem
 // at all: an admission answer that may be wrong cannot be traded against speed.
 //
-// So the gate is exactness. [revTypeAdmitSet] builds a filter keyed by REVERSE
+// So the gate is exactness. [transposeRevCodes] derives the types keyed by REVERSE
 // position directly, by replaying the counting-sort transpose that produced the
 // reverse CSR — a pairing that validates every slot or declines outright, with no
 // unresolvable case to answer permissively — and marks the admitted slots in a
@@ -161,7 +161,7 @@ type biMeet struct {
 //
 // # Why the shape check is still needed
 //
-// [revTypeAdmitSet] validates the reverse CSR, but only for a TYPED search. An
+// [transposeRevCodes] validates the reverse CSR, but only for a TYPED search. An
 // untyped one never builds it, so the O(1) shape check below remains the guard
 // that turns a placeholder reverse CSR into a fallback rather than a silent
 // "no path".

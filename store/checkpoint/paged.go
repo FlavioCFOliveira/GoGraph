@@ -156,7 +156,7 @@ var ErrPagedConfig = errors.New("checkpoint: invalid paged checkpointer configur
 
 // ErrPagedClosed is returned by [Paged.Start], [Paged.Trigger] and
 // [Paged.TriggerCtx] after [Paged.Close].
-var ErrPagedClosed = errors.New("checkpoint: paged checkpointer closed")
+var ErrPagedClosed = fmt.Errorf("checkpoint: paged checkpointer closed: %w", pagefile.ErrStoreClosed)
 
 // CountFolder folds the count store's RAM deltas into its on-disk entries
 // (sprint 382 D24, storage format §12.7, §15.3 step 3). The durable count store
@@ -194,6 +194,10 @@ type PagedConfig struct {
 	// Files lists the data files fsynced by step 2; empty selects every
 	// kind (nodes, rels, props, dense, index, undo).
 	Files []pagefile.FileKind
+	// Stamp records in page 0 of a data file that every change below redoPos is in it
+	// (pagefile.DataFiles.WriteStamp). A store opened by graph/lpg/paged needs it; nil
+	// writes no stamp.
+	Stamp func(k pagefile.FileKind, seq, lineage, redoPos uint64) error
 	// MaxAge triggers a checkpoint when this long has passed since the last
 	// one and the WAL has grown since; 0 disables the age trigger.
 	MaxAge time.Duration
@@ -269,6 +273,7 @@ type Paged struct {
 	att    *ATT
 	counts CountFolder
 	files  []pagefile.FileKind
+	stamp  func(k pagefile.FileKind, seq, lineage, redoPos uint64) error
 
 	maxAge   time.Duration
 	walBytes int64
@@ -277,8 +282,11 @@ type Paged struct {
 	label    string
 	clk      clock.Clock
 
-	// runMu serialises checkpoints and owns the reusable buffers below.
-	runMu   sync.Mutex
+	// runSlot serialises checkpoints: who has put a value into it owns the reusable
+	// buffers below. waiting counts those who want it; a paced checkpoint stops pacing
+	// for them.
+	runSlot chan struct{}
+	waiting atomic.Int32
 	targets []flushTarget
 	hw      []uint64
 	attBuf  []wal.ATTEntry
@@ -306,6 +314,7 @@ type Paged struct {
 	reclaimed    atomic.Uint64
 	lastDuration atomic.Uint64
 	lastErr      atomic.Pointer[string]
+	failing      atomic.Pointer[error] // the last checkpoint's error, unless its context ended
 }
 
 // NewPaged returns a fuzzy checkpointer over cfg; call [Paged.Start] to run
@@ -362,6 +371,8 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 		att:       cfg.ATT,
 		counts:    cfg.Counts,
 		files:     files,
+		stamp:     cfg.Stamp,
+		runSlot:   make(chan struct{}, 1),
 		maxAge:    cfg.MaxAge,
 		walBytes:  cfg.WALBytes,
 		interval:  interval,
@@ -417,10 +428,12 @@ var errCheckpointPanic = errors.New("checkpoint: panic in the paged checkpointer
 // Pager — the interrupted checkpoint is abandoned, which is harmless (file
 // comment), but no background checkpoint runs any more, so the WAL would grow
 // without bound. The goroutine exits; pending and later triggers receive
-// [ErrCheckpointerStopped]. The process does not crash.
+// [ErrCheckpointerStopped]. The process does not crash. A runtime.Goexit is treated in the
+// same way.
 func (c *Paged) loopContained(ctx context.Context) {
+	returned := false
 	defer func() {
-		if r := recover(); r != nil {
+		if r := metrics.Ended(recover(), returned); r != nil {
 			err := metrics.Contained(r, "store.checkpoint.paged.panics", errCheckpointPanic)
 			c.failures.Add(1)
 			msg := err.Error()
@@ -429,6 +442,7 @@ func (c *Paged) loopContained(ctx context.Context) {
 		}
 	}()
 	c.loop(ctx)
+	returned = true
 }
 
 // Stop stops the trigger loop and waits for its goroutine to exit, cancelling
@@ -519,11 +533,22 @@ func (c *Paged) RunOnce(ctx context.Context) error {
 	return c.run(ctx, false)
 }
 
-// run runs one checkpoint under runMu; paced selects the rate limit
+// run runs one checkpoint in runSlot, for which it waits until ctx ends; paced selects the rate limit
 // ([PagedConfig.RateBytesPerSec]), set only for background checkpoints.
 func (c *Paged) run(ctx context.Context, paced bool) error {
-	c.runMu.Lock()
-	defer c.runMu.Unlock()
+	select {
+	case c.runSlot <- struct{}{}: // free: a ctx that has ended is the checkpoint's concern
+	default:
+		c.waiting.Add(1)
+		select {
+		case c.runSlot <- struct{}{}:
+			c.waiting.Add(-1)
+		case <-ctx.Done():
+			c.waiting.Add(-1)
+			return fmt.Errorf("checkpoint: wait for the running checkpoint: %w", ctx.Err())
+		}
+	}
+	defer func() { <-c.runSlot }()
 	return c.runLocked(ctx, paced)
 }
 
@@ -549,8 +574,24 @@ func (c *Paged) Stats() PagedStats {
 	return s
 }
 
+// Failing returns the error of the most recent checkpoint, or nil when it succeeded. A
+// checkpoint whose context ended does not count.
+func (c *Paged) Failing() error {
+	if e := c.failing.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// maxFailurePause bounds the pause between a background checkpoint that failed and the next.
+// Each one begins with a new redo point, after which the first change of every page is logged
+// with its whole image. On a full disk, tried again at every poll, they made the log take the
+// space that was left several times as fast, and a log that cannot grow stops the store (rmp #4056).
+const maxFailurePause = 10 * time.Second
+
 // loop is the trigger loop: explicit triggers, the WAL-size trigger and the
-// age trigger, polled every interval.
+// age trigger, polled every interval. After a checkpoint of its own that failed it waits, from
+// one interval doubled up to maxFailurePause.
 func (c *Paged) loop(ctx context.Context) {
 	defer func() {
 		for {
@@ -564,6 +605,8 @@ func (c *Paged) loop(ctx context.Context) {
 	}()
 	ticker := c.clk.NewTicker(c.interval)
 	defer ticker.Stop()
+	var pause time.Duration // after failed checkpoints in a row
+	var next time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -583,12 +626,17 @@ func (c *Paged) loop(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if c.due() {
+			if c.due() && !c.clk.Now().Before(next) {
 				// A background checkpoint: the only one paced (DECISION
 				// 553). The error is recorded in Stats (LastError,
 				// Failures) and metrics; the loop has no caller to return
 				// it to.
-				_ = c.run(ctx, true)
+				if err := c.run(ctx, true); err != nil {
+					pause = min(max(2*pause, c.interval), maxFailurePause)
+					next = c.clk.Now().Add(pause)
+				} else {
+					pause = 0
+				}
 			}
 		}
 	}
@@ -614,7 +662,7 @@ func (c *Paged) due() bool {
 }
 
 // runLocked runs one checkpoint, paced when paced is set, and records its
-// outcome. The caller holds runMu.
+// outcome. The caller holds runSlot.
 func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	defer metrics.Time(metricPaged).Stop()
 	start := c.clk.Now()
@@ -631,13 +679,17 @@ func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 		c.failures.Add(1)
 		msg := err.Error()
 		c.lastErr.Store(&msg)
+		if ctx.Err() == nil {
+			c.failing.Store(&err)
+		}
 		metrics.IncCounter(metricPagedErrors, 1)
 		return err
 	}
+	c.failing.Store(nil)
 	c.checkpoints.Add(1)
 	c.lastErr.Store(nil)
 	c.lastAt.Store(c.clk.Now().UnixNano())
-	metrics.SetGauge(metricPagedRedoDistance, float64(c.wlog.InsertPos()-c.lastRedo.Load()))
+	metrics.SetGaugeContext(ctx, metricPagedRedoDistance, float64(c.wlog.InsertPos()-c.lastRedo.Load()))
 	return nil
 }
 
@@ -656,10 +708,8 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 		return pages, err
 	}
 	crashpoint.Breakpoint(CrashpointPagedFlushed)
-	for _, k := range c.files {
-		if err := c.pager.SyncFile(k); err != nil {
-			return pages, fmt.Errorf("checkpoint: %w", err)
-		}
+	if err := SyncStamped(c.wlog, c.pager, c.files, c.stamp, p0); err != nil {
+		return pages, err
 	}
 	crashpoint.Breakpoint(CrashpointPagedSynced)
 
@@ -683,7 +733,7 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 	crashpoint.Breakpoint(CrashpointPagedRecorded)
 
 	// Step 5: publish P0 as the recovery start, then reclaim below it.
-	if err := c.wlog.MarkCheckpoint(p0); err != nil {
+	if err := c.wlog.MarkCheckpoint(p0, recEnd); err != nil {
 		return pages, fmt.Errorf("checkpoint: mark: %w", err)
 	}
 	c.lastRedo.Store(p0)
@@ -697,6 +747,31 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 		return pages, fmt.Errorf("checkpoint: reclaim segments: %w", err)
 	}
 	return pages, nil
+}
+
+// SyncStamped ends step 2: it makes the log durable to p0, stamps each data file with the
+// next checkpoint, whose redo point p0 is, and fsyncs the file. Every page dirtied below p0
+// has been written back. stamp may be nil.
+//
+// The stamp says that the log was durable to p0, so it must be so first.
+func SyncStamped(wlog *wal.Writer, pager *pagecache.Pager, files []pagefile.FileKind, stamp func(k pagefile.FileKind, seq, lineage, redoPos uint64) error, p0 int64) error {
+	if stamp != nil {
+		if err := wlog.SyncGroup(p0); err != nil {
+			return fmt.Errorf("checkpoint: sync the log to the redo point: %w", err)
+		}
+	}
+	seq, lineage := wlog.NextCheckpoint()
+	for _, k := range files {
+		if stamp != nil {
+			if err := stamp(k, seq, lineage, uint64(p0)); err != nil { //nolint:gosec // G115: log positions are non-negative
+				return fmt.Errorf("checkpoint: %w", err)
+			}
+		}
+		if err := pager.SyncFile(k); err != nil {
+			return fmt.Errorf("checkpoint: %w", err)
+		}
+	}
+	return nil
 }
 
 // flush writes back every frame whose recLSN is below p0, in file and page
@@ -724,6 +799,9 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 	limited := paced && c.rate > 0
 	start := c.clk.Now()
 	for _, t := range targets {
+		if err := ctx.Err(); err != nil { // a write-back that need not wait does not look at it
+			return written, fmt.Errorf("checkpoint: flush cancelled: %w", err)
+		}
 		if err := c.pager.WriteBack(ctx, t.f); err != nil {
 			return written, fmt.Errorf("checkpoint: write back frame %d: %w", t.f, err)
 		}
@@ -741,12 +819,12 @@ func (c *Paged) flush(ctx context.Context, p0 uint64, paced bool) (uint64, error
 // total, over the rate limit: the schedule allows written pages after
 // written·PageSize/rate seconds. Leads shorter than paceSlack are not slept,
 // and nothing is slept while the checkpoint is behind its WAL schedule
-// (behindWAL, D619). A lead is slept in slices of at most paceSlice, the WAL
+// (behindWAL, D619) or somebody waits for it to end: a backup, a trigger or Close. A lead is slept in slices of at most paceSlice, the WAL
 // schedule re-checked before each.
 func (c *Paged) pace(ctx context.Context, start time.Time, p0, written, total uint64) error {
 	due := time.Duration(float64(written) * pagefile.PageSize / float64(c.rate) * float64(time.Second))
 	for {
-		if c.behindWAL(p0, written, total) {
+		if c.waiting.Load() > 0 || c.behindWAL(p0, written, total) {
 			return nil
 		}
 		lead := due - c.clk.Since(start)

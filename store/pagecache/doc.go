@@ -63,9 +63,11 @@
 //
 // # Close
 //
-// Arena memory is unmapped only by [Arena.Close]. The store calls it last in its
-// Close sequence (§15.8), after it has refused new work and drained every
-// registered snapshot and transaction through mvcc.Horizon; that drain is what
-// guarantees that no optimistic section, cursor or latch holder still touches a
-// frame (3390 C12). The page cache adds no per-access counter for this purpose.
+// The store calls [Arena.Retire] last in its Close sequence (§15.8), after it has
+// refused new work and waited for every registered snapshot and transaction
+// (3390 C12). That wait is bounded, so a reader or a writer may still run: Retire
+// detaches every frame that nobody holds, which makes each optimistic section on it
+// fail its validation, and returns its physical memory. The addresses stay mapped,
+// and the garbage collector unmaps them once nothing refers to the arena (rmp
+// #4010). The page cache adds no per-access counter for this purpose.
 package pagecache

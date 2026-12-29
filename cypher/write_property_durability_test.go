@@ -53,7 +53,7 @@ func init() {
 			return 1
 		}
 		// 2. SET an additional property via MATCH+SET — exercises the explicit
-		//    SetNodeProperty path in walMutatorAdapter.
+		//    SetNodeProperty path of the mutator.
 		if err := runOnce(ctx, eng, `MATCH (n:Person {name: "P1"}) SET n.tag = "verified"`); err != nil {
 			fmt.Fprintf(os.Stderr, "cypher-property-write-and-exit: SET: %v\n", err)
 			_ = w.Close()

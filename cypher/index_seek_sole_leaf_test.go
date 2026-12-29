@@ -2,7 +2,7 @@ package cypher
 
 // Regression tests for rmp #3056: a statement that writes the property it seeks
 // on keeps its equality seek when that seek is the plan's sole leaf
-// ([soleSeekLeaf]), and declines it in every other shape rmp #2814 guards.
+// and declines it in every other shape rmp #2814 guards.
 
 import (
 	"context"
@@ -27,6 +27,7 @@ func soleLeafProfile(t *testing.T, eng *Engine, q string, params map[string]expr
 // into a label scan plus a filter. Both the parameter and the literal form are
 // checked, and the write must still land.
 func TestSoleSeekLeaf_WritingTheSeekPropertyKeepsTheSeek(t *testing.T) {
+	t.Parallel()
 	eng, _ := idxUncommittedEngine(t)
 	cases := []struct {
 		q      string
@@ -60,6 +61,7 @@ func TestSoleSeekLeaf_WritingTheSeekPropertyKeepsTheSeek(t *testing.T) {
 // blocks the sole leaf's seek. Through the stale index the second statement
 // would find no node carrying 'zzz' and write nothing.
 func TestSoleSeekLeaf_EarlierStatementStillBlocks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng, _ := idxUncommittedEngine(t)
 	tx, err := eng.BeginTx(ctx)

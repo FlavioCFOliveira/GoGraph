@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -30,12 +32,23 @@ var (
 	// ErrUnsupportedWeight reports a store whose weights cannot be decoded
 	// with the graph's weight codec (a weight encoding without a codec).
 	ErrUnsupportedWeight = storeio.ErrUnsupportedWeight
+	// ErrGeneratedKey reports a node key that Cypher generated and that already names another
+	// node, of the store or, except in CSV, of the same input. Nothing was imported.
+	ErrGeneratedKey = storeio.ErrGeneratedKey
+	// ErrLossy reports an export that would leave out a part of the graph; its text names
+	// the part. Nothing was written.
+	ErrLossy = storeio.ErrLossy
 )
 
 // WriteStore streams every relationship of the paged store g to w as
 // src,dst,weight rows, in the same cell encoding as [Write] (delimiter,
 // comment-rune quoting, formula sanitisation). It returns the number of rows
 // written.
+//
+// A row holds two keys and a weight. When g has anything else, a label, a property, a
+// relationship type or a node without a relationship, WriteStore writes nothing and fails
+// with [ErrLossy], which names what would be lost, unless [Options.AllowLoss] is set. To
+// know, it reads the whole graph first.
 //
 // The rows are read at one snapshot, pinned for the whole export, so the
 // output is a transactionally consistent image of the store whatever writers
@@ -84,6 +97,11 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 		return 0, err
 	}
 	defer src.Close()
+	if !opts.AllowLoss {
+		if err := src.CheckLoss(ctx, false); err != nil {
+			return 0, fmt.Errorf("csv: %w (Options.AllowLoss leaves them out)", err)
+		}
+	}
 	rw := newRowWriter(w, opts)
 	if opts.HasHeader {
 		if err := rw.cw.Write([]string{"src", "dst", "weight"}); err != nil {
@@ -94,8 +112,8 @@ func writeStore(ctx context.Context, w io.Writer, g *paged.Graph[string, int64],
 	defer nodes.Close()
 	for nodes.Next(ctx) {
 		srcKey := nodes.Key()
-		err := src.OutRels(ctx, nodes.ID(), func(dst string, weight int64) error {
-			return rw.write(srcKey, dst, weight)
+		err := src.OutRels(ctx, nodes.ID(), func(r *storeio.Rel) error {
+			return rw.write(srcKey, r.Dst, r.Weight)
 		})
 		if err != nil {
 			return rw.written, rw.abort(err)
@@ -144,8 +162,12 @@ func (rw *rowWriter) write(srcCell, dstCell string, weight int64) error {
 		dstCell = sanitizeFormulaCell(dstCell)
 		weightCell = sanitizeFormulaCell(weightCell)
 	}
+	if err := rw.opts.checkRecord(srcCell, dstCell, weightCell); err != nil {
+		return err
+	}
 	c := rw.opts.Comment
-	if startsWithRune(srcCell, c) || startsWithRune(dstCell, c) || startsWithRune(weightCell, c) {
+	if startsWithRune(srcCell, c) || startsWithRune(dstCell, c) || startsWithRune(weightCell, c) ||
+		(rw.written == 0 && strings.HasPrefix(srcCell, bom)) {
 		rw.cw.Flush()
 		if err := rw.cw.Error(); err != nil {
 			return err
@@ -182,10 +204,16 @@ func (rw *rowWriter) flush() error {
 }
 
 // ImportStore reads a CSV edge list from r — the format and every guard of
-// [ReadIntoCtx]: the opts.MaxBytes cap, the BOM strip, the per-record field
-// guard and the ctx check every 4096 rows — and imports it into the open
+// [ReadIntoCtx]: the opts.MaxBytes cap (its default is no limit here), the
+// opts.MaxRecordBytes cap, the BOM strip, the
+// per-record field guard and the ctx check every 4096 rows — and imports it into the open
 // paged store g: each row creates its missing endpoints and one relationship
 // of type paged.DefaultRelType with the row's weight.
+//
+// A node of the input whose key the store has is merged with it: the labels are added, and
+// a property replaces the one of its name. A key that Cypher generated (`__cx_...`) is not
+// merged, because it names another node in every graph: the import fails with
+// [ErrGeneratedKey]. Import such a file into an empty store.
 //
 // The import runs in one write transaction and is atomic: on success every
 // row is committed at once; on any error — a reader guard, a write
@@ -198,10 +226,17 @@ func (rw *rowWriter) flush() error {
 // the returned count is 0. RAM is independent of the input's size. It
 // returns the number of rows imported.
 //
+// A file that lost its end is often imported without an error. When the cut is inside
+// the last row, its last key or its weight is wrong and the number of rows is right,
+// so compare the size or a checksum of the file with those of the export.
+//
 // Concurrency: ImportStore is safe to call concurrently with any reader or
 // writer of g; the import is serialisable against them.
 func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64], opts Options) (int, error) {
 	defer metrics.Time("graph.io.csv.ImportStore").Stop()
+	if opts.MaxBytes == DefaultMaxBytes {
+		opts.MaxBytes = 0 // it bounds memory, which does not grow with the input here
+	}
 	im, err := storeio.NewImporter(g)
 	if err != nil {
 		return 0, err
@@ -223,7 +258,8 @@ func ImportStore(ctx context.Context, r io.Reader, g *paged.Graph[string, int64]
 // [ReadIntoCtx] — and writes it as a new paged store at dir through the bulk
 // builder (store/bulk.Build). dir must be absent or an empty directory whose
 // parent exists. The store is published atomically: on any error nothing
-// remains at dir. It returns the number of rows read.
+// remains at dir. It returns the number of rows read. For a file that lost its end
+// see [ImportStore].
 //
 // Node keys are encoded with txn.NewStringCodec and weights with
 // txn.NewInt64WeightCodec; open the store with those codecs. The key → id
@@ -264,9 +300,10 @@ func readEdges(ctx context.Context, r io.Reader, opts Options, sink storeio.Sink
 	if bom, _ := br.Peek(3); len(bom) == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
 		_, _ = br.Discard(3) // cannot fail: the three bytes are buffered
 	}
-	var src io.Reader = br
+	// Line ends of CR alone would make one record of the whole file.
+	var src io.Reader = csvguard.New(br, opts.Delimiter, opts.Comment, opts.limits())
 	if opts.Delimiter < utf8.RuneSelf {
-		src = newFieldGuardReader(br, byte(opts.Delimiter))
+		src = newFieldGuardReader(src, byte(opts.Delimiter))
 	}
 	c := csv.NewReader(src)
 	c.Comma = opts.Delimiter
@@ -306,7 +343,7 @@ func readEdges(ctx context.Context, r io.Reader, opts Options, sink storeio.Sink
 		}
 		// ReuseRecord reuses the slice only: each record's fields are fresh
 		// strings, so the sink may retain them.
-		if err := sink.AddEdge(ctx, rec[0], rec[1], w); err != nil {
+		if err := sink.AddEdge(ctx, rec[0], rec[1], paged.DefaultRelType, w); err != nil {
 			return rows, fmt.Errorf("csv row %d: %w", rows+1, err)
 		}
 		rows++

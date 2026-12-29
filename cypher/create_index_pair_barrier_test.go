@@ -42,7 +42,7 @@ func newPairBarrierEngine(t *testing.T, nodes int) (*Engine, *lpg.Graph[string, 
 // survive it.
 //
 // The existing plan_cache_ddl_invalidation_test.go covers CREATE INDEX without
-// OPTIONS, which is the HASH path (Engine.runCreateHashIndex). The btree path
+// OPTIONS, which is the HASH path. The btree path
 // is a different function and was not covered there.
 func TestCreateIndexPair_BTreePathRegistersPairAndInvalidatesPlanCache(t *testing.T) {
 	t.Parallel()

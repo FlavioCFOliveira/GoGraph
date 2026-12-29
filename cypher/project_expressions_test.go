@@ -46,6 +46,7 @@ func newSinglePersonGraph(t *testing.T) *lpg.Graph[string, float64] {
 // (n.name, n.age, and the constant 1+2 aliased as "three") are present in the
 // result record with the correct values.
 func TestProjectExpressions_MultiColumn(t *testing.T) {
+	t.Parallel()
 	g := newSinglePersonGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -90,6 +91,7 @@ func TestProjectExpressions_MultiColumn(t *testing.T) {
 // TestProjectExpressions_Alias verifies that RETURN n.name AS alias exposes
 // the value under the alias key and not under "n.name".
 func TestProjectExpressions_Alias(t *testing.T) {
+	t.Parallel()
 	g := newSinglePersonGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -124,6 +126,7 @@ func TestProjectExpressions_Alias(t *testing.T) {
 // TestProjectExpressions_ArithmeticMultiply verifies that n.age * 2 produces
 // the correct doubled value in the "doubled" column.
 func TestProjectExpressions_ArithmeticMultiply(t *testing.T) {
+	t.Parallel()
 	g := newSinglePersonGraph(t)
 	eng := cypher.NewEngine(g)
 
@@ -153,6 +156,7 @@ func TestProjectExpressions_ArithmeticMultiply(t *testing.T) {
 // TestProjectExpressions_DuplicateColumn verifies that RETURN n.name, n.name AS
 // also_name produces two separate columns with the same value.
 func TestProjectExpressions_DuplicateColumn(t *testing.T) {
+	t.Parallel()
 	g := newSinglePersonGraph(t)
 	eng := cypher.NewEngine(g)
 

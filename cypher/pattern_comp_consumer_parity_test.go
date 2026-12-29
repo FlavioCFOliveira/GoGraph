@@ -468,8 +468,7 @@ func TestPatternCompParity_ExistsCountUnaffected(t *testing.T) {
 }
 
 // TestPatternCompParity_WherePatternPredicate covers the existential pattern
-// predicate in WHERE. It reaches patternEvaluator.EvalPattern (matchIncoming /
-// matchOutgoing), a sibling of the enumeration path #2505 fixed, so it is the
+// predicate in WHERE. It reaches patternEvaluator.EvalPattern, a sibling of the enumeration path #2505 fixed, so it is the
 // arm that proves the fix did not have to change the existential path — and that
 // the existential path still agrees with MATCH on which nodes have an incoming
 // or outgoing :KNOWS.

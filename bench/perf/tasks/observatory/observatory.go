@@ -321,14 +321,15 @@ func Register(reg *perf.Registry) error { return RegisterWith(reg, NewKey()) }
 
 // opOnlyPackages are Surface packages that only a workload's Op runs, never
 // its Setup: every Bolt workload's Setup starts a server and dials nothing, so
-// no Bolt message is encoded or decoded before the first Op.
-var opOnlyPackages = []string{"bolt/proto"}
+// no Bolt message is encoded or decoded before the first Op, and no Setup runs
+// a statement.
+var opOnlyPackages = []string{"bolt/proto", "cypher/exec"}
 
 // setupOnlyPackages are Surface packages that only a workload's Setup runs,
 // never its Op: store-checkpoint-write's Setup creates and starts the
-// checkpointer, which then runs on its own goroutine beside the operations;
-// the Op commits through store/txn and store/wal and never calls it.
-var setupOnlyPackages = []string{"store/checkpoint"}
+// checkpointer, which then runs on its own goroutine beside the operations.
+// graph/adjlist and store/txn serve the opening and the loading of a store.
+var setupOnlyPackages = []string{"graph/adjlist", "store/checkpoint", "store/txn"}
 
 // without returns pkgs minus drop, as a new slice.
 func without(pkgs, drop []string) []string {

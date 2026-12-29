@@ -68,7 +68,7 @@ func snapshotRedo(m *snapshot.Manifest) (int64, bool) {
 // (docs/design-wal-v2.md §4.3 and §4.6): the snapshot's store id against the
 // control file, R against F, and the missing-snapshot rule. markerPresent
 // reports the legacy prefix-truncation marker.
-func checkSnapshotReachesWAL(ctl wal.Control, haveManifest bool, m *snapshot.Manifest, markerPresent bool) error {
+func checkSnapshotReachesWAL(ctl wal.Control, haveManifest bool, m *snapshot.Manifest, markerPresent bool) error { //nolint:gocritic // hugeParam: read once per open
 	f := ctl.OldestRetainedPos
 	if !haveManifest {
 		if f != 0 || ctl.Flags&wal.ControlPrefixTruncated != 0 || markerPresent {

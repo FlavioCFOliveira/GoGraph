@@ -23,9 +23,12 @@ const (
 	// lazyListReduceAllocBound is the allocation bound of
 	// [TestLazyNodeList_ReduceAllocationBound], per collected contract.
 	lazyListReduceAllocBound = 20.0
-	lazyListContracts        = 1200
-	lazyListDistricts        = 6
-	lazyListMunicipalities   = 30
+	// lazyListContracts is the size the benchmarks measure; lazyListFew is enough for a
+	// test of the values, in lists of 20 (rmp #3623).
+	lazyListContracts      = 1200
+	lazyListFew            = 120
+	lazyListDistricts      = 6
+	lazyListMunicipalities = 30
 	// lazyListFillerProps is the number of properties a contract carries besides
 	// key and price, so a whole contract costs what a Portal BASE one does.
 	lazyListFillerProps = 14
@@ -56,10 +59,10 @@ WITH d, collect(c) AS cs
 RETURN d.key AS district, cs
 ORDER BY district`
 
-// lazyListGraph builds the fixture. Contract i is executed in municipality
+// lazyListGraph builds the fixture, with the given number of contracts. Contract i is executed in municipality
 // i % lazyListMunicipalities when i is even and in district i % lazyListDistricts
 // otherwise; municipality m is part of district m % lazyListDistricts.
-func lazyListGraph(tb testing.TB) *lpg.Graph[string, float64] {
+func lazyListGraph(tb testing.TB, contracts int) *lpg.Graph[string, float64] {
 	tb.Helper()
 	g := lpgtest.StringFloat64(tb)
 	tb.Cleanup(func() { _ = g.Close() })
@@ -85,7 +88,7 @@ func lazyListGraph(tb testing.TB) *lpg.Graph[string, float64] {
 		node(k, "Municipality", map[string]lpg.PropertyValue{"key": lpg.StringValue(fmt.Sprintf("M%02d", i))})
 		must(g.AddEdgeLabeled(k, fmt.Sprintf("d%d", i%lazyListDistricts), 1, "PART_OF"))
 	}
-	for i := range lazyListContracts {
+	for i := range contracts {
 		k := fmt.Sprintf("c%d", i)
 		props := map[string]lpg.PropertyValue{
 			"key":   lpg.StringValue(fmt.Sprintf("C%05d", i)),
@@ -122,10 +125,6 @@ func drainLazyList(tb testing.TB, e *Engine, q string) int {
 	return n
 }
 
-// lazyListDirect is the number of contracts executed directly in a district:
-// the odd ones.
-const lazyListDirect = lazyListContracts / 2
-
 // TestLazyNodeList_ReduceAllocationBound pins that a collected list read
 // through reduce() builds no whole contract. Allocations per collected contract,
 // measured on this fixture (darwin/arm64): 46.22 before (afbc988e), 8.23
@@ -133,12 +132,14 @@ const lazyListDirect = lazyListContracts / 2
 // property map of 16 boxed values, so a regression back to whole nodes exceeds
 // the bound by far.
 func TestLazyNodeList_ReduceAllocationBound(t *testing.T) {
-	e := NewEngine(lazyListGraph(t))
+	const contracts = 400
+	const direct = contracts / 2 // those executed directly in a district: the odd ones
+	e := NewEngine(lazyListGraph(t, contracts))
 	// Odd contracts sit in the odd districts.
 	if rows := drainLazyList(t, e, lazyListReduce); rows != lazyListDistricts/2 {
 		t.Fatalf("returned %d rows, want %d", rows, lazyListDistricts/2)
 	}
-	perContract := testing.AllocsPerRun(3, func() { drainLazyList(t, e, lazyListReduce) }) / lazyListDirect
+	perContract := testing.AllocsPerRun(3, func() { drainLazyList(t, e, lazyListReduce) }) / direct
 	t.Logf("collect + reduce: %.2f allocs per contract", perContract)
 	const bound = lazyListReduceAllocBound
 	if perContract > bound {
@@ -149,7 +150,7 @@ func TestLazyNodeList_ReduceAllocationBound(t *testing.T) {
 // BenchmarkLazyNodeList measures the collect + reduce shape, Q032 verbatim, and
 // a collect + RETURN shape, whose every element is observed.
 func BenchmarkLazyNodeList(b *testing.B) {
-	e := NewEngine(lazyListGraph(b))
+	e := NewEngine(lazyListGraph(b, lazyListContracts))
 	for _, bc := range []struct{ name, q string }{
 		{"Reduce", lazyListReduce},
 		{"Q032", lazyListQ032},

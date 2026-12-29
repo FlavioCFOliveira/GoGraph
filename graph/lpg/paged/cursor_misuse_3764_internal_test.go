@@ -40,7 +40,7 @@ func TestAbsentRelationshipLookups(t *testing.T) {
 		t.Errorf("DeleteRel = %v, want ErrRelNotFound", err)
 	}
 	con := &index.Constraint{Entity: index.EntityRel, Kind: index.ConstraintUnique}
-	if _, has, err := newLPGTx(tx).constrainedValue(ctx, tx.Snapshot(), con, absent); has || err != nil {
+	if _, has, err := tx.constrainedValue(ctx, tx.Snapshot(), con, absent); has || err != nil {
 		t.Errorf("constrainedValue = %t, %v; want false, nil", has, err)
 	}
 }

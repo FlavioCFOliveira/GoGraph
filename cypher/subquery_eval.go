@@ -50,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	lpg "github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // subqueryEvaluator implements [expr.SubqueryEvaluator] by compiling each
@@ -125,6 +126,13 @@ type subqueryEvaluator struct {
 	// forgets to bind degrades to the pre-#2507 behaviour — an unresolvable
 	// subquery predicate — rather than panicking mid-query.
 	outer *buildOpts
+
+	// stmtLimit is the resolved [EngineOptions.MaxStatementMemory], 0 without one, and
+	// stmtPool the engine's statement memory pool, nil when it tracks nothing.
+	stmtLimit int64
+	stmtPool  *memtrack.Pool
+	// maxRegexSize is the resolved [EngineOptions.MaxRegexSize].
+	maxRegexSize int
 }
 
 // bind attaches the enclosing query's parameter map and build options to the
@@ -359,26 +367,36 @@ func collectItemLimit(maxItems int) int {
 // it emits to out. A compiled COLLECT body always ends in a projection onto its
 // one declared column, so that column is the row's first.
 func (e *subqueryEvaluator) collectAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext, out expr.ListValue, limit int) (expr.ListValue, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return nil, err
 	}
+	var nested expr.NestedElements
+	mem := newListMemory(ctx, e)
+	defer mem.close()
 	for {
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close() // the drive's own error is the one reported
 			return nil, fmt.Errorf("COLLECT inner drive: %w", err)
 		}
 		if !ok {
+			ended = true
 			return out, nil
 		}
 		if limit > 0 && len(out) >= limit {
-			_ = cs.op.Close() // the budget error is the one reported
 			return nil, funcs.ErrCollectItemsExceeded
 		}
 		v := expr.Null
 		if len(r) > 0 && r[0] != nil {
 			v = r[0]
+		}
+		if nested.Exceed(v, limit) {
+			return nil, funcs.ErrCollectItemsExceeded
+		}
+		if err := mem.add(v); err != nil {
+			return nil, err
 		}
 		out = append(out, v)
 	}
@@ -487,9 +505,16 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 	// register under argByTag below so the physical builder routes the seed
 	// instance to the IR leaf.
 	tag := ir.NextArgTag()
-	innerPlan, err := ir.TranslateSubquery(innerAST, outerVars, tag)
+	translate := ir.TranslateSubquery
+	if e.outer != nil && e.outer.deleteNodeVars != nil {
+		translate = ir.TranslateSubqueryAfterDelete
+	}
+	innerPlan, err := translate(innerAST, outerVars, tag)
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
+	}
+	if err := e.admitPlan(innerPlan, len(outerVars)); err != nil {
+		return nil, err
 	}
 	var cs *compiledSubquery
 	switch innerPlan.(type) {
@@ -502,6 +527,22 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 		return nil, err
 	}
 	return cs, nil
+}
+
+// admitPlan charges the memory the plan of a subquery holds for its length to the
+// statement, once: the pipeline is reused for every row.
+func (e *subqueryEvaluator) admitPlan(plan ir.LogicalPlan, outerWidth int) error {
+	bytes := planMemory(plan, outerWidth)
+	if bytes < planMemoryAccounted {
+		return nil
+	}
+	if err := checkPlanMemory(bytes, planMemoryLimit(e.stmtLimit)); err != nil {
+		return err
+	}
+	if e.outer == nil {
+		return nil
+	}
+	return chargePlan(e.outer.queryCtx, bytes)
 }
 
 // fits reports whether the pipeline, compiled for another row, serves row. A variable
@@ -528,7 +569,7 @@ func (cs *compiledSubquery) fits(row expr.RowContext) bool {
 func seedValue(v expr.Value, scalar bool) expr.Value {
 	switch t := v.(type) {
 	case expr.NodeValue:
-		if scalar {
+		if scalar || t.Deleted { // the id of a deleted node resolves to nothing
 			return t
 		}
 	case expr.RelationshipValue:
@@ -649,7 +690,7 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 	if combine && distinct {
 		op := out.branches[0].op
 		for _, b := range out.branches[1:] {
-			op = exec.NewUnion(op, b.op, 0)
+			op = exec.NewUnion(op, b.op, 0).WithByteBudget(resultByteBudget(e.outer.forSubquery()))
 		}
 		out.op = op
 	}
@@ -674,29 +715,33 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 // goroutines — are never built inside a subquery: [buildOpts.forSubquery] leaves
 // every parallel field at zero, as a safety requirement of its own. Every other
 // operator's Close only drops references, and the pipeline becomes garbage with
-// the per-execution evaluator. A drive that fails still Closes its pipeline, as
-// before, because the statement is abandoned.
+// the per-execution evaluator. A drive that fails, by an error or a panic,
+// still Closes its pipeline, because the statement is abandoned.
 
 // driveOne seeds the inner argument and pulls at most one row, returning
 // (true, nil) when one was produced and (false, nil) when the inner plan was
 // empty. A short-circuited drive leaves operator state behind, which the next
 // drive's Init resets.
 func (e *subqueryEvaluator) driveOne(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (bool, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return false, err
 	}
 	var dummy exec.Row
 	ok, err := cs.op.Next(&dummy)
 	if err != nil {
-		_ = cs.op.Close() // the drive's own error is the one reported
 		return false, fmt.Errorf("EXISTS inner drive: %w", err)
 	}
+	ended = true
 	return ok, nil
 }
 
 // driveAll drives the inner plan to completion and counts the rows it
 // emitted.
 func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, row expr.RowContext) (int64, error) {
+	ended := false
+	defer closeUnlessEnded(cs.op, &ended)
 	if err := e.prepareDrive(ctx, cs, row); err != nil {
 		return 0, err
 	}
@@ -705,7 +750,6 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		var r exec.Row
 		ok, err := cs.op.Next(&r)
 		if err != nil {
-			_ = cs.op.Close() // the drive's own error is the one reported
 			return 0, fmt.Errorf("COUNT inner drive: %w", err)
 		}
 		if !ok {
@@ -713,6 +757,7 @@ func (e *subqueryEvaluator) driveAll(ctx context.Context, cs *compiledSubquery, 
 		}
 		count++
 	}
+	ended = true
 	return count, nil
 }
 

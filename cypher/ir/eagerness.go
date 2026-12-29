@@ -41,7 +41,9 @@ package ir
 //     writes on another row ([translator.updatesMeet], rmp #3893). CIP2015-10-27: a
 //     clause sees the graph as the one before it left it, so of two clauses that set
 //     one property the later one wins, whatever the rows. The body of a FOREACH is
-//     run for one element after the other, and its clauses are not separated so.
+//     run for one element after the other, and its clauses are not separated so;
+//   - between a value of an updating clause that holds a subquery or a pattern and the
+//     writes of the same clause, when they conflict ([translator.takeValues], rmp #4139).
 //
 // Stable means "initialised once, and snapshotting at Init": the operators on
 // the plan's leftmost spine — the leaf scan or seek, Expand and VarLengthExpand
@@ -80,7 +82,7 @@ type readSet struct {
 	all      bool       // unknown read: conflicts with every write
 	anyProp  bool
 	anyLabel bool
-	// entity is set when an expression names a variable: whatever it reads of a
+	// entity is set when an expression or a pattern names a variable: whatever it reads of a
 	// node or relationship — its id, its type, its identity — is gone once the
 	// entity is deleted, so it conflicts with a delete and with nothing else
 	// (rmp #3782).
@@ -350,9 +352,10 @@ func conflicts(r *readSet, w *writeSet) bool {
 			}
 		}
 	}
-	for typ := range w.rels {
+	if len(w.rels) > 0 {
+		_, anyType := w.rels[""]
 		for _, admit := range r.rels.lists {
-			if len(admit) == 0 || typ == "" || slices.Contains(admit, typ) {
+			if len(admit) == 0 || anyType || slices.ContainsFunc(admit, func(typ string) bool { return has(w.rels, typ) }) {
 				return true
 			}
 		}
@@ -373,21 +376,35 @@ func conflicts(r *readSet, w *writeSet) bool {
 			return true
 		}
 		for l := range w.labels {
-			if _, ok := r.labels[l]; ok {
+			if has(r.labels, l) {
 				return true
 			}
-			for _, need := range r.nodes.lists {
-				if slices.Contains(need, l) {
-					return true
-				}
+		}
+		for _, need := range r.nodes.lists {
+			if slices.ContainsFunc(need, func(l string) bool { return has(w.labels, l) }) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
+// has reports whether name is in set.
+func has(set map[string]struct{}, name string) bool {
+	_, ok := set[name]
+	return ok
+}
+
 // subset reports whether every element of a is in b.
 func subset(a, b []string) bool {
+	const few = 12 // up to here a scan of b costs less than a map
+	if min(len(a), len(b)) > few {
+		set := make(map[string]struct{}, len(b))
+		for _, x := range b {
+			set[x] = struct{}{}
+		}
+		return !slices.ContainsFunc(a, func(x string) bool { return !has(set, x) })
+	}
 	for _, x := range a {
 		if !slices.Contains(b, x) {
 			return false
@@ -414,10 +431,50 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 		}
 	}
 	w := clauseWrites(uc, bound)
+	if deletesVariables(uc) {
+		// DELETE clauses that follow one another take each row through all of them before
+		// the first looks for relationships that are left, so what separates any of them
+		// from the reads below stands below them all (rmp #4139).
+		for _, same := range t.sameDelete {
+			addClauseWrites(same, bound.has, &w)
+		}
+	}
 	if t.writeAfterReads(&w, child) || t.updatesMeet(uc, &w, child) {
 		return NewEager(child)
 	}
 	return child
+}
+
+// deletesVariables reports whether uc is a DELETE or a DETACH DELETE of plain variables.
+func deletesVariables(uc ast.UpdatingClause) bool {
+	var targets []ast.Expression
+	switch x := uc.(type) {
+	case *ast.Delete:
+		targets = x.Expressions
+	case *ast.DetachDelete:
+		targets = x.Expressions
+	default:
+		return false
+	}
+	return !slices.ContainsFunc(targets, func(e ast.Expression) bool { return targetName(e) == "" })
+}
+
+// deletesFrom returns the clauses that [deletesVariables] accepts from clauses[i] up to the
+// first that it does not. It returns nil when it accepts the one before clauses[i]: the first
+// of them has answered for all.
+func deletesFrom[C any](clauses []C, i int, updating func(C) ast.UpdatingClause) []ast.UpdatingClause {
+	if i > 0 && deletesVariables(updating(clauses[i-1])) {
+		return nil
+	}
+	var out []ast.UpdatingClause
+	for _, c := range clauses[i:] {
+		uc := updating(c)
+		if !deletesVariables(uc) {
+			break
+		}
+		out = append(out, uc)
+	}
+	return out
 }
 
 // updatesMeet reports whether the updating clause uc, which writes w, can read or write
@@ -948,6 +1005,8 @@ func (t *translator) pendingWrites(p LogicalPlan, spine bool, w *writeSet) {
 	case *Foreach:
 		t.pendingWrites(n.Outer, spine, w)
 		t.pendingWrites(n.Inner, false, w)
+	case *MergeActions:
+		t.pendingWrites(n.Merge, spine, w) // the footprint of the MERGE holds its items
 	default:
 		for _, c := range p.Children() {
 			t.pendingWrites(c, spine, w)
@@ -1037,6 +1096,8 @@ func spineBelow(p LogicalPlan) LogicalPlan {
 		return n.Outer
 	case *RollUpApply:
 		return n.Outer
+	case *MergeActions:
+		return n.Merge
 	}
 	if ch := p.Children(); len(ch) > 0 {
 		return ch[0]
@@ -1189,6 +1250,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 		t.unstableReads(n.Outer, spine, acc)
 		t.unstableReads(n.Inner, false, acc)
 		return false
+	case *MergeActions:
+		t.unstableReads(n.Merge, spine, acc) // the footprint of the MERGE holds its items
+		return false
 	case *SubqueryExists:
 		t.unstableReads(n.Inner, false, acc)
 		return false
@@ -1226,6 +1290,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 			t.unstableReads(c, spine, acc)
 		}
 		return false
+	}
+	if sel, ok := p.(*Selection); ok && sel.BoundNode != "" {
+		acc.reads.entity = true // asks whether the node exists now ([boundNode])
 	}
 	inSeg := false
 	for _, c := range p.Children() {
@@ -1394,7 +1461,7 @@ func readReceiver(n ast.Node) ast.Expression {
 
 // nodeReads accumulates into r the reads of the single node n (not of its
 // children, which ast.Walk visits separately). A node pattern whose variable is
-// in bound (nil for none) reads no node set, only its labels and keys.
+// in bound (nil for none) reads no node set, only its labels and keys, and whether it exists.
 func nodeReads(n ast.Node, bound func(string) bool, r *readSet) {
 	switch x := n.(type) {
 	case *ast.Property:
@@ -1429,6 +1496,7 @@ func nodeReads(n ast.Node, bound func(string) bool, r *readSet) {
 		if x.Variable != nil && bound != nil && bound(*x.Variable) {
 			r.addLabels(x.Labels)
 			mapKeyReads(x.Properties, r)
+			r.entity = true // a deleted node is not found
 			return
 		}
 		r.nodes.add(x.Labels)
@@ -1533,40 +1601,53 @@ func patternReads(e ast.Expression, bound func(string) bool, r *readSet) {
 // CALL subquery sees the variables its importing WITH names and no others, and a later
 // WITH of its body drops those it does not keep: a name used after that is another
 // variable (rmp #3902). An EXISTS, COUNT or COLLECT subquery sees them all.
+//
+// It visits n once, however deep the subqueries nest (rmp #4007).
 func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
-	var other map[string]struct{}
-	for x := range ast.Walk(n) {
-		cs, ok := x.(*ast.CallSubquery)
-		if !ok {
-			continue
+	var (
+		other  map[string]struct{}
+		bodies map[ast.Node]map[string]struct{} // the names that pass through each body not left yet
+		open   []map[string]struct{}            // of the bodies around the node visited, those that pass through all
+	)
+	ast.WalkScopes(n, func(x ast.Node) bool {
+		if cs, ok := x.(*ast.CallSubquery); ok {
+			for _, b := range ast.QueryBranches(cs.Query) {
+				if bodies == nil {
+					bodies = make(map[ast.Node]map[string]struct{})
+				}
+				through := namesThrough(b)
+				set := make(map[string]struct{}, len(through))
+				for _, name := range through {
+					set[name] = struct{}{}
+				}
+				bodies[b] = set
+			}
+			return true
 		}
-		for _, b := range ast.QueryBranches(cs.Query) {
-			importing, kept := ast.ImportingWith(b)
-			drop := func(w *ast.With) {
-				if w == importing || w.Projection == nil || w.Projection.All {
-					return
-				}
-				kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool {
-					return !slices.ContainsFunc(w.Projection.Items, func(it *ast.ProjectionItem) bool {
-						return projectionColumnName(it) == name && targetName(it.Expr) == name
-					})
-				})
-			}
-			for _, rc := range b.ReadingClauses {
-				if w, isWith := rc.(*ast.With); isWith {
-					drop(w)
+		if kept, ok := bodies[x]; ok {
+			if len(open) > 0 {
+				around := open[len(open)-1]
+				for name := range kept {
+					if !has(around, name) {
+						delete(kept, name)
+					}
 				}
 			}
-			for _, w := range b.With {
-				drop(w)
-			}
-			for name := range mentionedNames(b) {
-				if !slices.Contains(kept, name) {
-					other = withName(other, name)
-				}
+			open = append(open, kept)
+			return true
+		}
+		if len(open) > 0 {
+			if name := mentionedName(x); name != nil && !has(open[len(open)-1], *name) {
+				other = withName(other, *name)
 			}
 		}
-	}
+		return true
+	}, func(x ast.Node) {
+		if _, ok := bodies[x]; ok {
+			open = open[:len(open)-1]
+			delete(bodies, x)
+		}
+	})
 	if other == nil {
 		return bound
 	}
@@ -1574,6 +1655,33 @@ func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
 		_, isOther := other[name]
 		return !isOther && bound(name)
 	}
+}
+
+// namesThrough returns the variables that a CALL subquery with body b takes from its
+// importing WITH and that no later WITH of b drops.
+func namesThrough(b *ast.SingleQuery) []string {
+	importing, kept := ast.ImportingWith(b)
+	drop := func(w *ast.With) {
+		if w == importing || w.Projection == nil || w.Projection.All {
+			return
+		}
+		same := make(map[string]struct{}, len(w.Projection.Items))
+		for _, it := range w.Projection.Items {
+			if name := projectionColumnName(it); targetName(it.Expr) == name {
+				same[name] = struct{}{}
+			}
+		}
+		kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool { return !has(same, name) })
+	}
+	for _, rc := range b.ReadingClauses {
+		if w, isWith := rc.(*ast.With); isWith {
+			drop(w)
+		}
+	}
+	for _, w := range b.OtherWith() {
+		drop(w)
+	}
+	return kept
 }
 
 // collectReads accumulates every read under n.
@@ -1647,12 +1755,17 @@ func addClauseWrites(c ast.Node, bound func(string) bool, w *writeSet) {
 // re-references it counts as creating a node. The targets are variables of the scope
 // around the CALL.
 func subqueryWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
+	return bodyWrites(cs, boundIn(cs, bound))
+}
+
+// bodyWrites is [subqueryWrites] for a bound that already leaves out the other variables
+// under cs, the subqueries inside it included.
+func bodyWrites(cs *ast.CallSubquery, bound func(string) bool) writeSet {
 	var w writeSet
-	bound = boundIn(cs, bound)
 	for _, b := range ast.QueryBranches(cs.Query) {
 		for _, rc := range b.ReadingClauses {
 			if inner, ok := rc.(*ast.CallSubquery); ok {
-				sw := subqueryWrites(inner, bound)
+				sw := bodyWrites(inner, bound)
 				w.merge(&sw)
 			}
 		}

@@ -47,7 +47,7 @@ func typeCases3914(t *testing.T, file, fn string) []string {
 // Every operator of cypher/ir has a case in nodeVarsBoundBy: one without would give
 // wrong data without an error (rmp #3914).
 func TestNodeBindingCoversEveryOperator_3914(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	files, err := filepath.Glob("ir/*.go")
 	if err != nil {
 		t.Fatal(err)

@@ -12,8 +12,11 @@ type Config struct {
 	// weight encoding is none. It must agree with a nil weight codec.
 	Weightless bool
 	// PageCacheBytes is the page-cache arena in bytes, fixed at open and
-	// rounded down to whole pages; zero selects the paged engine's default
-	// (64 MiB); at least 64 pages.
+	// rounded down to whole pages; at least 64 pages. Zero selects a quarter
+	// of the host's memory, or of the container's limit, at least 64 MiB and
+	// at most 4 GiB for each graph; with a MemoryBudgetBytes, and in a race
+	// build, 64 MiB. The system gives the memory as the graph uses it. A
+	// larger graph writes pages to its temporary directory.
 	PageCacheBytes int64
 	// MemoryBudgetBytes is the one memory budget in bytes (D17a): the arena
 	// plus the remainder shared by query memory and RAM metadata. Zero tracks

@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -70,7 +71,12 @@ type Source struct {
 	prop *kernel.PropertyCursor
 
 	labelIDs []uint32
-	reads    int
+
+	relType    string // the name of relTypeTok, when relTypeOK
+	relTypeTok uint32
+	relTypeOK  bool
+
+	reads int
 }
 
 // Open pins a read snapshot of g at its newest committed state and returns
@@ -146,7 +152,8 @@ func (s *Source) Nodes(ctx context.Context) *NodeScan {
 
 // HasRels reports whether node has any relationship, in either direction, at
 // the snapshot.
-func (s *Source) HasRels(ctx context.Context, node uint64) (bool, error) {
+func (s *Source) HasRels(ctx context.Context, node uint64) (_ bool, err error) {
+	defer func() { err = storeerr.Map(err) }()
 	s.trav.Init(ctx, s.snap, node, record.Both, nil)
 	if s.trav.Next() {
 		return true, nil
@@ -154,13 +161,37 @@ func (s *Source) HasRels(ctx context.Context, node uint64) (bool, error) {
 	return false, s.trav.Err()
 }
 
-// OutRels calls fn with the key and weight of every out-relationship of node
+// Rel is one relationship that [Source.OutRels] visits. It is valid during the call only. It is NOT
+// safe for concurrent use.
+type Rel struct {
+	s *Source
+	// Dst is the key of the target node.
+	Dst string
+	// Type is the name of the relationship type, empty for a relationship without one.
+	Type string
+	// Weight is the weight, 0 in a store without weights.
+	Weight int64
+}
+
+// Props appends the properties of the relationship to dst[:0] in ascending byte order of
+// their names and returns the slice.
+func (r *Rel) Props(ctx context.Context, dst []Prop) (_ []Prop, err error) {
+	defer func() { err = storeerr.Map(err) }()
+	if err := r.s.trav.Properties(r.s.prop); err != nil {
+		return dst[:0], err
+	}
+	return r.s.readProps(ctx, dst)
+}
+
+// OutRels calls fn with every out-relationship of node
 // at the snapshot (self-loops once), in the kernel traversal order: type,
 // then the OUT segment before the LOOP segment (self-loops last), then
 // neighbour id, then relationship id. It stops at fn's first error and
 // returns it; a neighbour without a user key fails with [ErrUnkeyedNode].
-func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w int64) error) error {
+func (s *Source) OutRels(ctx context.Context, node uint64, fn func(r *Rel) error) (err error) {
+	defer func() { err = storeerr.Map(err) }()
 	s.trav.Init(ctx, s.snap, node, record.Outgoing, nil)
+	r := Rel{s: s}
 	for s.trav.Next() {
 		if err := s.tick(ctx); err != nil {
 			return err
@@ -172,15 +203,60 @@ func (s *Source) OutRels(ctx context.Context, node uint64, fn func(dst string, w
 		if !keyed {
 			return fmt.Errorf("%w: node id %d", ErrUnkeyedNode, s.trav.Target())
 		}
-		w, err := s.weightOf(ctx)
-		if err != nil {
+		if r.Type, err = s.typeName(ctx, s.trav.Type()); err != nil {
 			return err
 		}
-		if err := fn(dst, w); err != nil {
+		if r.Weight, err = s.weightOf(ctx); err != nil {
+			return err
+		}
+		r.Dst = dst
+		if err := fn(&r); err != nil {
 			return err
 		}
 	}
 	return s.trav.Err()
+}
+
+// typeName returns the name of the relationship type tok. The relationships of a node
+// come by type, so one name is kept.
+func (s *Source) typeName(ctx context.Context, tok uint32) (string, error) {
+	if s.relTypeOK && s.relTypeTok == tok {
+		return s.relType, nil
+	}
+	name, ok, err := s.tokens.Resolve(ctx, record.TokenRelType, tok)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("graph/io: relationship-type token %d has no name", tok)
+	}
+	s.relTypeTok, s.relType, s.relTypeOK = tok, name, true
+	return name, nil
+}
+
+// readProps appends the properties under the property cursor to dst[:0], by name.
+func (s *Source) readProps(ctx context.Context, dst []Prop) ([]Prop, error) {
+	dst = dst[:0]
+	pc := s.prop
+	for pc.Next() {
+		name, ok, err := s.tokens.Resolve(ctx, record.TokenPropKey, pc.Key())
+		if err != nil {
+			return dst, err
+		}
+		if !ok {
+			return dst, fmt.Errorf("graph/io: property-key token %d has no name", pc.Key())
+		}
+		v, err := pc.Value()
+		if err != nil {
+			return dst, err
+		}
+		dst = append(dst, Prop{Key: name, Value: v})
+	}
+	if err := pc.Err(); err != nil {
+		return dst, err
+	}
+	slices.SortFunc(dst, func(a, b Prop) int { return cmp.Compare(a.Key, b.Key) })
+	return dst, nil
 }
 
 // weightOf decodes the weight of the traversal cursor's relationship with the
@@ -249,7 +325,7 @@ func (n *NodeScan) Next(ctx context.Context) bool {
 }
 
 // Err returns the error that ended the scan, or nil.
-func (n *NodeScan) Err() error { return n.err }
+func (n *NodeScan) Err() error { return storeerr.Map(n.err) }
 
 // ID returns the current node's id.
 func (n *NodeScan) ID() uint64 { return n.cur.ID() }
@@ -267,7 +343,8 @@ func (n *NodeScan) Close() {
 
 // Labels appends the current node's label names to dst[:0] in ascending
 // byte order and returns the slice.
-func (n *NodeScan) Labels(ctx context.Context, dst []string) ([]string, error) {
+func (n *NodeScan) Labels(ctx context.Context, dst []string) (_ []string, err error) {
+	defer func() { err = storeerr.Map(err) }()
 	dst = dst[:0]
 	ids, err := n.cur.Labels(n.s.labelIDs[:0])
 	n.s.labelIDs = ids
@@ -290,29 +367,10 @@ func (n *NodeScan) Labels(ctx context.Context, dst []string) ([]string, error) {
 
 // Props appends the current node's properties to dst[:0] in ascending byte
 // order of their key names and returns the slice.
-func (n *NodeScan) Props(ctx context.Context, dst []Prop) ([]Prop, error) {
-	dst = dst[:0]
-	pc := n.s.prop
-	if err := n.cur.Properties(pc); err != nil {
-		return dst, err
+func (n *NodeScan) Props(ctx context.Context, dst []Prop) (_ []Prop, err error) {
+	defer func() { err = storeerr.Map(err) }()
+	if err := n.cur.Properties(n.s.prop); err != nil {
+		return dst[:0], err
 	}
-	for pc.Next() {
-		name, ok, err := n.s.tokens.Resolve(ctx, record.TokenPropKey, pc.Key())
-		if err != nil {
-			return dst, err
-		}
-		if !ok {
-			return dst, fmt.Errorf("graph/io: property-key token %d has no name", pc.Key())
-		}
-		v, err := pc.Value()
-		if err != nil {
-			return dst, err
-		}
-		dst = append(dst, Prop{Key: name, Value: v})
-	}
-	if err := pc.Err(); err != nil {
-		return dst, err
-	}
-	slices.SortFunc(dst, func(a, b Prop) int { return cmp.Compare(a.Key, b.Key) })
-	return dst, nil
+	return n.s.readProps(ctx, dst)
 }

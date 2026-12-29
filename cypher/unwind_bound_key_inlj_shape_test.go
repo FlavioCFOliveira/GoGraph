@@ -251,6 +251,7 @@ func TestUnwindBoundKey_ProbeCanObserveTheSeekFiring(t *testing.T) {
 // TestUnwindBoundKey_IRShapeOfBothSpellings records the exact IR each spelling
 // produces, and is the case that answers #2813's central question.
 func TestUnwindBoundKey_IRShapeOfBothSpellings(t *testing.T) {
+	t.Parallel()
 	const (
 		n   = 400
 		b   = 20
@@ -292,6 +293,10 @@ func TestUnwindBoundKey_IRShapeOfBothSpellings(t *testing.T) {
 // against the counter over the whole B×N grid, so the attribution the walk gives
 // is never trusted on its own.
 func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	const mod = 20
 	// soak marks a cell that runs only in the soak layer.
 	type cell struct {
@@ -311,6 +316,9 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 		{2000, 1, false}, {2000, 20, false}, {2000, 2000, false},
 		{2000, 200000, true},
 	}
+	// One indexed graph per population, which the statements only read; every cell has an
+	// engine of its own, so no cached plan decides for another.
+	graphs := map[int]*lpg.Graph[string, float64]{}
 	for _, spelling := range []struct {
 		name  string
 		query string
@@ -319,17 +327,21 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 		{"inline", inljCountInline},
 	} {
 		for _, c := range cells {
-			t.Run(fmt.Sprintf("%s/N=%d/B=%d", spelling.name, c.n, c.b), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/N=%d/B=%d", spelling.name, c.n, c.b), func(st *testing.T) {
 				if c.soak {
-					testlayers.RequireSoak(t)
+					testlayers.RequireSoak(st)
 				}
-				eng := inljFixture(t, c.n, mod)
-				seek, hash := inljObserve(t, eng, spelling.query, inljAnyParams(c.b, mod))
-				stage := inljTriggerStage(inljLowerPlan(t, spelling.query), inljParams(c.b, mod), c.n)
-				t.Logf("N=%d B=%d spelling=%s: seek=%v hash=%v stage=%q",
+				if graphs[c.n] == nil {
+					graphs[c.n] = inljFixtureGraph(t, c.n, mod) // closed with the whole test
+					mustCreateIndex(t, NewEngine(graphs[c.n]))
+				}
+				eng := NewEngine(graphs[c.n])
+				seek, hash := inljObserve(st, eng, spelling.query, inljAnyParams(c.b, mod))
+				stage := inljTriggerStage(inljLowerPlan(st, spelling.query), inljParams(c.b, mod), c.n)
+				st.Logf("N=%d B=%d spelling=%s: seek=%v hash=%v stage=%q",
 					c.n, c.b, spelling.name, seek, hash, stage)
 				if wantSeek := stage == "admitted"; seek != wantSeek {
-					t.Errorf("counter says seek=%v but the stage walk says %q (want seek=%v). "+
+					st.Errorf("counter says seek=%v but the stage walk says %q (want seek=%v). "+
 						"The walk models tryBuildIndexNestedLoopJoin; a disagreement means it has "+
 						"drifted and its attribution cannot be trusted", seek, stage, wantSeek)
 				}
@@ -342,6 +354,7 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 // behaves as it does, by recording the AST kind of each side of the predicate the
 // two spellings produce. It is the detail #2813 asks to be recorded exactly.
 func TestUnwindBoundKey_InlinePropertyMapKeyShape(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ name, query string }{
 		{"where", inljQueryWhere},
 		{"inline", inljQueryInline},
@@ -515,6 +528,7 @@ func inljFixtureKeyed(t *testing.T, n, mod int, stringKey bool) *Engine {
 // This is a pure function of two integers, so exercising it directly IS the
 // measurement; no fixture can make it more true.
 func TestUnwindBoundKey_CostGateCannotDeclineBelow32768(t *testing.T) {
+	t.Parallel()
 	// 2^indexSeekLevelsPerHashRow is the first population at which log₂N reaches
 	// the constant. Derived from the constant rather than written as 32768, so the
 	// case follows the constant if it is ever recalibrated.

@@ -22,7 +22,6 @@ type AssertingSource[W any] struct {
 	outCalls, inCalls, hasCalls int
 	arcs                        int
 	open                        bool
-	gen                         uint64 // generation of the newest Out or In call
 	misuse                      []string
 
 	cancelAt int
@@ -61,14 +60,9 @@ func (a *AssertingSource[W]) Err() error { return a.src.Err() }
 
 // wrap returns seq, recording misuse and counting arcs as it is ranged.
 func (a *AssertingSource[W]) wrap(op string, node graph.NodeID, seq iter.Seq[search.Arc[W]]) iter.Seq[search.Arc[W]] {
-	if a.open {
-		a.misuse = append(a.misuse, fmt.Sprintf("%s(%d) started while an iteration is open", op, node))
-	}
-	a.gen++
-	gen := a.gen
 	return func(yield func(search.Arc[W]) bool) {
-		if gen != a.gen {
-			a.misuse = append(a.misuse, fmt.Sprintf("stale %s(%d) sequence ranged after a newer Out or In call", op, node))
+		if a.open {
+			a.misuse = append(a.misuse, fmt.Sprintf("%s(%d) started while an iteration is open", op, node))
 		}
 		nested := a.open
 		a.open = true

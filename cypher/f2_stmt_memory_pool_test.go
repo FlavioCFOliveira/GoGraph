@@ -21,6 +21,7 @@ import (
 )
 
 func TestF2StatementPoolFollowsTheStoreBudget(t *testing.T) {
+	t.Parallel()
 	const budget = 8 << 20
 	cases := []struct {
 		name         string

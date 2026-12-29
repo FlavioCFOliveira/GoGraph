@@ -16,7 +16,7 @@ import (
 )
 
 func TestDurationInDaysOnTheCalendar_3810(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const z = "[Europe/Stockholm]"
 	days := func(a, b string) string { return "duration.inDays(" + a + ", " + b + ")" }
 	dt := func(s string) string { return "datetime('" + s + z + "')" }
@@ -43,7 +43,7 @@ func TestDurationInDaysOnTheCalendar_3810(t *testing.T) {
 }
 
 func TestDateTimeKeepsTheInstant_3817(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const (
 		first   = "2018-10-28T02:30+02:00[Europe/Stockholm]"
 		second  = "2018-10-28T02:30+01:00[Europe/Stockholm]"

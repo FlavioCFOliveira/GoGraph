@@ -23,9 +23,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -328,6 +328,28 @@ func writes3968() []write3968 {
 		{name: "RemoveRelProperty", one: true, do: func(ctx context.Context, s *store3968, x tx) error {
 			_, err := x.RemoveRelProperty(ctx, s.rels[0], "w")
 			return err
+		}},
+		{name: "AddLabels", do: func(ctx context.Context, s *store3968, x tx) error {
+			_, err := x.AddLabels(ctx, s.id[1], []string{"M", "N", "O"})
+			return err
+		}},
+		{name: "RemoveLabels", do: func(ctx context.Context, s *store3968, x tx) error {
+			_, err := x.RemoveLabels(ctx, s.id[1], []string{"L", "M"})
+			return err
+		}},
+		{name: "EditNodeProperties", do: func(ctx context.Context, s *store3968, x tx) error {
+			_, _, err := x.EditNodeProperties(ctx, s.id[1], paged.PropEdit{Set: long, Replace: true})
+			return err
+		}},
+		{name: "SetNodeProperties", do: func(ctx context.Context, s *store3968, x tx) error {
+			return x.SetNodeProperties(ctx, s.id[1], long)
+		}},
+		{name: "EditRelProperties", do: func(ctx context.Context, s *store3968, x tx) error {
+			_, _, err := x.EditRelProperties(ctx, s.rels[0], paged.PropEdit{Set: long, Remove: []string{"w"}})
+			return err
+		}},
+		{name: "SetRelProperties", do: func(ctx context.Context, s *store3968, x tx) error {
+			return x.SetRelProperties(ctx, s.rels[0], long)
 		}},
 		{name: "CreateSchema", do: func(ctx context.Context, s *store3968, x tx) error {
 			l, err := s.g.Tokens().Create(s.t.Context(), record.TokenLabel, "L")

@@ -20,12 +20,13 @@ func checkScopeCases(t *testing.T, cases []scopeCase) {
 	checkCasesOn(t, droppedGraph, cases)
 }
 
-// checkCasesOn is [checkScopeCases] over the graph the statement graph creates.
+// checkCasesOn is [checkScopeCases] over the graph the statement graph creates. Each
+// case is a parallel subtest over a graph of its own.
 func checkCasesOn(t *testing.T, graph string, cases []scopeCase) {
 	t.Helper()
-	testfw.Begin(t)
 	for _, c := range cases {
 		t.Run(c.query, func(t *testing.T) {
+			t.Parallel()
 			eng := newEngine3040(t)
 			mustRun3040(t, eng, graph)
 			cols, rows, err := run3040(t, eng, c.query)
@@ -49,6 +50,7 @@ func checkCasesOn(t *testing.T, graph string, cases []scopeCase) {
 }
 
 func TestVariableLengthPathInScope_3832(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const p = "MATCH p = (:A)-[*1..1]->(:B) "
 	checkScopeCases(t, []scopeCase{
 		{query: p + "WITH * RETURN length(p)", want: "1"},
@@ -64,6 +66,7 @@ func TestVariableLengthPathInScope_3832(t *testing.T) {
 }
 
 func TestPathInWriteExpressions_3833(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const (
 		fixed = "MATCH p = (a:A)-->(b:B) "
 		star  = "MATCH p = (a:A)-[r*1..1]->(b:B) "
@@ -97,6 +100,7 @@ func TestPathInWriteExpressions_3833(t *testing.T) {
 }
 
 func TestNullMatchesNothing_3834(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const (
 		node = "OPTIONAL MATCH (a:None) "
 		rel  = "OPTIONAL MATCH ()-[r:None]->() "
@@ -138,6 +142,7 @@ func TestNullMatchesNothing_3834(t *testing.T) {
 }
 
 func TestWithWhereSubqueryReadsBothScopes_3835(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const a = "MATCH (a:A) WITH a.k AS k WHERE "
 	checkScopeCases(t, []scopeCase{
 		{query: a + "EXISTS { MATCH (a) WHERE a.k = k + 1 } RETURN count(*)", want: "0"},
@@ -158,6 +163,7 @@ func TestWithWhereSubqueryReadsBothScopes_3835(t *testing.T) {
 }
 
 func TestAliasKindInItsClause_3836(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const conflict = "VariableTypeConflict"
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (n) WITH n AS m WHERE ()-[m]->() RETURN count(*)", err: conflict},
@@ -171,6 +177,7 @@ func TestAliasKindInItsClause_3836(t *testing.T) {
 }
 
 func TestYieldHasType_3837(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const conflict = "VariableTypeConflict"
 	checkScopeCases(t, []scopeCase{
 		{query: "CALL db.labels() YIELD label MATCH (label) RETURN count(*)", err: conflict},
@@ -183,6 +190,7 @@ func TestYieldHasType_3837(t *testing.T) {
 }
 
 func TestItemsAfterStar_3838(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "CALL { MATCH (n:A) RETURN *, 1 AS y } RETURN y", want: "1"},
 		{query: "CALL { MATCH (n:A) RETURN *, 1 AS y UNION MATCH (n:B) RETURN *, 2 AS y } RETURN sum(n.k * 10 + y)", want: "33"},

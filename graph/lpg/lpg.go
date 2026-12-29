@@ -12,7 +12,9 @@ import (
 // commits when fn returns nil and is rolled back, leaving nothing, when fn
 // returns an error, calls [WriteTx.Abandon], or panics (the panic then
 // continues to the caller). fn's error is returned; otherwise the commit's
-// error is returned.
+// error is returned. When fn returns nil after a write that failed half-way, the
+// transaction is rolled back too and that write's error is returned
+// ([WriteTx.Err]).
 //
 // fn writes through the [WriteTx] it is handed ([Graph.Writer]); a direct
 // mutator called inside fn is not part of the transaction but an implicit
@@ -36,6 +38,8 @@ func (g *Graph[N, W]) ApplyVersioned(fn func(WriteTx) error) error {
 //
 //   - apply returned an error: the transaction is rolled back, durable is
 //     not called, and apply's error is returned;
+//   - apply returned nil after a write that failed half-way ([WriteTx.Err]): the
+//     same, with the error of that write;
 //   - apply abandoned the transaction ([WriteTx.Abandon]) and returned nil:
 //     the transaction is rolled back, durable is not called, and nil is
 //     returned;
@@ -83,7 +87,9 @@ func (g *Graph[N, W]) BeginVersionedTx() WriteTx {
 // ApplyInVersionedTx runs fn as tx, a transaction opened with
 // [Graph.BeginVersionedTx]: it is the per-statement step of a multi-statement
 // transaction. Nothing commits when fn returns; [Graph.EndVersionedTx] commits
-// the transaction once. fn's error is returned and does not end tx.
+// the transaction once. fn's error is returned and does not end tx: the writes that
+// fn completed before it stay in tx, whose caller decides, unless a write failed
+// half-way ([WriteTx.Err]).
 //
 // When ctx is already done, fn does not run and ctx's error is returned; tx
 // remains open and usable.
@@ -259,6 +265,8 @@ func (g *Graph[N, W]) AddEdgeLabeledWithProperty(src, dst N, w W, relType, key s
 //
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error, with a zero handle.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
 
 	wt := w
@@ -274,9 +282,15 @@ func (g *Graph[N, W]) AddEdgeH(src, dst N, w W) (handle uint64, err error) {
 }
 
 // RemoveEdge deletes one relationship from src to dst, the first in traversal
-// order; it is a no-op when there is none. It runs as one
-// implicit storage transaction (see the package documentation) and returns the
-// store's error.
+// order; it is a no-op when there is none.
+//
+// That order is fixed within a snapshot, and is not the order of creation: v0.19.0 deleted the
+// oldest of several relationships. The one it deletes is not the one whose value
+// [Graph.GetEdgeProperty] prefers, which is the last. To delete a certain one use
+// [Graph.RemoveEdgeByHandle].
+//
+// It runs as one implicit storage transaction (see the package documentation)
+// and returns the store's error.
 func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 
 	return g.backend.RemoveEdge(src, dst)
@@ -288,6 +302,8 @@ func (g *Graph[N, W]) RemoveEdge(src, dst N) error {
 // deleted. A handle of 0 deletes the first relationship from src to dst in
 // traversal order. It reports false when none matched: an absent endpoint, a
 // handle the pair does not have, or a relationship already deleted.
+//
+// The handle is valid only while its relationship exists: see [Graph.SetEdgePropertyByHandle].
 //
 // It runs as one implicit storage transaction (see the package documentation);
 // on an error it reports false and nothing was deleted.
@@ -384,6 +400,13 @@ func (g *Graph[N, W]) NodeLabels(n N) []string {
 // that already hold the id (the Cypher result-materialisation path).
 //
 // It is lossy: a storage failure reads as nil (see the package documentation).
+//
+// # How long an id is valid
+//
+// An id is valid only while its node exists: some time after the deletion of the node a new
+// one gets the same id, and a call with the old id then reads or changes the new node,
+// without an error. So use an id only as long as the snapshot or the transaction that gave
+// it, and find a node again later by its key or by a property with a UNIQUE constraint.
 func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
 
 	return g.bLabelsByID(nil, nil, id)
@@ -396,6 +419,8 @@ func (g *Graph[N, W]) NodeLabelsByID(id graph.NodeID) []string {
 //
 // It is lossy: a storage failure visits nothing (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name string)) {
 
 	bVisitLabels(g.bLabelsByID(nil, nil, id), visit)
@@ -406,6 +431,8 @@ func (g *Graph[N, W]) ForEachNodeLabelByID(id graph.NodeID, visit func(name stri
 // snap reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, visit func(name string)) {
 
 	bVisitLabels(g.bLabelsByID(snap, nil, id), visit)
@@ -417,16 +444,19 @@ func (g *Graph[N, W]) ForEachNodeLabelByIDAsOf(id graph.NodeID, snap *Snapshot, 
 //
 // It is lossy: a storage failure reads as false (see the package
 // documentation).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) HasNodeLabelByID(id graph.NodeID, name string) bool {
 
 	return slices.Contains(g.bLabelsByID(nil, nil, id), name)
 
 }
 
-// SetEdgeLabel re-asserts type name on every relationship from src to dst. A
-// relationship's type is fixed at creation, so the call refuses with an error
-// wrapping [ErrRelTypeImmutable] when one of them has another type, and is a
-// no-op when there is none or every one already has type name.
+// SetEdgeLabel re-asserts type name on the relationships from src to dst. It
+// is a no-op when there is none, or when one has type name and none is without a
+// type. A relationship's type is fixed at creation, so the call refuses with an
+// error wrapping [ErrRelTypeImmutable] in every other case, where v0.19.0 typed the
+// relationships without a type, or gave the pair a second one.
 //
 // It runs as one implicit storage transaction (see the package documentation)
 // and returns the store's error.

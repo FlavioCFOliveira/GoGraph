@@ -175,7 +175,7 @@ func checkFailedWrite(t *testing.T, eng *cypher.Engine, stmt, want string, run f
 // TestFailedWriteRollsBack_3927 crosses the failing writes with what can be above them, in
 // every kind of transaction.
 func TestFailedWriteRollsBack_3927(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for kind := range writeRunners(nil) {
 		t.Run(kind, func(t *testing.T) {
 			for _, w := range failingWrites {
@@ -196,7 +196,7 @@ func TestFailedWriteRollsBack_3927(t *testing.T) {
 // TestFailedBatchRollsBack_3927: a batch of CALL { … } IN TRANSACTIONS that fails is rolled
 // back and ends the statement; the batches before it stay.
 func TestFailedBatchRollsBack_3927(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const outer = "UNWIND [1, 0, 1] AS a CALL { WITH a "
 	for _, body := range []struct {
 		stmt string

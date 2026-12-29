@@ -28,7 +28,7 @@ type declaringRegistry struct{ hostRegistry }
 func (declaringRegistry) IsPure(name string) bool { return name == "my.pure" }
 
 func TestMarkHostCalls_3864(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const query = "WITH my.pure() AS a, my.fn() AS b, abs(1) AS c, sign(1) AS d, count(*) AS e, rand() AS f RETURN *"
 	for _, c := range []struct {
 		name string
@@ -64,7 +64,7 @@ func TestMarkHostCalls_3864(t *testing.T) {
 // The pruned shortest-path search evaluates an element predicate another number of
 // times than the whole-path one, so a volatile call keeps the predicate out of it.
 func TestVolatileCallIsNotElementLocal_3864(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for _, volatile := range []bool{false, true} {
 		call := &ast.FunctionInvocation{Name: "fn", Args: []ast.Expression{&ast.Variable{Name: "n"}}, Volatile: volatile}
 		if got := elemLocal(call, "p", "r"); got == volatile {

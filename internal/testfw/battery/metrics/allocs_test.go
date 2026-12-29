@@ -64,9 +64,17 @@ func TestAllocsZeroSearchInto(t *testing.T) {
 	adist, aparent, afound := make([]int64, n), make([]graph.NodeID, n), make([]bool, n)
 	path := make([]graph.NodeID, 0, n)
 	src := graph.NodeID(r.IntN(n))
-	dst := graph.NodeID(r.IntN(n))
 	var errD, errB, errA error
 	dijkstra := func() { errD = search.DijkstraInto(ctx, c, src, dist, parent, found) }
+	// Not every node can be reached from src; the search for a path needs one that can.
+	dijkstra()
+	if errD != nil {
+		t.Fatal(errD)
+	}
+	dst := graph.NodeID(r.IntN(n))
+	for !found[dst] {
+		dst = (dst + 1) % graph.NodeID(n)
+	}
 	bellman := func() { errB = search.BellmanFordInto(ctx, c, src, bdist, bparent, bfound) }
 	astar := func() { _, errA = search.AStarInto(ctx, c, src, dst, zeroHeuristic, adist, aparent, afound, &path) }
 	for _, tc := range []struct {

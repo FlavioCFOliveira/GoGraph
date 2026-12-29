@@ -107,6 +107,7 @@ var typedDiffQueries = []string{
 // of rmp #3332: the same graph and queries under an engine walking the type
 // index and one held on the full scan return identical rows in identical order.
 func TestRelTypeIndex_DifferentialVsFullScan(t *testing.T) {
+	t.Parallel()
 	g := typedHubGraph(t)
 	typed := NewEngine(g)
 	scan := NewEngine(g)
@@ -126,6 +127,7 @@ func TestRelTypeIndex_DifferentialVsFullScan(t *testing.T) {
 // fallback: a statement in an open write transaction reads its own uncommitted
 // arc through its private pair, which is never served the shared index.
 func TestRelTypeIndex_WriteTransactionKeepsItsPrivatePair(t *testing.T) {
+	t.Parallel()
 	g := typedHubGraph(t)
 	e := NewEngine(g)
 	const q = "MATCH (h:H {k: 'h0'})-[:A]->(n) RETURN count(*)"
@@ -167,6 +169,7 @@ func TestRelTypeIndex_WriteTransactionKeepsItsPrivatePair(t *testing.T) {
 // label bag's on nodes whose label was removed, nodes deleted, and nodes an
 // open transaction labels, unlabels, creates or deletes without committing.
 func TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted(t *testing.T) {
+	t.Parallel()
 	g := typedHubGraph(t)
 	e := NewEngine(g)
 	off := NewEngineWithOptions(g, EngineOptions{DisableExpandLabelPush: true})
@@ -218,6 +221,7 @@ func TestExpandDstLabelPush_BitmapMatchesBagOnDeletedAndUncommitted(t *testing.T
 // TestUnreadRelExpands pins rmp #3334's analysis on the shapes it must admit and
 // every shape it must refuse.
 func TestUnreadRelExpands(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(typedHubGraph(t))
 	for _, tc := range []struct {
 		q      string
@@ -259,6 +263,7 @@ func TestUnreadRelExpands(t *testing.T) {
 // arc, in either direction, reads ONE slot. (The full-scan control arm is gone:
 // the paged expand reads by type and ignores disableRelTypeIndexForTest.)
 func TestRelTypeIndex_TypedHubVisitsOnlyItsType(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, "CREATE (:Root), (:Hub)")

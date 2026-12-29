@@ -254,7 +254,10 @@ func Float64Value(f float64) PropertyValue { return PropertyValue{kind: PropFloa
 // BoolValue builds a PropBool.
 func BoolValue(b bool) PropertyValue { return PropertyValue{kind: PropBool, v: b} }
 
-// TimeValue builds a PropTime.
+// TimeValue builds a PropTime. A store keeps the instant, in nanoseconds since
+// 1970 (years 1678 to 2262; another time is refused), and returns it in UTC: the
+// zone of t is not kept. Cypher reads a PropTime as null. A date-time with its
+// zone, visible to Cypher, is a [TemporalValue] of kind [TemporalDateTime].
 func TimeValue(t time.Time) PropertyValue { return PropertyValue{kind: PropTime, v: t} }
 
 // DateValue builds a Cypher-visible Date property from t's calendar date — its
@@ -268,7 +271,8 @@ func DateValue(t time.Time) PropertyValue {
 	return TemporalValue(Temporal{Kind: TemporalDate, Days: daysFromCivil(int64(y), int(m), d)})
 }
 
-// BytesValue builds a PropBytes wrapping b (no copy).
+// BytesValue builds a PropBytes wrapping b (no copy). Cypher has no value for it
+// and reads it as null.
 func BytesValue(b []byte) PropertyValue { return PropertyValue{kind: PropBytes, v: b} }
 
 // ListValue builds a PropList from elems. The slice is stored directly

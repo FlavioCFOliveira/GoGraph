@@ -79,6 +79,7 @@ func inlj3013Rows(t *testing.T, res *cypher.Result, err error) []int64 {
 // transaction begins, a peer commits (:P {age: 1}), and the read transaction's
 // join on the key "s" must still return node 7.
 func TestINLJ_CoverageIsProvedAtTheReadersSnapshot_3013(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, mk := range inlj3013Engines() {
 		t.Run(name, func(t *testing.T) {

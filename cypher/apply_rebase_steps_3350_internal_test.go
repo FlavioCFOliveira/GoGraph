@@ -14,6 +14,7 @@ import (
 )
 
 func TestShiftApplyMetaColumns_PathChainStepsCopied_3350(t *testing.T) {
+	t.Parallel()
 	steps := []pathChainStep{
 		{edgeType: "S", srcCol: 0, edgeCol: 1, dstCol: 2},
 		{edgeType: "S", srcCol: 2, edgeCol: 3, dstCol: 4},

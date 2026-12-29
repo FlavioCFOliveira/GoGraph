@@ -1,10 +1,12 @@
 package pagecache
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 	"sync/atomic"
 )
 
@@ -27,19 +29,14 @@ const minPageSize = 512
 // frame's exclusive latch — writes only while no optimistic reader can be
 // inside the frame (frame state FILLING or FREE), reads also in a BOUND frame
 // (see [Arena.Frame]); every other access goes through the atomic word
-// helpers. [Arena.ReleaseFrames] and
-// [Arena.Close] must not run concurrently with any access to the frames they
-// affect.
+// helpers. [Arena.ReleaseFrames] must not run concurrently with any access to
+// the frames it affects; [Arena.Retire] and [Arena.Close] may.
 type Arena struct {
 	// mem is the whole arena as bytes; words is the same memory as 64-bit words.
 	// Both views are created once by allocFrames (the single unsafe helper of the
 	// package, 3392 R4) and never re-sliced to a different base.
-	mem   []byte
-	words []uint64
-	// owner keeps the platform's own handle of the allocation alive and is what
-	// freeFrames releases.
-	owner allocation
-
+	mem           []byte
+	words         []uint64
 	pageSize      int
 	wordsPerPage  int
 	numFrames     uint32
@@ -85,16 +82,19 @@ func NewArena(cacheBytes int64, pageSize int) (*Arena, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pagecache: allocate %d-byte arena: %w", cacheBytes, err)
 	}
-	return &Arena{
+	a := &Arena{
 		mem:           mem,
 		words:         words,
-		owner:         owner,
 		pageSize:      pageSize,
 		wordsPerPage:  pageSize / 8,
 		numFrames:     uint32(frames), //nolint:gosec // G115: 0 < frames <= MaxUint32, checked above.
 		osPageSize:    osPage,
 		framesPerUnit: perUnit,
-	}, nil
+	}
+	// The mapping goes when no goroutine can reach the arena any more, never
+	// before: an access to an unmapped page kills the host process (rmp #4010).
+	runtime.AddCleanup(a, func(o allocation) { _ = freeFrames(o) }, owner) // nobody is left to take an error
+	return a, nil
 }
 
 // PageSize returns the frame size in bytes.
@@ -189,21 +189,67 @@ func (a *Arena) ReleaseFrames(first, n uint32) error {
 	return nil
 }
 
-// Close releases the arena memory. It is idempotent: calls after the first
-// return nil.
-//
-// The caller guarantees that no goroutine touches a frame during or after
-// Close: the store calls it last in its Close sequence (§15.8), after the
-// mvcc.Horizon drain (3390 C12). Slices obtained from Frame or Words must not
-// be used after Close.
+// Close ends the arena: ReleaseFrames fails from then on. It returns nil, is idempotent and
+// may run while goroutines still read or write frames: the memory stays mapped,
+// so a late access never faults. [Arena.Retire] returns the physical memory of the
+// frames nobody uses; the address range is unmapped by the garbage collector once
+// nothing refers to the arena, which includes every goroutine inside a frame,
+// because it goes on to use a [FrameTable], and the table refers to the arena.
 func (a *Arena) Close() error {
-	if !a.closed.CompareAndSwap(false, true) {
+	a.closed.Store(true)
+	return nil
+}
+
+// Retire returns to the operating system the memory of every frame of t that no
+// goroutine has latched or pinned, and closes the arena. The store calls it when it
+// has stopped handing out frames ([Evictor.Close], [PageTable.Close]) while a
+// reader or a writer that did not end in time may still run (rmp #4010).
+//
+// A retired frame is unbound and FREE, and its version has moved: an optimistic
+// section that began before fails [FrameTable.Validate], whatever it read, and no
+// new one begins. Only then is the memory replaced by zero pages. A frame that is
+// latched or pinned keeps its content for its holder, and its memory until the
+// arena is unmapped; so do its neighbours in the same VM page.
+//
+// Under the race build and on platforms without mmap(MAP_FIXED) the frames are
+// retired, and all memory is returned by the garbage collector.
+func (a *Arena) Retire(t *FrameTable) error {
+	if a.closed.Swap(true) {
 		return nil
 	}
-	err := freeFrames(a.owner)
-	a.mem, a.words, a.owner = nil, nil, allocation{}
-	if err != nil {
-		return fmt.Errorf("pagecache: free arena: %w", err)
+	var errs []error
+	first, n := uint32(0), uint32(0) // the run of retired frames not yet dropped
+	drop := func() {
+		if n > 0 {
+			errs = append(errs, a.drop(first, n))
+		}
+		n = 0
+	}
+	for u := uint32(0); u+a.framesPerUnit <= a.numFrames; u += a.framesPerUnit {
+		quiet := true
+		for f := u; f < u+a.framesPerUnit; f++ {
+			quiet = t.retire(f) && quiet
+		}
+		if !quiet {
+			drop()
+			continue
+		}
+		if n == 0 {
+			first = u
+		}
+		n += a.framesPerUnit
+	}
+	drop()
+	return errors.Join(errs...)
+}
+
+// drop replaces the memory of frames [first, first+n), whole VM pages that no
+// frame of a [FrameTable] is bound to.
+func (a *Arena) drop(first, n uint32) error {
+	off := int(first) * a.pageSize
+	end := off + int(n)*a.pageSize
+	if err := dropRange(a.mem[off:end:end]); err != nil {
+		return fmt.Errorf("pagecache: release frames [%d, +%d) at close: %w", first, n, err)
 	}
 	return nil
 }

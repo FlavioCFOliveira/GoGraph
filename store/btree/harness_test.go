@@ -136,7 +136,7 @@ func (h *harness) buildCache(o harnessOpts) {
 		files[k] = h.files.File(k)
 	}
 	if h.pager, err = pagecache.NewPager(&pagecache.PagerConfig{
-		Arena: h.arena, Frames: h.frames, Pages: h.pages, Files: files, Source: h.evictor, WAL: h.wal,
+		Arena: h.arena, Frames: h.frames, Pages: h.pages, Files: files, Source: h.evictor, WAL: h.wal, StoreID: h.wal.StoreID(),
 	}); err != nil {
 		t.Fatalf("pager: %v", err)
 	}

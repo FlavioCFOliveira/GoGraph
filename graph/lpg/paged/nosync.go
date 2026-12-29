@@ -59,7 +59,7 @@ func (noSyncDataFile) Sync() error { return nil }
 // operating-system filesystem with every file and directory sync elided. It
 // satisfies the WAL writer's filesystem seam (wal.OpenFSWithOptions). It is
 // stateless and safe for concurrent use.
-type noSyncWALFS struct{}
+type noSyncWALFS struct{ wal.OSIdentity }
 
 // OpenFile opens path with flag at mode 0600.
 func (noSyncWALFS) OpenFile(path string, flag int) (wal.WALFile, error) {
@@ -103,11 +103,22 @@ type noSyncWALFile struct {
 // Sync implements wal.WALFile; it does nothing (in-memory mode).
 func (noSyncWALFile) Sync() error { return nil }
 
+// Preallocate implements wal.Preallocator.
+func (f noSyncWALFile) Preallocate(off, n int64) error { return wal.PreallocateFile(f.File, off, n) }
+
 // removeTempDir deletes the in-memory mode's temporary directory. A directory
 // already gone is not an error.
 func removeTempDir(dir string) error {
 	if dir == "" {
 		return nil
+	}
+	// The lock file goes last: when the process is killed here, the next in-memory store
+	// finishes the removal (memdir.go).
+	entries, _ := os.ReadDir(dir) // an error shows again in the removal below
+	for _, e := range entries {
+		if e.Name() != memLockName {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name())) // as above
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err

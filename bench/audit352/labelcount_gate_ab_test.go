@@ -108,7 +108,7 @@ const pushdownQuery = `MATCH (n:` + pushdownLabel + `) RETURN count(n) AS c`
 // predicate builder recognises reaches the ColumnarFilter chain and reads the node id
 // as a raw int64, so the per-row interface box this file exists to attribute NO
 // LONGER HAPPENS on `p.v >= 0`. (Since rmp #2657 that chain no longer carries a
-// ColumnarProject pre-projection — see [columnarScanPlanFor] — and it is still
+// ColumnarProject pre-projection, and it is still
 // box-free: measured 90 allocs/op at n = 1 000 and 66 at n = 2 000, flat, against
 // this shape's +1.0000 per scanned row.) IS NOT NULL is not a shape that builder
 // recognises, so it keeps the row plan — the one that still writes

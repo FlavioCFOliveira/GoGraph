@@ -185,7 +185,7 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 	defer b.env.acctDict.Release(held)
 	na := &nodeAdj{max: b.cfg.adjEntries}
 	defer func() { _ = na.close() }() // scratch file, removed with the staging directory anyway
-	page := &recordPage{kind: pagefile.FileKindNodes}
+	page := &recordPage{kind: pagefile.FileKindNodes, header: nodePageHeader()}
 	weighted := b.cfg.weight.Copy
 	var e adjEntry
 	var types []typeCount
@@ -251,6 +251,9 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 	if err := page.flush(ctx, b.env); err != nil {
 		return err
 	}
+	if err := page.fill(ctx, b.env, pagefile.RecordPagesEnd(page.kind, b.stats.NodeHighWater)); err != nil {
+		return err
+	}
 	return b.env.flushDyn(ctx)
 }
 
@@ -292,7 +295,8 @@ func bodyFixedBytes(n *spoolNode, denseTypes int) int {
 
 // writeNode writes the record of node n with adjacency na grouped in types:
 // groups above T(t) go dense (D12a), then the largest inline groups while the
-// body exceeds the record image (page-fit guard, §8.6).
+// body exceeds the record image (page-fit guard, §8.6), and all of them when more than
+// [record.MaxDenseTypes] would be dense.
 func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode, na *nodeAdj, types []typeCount) error {
 	eb := record.EntryBytesFor(b.cfg.weight)
 	limit := record.Threshold(eb)
@@ -319,6 +323,14 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 		types[big].dense = true
 		denseN++
 		inline -= record.GroupHeaderBytes + types[big].total()*eb
+	}
+	if denseN > record.MaxDenseTypes {
+		// The list of dense types is full: the body says that every type is dense, and no
+		// group may stay inline (§8.6, rmp #4061).
+		for i := range types {
+			types[i].dense = true
+		}
+		denseN = len(types)
 	}
 
 	// Inline groups, in type order: header, then OUT, LOOP, IN entries,
@@ -376,9 +388,10 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 
 	// Counts: degree sums of the node's labels (D), dense degrees (DEGREE),
 	// and the triple halves of its outgoing relationships (T).
+	narrow := count.Narrow(n.labels)
 	for i := range types {
 		tc := &types[i]
-		for _, l := range n.labels {
+		for _, l := range narrow {
 			for _, t := range [2]uint32{tc.typ, count.AnyType} {
 				b.agg.add(count.DegreeSumKey(l, t, count.DirOut), int64(tc.out+tc.loop))
 				b.agg.add(count.DegreeSumKey(l, t, count.DirIn), int64(tc.in+tc.loop))
@@ -393,7 +406,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 	if err := b.agg.err(); err != nil {
 		return err
 	}
-	if len(n.labels) > 0 {
+	if len(narrow) > 0 {
 		var tr [triRecBytes]byte
 		err := na.each(n.id, func(e *adjEntry) error {
 			if e.dir == record.DirIn {
@@ -401,7 +414,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 			}
 			binary.BigEndian.PutUint64(tr[0:], e.nbr)
 			binary.BigEndian.PutUint32(tr[8:], e.typ)
-			for _, l := range n.labels {
+			for _, l := range narrow {
 				binary.BigEndian.PutUint32(tr[12:], l)
 				if err := b.tri.add(tr[:]); err != nil {
 					return err
@@ -449,7 +462,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 	if !ok {
 		return fmt.Errorf("%w: node id %d", ErrInvalidInput, n.id)
 	}
-	if err := page.at(ctx, b.env, pg, nodePageHeader()); err != nil {
+	if err := page.at(ctx, b.env, pg); err != nil {
 		return err
 	}
 	copy(page.words[record.NodeSlotOffset(s)/8:], slot[:])

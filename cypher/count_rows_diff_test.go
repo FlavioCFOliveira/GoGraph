@@ -68,13 +68,14 @@ func scalarOf(t *testing.T, e *Engine, q string) string {
 	return out[0]
 }
 
-// TestCountRows_EngagesOverNonScanChild proves the path fires for a typed
-// relationship count — the shape #2625 was filed against, whose child is an
-// Expand and which therefore reaches none of the bare-scan leaf pushdowns.
+// TestCountRows_EngagesOverNonScanChild proves the path fires for a count whose
+// child is an Expand and which reaches none of the leaf pushdowns. The pattern has
+// no type: a typed one, the shape #2625 was filed against, is answered by
+// exec.PagedRelCount (rmp #3582).
 func TestCountRows_EngagesOverNonScanChild(t *testing.T) {
 	e := NewEngine(buildCountRowsGraph(t))
 	before := countRowsBuildCount.Load()
-	got := scalarOf(t, e, `MATCH ()-[:FRIEND]->() RETURN count(*)`)
+	got := scalarOf(t, e, `MATCH ()-[]->() RETURN count(*)`)
 	if countRowsBuildCount.Load() == before {
 		t.Error("CountRows did not engage for count(*) over an Expand")
 	}
@@ -132,8 +133,8 @@ func TestCountRows_DeclinesWhenArgumentIsNotConstant(t *testing.T) {
 func TestCountRows_EngagesForNormalisedCountVar(t *testing.T) {
 	e := NewEngine(buildCountRowsGraph(t))
 	const (
-		varQ  = `MATCH (a)-[:FRIEND]->() RETURN count(a)`
-		starQ = `MATCH (a)-[:FRIEND]->() RETURN count(*)`
+		varQ  = `MATCH (a)-[]->() RETURN count(a)`
+		starQ = `MATCH (a)-[]->() RETURN count(*)`
 	)
 	before := countRowsBuildCount.Load()
 	got := scalarOf(t, e, varQ)
@@ -155,6 +156,7 @@ func TestCountRows_EngagesForNormalisedCountVar(t *testing.T) {
 // MATCH that fails to match still produces a row, with a null binding, and
 // count(*) must include it while count(r) must not.
 func TestCountRows_CountsNullBearingRows(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(buildCountRowsGraph(t))
 
 	star := scalarOf(t, e, `MATCH (a) OPTIONAL MATCH (a)-[r:FRIEND]->() RETURN count(*)`)
@@ -179,6 +181,7 @@ func TestCountRows_CountsNullBearingRows(t *testing.T) {
 func TestCountRows_MatchesSerialPipeline(t *testing.T) {
 	e := NewEngine(buildCountRowsGraph(t))
 	for _, tc := range []struct{ count, rows string }{
+		{`MATCH ()-[]->() RETURN count(*)`, `MATCH (a)-[]->(b) RETURN a`},
 		{`MATCH ()-[:FRIEND]->() RETURN count(*)`, `MATCH (a)-[:FRIEND]->(b) RETURN a`},
 		{`MATCH (a)-[:FRIEND]->(b) WHERE a <> b RETURN count(*)`, `MATCH (a)-[:FRIEND]->(b) WHERE a <> b RETURN a`},
 		{`MATCH ()-[:ABSENT]->() RETURN count(*)`, `MATCH (a)-[:ABSENT]->(b) RETURN a`},
@@ -202,8 +205,9 @@ func TestCountRows_MatchesSerialPipeline(t *testing.T) {
 // completeness gate exists to catch: without the method the rendered plan
 // truncates at CountRows and silently hides how the rows were produced.
 func TestCountRows_PlanShowsItsChild(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(buildCountRowsGraph(t))
-	plan, err := e.Explain(`MATCH ()-[:FRIEND]->() RETURN count(*)`, nil)
+	plan, err := e.Explain(`MATCH ()-[]->() RETURN count(*)`, nil)
 	if err != nil {
 		t.Fatalf("Explain: %v", err)
 	}
@@ -226,6 +230,7 @@ func TestCountRows_PlanShowsItsChild(t *testing.T) {
 // query aliased AS c was correct throughout. Both forms are asserted so a
 // regression cannot hide behind the non-colliding one.
 func TestCountRows_AliasShadowingAPatternVariable(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	ctx := context.Background()

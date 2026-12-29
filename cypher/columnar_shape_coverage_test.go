@@ -44,7 +44,7 @@ import (
 // of type K to the next.
 func coverageGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
-	const coverageNodes = 2000
+	const coverageNodes = 300
 	g := lpgtest.StringFloat64(t)
 	keys := make([]string, coverageNodes)
 	for i := 0; i < coverageNodes; i++ {
@@ -177,6 +177,10 @@ func probeEngaged(t *testing.T, g *lpg.Graph[string, float64], be *countingBacke
 // TestColumnarShapeCoverage reports and ratchets columnar engagement across the
 // audit's probed shapes.
 func TestColumnarShapeCoverage(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	g := coverageGraph(t)
 	be := &countingBackend{}
 	metrics.SetBackend(be)

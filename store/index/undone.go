@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/maphash"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -31,6 +33,11 @@ import (
 // record of the version, and rollback frees that chain first. The records are therefore
 // logged before the head of such a chain is freed: the head is allocated last, so the
 // whole version can still be read then.
+//
+// A record needs undo space. undo.bin keeps pages for it that no writer gets, so a disk that
+// is full refuses it only when they are used up (rmp #4091). The rollback then goes on, and
+// the entry may stay for good: every reader rejects it, and the check of a store reports it
+// as harmless.
 
 // undoneLog is the working memory of one [Indexes.LogUndone].
 type undoneLog struct {
@@ -49,7 +56,9 @@ type undoneLog struct {
 //
 // When the disk is full and the record needs a new undo page, the rollback goes on
 // without it: the entry may then stay, as a candidate every reader rejects, and the
-// counter index.undone.unrecorded counts it.
+// counter index.undone.unrecorded counts it. A lack of page frames is another matter, also
+// when a full disk causes it: it passes, and the caller repeats the rollback. So does the
+// end of ctx during a wait for a frame, whose error names the disk alone.
 func (x *Indexes) LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error {
 	if rec.Flags&(undo.FlagInserted|undo.FlagDelete) != 0 {
 		// Nothing but this transaction has written entries of a new id, and a
@@ -63,9 +72,10 @@ func (x *Indexes) LogUndone(ctx context.Context, rec *undo.Record, lg *undo.CLRL
 
 func (x *Indexes) takeUndone() *undoneLog {
 	if u, ok := x.undone.Get().(*undoneLog); ok {
+		u.p.forgetSeen() // chains may have been freed since
 		return u
 	}
-	return &undoneLog{p: Purger{x: x}}
+	return &undoneLog{p: Purger{x: x, seed: maphash.MakeSeed()}}
 }
 
 func (x *Indexes) putUndone(u *undoneLog) {
@@ -138,7 +148,7 @@ func (x *Indexes) logUndone(ctx context.Context, u *undoneLog, rec *undo.Record,
 		if !c.live {
 			continue
 		}
-		if err := x.logUndoneEntry(ctx, u, e, rec.TargetID, c, lg); errors.Is(err, pagefile.ErrDiskFull) {
+		if err := x.logUndoneEntry(ctx, u, e, rec.TargetID, c, lg); ctx.Err() == nil && errors.Is(err, pagefile.ErrDiskFull) && !errors.Is(err, pagecache.ErrCacheExhausted) {
 			metrics.IncCounter("index.undone.unrecorded", 1)
 		} else if err != nil {
 			return err

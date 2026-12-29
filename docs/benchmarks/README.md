@@ -66,6 +66,8 @@ so no `v0.1.0.md` exists.
 - [v0.2.0.md](v0.2.0.md) — headline benchmarks and the
   concurrency-level load-test sweep (1/8/64/256/1024 goroutines) for
   the v0.2.0 release.
+- [v0.19.0-comparison.md](v0.19.0-comparison.md) — the paged storage engine
+  (commit `b146f72d`) against v0.19.0: time, memory and disk use.
 - [SOAK.md](SOAK.md) — procedure and acceptance gate for the
   mixed-workload reliability soak.
 - [comparison.md](comparison.md) — cross-library performance

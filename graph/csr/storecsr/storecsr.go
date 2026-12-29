@@ -32,14 +32,18 @@ package storecsr
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -134,12 +138,17 @@ type Filter struct {
 //     of every CSR this package builds ([csr.OrderRuns]);
 //   - Order is the number of projected nodes.
 //
-// The build makes two passes, each a node scan in id order through the
-// kernel's scan ring plus one traversal per projected node: pass 1 counts
-// projected out-arcs, pass 2 fills them. A label filter adds one earlier scan
-// that marks projected ids in a temporary bitmap. The snapshot is immutable, so
-// both passes read the same arcs; a disagreement is reported as an error
-// wrapping [csr.ErrMalformedCSR]. Reservations, in order: the label bitmap (released
+// A pass is a node scan in id order through the kernel's scan ring, with one
+// traversal of each projected node from the version the scan has read. Without a
+// label filter, the store's relationship counters usually say how many arcs the
+// snapshot has ([kernel.Kernel.Counts]): the arrays are sized by them and one
+// pass fills them. The counters are a size and nothing more: when they decline,
+// or the pass finds another number of arcs, the build makes two passes, the first
+// of which counts the projected out-arcs and the second fills them. A label
+// filter always takes two, after one earlier scan that marks projected ids in a
+// temporary bitmap. The snapshot is immutable, so both passes read the same arcs;
+// a disagreement is reported as an error wrapping [csr.ErrMalformedCSR].
+// Reservations, in order: the label bitmap (released
 // before return), the offsets array, the per-arc columns, and the run-ordering
 // scratch (released after ordering). When budget refuses one, the build
 // releases everything it charged and returns an error wrapping
@@ -162,30 +171,15 @@ type Filter struct {
 // high-water and E_s the arcs scanned; memory is the result's O(H + E) arrays
 // plus the H-bit label bitmap and the ordering scratch.
 func Build[W any](ctx context.Context, src Source[W], filter Filter, budget *memtrack.Account) (*csr.CSR[W], error) {
-	res, err := csr.NewReservation(budget)
+	b, err := newBuilder(ctx, &src, &filter, budget)
 	if err != nil {
 		return nil, err
 	}
-	if src.Kernel == nil {
-		return nil, fmt.Errorf("%w: nil kernel", csr.ErrProjectionConfig)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	b := builder[W]{
-		ctx:      ctx,
-		src:      &src,
-		filter:   &filter,
-		res:      res,
-		hw:       src.Kernel.NodeIDHighWater(),
-		weighted: src.Decode != nil && hasWeights[W](),
-	}
-	c, err := b.build()
+	total, counted, err := b.counted()
 	if err != nil {
-		res.ReleaseAll()
-		return nil, err
+		return nil, storeerr.Map(err)
 	}
-	return c, nil
+	return b.run(total, counted)
 }
 
 // builder is the state of one [Build] call. It is owned by the
@@ -207,9 +201,42 @@ type builder[W any] struct {
 	wbuf [sizeU64]byte     // the copy word, little-endian, for Decode
 }
 
+// newBuilder checks the arguments of [Build] and returns its state, which charges nothing yet.
+func newBuilder[W any](ctx context.Context, src *Source[W], filter *Filter, budget *memtrack.Account) (*builder[W], error) {
+	res, err := csr.NewReservation(budget)
+	if err != nil {
+		return nil, err
+	}
+	if src.Kernel == nil {
+		return nil, fmt.Errorf("%w: nil kernel", csr.ErrProjectionConfig)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &builder[W]{
+		ctx:      ctx,
+		src:      src,
+		filter:   filter,
+		res:      res,
+		hw:       src.Kernel.NodeIDHighWater(),
+		weighted: src.Decode != nil && hasWeights[W](),
+	}, nil
+}
+
+// run is build for the caller of the package: on an error nothing stays charged.
+func (b *builder[W]) run(total uint64, counted bool) (*csr.CSR[W], error) {
+	c, err := b.build(total, counted)
+	if err != nil {
+		b.res.ReleaseAll()
+		return nil, storeerr.Map(err)
+	}
+	return c, nil
+}
+
 // build runs the passes and returns the CSR, or an error with every
-// reservation still held by b.res for the caller to release.
-func (b *builder[W]) build() (*csr.CSR[W], error) {
+// reservation still held by b.res for the caller to release. total and counted
+// are the result of [builder.counted].
+func (b *builder[W]) build(total uint64, counted bool) (*csr.CSR[W], error) {
 	k := b.src.Kernel
 	b.nc = k.NodeCursor()
 	defer b.nc.Close()
@@ -247,9 +274,27 @@ func (b *builder[W]) build() (*csr.CSR[W], error) {
 		return nil, err
 	}
 	vertices := make([]uint64, b.hw+1)
-	total, err := b.count(vertices)
-	if err != nil {
-		return nil, err
+	var cols columns[W]
+	filled := false
+	var err error
+	if counted {
+		if err := b.reserve(&cols, total); err != nil {
+			return nil, err
+		}
+		if filled, err = b.fillCounted(vertices, &cols); err != nil {
+			return nil, err
+		}
+		if !filled { // the counter was wrong: nothing of this pass is kept
+			b.res.Release(cols.bytes)
+			cols = columns[W]{}
+			b.order, b.maxSeen = 0, 0
+			clear(vertices)
+		}
+	}
+	if !filled {
+		if total, err = b.count(vertices); err != nil {
+			return nil, err
+		}
 	}
 	// The offsets array spans the largest node id the snapshot holds, plus
 	// one, not the allocator high-water, which is not snapshot-consistent
@@ -257,21 +302,16 @@ func (b *builder[W]) build() (*csr.CSR[W], error) {
 	// backing stays sized by the high-water and stays charged as such.
 	vertices = vertices[: b.maxSeen+1 : b.maxSeen+1]
 
-	// unsafe.Sizeof only sizes the weights column; no pointer is converted.
-	if err := b.res.ReserveColumns(total, b.weighted && total > 0, true, unsafe.Sizeof(*new(W))); err != nil {
-		return nil, err
-	}
-	edges := make([]graph.NodeID, total)
-	handles := make([]uint64, total)
-	var weights []W
-	if b.weighted && total > 0 {
-		weights = make([]W, total)
-	}
-	if err := b.fill(vertices, edges, weights, handles); err != nil {
-		return nil, err
+	if !filled {
+		if err := b.reserve(&cols, total); err != nil {
+			return nil, err
+		}
+		if err := b.fill(vertices, &cols); err != nil {
+			return nil, err
+		}
 	}
 
-	c, err := csr.FromRunsBudget(vertices, edges, weights, handles, b.order, b.res)
+	c, err := csr.FromRunsBudget(vertices, cols.edges, cols.weights, cols.handles, b.order, b.res)
 	if err != nil {
 		return nil, err
 	}
@@ -281,6 +321,73 @@ func (b *builder[W]) build() (*csr.CSR[W], error) {
 	b.include = nil
 	b.res.Release(bitmapBytes)
 	return c, nil
+}
+
+// columns are the per-arc arrays of the result.
+type columns[W any] struct {
+	edges   []graph.NodeID
+	handles []uint64
+	weights []W   // nil without weights
+	bytes   int64 // what they are charged as
+}
+
+// reserve charges the columns of n arcs, then allocates them.
+func (b *builder[W]) reserve(c *columns[W], n uint64) error {
+	weighted := b.weighted && n > 0
+	// unsafe.Sizeof only sizes the weights column; no pointer is converted.
+	size := unsafe.Sizeof(*new(W))
+	if err := b.res.ReserveColumns(n, weighted, true, size); err != nil {
+		return err
+	}
+	per := uint64(2 * sizeU64)
+	c.edges, c.handles = make([]graph.NodeID, n), make([]uint64, n)
+	if weighted {
+		c.weights = make([]W, n)
+		per += uint64(size)
+	}
+	c.bytes = int64(n * per) // admitted by ReserveColumns, so it fits an int64
+	return nil
+}
+
+// set stores the current relationship of the traversal as arc pos.
+func (b *builder[W]) set(c *columns[W], pos, other uint64) error {
+	rel := b.trav.RelID()
+	c.edges[pos], c.handles[pos] = graph.NodeID(other), rel
+	if c.weights == nil {
+		return nil
+	}
+	w, err := b.weight(rel)
+	c.weights[pos] = w
+	return err
+}
+
+// counted returns the number of arcs of the projection by the store's counters, or false
+// when they do not give it: they know no label filter and not what the reader's own
+// transaction has written, and they decline a snapshot they no longer hold. A number above
+// what the store can hold is no answer either.
+func (b *builder[W]) counted() (uint64, bool, error) {
+	if len(b.filter.Labels) > 0 || b.src.Snapshot.TxID != 0 {
+		return 0, false, nil
+	}
+	types := slices.Clone(b.filter.Types)
+	if len(types) == 0 {
+		types = []uint32{count.AnyType}
+	}
+	slices.Sort(types)
+	most := b.src.Kernel.RelIDHighWater()
+	counts := b.src.Kernel.Counts(b.src.Snapshot, nil)
+	var total uint64
+	for _, t := range slices.Compact(types) {
+		n, exact, err := counts.Relationships(b.ctx, count.AnyLabel, t, count.AnyLabel)
+		if err != nil {
+			return 0, false, b.fail(err)
+		}
+		if !exact || n < 0 || uint64(n) > most-total {
+			return 0, false, nil
+		}
+		total += uint64(n)
+	}
+	return total, true, nil
 }
 
 // validate reports a cancelled ctx or a revoked snapshot.
@@ -366,12 +473,13 @@ func (b *builder[W]) count(vertices []uint64) (uint64, error) {
 		}
 		b.order++
 		var n uint64
-		b.trav.Init(b.ctx, b.src.Snapshot, id, record.Outgoing, b.filter.Types)
+		if err := b.nc.Relationships(b.trav, record.Outgoing, b.filter.Types); err != nil {
+			return b.fail(err)
+		}
 		for b.trav.Next() {
 			other := b.trav.Other()
 			if other >= b.hw {
-				return fmt.Errorf("%w: relationship %d names node %d at or above the high-water %d",
-					csr.ErrMalformedCSR, b.trav.RelID(), other, b.hw)
+				return b.beyond(other)
 			}
 			if b.projected(other) {
 				n++
@@ -396,20 +504,85 @@ func (b *builder[W]) count(vertices []uint64) (uint64, error) {
 	return total, nil
 }
 
+// fillCounted is the only pass of a build without a label filter whose number of arcs the
+// counters gave: it stores the start offsets in vertices and every arc in c. It returns false
+// when the snapshot has more or fewer arcs than c has room for.
+func (b *builder[W]) fillCounted(vertices []uint64, c *columns[W]) (bool, error) {
+	total := uint64(len(c.edges))
+	var pos, most, mostRel uint64 // most: the largest neighbour, which mostRel names
+	fits := true
+	errMore := errors.New("more arcs than counted")
+	err := b.scanNodes(func(id uint64) error {
+		for v := b.maxSeen; v <= id; v++ {
+			vertices[v] = pos
+		}
+		b.maxSeen = id + 1
+		b.order++
+		if err := b.nc.Relationships(b.trav, record.Outgoing, b.filter.Types); err != nil {
+			return b.fail(err)
+		}
+		for b.trav.Next() {
+			other := b.trav.Other()
+			if other >= b.hw {
+				return b.beyond(other)
+			}
+			if other > most {
+				most, mostRel = other, b.trav.RelID()
+			}
+			if pos == total {
+				fits = false
+				return errMore
+			}
+			if err := b.set(c, pos, other); err != nil {
+				return err
+			}
+			pos++
+		}
+		if err := b.trav.Err(); err != nil {
+			return b.fail(err)
+		}
+		return nil
+	})
+	if !fits {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if pos > 0 && most >= b.maxSeen {
+		return false, absent(mostRel, most)
+	}
+	vertices[b.maxSeen] = pos
+	return pos == total, nil
+}
+
+// beyond is the error of an arc to node other, an id the scan does not reach.
+func (b *builder[W]) beyond(other uint64) error {
+	return fmt.Errorf("%w: relationship %d names node %d at or above the high-water %d",
+		csr.ErrMalformedCSR, b.trav.RelID(), other, b.hw)
+}
+
+// absent is the error of an arc of relationship rel to node other, above every node of the
+// snapshot.
+func absent(rel, other uint64) error {
+	return fmt.Errorf("%w: relationship %d names node %d, absent at the snapshot", csr.ErrMalformedCSR, rel, other)
+}
+
 // fill is pass 2: it writes every projected node's projected out-arcs into the
 // run pass 1 sized for it.
-func (b *builder[W]) fill(vertices []uint64, edges []graph.NodeID, weights []W, handles []uint64) error {
+func (b *builder[W]) fill(vertices []uint64, c *columns[W]) error {
 	return b.scanNodes(func(id uint64) error {
 		pos, end := vertices[id], vertices[id+1]
 		if pos == end {
 			return nil
 		}
-		b.trav.Init(b.ctx, b.src.Snapshot, id, record.Outgoing, b.filter.Types)
+		if err := b.nc.Relationships(b.trav, record.Outgoing, b.filter.Types); err != nil {
+			return b.fail(err)
+		}
 		for b.trav.Next() {
 			other := b.trav.Other()
 			if other >= b.maxSeen {
-				return fmt.Errorf("%w: relationship %d names node %d, absent at the snapshot",
-					csr.ErrMalformedCSR, b.trav.RelID(), other)
+				return absent(b.trav.RelID(), other)
 			}
 			if !b.projected(other) {
 				continue
@@ -418,15 +591,8 @@ func (b *builder[W]) fill(vertices []uint64, edges []graph.NodeID, weights []W, 
 				return fmt.Errorf("%w: node %d holds more projected arcs in pass 2 than the %d of pass 1",
 					csr.ErrMalformedCSR, id, vertices[id+1]-vertices[id])
 			}
-			rel := b.trav.RelID()
-			edges[pos] = graph.NodeID(other)
-			handles[pos] = rel
-			if weights != nil {
-				w, err := b.weight(rel)
-				if err != nil {
-					return err
-				}
-				weights[pos] = w
+			if err := b.set(c, pos, other); err != nil {
+				return err
 			}
 			pos++
 		}

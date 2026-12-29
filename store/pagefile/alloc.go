@@ -58,6 +58,11 @@ type AllocatorConfig struct {
 	// MaxPending bounds the allocations in flight at once (reserved, not yet
 	// logged); further Alloc calls wait. 0 selects DefaultMaxPendingAllocs.
 	MaxPending int
+	// InitGroup writes the SPACE_MAP page of group g and raises the file's
+	// [MetaSlotMapGroups] above it, in one WAL record. Alloc calls it before the first
+	// allocation in a group that has none; it must do nothing when another caller was
+	// first. nil: only the groups that exist are used.
+	InitGroup func(ctx context.Context, g uint64) error
 }
 
 // Allocator hands out and takes back the pages of one data file with a space
@@ -99,6 +104,9 @@ type Allocator struct {
 	kind  FileKind
 	file  File
 	pages PageReader
+
+	initGroup func(ctx context.Context, g uint64) error
+	groups    atomic.Uint64 // groups whose SPACE_MAP page exists; grows only
 
 	pending chan struct{} // in-flight bound; one token per Alloc in progress
 
@@ -145,12 +153,14 @@ func NewAllocator(cfg AllocatorConfig) (*Allocator, error) {
 		return nil, fmt.Errorf("pagefile: allocator %s: stat: %w", cfg.Kind, wrapIO(err))
 	}
 	a := &Allocator{
-		kind:    cfg.Kind,
-		file:    cfg.File,
-		pages:   cfg.Pages,
-		pending: make(chan struct{}, maxPending),
+		kind:      cfg.Kind,
+		file:      cfg.File,
+		pages:     cfg.Pages,
+		initGroup: cfg.InitGroup,
+		pending:   make(chan struct{}, maxPending),
 	}
 	a.extent.Store(pagesOf(fi.Size()))
+	a.groups.Store(1) // written at creation
 	a.images.New = func() any { return new([PageSize / 8]uint64) }
 	for i := range a.shards {
 		a.shards[i].groups = make(map[uint64]*groupState)
@@ -182,8 +192,7 @@ func (a *Allocator) Extent() uint64 { return a.extent.Load() }
 // bind the page with the page cache's NewPage (no read) and INIT it; latch
 // the SPACE_MAP page exclusively (latch order §15.1), check that the field is
 // [SpaceFree] (anything else is corruption), store [SpaceAllocated] with
-// [WithSpaceCode] — and the [SpaceMapHeader] words first when the map page
-// header is still zero — and set both pages' LSN to the record's LSN. When
+// [WithSpaceCode], and set both pages' LSN to the record's LSN. When
 // apply returns nil the allocation is committed and Alloc returns the page;
 // when it returns an error the reservation is dropped and the error returned.
 //
@@ -194,6 +203,15 @@ func (a *Allocator) Extent() uint64 { return a.extent.Load() }
 // another reason, with a *[CorruptError] for a malformed space-map image, and
 // with the reader's error.
 func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocation) error) (uint64, error) {
+	return a.AllocKeep(ctx, hint, 0, apply)
+}
+
+// AllocKeep is [Allocator.Alloc] for a caller that leaves the last keep pages of the file
+// to those that must get a page when the file cannot grow, which call Alloc. Before it
+// hands out one of them the file grows, so that keep pages lie behind the page; when the
+// file cannot grow, it fails with an error wrapping [ErrDiskFull]. The pages kept are FREE
+// ones: they are no state of the allocator or of the file.
+func (a *Allocator) AllocKeep(ctx context.Context, hint uint32, keep uint64, apply func(Allocation) error) (uint64, error) {
 	select {
 	case a.pending <- struct{}{}:
 	case <-ctx.Done():
@@ -207,20 +225,27 @@ func (a *Allocator) Alloc(ctx context.Context, hint uint32, apply func(Allocatio
 	}
 	defer a.images.Put(img)
 
-	al, err := a.reserve(ctx, hint, img)
+	al, err := a.reserve(ctx, hint, keep, img)
 	if err != nil {
 		return 0, err
 	}
-	if al.Page >= a.extent.Load() {
-		if err := a.grow(al.Page); err != nil {
+	settled := false
+	defer func() {
+		if !settled {
+			// An error, or a panic of apply. A panic may follow the record that
+			// allocated the page: cancel makes scans read the map again.
 			a.cancel(al)
+		}
+	}()
+	if last := min(al.Page+keep, maxPageNo); last >= a.extent.Load() {
+		if err := a.grow(last); err != nil {
 			return 0, err
 		}
 	}
 	if err := apply(al); err != nil {
-		a.cancel(al)
 		return 0, err
 	}
+	settled = true
 	a.commit(al)
 	return al.Page, nil
 }
@@ -271,11 +296,12 @@ func (a *Allocator) Free(pageNo uint64, apply func(Allocation) error) error {
 }
 
 // reserve finds and reserves a FREE page. First pass: the groups that
-// intersect the current extent, starting at hint's group, pages below the
-// extent only (no growth while free pages exist). Second pass: the lowest
-// free pages at or beyond the extent.
-func (a *Allocator) reserve(ctx context.Context, hint uint32, img *[PageSize / 8]uint64) (Allocation, error) {
+// intersect the current extent, starting at hint's group, pages below its last
+// keep only (no growth while free pages exist). Second pass: the lowest free
+// pages at or beyond those.
+func (a *Allocator) reserve(ctx context.Context, hint uint32, keep uint64, img *[PageSize / 8]uint64) (Allocation, error) {
 	ext := a.extent.Load()
+	ext -= min(keep, ext)
 	if groups := (ext + spaceMapGroupPages - 1) / spaceMapGroupPages; groups > 0 {
 		start := uint64(hint) % groups
 		for i := range groups {
@@ -304,6 +330,9 @@ func (a *Allocator) reserveInGroup(ctx context.Context, g, limit uint64, img *[P
 		return Allocation{}, false, nil
 	}
 	mapPage := SpaceMapPageOf(g)
+	if err := a.ensureGroup(ctx, g, mapPage); err != nil {
+		return Allocation{}, false, err
+	}
 	sh := a.shard(g)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -327,6 +356,43 @@ func (a *Allocator) reserveInGroup(ctx context.Context, g, limit uint64, img *[P
 		// A commit in this group happened after the image was taken: rescan
 		// a fresh image.
 	}
+}
+
+// MapGroups returns the number of space-map groups that exist.
+func (a *Allocator) MapGroups() uint64 { return a.groups.Load() }
+
+// RaiseMapGroups tells the allocator that the first n groups exist: recovery calls it with
+// the meta slot as redo left it, and [Allocator.Alloc] after it created one. It never
+// lowers the number.
+func (a *Allocator) RaiseMapGroups(n uint64) {
+	for {
+		cur := a.groups.Load()
+		if n <= cur || a.groups.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// ensureGroup creates the SPACE_MAP page of group g when there is none (§6).
+func (a *Allocator) ensureGroup(ctx context.Context, g, mapPage uint64) error {
+	if g < a.groups.Load() {
+		return nil
+	}
+	if a.initGroup == nil {
+		return fmt.Errorf("%w: %s has no space map for group %d", ErrDiskFull, a.kind, g)
+	}
+	// The file covers the page before it is logged: a disk that is full refuses the
+	// allocation, not a later write-back.
+	if mapPage >= a.extent.Load() {
+		if err := a.grow(mapPage); err != nil {
+			return err
+		}
+	}
+	if err := a.initGroup(ctx, g); err != nil {
+		return fmt.Errorf("pagefile: allocator %s: create space map of group %d: %w", a.kind, g, err)
+	}
+	a.RaiseMapGroups(g + 1)
+	return nil
 }
 
 // scan walks the bitmap of img from field index from and reserves the first
@@ -386,12 +452,15 @@ func (a *Allocator) commit(al Allocation) {
 	sh.mu.Unlock()
 }
 
-// cancel drops the reservation of an allocation that was not logged.
+// cancel drops the reservation of an allocation that did not end well. The
+// page is usually not allocated; the generation moves all the same, so that no
+// scan of an older map image hands out a page whose record was logged after all.
 func (a *Allocator) cancel(al Allocation) {
 	sh := a.shard(al.Group)
 	sh.mu.Lock()
 	delete(sh.reserved, al.Page)
 	st := sh.group(al.Group)
+	st.gen++
 	st.next = min(st.next, al.PageInGroup)
 	sh.mu.Unlock()
 }
@@ -439,20 +508,9 @@ func (sh *allocShard) group(g uint64) *groupState {
 	return st
 }
 
-// checkMapImage accepts an all-zero image (every page FREE) or an image whose
-// header is the SPACE_MAP header of group g. The full §4.4 validation ran when
-// the page was filled; this re-checks the identity of the copy.
+// checkMapImage checks that img is the SPACE_MAP page of group g. The full §4.4
+// validation ran when the page was filled; this re-checks the identity of the copy.
 func checkMapImage(img *[PageSize / 8]uint64, k FileKind, mapPage, g uint64) error {
-	if img[1] == 0 && img[0] == 0 && img[2] == 0 && img[3] == 0 {
-		// Header zero: a written map page always has its header (§6), so
-		// the bitmap must be zero too.
-		for _, w := range img[spaceMapFirstWord:] {
-			if w != 0 {
-				return corrupt(k, mapPage, "space-map bits set without a page header")
-			}
-		}
-		return nil
-	}
 	h := HeaderFromWords([4]uint64{img[0], img[1], img[2], img[3]})
 	if h.Type != PageTypeSpaceMap || h.Owner != g {
 		return corrupt(k, mapPage, "space-map page has a wrong type or owner")

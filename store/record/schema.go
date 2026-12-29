@@ -123,10 +123,11 @@ var (
 	ErrSchemaNotFound = errors.New("record: schema definition not found")
 	// ErrSchemaConflict reports a write of a definition whose newest version
 	// belongs to another transaction still in flight or rolling back.
-	// Nothing changed. Against a transaction rolling back (ABORTING, a
-	// recovery loser included) the error also wraps a *mvcc.Conflict naming
-	// it, which a write loop waits out (mvcc.CommitStatus.MayWait); against
-	// one in flight the caller fails at once.
+	// Nothing changed. The error also wraps a *mvcc.Conflict naming that
+	// transaction, which a write loop waits out when it ends by itself: a
+	// bounded one, or one rolling back, a recovery loser included
+	// (mvcc.CommitStatus.MayWait). An explicit one may stay open, and the
+	// caller fails at once.
 	ErrSchemaConflict = errors.New("record: schema definition written by another transaction")
 	// ErrSchemaIDSpace reports exhausted schema ids (MaxSchemaID).
 	ErrSchemaIDSpace = errors.New("record: schema id space exhausted")
@@ -511,13 +512,13 @@ func (s *SchemaStore) writeLocked(ctx context.Context, w *SchemaWrite, id uint32
 	}
 	if found && head.Header.Stamp >= mvcc.TxIDBase && head.Header.Stamp != txid {
 		switch st, _ := s.status.Resolve(head.Header.Stamp); st {
-		case mvcc.StatusActive:
-			return fmt.Errorf("%w: schema id %d", ErrSchemaConflict, id)
-		case mvcc.StatusAborting:
-			// A rollback in progress — a recovery loser included — runs no
-			// caller code and ends (mvcc.CommitStatus.MayWait): the refusal
-			// carries the blocker so the writer's loop waits it out and
-			// runs again (rmp #3752 F5) instead of failing at once.
+		case mvcc.StatusActive, mvcc.StatusAborting:
+			// The refusal carries the blocker, so that the writer's loop waits
+			// it out and runs again when it ends by itself
+			// (mvcc.CommitStatus.MayWait): a rollback in progress, a recovery
+			// loser included (rmp #3752 F5), and a bounded transaction, such
+			// as a step of an index build that a DROP meets (rmp #4038). An
+			// explicit transaction may stay open: the refusal is returned.
 			return fmt.Errorf("%w: schema id %d: %w", ErrSchemaConflict, id,
 				&mvcc.Conflict{Store: mvcc.StoreSchema, HeadTS: head.Header.Stamp, TxID: txid})
 		case mvcc.StatusInvalid:

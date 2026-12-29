@@ -6,7 +6,7 @@ import (
 )
 
 // This file holds the STREAMED form of the one-shot, present-time full writer
-// (rmp #3303), written for the WriteSnapshotFull* entry points and
+// (rmp #3303), written for the full snapshot writers and
 // store/bulkimport's publish, both deleted with the previous engine. Those callers read the present under their own exclusion, so nothing
 // requires the whole image to be held in memory before the first byte is
 // written; serialising each component straight into its staging file removes

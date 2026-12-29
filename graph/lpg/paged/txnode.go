@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -105,6 +106,12 @@ type nodeEdit struct {
 	propVal     value.PropertyValue
 	setProp     bool
 	removeProp  bool
+	// addLabels, removeLabels and props are the lists of an edit of several labels or
+	// properties, the labels strictly ascending: one version carries them all, where one
+	// for each item would write the lists of the node as many times as they have items
+	// (rmp #4048, #4058).
+	addLabels, removeLabels []uint32
+	list                    *propsEdit
 }
 
 // writeNode applies e to node id as one record version (format §8, §15.1).
@@ -215,6 +222,9 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if err != nil {
 		return false, err
 	}
+	if e.op != opDelete && e.removeLabel == 0 && e.removeLabels == nil { // those violate nothing
+		t.written.nodes.add(id)
+	}
 	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
 }
 
@@ -301,6 +311,21 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			labelsChanged = true
 		}
 	}
+	for _, l := range e.addLabels {
+		if _, found := slices.BinarySearch(sc.oldLbl, l); !found {
+			sc.newLbl = append(sc.newLbl, l)
+			labelsChanged = true
+		}
+	}
+	if len(e.addLabels) > 0 {
+		slices.Sort(sc.newLbl)
+	}
+	for _, l := range e.removeLabels {
+		if i, found := slices.BinarySearch(sc.newLbl, l); found {
+			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
+			labelsChanged, purge = true, true
+		}
+	}
 	if e.removeLabel != 0 {
 		if i, found := slices.BinarySearch(sc.newLbl, e.removeLabel); found {
 			sc.newLbl = slices.Delete(sc.newLbl, i, i+1)
@@ -308,6 +333,9 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 		}
 	}
 	if labelsChanged {
+		if err := value.CheckLabelCount(len(sc.newLbl)); err != nil {
+			return false, false, err
+		}
 		changed = true
 		if _, wasChained := chainOf(spec.LabelChain); wasChained {
 			purge = true
@@ -333,7 +361,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			spec.Props, spec.PropsChain = e.props, record.ChainRef{}
 		}
 	}
-	if e.setProp || e.removeProp {
+	if e.setProp || e.removeProp || e.list != nil {
 		block, err := t.currentBlock(ctx, id, spec)
 		if err != nil {
 			return false, false, err
@@ -349,7 +377,7 @@ func (t *Tx[N, W]) editSpec(ctx context.Context, id uint64, spec *record.NodeBod
 			}
 			// The entry of a replaced or removed indexed value is purge's
 			// (indexmaint.go).
-			if replaced && t.keyIndexed(index.EntityNode, sc.oldLbl, e.propKey) {
+			if replaced && t.editIndexed(index.EntityNode, sc.oldLbl, e.propKey, e.list) {
 				purge = true
 			}
 			if record.NeedsBlockChain(len(nb)) {
@@ -389,6 +417,9 @@ func (t *Tx[N, W]) currentBlock(ctx context.Context, owner uint64, spec *record.
 // replaced that old held the property (its value is replaced or removed);
 // dropped that the replaced or removed entry held an out-of-line value.
 func (t *Tx[N, W]) spliceProps(ctx context.Context, owner uint64, old []byte, e *nodeEdit) (nb []byte, changed, replaced, dropped bool, err error) {
+	if e.list != nil {
+		return spliceProps(ctx, t.scratch.block[:0], old, e.list, t.spiller(owner, old), &t.scratch.block)
+	}
 	return spliceBlock(ctx, t.scratch.block[:0], old, e.propKey, e.propVal, e.setProp, t.spiller(owner, old), &t.scratch.block)
 }
 
@@ -430,6 +461,77 @@ func spliceBlock(ctx context.Context, dst, old []byte, key uint32, v value.Prope
 	}
 	*keep = dst[:0]
 	return dst, changed, replaced, dropped, nil
+}
+
+// propsEdit is an edit of the properties of one entity in one version.
+type propsEdit struct {
+	// set are the properties the edit names, strictly ascending by key. One with a zero
+	// value is removed.
+	set []record.Prop
+	// replace removes every property set does not name.
+	replace bool
+	// had is the number of named properties the entity had and still has, removed that of
+	// the properties it had and has no more. [spliceProps] counts them.
+	had, removed int
+}
+
+// spliceProps is [spliceBlock] for the whole of e, in one pass over old.
+func spliceProps(ctx context.Context, dst, old []byte, e *propsEdit, sp record.Spiller, keep *[]byte) (nb []byte, changed, replaced, dropped bool, err error) {
+	e.had, e.removed = 0, 0
+	set := e.set
+	it := record.NewPropIter(old)
+	for it.Next() {
+		ent := it.Entry()
+		n := 0
+		for n < len(set) && set[n].Key < ent.Key {
+			n++
+		}
+		named := n < len(set) && set[n].Key == ent.Key
+		if named {
+			n++ // in the place of ent
+		}
+		if dst, err = encodeSet(ctx, dst, set[:n], sp); err != nil {
+			return nil, false, false, false, err
+		}
+		switch {
+		case !named && !e.replace:
+			dst = appendRawEntry(dst, ent)
+			set = set[n:]
+			continue
+		case named && set[n-1].Value.Kind() != 0:
+			e.had++
+		default:
+			e.removed++
+		}
+		set = set[n:]
+		replaced = true
+		dropped = dropped || ent.OutOfLine
+	}
+	if err := it.Err(); err != nil {
+		return nil, false, false, false, err
+	}
+	if dst, err = encodeSet(ctx, dst, set, sp); err != nil {
+		return nil, false, false, false, err
+	}
+	*keep = dst[:0]
+	return dst, !bytes.Equal(dst, old), replaced, dropped, nil
+}
+
+// encodeSet appends the properties of set to dst, without those of a zero value.
+func encodeSet(ctx context.Context, dst []byte, set []record.Prop, sp record.Spiller) (_ []byte, err error) {
+	for len(set) > 0 {
+		n := 0
+		for n < len(set) && set[n].Value.Kind() != 0 {
+			n++
+		}
+		if n > 0 {
+			if dst, err = record.EncodeProps(ctx, dst, set[:n], sp); err != nil {
+				return nil, err
+			}
+		}
+		set = set[min(n+1, len(set)):]
+	}
+	return dst, nil
 }
 
 // outOfLineBit marks a VE1 kind byte whose value lives in a chain (§8.4).
@@ -569,9 +671,8 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 			return err
 		}
 	}
-	t.deltas.Add(count.NodesKey(), 1)
+	t.deltas.AddNode(labels, 1)
 	for _, l := range labels {
-		t.deltas.Add(count.NodesByLabelKey(l), 1)
 		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
 			return err
 		}
@@ -606,17 +707,23 @@ func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created boo
 
 // NodeID returns the id of the node keyed key as the transaction sees it.
 func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
-	if t.done {
+	if t.done.Load() {
 		return 0, false, ErrTxDone
 	}
 	vb, charged := t.g.work.visBufs.get()
 	defer t.g.work.visBufs.put(vb, charged)
-	return t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	id, ok, err := t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	return id, ok, storeerr.Map(err)
 }
 
 // NodeKey returns the user key of node id, or false for a node without one.
 func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
-	return t.g.keys.KeyOf(ctx, id)
+	if t.done.Load() {
+		var zero N
+		return zero, false, ErrTxDone
+	}
+	key, ok, err := t.g.keys.KeyOf(ctx, id)
+	return key, ok, storeerr.Map(err)
 }
 
 // AddLabel adds label to node id; it reports false when the node already
@@ -634,7 +741,6 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 	if err != nil || !changed {
 		return false, err
 	}
-	t.deltas.Add(count.NodesByLabelKey(tok), 1)
 	if err := t.relabelCounts(ctx, id); err != nil {
 		return true, err
 	}
@@ -642,6 +748,40 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 		return true, err
 	}
 	return true, t.indexLabelAdded(ctx, id, tok)
+}
+
+// AddLabels adds labels to node id as one record version and returns the number of them
+// the node did not carry. Its effect is that of [Tx.AddLabel] for each.
+func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
+	defer t.endWrite(&err)
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	toks, err := t.labelTokens(ctx, labels)
+	if err != nil {
+		return 0, err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, addLabels: toks})
+	if err != nil || !changed {
+		return 0, err
+	}
+	// The steps below use the scratch toks and the old labels are in.
+	added := slices.DeleteFunc(slices.Clone(toks), func(l uint32) bool {
+		_, had := slices.BinarySearch(t.scratch.oldLbl, l)
+		return had
+	})
+	if err := t.relabelCounts(ctx, id); err != nil {
+		return len(added), err
+	}
+	for _, l := range added {
+		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
+			return len(added), err
+		}
+		if err := t.indexLabelAdded(ctx, id, l); err != nil {
+			return len(added), err
+		}
+	}
+	return len(added), nil
 }
 
 // RemoveLabel removes label from node id; it reports false when the node does
@@ -659,8 +799,42 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 	if err != nil || !changed {
 		return false, err
 	}
-	t.deltas.Add(count.NodesByLabelKey(tok), -1)
 	return true, t.relabelCounts(ctx, id)
+}
+
+// RemoveLabels removes labels from node id as one record version and returns the number of
+// them the node carried. Its effect is that of [Tx.RemoveLabel] for each.
+func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
+	defer t.endWrite(&err)
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, err
+	}
+	toks := make([]uint32, 0, len(labels))
+	for _, l := range labels {
+		tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenLabel, l)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			toks = append(toks, tok)
+		}
+	}
+	slices.Sort(toks)
+	toks = slices.Compact(toks)
+	if len(toks) == 0 {
+		return 0, nil
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeLabels, &nodeEdit{op: opEdit, removeLabels: toks})
+	if err != nil || !changed {
+		return 0, err
+	}
+	n := 0
+	for _, l := range toks {
+		if _, had := slices.BinarySearch(t.scratch.oldLbl, l); had {
+			n++
+		}
+	}
+	return n, t.relabelCounts(ctx, id)
 }
 
 // SetNodeProperty sets property key of node id to v. The installed schema
@@ -674,6 +848,64 @@ func (t *Tx[N, W]) SetNodeProperty(ctx context.Context, id uint64, key string, v
 		return err
 	}
 	return t.setNodeProperty(ctx, id, key, v)
+}
+
+// PropEdit is a change of the properties of one entity, written as one record version by
+// [Tx.EditNodeProperties] and [Tx.EditRelProperties].
+type PropEdit struct {
+	// Set are the properties to set. A repeated key keeps its last value.
+	Set []Property
+	// Remove are the keys to remove, unless Set names them too.
+	Remove []string
+	// Replace removes every property Set does not name.
+	Replace bool
+}
+
+// EditNodeProperties applies e to node id as one record version. Its effect is that of
+// [Tx.RemoveNodeProperty] and [Tx.SetNodeProperty] for each property. had is the number of
+// properties of e.Set the node had before, removed that of the properties it has no more.
+func (t *Tx[N, W]) EditNodeProperties(ctx context.Context, id uint64, e PropEdit) (had, removed int, err error) {
+	defer t.endWrite(&err)
+	if err := t.validateProps(ctx, e.Set); err != nil {
+		return 0, 0, err
+	}
+	if err := t.ensureWriter(ctx); err != nil {
+		return 0, 0, err
+	}
+	list, err := t.propsEditOf(ctx, &e)
+	if err != nil {
+		return 0, 0, err
+	}
+	changed, err := t.writeNode(ctx, id, mvcc.StoreNodeProperties, &nodeEdit{op: opEdit, list: list})
+	if err != nil || !changed {
+		return list.had, list.removed, err
+	}
+	// writeNode left the node's labels in the newLbl scratch, and the list in its own.
+	return list.had, list.removed, t.indexEntity(ctx, index.EntityNode, id, t.scratch.newLbl, list.set)
+}
+
+// SetNodeProperties sets props on node id as one record version: [Tx.EditNodeProperties]
+// that removes nothing.
+func (t *Tx[N, W]) SetNodeProperties(ctx context.Context, id uint64, props []Property) error {
+	_, _, err := t.EditNodeProperties(ctx, id, PropEdit{Set: props})
+	return err
+}
+
+// propsEditOf returns e with the tokens of its keys: those it sets are created when new, a
+// key without a token is on no entity.
+func (t *Tx[N, W]) propsEditOf(ctx context.Context, e *PropEdit) (*propsEdit, error) {
+	ps := t.scratch.props[:0]
+	for _, key := range e.Remove {
+		k, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			ps = append(ps, record.Prop{Key: k})
+		}
+	}
+	set, err := t.sortedProps(ctx, ps, e.Set)
+	return &propsEdit{set: set, replace: e.Replace}, err
 }
 
 // setNodeProperty is SetNodeProperty after validation; it still refuses a
@@ -743,10 +975,7 @@ func (t *Tx[N, W]) deleteNode(ctx context.Context, id uint64) error {
 	if err := t.claims.CheckDenseDelete(ctx, id); err != nil {
 		return err
 	}
-	t.deltas.Add(count.NodesKey(), -1)
-	for _, l := range t.scratch.oldLbl {
-		t.deltas.Add(count.NodesByLabelKey(l), -1)
-	}
+	t.deltas.AddNode(t.scratch.oldLbl, -1)
 	return nil
 }
 
@@ -771,6 +1000,9 @@ func (t *Tx[N, W]) DetachDeleteNode(ctx context.Context, id uint64) (err error) 
 	}
 	for _, r := range rels {
 		if err := t.deleteRel(ctx, r); err != nil {
+			return err
+		}
+		if err := t.deltasErr(); err != nil {
 			return err
 		}
 	}
@@ -800,14 +1032,19 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 	return out, err == nil, err
 }
 
-// relabelCounts moves the relationship counters of node id's relationships
-// from its old label set to its new one (t.scratch.oldLbl → newLbl): each
-// relationship's D and T counters are retracted under the old labels and
-// added under the new ones (§12.7). It reads the node's relationships at the
-// transaction's snapshot: O(degree).
+// relabelCounts moves the counters of node id from its old label set to its new
+// one (t.scratch.oldLbl → newLbl): the node's own, and the D and T counters of
+// each of its relationships, retracted under the old labels and added under the
+// new ones (§12.7). It reads the node's relationships at the transaction's
+// snapshot: O(degree). A node that was and stays wide has no part in D and T, so
+// its relationships are not read.
 func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 	oldL := append([]uint32(nil), t.scratch.oldLbl...)
 	newL := append([]uint32(nil), t.scratch.newLbl...)
+	t.deltas.AddRelabel(oldL, newL)
+	if len(count.Narrow(oldL))+len(count.Narrow(newL)) == 0 {
+		return nil
+	}
 	cur := t.g.c.Kernel.RelTraversalCursor()
 	defer cur.Close()
 	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
@@ -835,11 +1072,14 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 				srcOld, srcNew, dstOld, dstNew = other, other, oldL, newL
 			}
 		}
-		for k := range relCountKeys(srcOld, rt, dstOld, false) {
+		for k := range count.RelKeys(srcOld, rt, dstOld, false) {
 			t.deltas.Add(k, -1)
 		}
-		for k := range relCountKeys(srcNew, rt, dstNew, false) {
+		for k := range count.RelKeys(srcNew, rt, dstNew, false) {
 			t.deltas.Add(k, 1)
+		}
+		if err := t.deltasErr(); err != nil {
+			return err
 		}
 	}
 	if err := cur.Err(); err != nil {

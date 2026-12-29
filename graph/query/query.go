@@ -21,6 +21,7 @@ package query
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/propeq"
 )
 
 // Predicate is the type-safe interface a Vertex constraint implements. A
@@ -61,7 +62,7 @@ func (p withProperty[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 	if !ok {
 		return false
 	}
-	return equalValue(v, p.expected)
+	return propeq.Equal(v, p.expected)
 }
 
 // WithProperty returns a [Predicate] selecting nodes whose named property is
@@ -79,10 +80,14 @@ func (p withProperty[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 //     NaN-valued property — including another NaN. Equality is the relation in
 //     which NaN = NaN is FALSE; under equivalence it is true, and that other
 //     relation is not what this predicate implements.
+//   - Two DateTime, or two Time, are equal when they are the same instant, whatever
+//     their offsets and zones, as in Cypher (rmp #4025).
+//   - Two lists are equal when they have one length and their elements are equal, so
+//     a list that holds NaN equals nothing.
 //   - STRING, BOOLEAN, BYTES and TIME are equal within their own kind. Note
 //     that openCypher's equatability is WIDER than its comparability, so for
 //     these kinds this predicate matches where the degenerate [WithRange]
-//     [v, v] does not: they are equatable but not ordered scalars.
+//     [v, v] is refused: they are equatable but not ordered scalars.
 //   - Every other cross-kind pair is not equal. INTEGER x FLOAT is the sole
 //     off-diagonal entry openCypher unifies, so a number is never equal to a
 //     string.
@@ -96,88 +101,6 @@ func (p withProperty[N, W]) Match(g *lpg.Graph[N, W], id graph.NodeID) bool {
 // to the answer the same query returns with no index present.
 func WithProperty[N comparable, W any](key string, expected lpg.PropertyValue) Predicate[N, W] {
 	return withProperty[N, W]{key: key, expected: expected}
-}
-
-// equalValue reports whether a and b are EQUAL under openCypher's equality
-// relation.
-//
-// # Which relation this is
-//
-// Equality, comparability and equivalence all unify INTEGER and FLOAT, and this
-// is the EQUALITY one. The three differ in two ways that matter here:
-//
-//   - At NaN. Under equality NaN = NaN is FALSE, which is the IEEE-754 outcome
-//     openCypher adopts. Under EQUIVALENCE it is TRUE — a value set folds NaN
-//     onto itself (cypher/exec/constraints.go floatCanonicalKey) — so that
-//     canonical-key path must never be reused as an equality comparator.
-//     [compareValues] returns ok=false for a NaN operand, which is exactly the
-//     equality answer: not equal.
-//   - In WIDTH. openCypher's equatability is WIDER than its comparability.
-//     [lpg.PropBool], [lpg.PropBytes] and [lpg.PropTime] values are equal to
-//     themselves here, while [compareValues] reports every pair over them as
-//     unordered, so no [WithRange] over them can hold. That divergence between
-//     an equality and a degenerate range is a property of the two relations and
-//     is deliberate.
-//
-// # INTEGER and FLOAT are one numeric kind for equality (#2601)
-//
-// A numeric pair — INTEGER/INTEGER, FLOAT/FLOAT, or one of each — is routed
-// through [compareValues], the SAME exact comparator [valueInRange] uses. That
-// is what makes an equality and the degenerate range [v, v] agree over every
-// orderable value, which they did not between #2600 (which unified the range)
-// and #2601 (which unified this).
-//
-// It is EXACT: an int64 is never widened to float64, so 4611686018427387905 and
-// 4611686018427387900 stay distinct from each other and from 2^62 even though
-// all three share one float64. Every other cross-kind pair — a number against a
-// string above all — is not equal, since INTEGER x FLOAT is the sole
-// off-diagonal entry openCypher unifies.
-func equalValue(a, b lpg.PropertyValue) bool {
-	ak, bk := a.Kind(), b.Kind()
-	if isNumericKind(ak) && isNumericKind(bk) {
-		c, ok := compareValues(a, b)
-		return ok && c == 0
-	}
-	if ak != bk {
-		return false
-	}
-	switch ak {
-	case lpg.PropString:
-		x, _ := a.String()
-		y, _ := b.String()
-		return x == y
-	case lpg.PropBool:
-		x, _ := a.Bool()
-		y, _ := b.Bool()
-		return x == y
-	case lpg.PropTime:
-		x, _ := a.Time()
-		y, _ := b.Time()
-		return x.Equal(y)
-	case lpg.PropTemporal:
-		// Same value in the same representation, as the tagged strings temporals
-		// were stored as before rmp #3186 compared.
-		x, _ := a.Temporal()
-		y, _ := b.Temporal()
-		return x == y
-	case lpg.PropPoint:
-		x, _ := a.Point()
-		y, _ := b.Point()
-		return x == y
-	case lpg.PropBytes:
-		x, _ := a.Bytes()
-		y, _ := b.Bytes()
-		if len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if x[i] != y[i] {
-				return false
-			}
-		}
-		return true
-	}
-	return false
 }
 
 // seedChunkSize is the flush threshold of the id buffer a [StorePattern] seed

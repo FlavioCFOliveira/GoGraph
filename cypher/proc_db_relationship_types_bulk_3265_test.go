@@ -8,11 +8,13 @@ package cypher_test
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // relTypes3265 is the type set every graph of this file holds.
@@ -83,4 +85,25 @@ func TestProcDbRelationshipTypes_CypherCreated_3265(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	assertRelTypes3265(t, relationshipTypes3265(t, eng))
+}
+
+// TestSchemaVisualization_BulkImportedStore: db.schema.visualization() lists the types of
+// a bulk-built store between the labels they join (rmp #3271).
+func TestSchemaVisualization_BulkImportedStore(t *testing.T) {
+	testfw.Begin(t).Parallel()
+	res, err := bulkEngine3265(t).Run(t.Context(), `CALL db.schema.visualization() YIELD nodes, relationships
+		UNWIND relationships AS r RETURN [n IN nodes WHERE id(n) = id(startNode(r)) | n.name][0] + '-' + type(r) + '-' +
+			[n IN nodes WHERE id(n) = id(endNode(r)) | n.name][0] AS s`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := portDCollectStrings(t, res)
+	got := make([]string, 0, len(rows))
+	for _, row := range rows {
+		got = append(got, row["s"])
+	}
+	sort.Strings(got)
+	if want := []string{"Person-IS_LOCATED_IN-City", "Person-KNOWS-Person", "Person-WORK_AT-Company"}; !slices.Equal(got, want) {
+		t.Errorf("%v, want %v", got, want)
+	}
 }

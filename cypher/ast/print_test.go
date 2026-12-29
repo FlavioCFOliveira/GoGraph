@@ -284,6 +284,12 @@ var roundTripCorpus = []string{
 	"MATCH (n:Person) SET n.updated = true RETURN n",
 	"MATCH (n) WITH count(n) AS c RETURN c",
 	"MATCH (n) WITH n ORDER BY n.name RETURN n",
+
+	// Signs, and numbers with one (rmp #4109)
+	"RETURN - - 1, -(1), - -(1.5), -(-1), +1, 2 - -1, 2--1, -(0.0)",
+	"RETURN -5[0], (-5)[0], (-5)[0..1], (-0.0).k, (-5):A, -n.k, (-n).k, -2 ^ 2, (-9223372036854775808)[0]",
+	"RETURN NOT NOT true, NOT (NOT NOT a = b)",
+	"MATCH p = shortestPath((a)-[*]->(b)) RETURN COUNT { MATCH p = allShortestPaths((a)-[*..2]->(b)) } AS n",
 }
 
 // TestPrint_RoundTrip verifies: Parse(Print(Parse(Q))) ≅ Parse(Q)

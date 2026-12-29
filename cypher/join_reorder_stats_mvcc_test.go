@@ -15,7 +15,7 @@ package cypher
 //
 // Nothing in the failing test wrote to the graph after the build. The records the
 // gate tripped on were the BUILD's own: version records are reclaimed by an
-// ASYNCHRONOUS vacuum goroutine ([Graph.wakeVacuum]), so under whole-module
+// ASYNCHRONOUS vacuum goroutine of the engine of that time, so under whole-module
 // parallel load the vacuum lags and the 7 000 birth records the seed pushed are
 // still live when the query is planned. Measured on this host with the machine
 // deliberately saturated: 303 unreclaimed life records at gate time, and the
@@ -92,14 +92,14 @@ func TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount(t *testing.T) {
 	cmetrics.SetBackend(probe)
 	t.Cleanup(func() { cmetrics.SetBackend(nil) })
 
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, _ := statsReorderPair(t, g)
 
-	// A genuinely EMPTY label. :A holds 5000 nodes and has a statistic; delete them
+	// A genuinely EMPTY label. Every :A node has a statistic; delete them
 	// all and the statistic remains while the population goes to zero. Statistics
 	// are NOT refreshed afterwards, on purpose: the point is a live statistic over a
 	// label that no longer has any rows.
-	for i := 0; i < 5000; i++ {
+	for i := 0; i < rangeSkewA; i++ {
 		if err := g.RemoveNode("a" + strconv.Itoa(i)); err != nil {
 			t.Fatalf("g.RemoveNode(\"a\" + strconv.Itoa(i)): %v", err)
 		}
@@ -107,7 +107,7 @@ func TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount(t *testing.T) {
 	// The resolver is built AFTER the deletions: one built before would read a view
 	// of the instant before them.
 	src := pinnedStatsSource(t, on)
-	// The precondition is on the POPULATION, not on the exact count. Deleting 5000
+	// The precondition is on the POPULATION, not on the exact count. Deleting the
 	// nodes leaves node-life records behind, so the exact count may well decline
 	// here — and that is exactly the point: the population is still KNOWN to be
 	// zero, because the bitmap route answers where the count does not.
@@ -118,7 +118,7 @@ func TestStatsRangeEstimate_EmptyLabelIsNotADeclinedCount(t *testing.T) {
 
 	empty0 := probe.counter(statsMetricLookupFallbackEmptyLabel)
 	noCount0 := probe.counter(statsMetricLookupFallbackNoCount)
-	e, _ := statsRangeEstimate(src, "A", "x", stats.OpGt, expr.IntegerValue(4900))
+	e, _ := statsRangeEstimate(src, "A", "x", stats.OpGt, expr.IntegerValue(980))
 	if e.source != estFallback {
 		t.Errorf("a label with zero live nodes yielded %v, want fallback: there is no "+
 			"population for a selectivity to be a fraction OF", e.source)
@@ -142,7 +142,7 @@ func TestStatsFallbackReasons_PartitionTheTotal(t *testing.T) {
 	cmetrics.SetBackend(probe)
 	t.Cleanup(func() { cmetrics.SetBackend(nil) })
 
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, _ := statsReorderPair(t, g)
 	src := pinnedStatsSource(t, on)
 
@@ -152,7 +152,7 @@ func TestStatsFallbackReasons_PartitionTheTotal(t *testing.T) {
 	statsRangeEstimate(src, "A", "x", stats.OpGt, expr.BoolValue(true))
 	statsEqualityEstimate(src, "A", "never_written", expr.IntegerValue(1))
 	// no_count: a source that can neither count nor produce a bitmap.
-	statsRangeEstimate(countlessStatsSource{on}, "A", "x", stats.OpGt, expr.IntegerValue(4900))
+	statsRangeEstimate(countlessStatsSource{on}, "A", "x", stats.OpGt, expr.IntegerValue(980))
 	statsEqualityEstimate(countlessStatsSource{on}, "A", "x", expr.IntegerValue(123456))
 
 	total := probe.counter(statsMetricLookupFallback)
@@ -204,16 +204,16 @@ func (c countlessStatsSource) ResolveLabelCount(string) (int64, bool) { return 0
 // order whether or not history is live. It is the property the sprint's second
 // objective needs, stated directly rather than inferred from a counter.
 func TestJoinReorderStats_ReorderVerdictIsIndependentOfLiveHistory(t *testing.T) {
-	const q = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
+	const q = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
 
-	quietG := buildRangeSkewGraph(t, 5000, 2000)
+	quietG := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	quietEng, _ := statsReorderPair(t, quietG)
 	quietPlan := mustExplainTable(t, quietEng, q, nil)
 	quietBefore := joinReorderBuildCount.Load()
 	quietRows := sortedRows(t, quietEng, q)
 	quietFired := joinReorderBuildCount.Load() != quietBefore
 
-	liveG := buildRangeSkewGraph(t, 5000, 2000)
+	liveG := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	liveEng, _ := statsReorderPair(t, liveG)
 	liveHistory(t, liveG, "zz-verdict-parity")
 	livePlan := mustExplainTable(t, liveEng, q, nil)
@@ -469,10 +469,10 @@ func TestQueryPath_ReusesTheDrainRatherThanReResolvingN(t *testing.T) {
 	cmetrics.SetBackend(probe)
 	t.Cleanup(func() { cmetrics.SetBackend(nil) })
 
-	g := buildRangeSkewGraph(t, 5000, 2000)
+	g := buildRangeSkewGraph(t, rangeSkewA, rangeSkewB)
 	on, _ := statsReorderPair(t, g)
 	liveHistory(t, g, "zz-drain-reuse")
-	const q = "MATCH (a:A) WHERE a.x > 4900 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
+	const q = "MATCH (a:A) WHERE a.x > 980 MATCH (b:B {y: 7}) RETURN a.x AS ax, b.y AS bv"
 
 	// Warm the plan cache, so the measured run is a steady-state execution.
 	sortedRows(t, on, q)

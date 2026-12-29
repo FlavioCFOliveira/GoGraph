@@ -61,7 +61,7 @@ type biTestGraph struct {
 }
 
 // csrPair builds the forward CSR and its CANONICAL transpose — the same reverse
-// CSR production uses, since cypher's csrPairFromGraph always derives it via
+// CSR production uses, since it is always derived via
 // [csr.CSR.BuildReverse]. Handles are assigned per edge so a parallel edge is
 // distinguishable, which is what relationship-uniqueness and the reverse→forward
 // position mapping both depend on.

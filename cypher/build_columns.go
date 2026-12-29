@@ -181,6 +181,35 @@ func columnsForAll(schema map[string]int, exprs []ast.Expression, names []string
 	return out
 }
 
+// relColumns returns the columns of the relationship variables names, those of the
+// earlier hops of a clause, without the ones schema does not have. The hops of a chain
+// share one list, of which each reads a prefix: a list for each would grow with the
+// square of the hops (rmp #3985). The caller must not change it.
+func (b *buildOpts) relColumns(names []string, schema map[string]int) []int {
+	var shared []int
+	if b != nil {
+		shared = b.relCols
+	}
+	n := 0
+	for _, name := range names {
+		col, ok := schema[name]
+		if !ok {
+			continue
+		}
+		if n == len(shared) {
+			shared = append(shared, col)
+		} else if shared[n] != col {
+			// Another chain: a list of its own, as operators hold this one.
+			shared = append(append(make([]int, 0, len(names)), shared[:n]...), col)
+		}
+		n++
+	}
+	if b != nil {
+		b.relCols = shared
+	}
+	return shared[:n:n]
+}
+
 // armFacts holds the relationship and path facts of the plan around an Apply while
 // the Apply's inner arm is built.
 type armFacts struct {
@@ -568,7 +597,7 @@ func (x *planIndex) walk(p ir.LogicalPlan, pos int32) (next int32, lead ir.Logic
 	switch n := p.(type) {
 	case *ir.CreateNode, *ir.CreateRelationship, *ir.SetProperty, *ir.SetAllProperties, *ir.SetLabels,
 		*ir.RemoveProperty, *ir.RemoveLabels, *ir.DeleteNode, *ir.DeleteRelationship, *ir.DetachDelete,
-		*ir.Merge, *ir.MergeRelationship, *ir.MergePattern, *ir.Foreach:
+		*ir.Merge, *ir.MergeRelationship, *ir.MergePattern, *ir.MergeActions, *ir.Foreach:
 		x.writes = append(x.writes, pos)
 	// The Vars of these two repeat those of the outer plan, which the walk visits.
 	case *ir.RollUpApply:

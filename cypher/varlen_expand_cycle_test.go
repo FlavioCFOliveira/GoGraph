@@ -82,6 +82,7 @@ func runVarlenFromA(t *testing.T, eng *cypher.Engine, minHops, maxHops int) []st
 }
 
 func TestVarlenCycle_C4_1to1(t *testing.T) {
+	t.Parallel()
 	_, eng := buildCycle(t, 4)
 	got := runVarlenFromA(t, eng, 1, 1)
 	want := []string{"b"}
@@ -91,6 +92,7 @@ func TestVarlenCycle_C4_1to1(t *testing.T) {
 }
 
 func TestVarlenCycle_C4_1to2(t *testing.T) {
+	t.Parallel()
 	_, eng := buildCycle(t, 4)
 	got := runVarlenFromA(t, eng, 1, 2)
 	want := []string{"b", "c"}
@@ -105,6 +107,7 @@ func TestVarlenCycle_C4_1to2(t *testing.T) {
 }
 
 func TestVarlenCycle_C4_1to3(t *testing.T) {
+	t.Parallel()
 	_, eng := buildCycle(t, 4)
 	got := runVarlenFromA(t, eng, 1, 3)
 	want := []string{"b", "c", "d"}
@@ -121,6 +124,7 @@ func TestVarlenCycle_C4_1to3(t *testing.T) {
 // TestVarlenCycle_C4_1to4 verifies that depth-4 expansion reaches "a" again
 // (relationship-uniqueness semantics; the terminal node may revisit the start).
 func TestVarlenCycle_C4_1to4(t *testing.T) {
+	t.Parallel()
 	_, eng := buildCycle(t, 4)
 	got := runVarlenFromA(t, eng, 1, 4)
 	// Relationship-uniqueness: a→b→c→d→a uses 4 distinct edges, so "a" at
@@ -141,6 +145,7 @@ func TestVarlenCycle_C4_1to4(t *testing.T) {
 // only path would require re-traversing the a→b edge already on the path, so
 // no new results are added beyond depth 4. Total = 4 rows.
 func TestVarlenCycle_C4_Finite(t *testing.T) {
+	t.Parallel()
 	_, eng := buildCycle(t, 4)
 	got := runVarlenFromA(t, eng, 1, 5)
 	if len(got) != 4 {

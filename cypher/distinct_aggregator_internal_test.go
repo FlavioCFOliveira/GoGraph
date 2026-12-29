@@ -31,6 +31,7 @@ import (
 // values have been accepted, and that the cap is a hard stop (a further
 // distinct value keeps erroring, not just the one that crossed the line).
 func TestDistinctAggregator_CountCapEnforced(t *testing.T) {
+	t.Parallel()
 	d := newDistinctAggregator(funcs.NewCountAgg()(), 3)
 	d.Init()
 
@@ -54,6 +55,7 @@ func TestDistinctAggregator_CountCapEnforced(t *testing.T) {
 // value must all succeed (a single distinct value fits the cap); only a
 // SECOND, genuinely distinct value should trip it.
 func TestDistinctAggregator_CountCapIgnoresDuplicates(t *testing.T) {
+	t.Parallel()
 	d := newDistinctAggregator(funcs.NewCountAgg()(), 1)
 	d.Init()
 
@@ -74,6 +76,7 @@ func TestDistinctAggregator_CountCapIgnoresDuplicates(t *testing.T) {
 // independently of the count cap when large-valued distinct inputs would
 // exceed it well before maxValues is reached.
 func TestDistinctAggregator_ByteBudgetEnforced(t *testing.T) {
+	t.Parallel()
 	estimate := func(v expr.Value) int64 {
 		s, ok := v.(expr.StringValue)
 		if !ok {
@@ -99,6 +102,7 @@ func TestDistinctAggregator_ByteBudgetEnforced(t *testing.T) {
 // (or a nil estimator) leaves the byte dimension off, matching byteBudget's
 // own disabled-by-default convention — only the count cap applies.
 func TestDistinctAggregator_ByteBudgetDisabledByDefault(t *testing.T) {
+	t.Parallel()
 	d := newDistinctAggregator(funcs.NewCountAgg()(), 0)
 	d.Init()
 	for i := int64(0); i < 1000; i++ {
@@ -111,6 +115,7 @@ func TestDistinctAggregator_ByteBudgetDisabledByDefault(t *testing.T) {
 // TestDistinctAggregator_ZeroMaxValuesUsesDefault verifies the zero-means-
 // default convention mirrors exec.NewDistinct's.
 func TestDistinctAggregator_ZeroMaxValuesUsesDefault(t *testing.T) {
+	t.Parallel()
 	d := newDistinctAggregator(funcs.NewCountAgg()(), 0)
 	if d.maxValues != DefaultMaxAggregateDistinctValues {
 		t.Fatalf("maxValues = %d, want DefaultMaxAggregateDistinctValues (%d)", d.maxValues, DefaultMaxAggregateDistinctValues)

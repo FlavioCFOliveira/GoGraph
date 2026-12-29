@@ -68,6 +68,7 @@ func keyList(n int) string {
 // TestSeekSet_AccessPath is acceptance criterion (1): an UNWIND-bound key set
 // reaches the index with ONE access path.
 func TestSeekSet_AccessPath(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 
 	cases := []struct {
@@ -138,6 +139,7 @@ func TestSeekSet_AccessPath(t *testing.T) {
 // parameter keys alike. Before the fix the gate declined an empty merged posting
 // count and the plan scanned the whole label to return the same zero rows.
 func TestSeekSet_AllAbsentKeysSeek(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 	params, err := cypher.BindParams(map[string]any{"k1": "absent-1", "k2": "absent-2"})
 	if err != nil {
@@ -168,6 +170,7 @@ func TestSeekSet_AllAbsentKeysSeek(t *testing.T) {
 // vanishes as the key count approaches N — so an ungated rewrite would pay for one
 // probe per key only to arrive at a posting list the size of the scan it replaced.
 func TestSeekSet_CostGate(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 
 	cases := []struct {
@@ -216,6 +219,7 @@ func TestSeekSet_CostGate(t *testing.T) {
 // the retained one — so the hint is provably absent, which makes the declined plan
 // identical in shape to the pre-rewrite plan.
 func TestSeekSet_DeclinedHintIsDroppedNotEvaluated(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 
 	declined := `UNWIND ` + keyList(seekSetBudget+1) + ` AS k MATCH (a:P {name: k}) RETURN a`
@@ -258,6 +262,7 @@ func TestSeekSet_DeclinedHintIsDroppedNotEvaluated(t *testing.T) {
 // one — and that a set AT the budget still seeks, so the size gate has not
 // swallowed the servable range.
 func TestSeekSet_SizeGateDeclinesBeforeExtracting(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 
 	cases := []struct {
@@ -298,6 +303,7 @@ func TestSeekSet_SizeGateDeclinesBeforeExtracting(t *testing.T) {
 // floor rather than the assertion being relaxed. What the floor buys is not speed
 // at 500 nodes; it is not taking a count for a label too small to win.
 func TestSeekSet_PopulationFloor(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, q := range []string{
@@ -332,6 +338,7 @@ func TestSeekSet_PopulationFloor(t *testing.T) {
 // than asserting expected rows: it cannot pass by both plans being wrong the same
 // way only if the expectation is also checked, which it is.
 func TestSeekSet_ResultIdentity(t *testing.T) {
+	t.Parallel()
 	seekEng := seekSetFixture(t)
 
 	// The differential partner: the same data and index, but a label population
@@ -440,6 +447,7 @@ func TestSeekSet_ResultIdentity(t *testing.T) {
 // This is the gate's own correctness test. A gate that changed results as it
 // switched paths would be worse than no gate.
 func TestSeekSet_DeclinedGateIsResultIdentical(t *testing.T) {
+	t.Parallel()
 	eng := seekSetFixture(t)
 
 	for _, keys := range []int{seekSetBudget, seekSetBudget + 1} {
@@ -470,6 +478,7 @@ func TestSeekSet_DeclinedGateIsResultIdentical(t *testing.T) {
 // The index covers :A for one property and :B for another, so both the scanned
 // label and a re-checked label serve as the seek label.
 func TestSeekSet_MultiLabelPatternIsServed(t *testing.T) {
+	t.Parallel()
 	const pop = 2000
 	setup := []string{
 		fmt.Sprintf(`UNWIND range(1, %d) AS i CREATE (:A:B {name: 'k-' + toString(i), code: 'c-' + toString(i)})`, pop),

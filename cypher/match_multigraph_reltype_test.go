@@ -49,6 +49,7 @@ func collectRelTypes(t *testing.T, eng *cypher.Engine, query string) []string {
 // the forward hop and the undirected reverse hop over two parallel,
 // distinctly-typed edges both yield {T1, T2}.
 func TestMatch_ParallelEdges_ReverseHop_PerInstanceType(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -101,6 +102,7 @@ func TestMatch_ParallelEdges_ReverseHop_PerInstanceType(t *testing.T) {
 // direction probe in buildRelationshipValueFromRow cannot tell which
 // stored direction an emitted edge came from when both directions exist.
 func TestMatch_ParallelSelfLoops_Undirected(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -133,6 +135,7 @@ func TestMatch_ParallelSelfLoops_Undirected(t *testing.T) {
 // used a type-agnostic HasEdge, so MERGE (a)-[:T2]->(b) bound to the T1
 // edge and no T2 edge was created.
 func TestMerge_ParallelEdges_DistinctType_CreatesParallelEdge(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -176,6 +179,7 @@ func TestMerge_ParallelEdges_DistinctType_CreatesParallelEdge(t *testing.T) {
 // type check): two distinct-type undirected MERGEs create two edges, and
 // re-MERGE of an existing type is idempotent.
 func TestMerge_ParallelEdges_Undirected_DistinctType_CreatesParallelEdge(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -313,6 +317,7 @@ func intVal(t *testing.T, v interface{}) int64 {
 // SETS, created by pure CREATE, read back per-instance for the bound r on every
 // single-hop direction — forward, undirected, and opposite-direction.
 func TestMatch_ParallelEdges_PerInstanceProperties(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	// Distinct types, distinct w, and distinct key sets: R1 carries {w}, R2
@@ -412,6 +417,7 @@ func TestMatch_ParallelEdges_PerInstanceProperties(t *testing.T) {
 // parallel edges with three distinct w values must each read their own. A 2-edge
 // test could pass under a first/last rule; a 3-edge test cannot.
 func TestMatch_ParallelEdges_ThreeWayParallel_PerInstanceProperty(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -440,6 +446,7 @@ func TestMatch_ParallelEdges_ThreeWayParallel_PerInstanceProperty(t *testing.T) 
 // are emitted by the forward pass and deduplicated on the reverse pass, so this
 // exercises the forward per-instance property path.
 func TestMatch_ParallelSelfLoops_PerInstanceProperty(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -467,6 +474,7 @@ func TestMatch_ParallelSelfLoops_PerInstanceProperty(t *testing.T) {
 // sentinel edge falls back to the per-pair coalesced map without corrupting the
 // other row's read. Both rows must still surface, each with its own type.
 func TestMatch_ParallelEdges_MixedHandleSentinel_PerInstanceProperty(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -570,6 +578,7 @@ func scalarValue(t *testing.T, eng *cypher.Engine, query, col string) interface{
 // cover — a single-edge pair makes per-pair and per-handle storage physically
 // indistinguishable, so only this parallel variant witnesses the regression.
 func TestMatch_ParallelEdges_PerInstanceProperty_AfterSet(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -670,6 +679,7 @@ func TestMatch_Merge_OnMatchSet_PerInstanceProperty(t *testing.T) {
 // passes the AddEdgeH handle directly to applyRelActions on the create path
 // (FirstEdgeHandle would resolve the older sibling's slot).
 func TestMatch_Merge_OnCreateSet_ParallelEdge_TargetsNewEdge(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,
@@ -705,6 +715,7 @@ func TestMatch_Merge_OnCreateSet_ParallelEdge_TargetsNewEdge(t *testing.T) {
 // {state, role} read back with neither). The read path must detect the absent
 // by-handle entry and fall back to the per-pair store.
 func TestMatch_GoAPIEdge_PropertiesReadThroughPerPair(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	// Build the edge purely through the Go API — no Cypher CREATE, so nothing
 	// writes the by-handle store, exactly like a consumer wiring a graph directly.
@@ -756,6 +767,7 @@ func TestMatch_GoAPIEdge_PropertiesReadThroughPerPair(t *testing.T) {
 // is non-empty" predicate would leak; the type-entry membership marker prevents
 // it.)
 func TestMatch_ParallelEdges_ZeroPropParallelSibling(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	seedEngine(t, eng,

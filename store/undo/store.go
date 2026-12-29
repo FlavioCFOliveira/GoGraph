@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -73,7 +74,8 @@ type Config struct {
 // reservation of the append, holds it across the append, then records the
 // transaction's new chain head with SetLocked — or removes it with
 // ClearLocked when the record ends the transaction (COMMIT, END) — and calls
-// UnlockTx. The section under the lock does no I/O.
+// UnlockTx. The section under the lock does no I/O, except for a COMMIT record
+// above half of the WAL buffer ([Tx.LogCommit]).
 //
 // Implementations are safe for concurrent use by any number of goroutines.
 type ActiveTxTable interface {
@@ -142,6 +144,7 @@ type Store struct {
 	streams    []stream
 	maxTxBytes int64
 	spaceLimit int64
+	reserve    uint64 // pages of undo.bin kept for rollbacks (space.go)
 
 	// livePages counts the undo pages linked into streams and not yet freed
 	// by purge (space.go); floorPages the idle-stream pages among them that
@@ -165,6 +168,10 @@ type Store struct {
 	// logFault, when set, runs while a TXHDR state change is latched and
 	// not yet logged (logTxHdrState). Test-only seam (sprint 382 D653).
 	logFault atomic.Pointer[func(typ wal.RecordType)]
+
+	// loadStep, when set, runs before loadStream reads the page before another of
+	// stream si. Test-only seam (task 4127).
+	loadStep atomic.Pointer[func(si int)]
 
 	pagesInit    atomic.Uint64
 	records      atomic.Uint64
@@ -216,6 +223,7 @@ func New(cfg *Config) (*Store, error) {
 		att:        cfg.ATT,
 		maxTxBytes: maxTx,
 		spaceLimit: limit,
+		reserve:    min(uint64(cfg.Streams), maxReservePages),
 		acct:       cfg.Acct,
 	}
 	need := int64(cfg.Streams) * streamStateBytes
@@ -279,6 +287,13 @@ func (s *Store) fail(cause error) error {
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
 	s.failed.CompareAndSwap(nil, &e)
 	return s.Err()
+}
+
+// RecordBound returns a number of undo records that no walk along the records of one
+// transaction, or the versions of one entity, exceeds: more than undo.bin has room for. A
+// walk beyond it is in a cycle.
+func (s *Store) RecordBound() int64 {
+	return int64(s.alloc.Extent()) * int64(maxRecordsPerPage) //nolint:gosec // G115: the extent is bounded by the file size
 }
 
 // checkPage reports whether page may be followed as an undo page: not a
@@ -419,43 +434,96 @@ type Expect struct {
 // horizon protects it (undo design §4.3). Errors also include ctx's and the
 // page cache's.
 func (s *Store) Read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (Record, error) {
+	r, bad, err := s.read(ctx, p, want, buf)
+	if bad != nil {
+		return Record{}, s.failRead(want, bad)
+	}
+	return r, err
+}
+
+// ErrDeadLink reports a link of a version chain that leads to no live undo record
+// ([Store.ReadLive]). It comes with the failed check, a [*CorruptError].
+var ErrDeadLink = errors.New("undo: link to an undo record that is purged")
+
+// ReadLive is [Store.Read] for a link that may be older than the last purge of what it leads
+// to: the walk of a transaction that an earlier process may have purged ([PurgeTx.Earlier]).
+// It uses the link only if its page is ALLOCATED and it leads to a record at or after the
+// head of its stream that meets want. Otherwise it returns an error that wraps [ErrDeadLink]
+// and [ErrCorrupt], and the store stays usable: the caller knows which of the two it is.
+// It must run on the purge goroutine, which alone moves the heads and frees the pages.
+func (s *Store) ReadLive(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (Record, error) {
+	dead := func(cause error) error { return fmt.Errorf("%w: %w", ErrDeadLink, cause) }
 	if err := s.Err(); err != nil {
 		return Record{}, err
 	}
 	if err := s.checkPtr(p); err != nil {
-		return Record{}, s.failRead(want, err)
+		return Record{}, dead(err)
+	}
+	// A freed page is not read: a crash may have left anything in it.
+	code, err := s.spaceCode(ctx, p.Page(), &buf.hdr)
+	if err != nil {
+		return Record{}, err
+	}
+	if code != pagefile.SpaceAllocated {
+		return Record{}, dead(corruptPtr(p, "undo page of the chain link is not ALLOCATED"))
+	}
+	r, bad, err := s.read(ctx, p, want, buf)
+	if err != nil {
+		return Record{}, err
+	}
+	if bad != nil {
+		return Record{}, dead(bad)
+	}
+	// The record's owner is a transaction of the page's stream (decodeRecord).
+	e, err := s.readDirEntry(ctx, mvcc.TxIDStream(r.TxID), &buf.hdr)
+	if err != nil {
+		return Record{}, err
+	}
+	if r.PageSeq < e.HeadPageSeq || r.PageSeq == e.HeadPageSeq && p.Offset() < e.Head.Offset() {
+		return Record{}, dead(corruptPtr(p, "undo record of the chain link lies before the head of its stream"))
+	}
+	return r, nil
+}
+
+// read is Read; bad is the failed check of a record that is not what want describes, for
+// which the caller decides whether the store stops.
+func (s *Store) read(ctx context.Context, p Ptr, want Expect, buf *ReadBuffer) (r Record, bad, err error) {
+	if err := s.Err(); err != nil {
+		return Record{}, nil, err
+	}
+	if err := s.checkPtr(p); err != nil {
+		return Record{}, err, nil
 	}
 	page, off := p.Page(), int(p.Offset())
 	if err := s.copyWords(ctx, page, off/8, buf.words[:1], &buf.hdr); err != nil {
-		return Record{}, err
+		return Record{}, nil, err
 	}
 	n := int(buf.words[0] >> 32)
 	if n < FrameBytes || n%8 != 0 || n > MaxRecordBytes || n > pagefile.PageSize-off {
-		return Record{}, s.failRead(want, corruptPtr(p, "undo record size out of range"))
+		return Record{}, corruptPtr(p, "undo record size out of range"), nil
 	}
 	if err := s.copyWords(ctx, page, off/8, buf.words[:n/8], &buf.hdr); err != nil {
-		return Record{}, err
+		return Record{}, nil, err
 	}
 	pi, err := pageInfo(&buf.hdr, page)
 	if err != nil {
-		return Record{}, s.failRead(want, err)
+		return Record{}, err, nil
 	}
 	if n > int(pi.Header.Lower)-off {
-		return Record{}, s.failRead(want, corruptPtr(p, "undo record extends past the page's appended bytes"))
+		return Record{}, corruptPtr(p, "undo record extends past the page's appended bytes"), nil
 	}
 	b := buf.bytes[:n]
 	for i := range n / 8 {
 		binary.LittleEndian.PutUint64(b[8*i:], buf.words[i])
 	}
-	r, err := decodeRecord(b, p, pi.Stream)
-	if err != nil {
-		return Record{}, s.failRead(want, err)
+	if r, err = decodeRecord(b, p, pi.Stream); err != nil {
+		return Record{}, err, nil
 	}
 	if err := want.check(&r); err != nil {
-		return Record{}, s.failRead(want, err)
+		return Record{}, err, nil
 	}
 	r.PageSeq = pi.Seq
-	return r, nil
+	return r, nil, nil
 }
 
 // failRead is [Store.fail] for a failed check of [Store.Read]: when the reader

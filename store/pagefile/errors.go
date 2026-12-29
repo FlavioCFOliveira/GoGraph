@@ -61,6 +61,8 @@ type FormatError struct {
 	Reason string
 	// File is the data file that failed the check.
 	File FileKind
+	// development marks a file of a development build before format 2.0.
+	development bool
 }
 
 // Error implements error.
@@ -68,8 +70,15 @@ func (e *FormatError) Error() string {
 	return "pagefile: data-file format mismatch: " + e.File.String() + ": " + e.Reason
 }
 
-// Is reports whether target is [ErrFormat].
-func (e *FormatError) Is(target error) bool { return target == ErrFormat }
+// Is reports whether target is [ErrFormat], or [ErrDevelopmentStore] for a file of a
+// development build.
+func (e *FormatError) Is(target error) bool {
+	return target == ErrFormat || e.development && target == ErrDevelopmentStore
+}
+
+// ErrDevelopmentStore is the class of a data file that a development build wrote before
+// format 2.0. No released version wrote one, and nothing converts it.
+var ErrDevelopmentStore = errors.New("pagefile: data file of a development build before format 2.0")
 
 // formatMismatch returns a *FormatError for file k.
 func formatMismatch(k FileKind, reason string) error {
@@ -121,6 +130,11 @@ func wrapIO(err error) error {
 // runs recovery. The layers that fail-stop wrap it in their own fail-stop
 // sentinel (pagecache.ErrFailed, undo.ErrFailed), together with the cause.
 var ErrStoreUnavailable = errors.New("pagefile: store unavailable after a fail-stop")
+
+// ErrStoreClosed reports the use of a store after its Close began. The error with
+// which a part of the store refuses work after Close wraps it, so an error of a
+// cursor or of any other part matches it. It is lpg.ErrClosed.
+var ErrStoreClosed = errors.New("paged: store closed")
 
 // ErrStoreExists is returned by [Create] when the store directory already
 // holds committed data files (a pages directory).

@@ -1,7 +1,7 @@
 package snapshot
 
 // Regression lock-in for the 2026-07-01 hostility+load audit finding F2
-// (#1829): the per-record property map in readEdgeHandleRecord was allocated
+// (#1829): the per-record property map of a record was allocated
 // with make(map, propCount) using the raw on-disk propCount, validated only
 // against the loose edgeHandlesMaxCount (1<<40) plausibility ceiling. Because
 // a propCount of math.MaxUint32 is BELOW that ceiling, it passed the guard and
@@ -16,9 +16,8 @@ package snapshot
 // ErrEdgeHandlesCorrupted from readEdgeHandleProp. This test pins that: a
 // one-record edgehandles.bin declaring propCount = math.MaxUint32 with NO
 // property tuples following is rejected with ErrEdgeHandlesCorrupted rather
-// than OOMing or panicking. Distinct from
-// TestSec_Store_EdgeHandlesStringTableEagerCount, which exercises a count PAST
-// the ceiling (rejected before the make); this one exercises a count UNDER the
+// than OOMing or panicking. A count PAST the ceiling
+// is rejected before the make; this one exercises a count UNDER the
 // ceiling that reaches the make and relies on the capHint clamp.
 
 import (

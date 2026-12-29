@@ -96,9 +96,8 @@ func schemaGateSeed(tb testing.TB, n int) *lpg.Graph[string, float64] {
 //     cannot instead require the transaction to FINISH first: making it wait for
 //     the DDL is precisely the rejected approach, which deadlocks.
 //
-// The backfill is forced SERIAL (the same white-box toggle
-// TestBackfillNodeHashIndex_SerialVsParallelIdentical uses) so the window is
-// wide and the test does not depend on the scheduler.
+// DisableParallelBackfill made the window wide on the previous engine; it has no
+// effect now.
 func TestExplicitTx_CommitFanOutCannotEscapeADDLBarrier(t *testing.T) {
 	t.Parallel()
 	const seed = 20_000

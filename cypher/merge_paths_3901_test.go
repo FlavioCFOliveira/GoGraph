@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -14,7 +15,7 @@ import (
 // The path was read from the first hops of the plan below it, which are those of the
 // clauses before the MERGE.
 func TestMergePathIsItsOwn_3901(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (a:A {i: 0})-[:R {i: 1}]->(b:B {i: 1})-[:S {i: 3}]->(:C {i: 2}), (a)-[:R {i: 2}]->(b)"
 	// Each binds a and b.
 	drivers := []string{
@@ -58,11 +59,13 @@ func TestMergePathIsItsOwn_3901(t *testing.T) {
 	shape := strings.NewReplacer("list ", "", "Integer ", "")
 	for d, driver := range drivers {
 		t.Run(driver, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			for i, path := range paths {
 				// Each path is read by one clause; the drivers take turns.
 				stmt := driver + " MERGE p = " + path[0] + tails[(i+d)%len(tails)] + " RETURN DISTINCT " + elements
-				got, err := namedRows(deletedRelEngine(t, setup), stmt, true)
+				part := cypher.NewScope(t)
+				got, err := namedRows(deletedRelEngine(part, setup), stmt, true)
+				part.End()
 				if got = shape.Replace(got); err != nil || got != path[1] {
 					t.Errorf("%s\n\tgot  %s, error %v\n\twant %s", stmt, got, err, path[1])
 				}
@@ -74,7 +77,7 @@ func TestMergePathIsItsOwn_3901(t *testing.T) {
 // TestMergePathInScopes_3901 checks the path in the clauses that read it and in the
 // bodies that hold a MERGE.
 func TestMergePathInScopes_3901(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (:A {i: 0})-[:R {i: 1}]->(:B {i: 1})-[:S {i: 3}]->(:C {i: 2})"
 	const merge = "MATCH (a:A)-[]->(b) MERGE p = ()-[:S]->() "
 	for _, c := range [][2]string{

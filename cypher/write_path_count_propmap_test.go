@@ -110,6 +110,7 @@ type wpcCase struct {
 
 // TestWritePathCountInPropertyMaps is the acceptance battery for rmp #2781.
 func TestWritePathCountInPropertyMaps(t *testing.T) {
+	t.Parallel()
 	const all = wpsNodes
 	// preQ gives every :P node a matching :Q node, so a MERGE on the same key
 	// takes its ON MATCH branch rather than ON CREATE.
@@ -318,6 +319,7 @@ func TestWritePathCountInPropertyMaps(t *testing.T) {
 // every row, a build that evaluated the subquery but lost the row correlation
 // would satisfy every case in this file. It is asserted, not assumed.
 func TestWritePathCountInPropertyMaps_SelectiveAnswer(t *testing.T) {
+	t.Parallel()
 	e := newWPCFixture(t)
 	got, errText := wpsDrain(t, e, wpcOracle)
 	if errText != "" {
@@ -341,6 +343,7 @@ func TestWritePathCountInPropertyMaps_SelectiveAnswer(t *testing.T) {
 // statement, an explicit transaction's Exec does not — and only the autocommit
 // one is exercised above.
 func TestWritePathCountInPropertyMaps_ExplicitTx(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	e := newWPCFixture(t)
 
@@ -411,6 +414,7 @@ func TestWritePathCountInPropertyMaps_ExplicitTx(t *testing.T) {
 // the change touches — a literal null would be resolved at build time and would
 // prove nothing about this fix.
 func TestWritePathCountInPropertyMaps_NullContract(t *testing.T) {
+	t.Parallel()
 	t.Run("create_omits_null_key", func(t *testing.T) {
 		e := newWPCFixture(t)
 		if _, errText := wpsDrain(t, e, `MATCH (a:P) CREATE (:Q {k: a.sid, c: a.absent})`); errText != "" {

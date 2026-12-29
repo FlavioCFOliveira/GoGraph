@@ -121,7 +121,8 @@ const (
 	maxWaitSleep = time.Millisecond
 	spinYields   = 32
 	// DefaultStreamAcquireWait bounds how long [CommitStatus.Begin] waits for a
-	// stream when every stream is busy or its next slot is occupied.
+	// stream, when every stream is busy or its next slot is occupied, while purge
+	// frees no entry.
 	DefaultStreamAcquireWait = 2 * time.Second
 	// DefaultCommitSlotWait bounds how long [CommitStatus.AwaitCommitSlot] waits
 	// for the commit-ts index slot of the next commit timestamp.
@@ -177,8 +178,10 @@ func (s TxStatus) String() string {
 // Errors returned by [CommitStatus].
 var (
 	// ErrNoUndoStream is returned by [CommitStatus.Begin] when no stream became
-	// available within the table's acquisition bound: every stream is held by a
-	// writing transaction, or its next ring slot still holds an unpurged entry.
+	// available and purge freed no entry for the table's acquisition bound: every
+	// stream is held by a writing transaction, or its next ring slot still holds an
+	// unpurged entry. Rings stay full for as long as the oldest snapshot keeps purge
+	// from the entries: a retry succeeds once that reader or transaction ends.
 	ErrNoUndoStream = errors.New("mvcc: no undo stream available: every stream is busy or its commit-status ring is full")
 	// ErrTxIDExhausted is returned when a stream's 49-bit sequence is used up.
 	ErrTxIDExhausted = errors.New("mvcc: transaction id sequence exhausted")
@@ -258,8 +261,8 @@ type CommitStatusConfig struct {
 	// Account is the memory account the table charges (sprint 382 D17a); nil
 	// charges nothing.
 	Account *memtrack.Account
-	// AcquireWait bounds [CommitStatus.Begin]'s wait for a stream; 0 selects
-	// [DefaultStreamAcquireWait].
+	// AcquireWait bounds [CommitStatus.Begin]'s wait for a stream, counted from the
+	// last entry purge freed; 0 selects [DefaultStreamAcquireWait].
 	AcquireWait time.Duration
 	// CommitSlotWait bounds [CommitStatus.AwaitCommitSlot]; 0 selects
 	// [DefaultCommitSlotWait].
@@ -270,6 +273,12 @@ type CommitStatusConfig struct {
 type CommitStatusStats struct {
 	// Streams is the number of streams served; Capacity the number of entries.
 	Streams, Capacity int
+	// Entries is the number of entries in use: the transactions in flight and those
+	// that ended and are not purged yet ([CommitStatus.Entries]).
+	Entries int
+	// Serving is the number of streams [CommitStatus.Begin] hands out; Ready the
+	// number of those that it could hand out now: free, with a free next entry.
+	Serving, Ready int
 	// StreamsHeld is the number of streams currently held.
 	StreamsHeld int
 	// Bytes is the memory charged to the account.
@@ -332,6 +341,16 @@ type CommitStatus struct {
 	// released stream goes to the oldest waiter (task 3488).
 	turn   chan struct{}
 	queued atomic.Int64
+
+	// inserted and removed count the entries that entered and left the rings: the
+	// difference is the occupancy, and a removal is the progress a waiting writer
+	// looks at (rmp #3959). Each has a cache line of its own: the writers write one,
+	// purge the other.
+	_        [cacheLine]byte
+	inserted atomic.Uint64
+	_        [cacheLine - 8]byte
+	removed  atomic.Uint64
+	_        [cacheLine - 8]byte
 }
 
 // NewCommitStatus returns a table configured by cfg, with its memory charged to
@@ -421,6 +440,15 @@ func (t *CommitStatus) slot(key uint64) *statusSlot {
 	return &t.ring[TxIDStream(key)<<ringShift|int(TxIDSeq(key)&ringMask)]
 }
 
+// Entries returns the number of ring entries in use, out of [CommitRingSlots] for
+// each stream: the transactions in flight and those that ended and are not purged
+// yet. When no free stream has a free next entry, new writers wait in
+// [CommitStatus.Begin]. Two atomic loads.
+func (t *CommitStatus) Entries() int {
+	removed := t.removed.Load() // first: an entry enters before it leaves
+	return int(t.inserted.Load() - removed)
+}
+
 // Begin acquires an undo stream for a transaction making its first write,
 // mints its txid on that stream with flags (a subset of [ImplicitTxBit] |
 // [BoundedTxBit]) and inserts its entry as ACTIVE (invariant I1: the entry
@@ -429,8 +457,11 @@ func (t *CommitStatus) slot(key uint64) *statusSlot {
 // [Clock.AllocateFor].
 //
 // When every stream is held, or every free stream's next ring slot still holds
-// an unpurged entry, Begin waits — bounded by the table's acquisition bound and
-// by ctx — and then returns [ErrNoUndoStream] or the context's error. It is one
+// an unpurged entry, Begin waits, for as long as purge goes on freeing entries, and
+// returns [ErrNoUndoStream] once none has been freed for the table's acquisition
+// bound, or the context's error when ctx ends. So a writer that is faster than purge
+// is slowed down to its pace, and is refused only when purge cannot go on: it has
+// failed, or a snapshot holds the entries. Begin is one
 // of the two back-pressure points of the commit path (3390 C9); the caller holds
 // no latch while it waits.
 //
@@ -449,10 +480,10 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 		}
 	}
 	t.acquireWaits.Add(1)
-	deadline := time.Now().Add(t.acqWait)
+	pw := t.newPurgeWait()
 	t.queued.Add(1)
 	defer t.queued.Add(-1)
-	if err := t.takeTurn(ctx, deadline); err != nil {
+	if err := t.takeTurn(ctx, &pw); err != nil {
 		t.acquireFailures.Add(1)
 		return 0, nil, err
 	}
@@ -466,13 +497,12 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 		if i < spinYields {
 			runtime.Gosched()
 		} else {
-			now := time.Now()
-			if !now.Before(deadline) {
+			left := pw.left()
+			if left <= 0 {
 				t.acquireFailures.Add(1)
 				return 0, nil, ErrNoUndoStream
 			}
-			d := min(sleep, deadline.Sub(now))
-			timer := time.NewTimer(d)
+			timer := time.NewTimer(min(sleep, left))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -488,23 +518,51 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 	}
 }
 
+// purgeWait is the bound of one writer's wait for purge: the acquisition bound,
+// starting again whenever purge has freed an entry.
+type purgeWait struct {
+	t        *CommitStatus
+	deadline time.Time
+	removed  uint64
+}
+
+func (t *CommitStatus) newPurgeWait() purgeWait {
+	return purgeWait{t: t, deadline: time.Now().Add(t.acqWait), removed: t.removed.Load()}
+}
+
+// left returns the time left to wait, at most 0 when purge has freed nothing for the
+// whole bound.
+func (w *purgeWait) left() time.Duration {
+	now := time.Now()
+	if n := w.t.removed.Load(); n != w.removed {
+		w.removed, w.deadline = n, now.Add(w.t.acqWait)
+	}
+	return w.deadline.Sub(now)
+}
+
 // takeTurn waits until the calling writer holds the turnstile, bounded by
-// deadline ([ErrNoUndoStream]) and ctx (its error).
-func (t *CommitStatus) takeTurn(ctx context.Context, deadline time.Time) error {
+// pw ([ErrNoUndoStream]) and ctx (its error).
+func (t *CommitStatus) takeTurn(ctx context.Context, pw *purgeWait) error {
 	select {
 	case t.turn <- struct{}{}:
 		return nil
 	default:
 	}
-	timer := time.NewTimer(time.Until(deadline))
+	timer := time.NewTimer(pw.left())
 	defer timer.Stop()
-	select {
-	case t.turn <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return ErrNoUndoStream
+	for {
+		select {
+		case t.turn <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		left := pw.left()
+		if left <= 0 {
+			return ErrNoUndoStream
+		}
+		timer.Reset(left)
 	}
 }
 
@@ -591,6 +649,7 @@ func (t *CommitStatus) mint(s int, flags uint64) (uint64, *CommitInfo, mintResul
 		// tag, so it never pairs this tag with the previous occupant's state.
 		sl.state.Store(stActive)
 		sl.tag.Store(key)
+		t.inserted.Add(1)
 		return txid, info, mintOK
 	}
 }
@@ -693,6 +752,22 @@ func (t *CommitStatus) nextOf(s int) uint64 {
 		return t.streams[s].next.Load()
 	}
 	return t.extraNext[s-t.nstreams].Load()
+}
+
+// AppendAborting appends to dst the txids of the transactions being rolled back
+// ([StatusAborting]), at runtime or as recovery losers. A transaction whose rollback began
+// before the call and has not ended is in it. A few atomic loads per stream.
+func (t *CommitStatus) AppendAborting(dst []uint64) []uint64 {
+	for s := range t.nstreams {
+		key := t.streams[s].owner.Load()
+		if key == 0 {
+			continue
+		}
+		if st, _ := t.Resolve(key); st == StatusAborting {
+			dst = append(dst, key)
+		}
+	}
+	return dst
 }
 
 // Info returns the [CommitInfo] of txid while it holds its stream, or nil.
@@ -878,6 +953,7 @@ func (t *CommitStatus) Forget(txid uint64) error {
 	if !sl.tag.CompareAndSwap(key, 0) {
 		return fmt.Errorf("%w: forget of %#x", ErrUnknownTxID, txid)
 	}
+	t.removed.Add(1)
 	if k == stCommitted {
 		ts := st & stTSMask
 		ix := &t.index[ts&t.indexMask]
@@ -898,7 +974,7 @@ func AbortedEntryReclaimable(h *Horizon, freeTS, frontier uint64) bool {
 	if h.Oldest(frontier) > freeTS {
 		return true
 	}
-	return h.Active() == 0 && h.Unregistered() == 0
+	return h.Active() == 0
 }
 
 // TxIDOf returns the txid that committed at commitTS while its entry is
@@ -1003,6 +1079,7 @@ func (t *CommitStatus) RegisterLoser(txid uint64) error {
 	}
 	sl.state.Store(stAborting)
 	sl.tag.Store(key)
+	t.inserted.Add(1)
 	return nil
 }
 
@@ -1096,9 +1173,21 @@ func (t *CommitStatus) Stats() CommitStatusStats {
 	for i := range t.owned {
 		held += bits.OnesCount64(t.owned[i].bits.Load())
 	}
+	ready := 0
+	for s := range t.serve {
+		if t.owned[s/64].bits.Load()&(1<<uint(s%64)) != 0 {
+			continue
+		}
+		if seq := t.streams[s].next.Load(); seq <= MaxTxSeq && t.slot(MakeTxID(s, seq, 0)).tag.Load() == 0 {
+			ready++
+		}
+	}
 	return CommitStatusStats{
 		Streams:               t.nstreams,
 		Capacity:              len(t.ring),
+		Entries:               t.Entries(),
+		Serving:               t.serve,
+		Ready:                 ready,
 		StreamsHeld:           held,
 		Bytes:                 t.bytes,
 		AcquireWaits:          t.acquireWaits.Load(),

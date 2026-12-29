@@ -178,6 +178,7 @@ func BenchmarkStageSema(b *testing.B) {
 // statement must compile to a plan-cache entry, otherwise BenchmarkPrepareCold
 // would be measuring a failure.
 func TestPrepareLabCorpusCompiles(t *testing.T) {
+	t.Parallel()
 	e := newLabEngine(t)
 	for _, s := range loadLabCorpus(t) {
 		key := s.Text

@@ -92,12 +92,11 @@ func mix(x uint64) uint64 {
 func Register(reg *perf.Registry) error {
 	feedKey := perf.NewStateKey[*feed.Gen[[]int64]]("selftest.feed")
 	fixKey := perf.NewStateKey[*fixture.Fixture]("selftest.fixture")
-	pkgs := []string{"bench/perf"}
 	return errors.Join(
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailRound, Kind: perf.KindInt, Default: "-1", Doc: "round in which SelfWork fails (-1: never)"}),
 		reg.RegisterProperty(perf.ParamSpec{Name: PropFailWorker, Kind: perf.KindInt, Default: "-1", Doc: "worker on which SelfWork fails (-1: any)"}),
 		reg.Register(&perf.TaskType{
-			Name: "SelfWork", Unit: "iter", Packages: pkgs,
+			Name: "SelfWork", Unit: "iter", // its Do is hash work of its own: no package to declare
 			Params: []perf.ParamSpec{{Name: "n", Kind: perf.KindInt, Default: "1000", Doc: "hash iterations"}},
 			New: func(p perf.Params) (perf.Task, error) {
 				n, err := p.Int("n")

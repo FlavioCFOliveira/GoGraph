@@ -24,6 +24,7 @@ import (
 )
 
 func TestStringOperatorAfterWith_2981(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := cypher.NewEngine(g)
 	if _, errText := wpsDrain(t, e,

@@ -56,8 +56,19 @@ var (
 	ErrInvalidConfig = paged.ErrInvalidConfig
 	// ErrInvalidOptions reports a [Config] sizing field out of range.
 	ErrInvalidOptions = paged.ErrInvalidOptions
-	// ErrClosed reports a use of a graph after Close began.
+	// ErrClosed reports a use of a graph after Close began. Every read and
+	// write of this package and of package cypher matches it then, also through
+	// a view, a transaction or a result that was open when Close gave up
+	// waiting; the error of the storage layer that refused stays wrapped. A
+	// store that stopped before it was closed matches [ErrStoreUnavailable] too.
 	ErrClosed = paged.ErrClosed
+	// ErrCommitted is wrapped by an error met after a write was committed: it is stored, and
+	// whoever repeats it writes it twice.
+	ErrCommitted = paged.ErrCommitted
+	// ErrCommitUnknown is wrapped by the error of a write of which it is not known whether it is
+	// committed: the store has stopped, and the next open finds out. After every error of a write
+	// that matches neither this nor [ErrCommitted], nothing is stored.
+	ErrCommitUnknown = paged.ErrCommitUnknown
 	// ErrTransactionsRemain reports a Close whose context ended while
 	// transactions or readers were still open; the store is released anyway.
 	ErrTransactionsRemain = paged.ErrTransactionsRemain
@@ -145,7 +156,10 @@ func (g *Graph[N, W]) Close() error { return g.CloseCtx(context.Background()) }
 
 // CloseCtx is [Graph.Close] with ctx bounding the wait for open transactions:
 // when ctx ends first the store is released anyway and the error wraps
-// [ErrTransactionsRemain] and ctx's error. It is idempotent: a repeated call
+// [ErrTransactionsRemain] and ctx's error. A reader, a writer or a result that is
+// still at work then ends with [ErrClosed]; the memory of the page cache is given
+// back at once and its address space when nothing refers to the graph any more
+// (docs/persistence.md §8). It is idempotent: a repeated call
 // returns the first call's result. Every later use of the graph fails with
 // [ErrClosed]. Safe for concurrent use.
 func (g *Graph[N, W]) CloseCtx(ctx context.Context) error { return g.backend.Close(ctx) }

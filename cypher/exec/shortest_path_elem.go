@@ -59,6 +59,38 @@ package exec
 // and nothing when src or dst is not admitted. With a rest, the exhaustive
 // search still runs, but over G' only and testing rest alone.
 //
+// # Cycles
+//
+// For src = dst with a lower bound of 1 the qualifying paths are the closed trails through src in
+// G' (rmp #4137). The searches without a predicate find the shortest closed trails through src of
+// any graph; run over G' they find exactly those of G'.
+//
+// A shortest one repeats no node but src: the part between two visits of a node can be cut out,
+// what is left is a shorter closed trail through src, and it still uses no relationship twice.
+//
+// Directed: such a cycle is a path src → m and an arc m → src. The arc cannot be on the path, which
+// never comes back to src, so the least dist(src, m) + 1 over the arcs m → src is the length, and
+// the BFS with src as the target gives it.
+//
+// Undirected: that BFS is wrong, because the arc back to src may be the relationship that led away
+// from it. Let C = src, v1, …, v(L-1), src be a shortest cycle, and call the branch of a node the
+// first relationship of a shortest path from src to it.
+//
+//   - Both ways around C are shortest paths up to its middle. If some P from src to v(i) were
+//     shorter than both, then P differs in its first relationship from one of the two ways; P and
+//     that way then contain a cycle through src, up to the first node they share, of at most
+//     |P| + max(i, L-i) < min(i, L-i) + max(i, L-i) = L relationships.
+//   - The branch of v1 is not that of v(L-1): each is the relationship that C uses there, or two
+//     parallel ones close a cycle of length 2, which is looked for on its own, as a loop at src
+//     is. So on the way around C the branch changes between two neighbours u and v, over a
+//     relationship that no shortest path to them uses, and dist(u) + dist(v) + 1 ≤ L.
+//   - Conversely, two shortest paths with different first relationships and a relationship between
+//     their ends contain a cycle through src that is no longer than the three together. With one
+//     tree path for each node the two share no node but src; allShortestPaths, which keeps every
+//     shortest path, tests that they share no node and no relationship.
+//
+// So the least dist(u) + dist(v) + 1 over the relationships between two branches is the length.
+//
 // Errors: an element predicate that raises an error abandons the pruned search
 // and replays the unpruned #1786 search with the full predicate, so a query
 // whose predicate errors behaves as it did before pruning existed.
@@ -188,10 +220,10 @@ func (op *AllShortestPaths) WithElementPredicates(node, rel, rest func(Row) (boo
 }
 
 // prunedShortestPath answers one input row with element pruning. Without a
-// remaining whole-path conjunct and for the ordinary src != dst search, it is
-// the forward BFS restricted to the admitted subgraph; otherwise (a remaining
-// conjunct, a cycle back to src, or a lower bound above one) it is the
-// exhaustive search over that subgraph. The two-sided BFS is not used: its
+// remaining whole-path conjunct it is the forward BFS restricted to the admitted
+// subgraph, or for src == dst the cycle search restricted to it; otherwise (a
+// remaining conjunct, or a lower bound above one) it is the exhaustive search
+// over that subgraph. The two-sided BFS is not used: its
 // backward half reads reverse positions it cannot always resolve to the
 // relationship a predicate must see.
 func (op *ShortestPath) prunedShortestPath(src, dst uint64, inputRow Row) (expr.Value, bool, error) {
@@ -202,11 +234,16 @@ func (op *ShortestPath) prunedShortestPath(src, dst uint64, inputRow Row) (expr.
 		found bool
 		err   error
 	)
-	if f.rest == nil && src != dst && op.minHops <= 1 {
-		if f.admitNode(src) && f.admitNode(dst) {
-			path, found, err = op.bfsShortestPathForward(src, dst)
-		} else {
+	if f.rest == nil && op.minHops <= 1 {
+		switch {
+		case !f.admitNode(src) || !f.admitNode(dst):
 			path = expr.Null
+		case src != dst:
+			path, found, err = op.bfsShortestPathForward(src, dst)
+		case op.minHops == 0:
+			path, found = expr.ListValue{expr.IntegerValue(int64(src))}, true
+		default:
+			path, found, err = op.bfsShortestCycle(src)
 		}
 	} else {
 		path, found, err = op.exhaustiveShortestPath(src, dst, inputRow, f, f.rest)
@@ -236,9 +273,17 @@ func (op *AllShortestPaths) prunedAllShortest(src, dst uint64, inputRow Row) ([]
 		paths []expr.ListValue
 		err   error
 	)
-	if f.rest == nil && src != dst && op.minHops <= 1 {
-		if f.admitNode(src) && f.admitNode(dst) {
+	if f.rest == nil && op.minHops <= 1 {
+		switch {
+		case !f.admitNode(src) || !f.admitNode(dst):
+		case src != dst:
 			paths, err = op.bfsAllShortestPair(src, dst)
+		case op.minHops == 0:
+			paths = []expr.ListValue{{expr.IntegerValue(int64(src))}}
+		case op.dir == DirBoth:
+			paths, err = op.bfsAllShortestCycleBranch(src)
+		default:
+			paths, err = op.bfsAllShortestCycle(src)
 		}
 	} else {
 		paths, err = op.exhaustiveAllShortest(src, dst, inputRow, f, f.rest)

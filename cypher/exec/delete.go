@@ -142,6 +142,7 @@ type DeleteNode struct {
 	// clause may still remove (rmp #2952). [DeleteNode.flushDeferredNodes]
 	// decides each one once every row has been processed.
 	deferredNodes []graph.NodeID
+	mem           rowMemory // of deferredNodes
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -178,13 +179,24 @@ func (op *DeleteNode) deletePath(p expr.PathValue) error {
 			continue
 		}
 		if hasRelationshipsInTx(op.mutator, nodeKey) {
-			op.deferredNodes = append(op.deferredNodes, id)
+			if err := op.deferNode(id); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := op.removeDetachedNode(nodeKey); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// deferNode adds id to deferredNodes.
+func (op *DeleteNode) deferNode(id graph.NodeID) error {
+	if err := op.mem.keepBytes(16); err != nil { // the id, and the spare room of the list
+		return err
+	}
+	op.deferredNodes = append(op.deferredNodes, id)
 	return nil
 }
 
@@ -283,6 +295,7 @@ func (op *DeleteNode) WithRelEndpoints(fn RelEndpointFn) *DeleteNode {
 // Init initialises the operator and its child.
 func (op *DeleteNode) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.mem.begin(ctx)
 	return op.child.Init(ctx)
 }
 
@@ -326,11 +339,10 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 			// than the pair's first slot (rmp #2940).
 			srcKey, srcOK := op.mutator.ResolveNodeLabel(graph.NodeID(tv.StartID))
 			dstKey, dstOK := op.mutator.ResolveNodeLabel(graph.NodeID(tv.EndID))
-			var snapProps expr.MapValue
 			if srcOK && dstOK {
-				_, snapProps = removeBoundRelationship(op.mutator, srcKey, dstKey, tv.ID, false)
+				removeBoundRelationship(op.mutator, srcKey, dstKey, tv.ID, false)
 			}
-			*out = op.markRowDeletedRel(childRow, tv, snapProps)
+			*out = markDeletedRel(childRow, op.schema, op.nodeVar, tv)
 			return true, nil
 		case expr.PathValue:
 			if err := op.deletePath(tv); err != nil {
@@ -366,11 +378,10 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 				// removeBoundRelationship normalises to the stored order.
 				srcKey, srcOK := op.mutator.ResolveNodeLabel(graph.NodeID(relVal.StartID))
 				dstKey, dstOK := op.mutator.ResolveNodeLabel(graph.NodeID(relVal.EndID))
-				var snapProps expr.MapValue
 				if srcOK && dstOK {
-					_, snapProps = removeBoundRelationship(op.mutator, srcKey, dstKey, relVal.ID, false)
+					removeBoundRelationship(op.mutator, srcKey, dstKey, relVal.ID, false)
 				}
-				*out = op.markRowDeletedRel(childRow, relVal, snapProps)
+				*out = markDeletedRel(childRow, op.schema, op.nodeVar, relVal)
 				return true, nil
 			}
 			// IntegerValue (raw forward-CSR edge position) + bound
@@ -392,8 +403,7 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 						// Resolve the bound parallel instance's stable handle from
 						// its forward-CSR edge position (the IntegerValue in this
 						// column). A non-zero handle removes the EXACT slot plus its
-						// per-handle metadata and snapshots the deleted-row view by
-						// handle; a zero handle (pre-handle storage, or a position
+						// per-handle metadata; a zero handle (pre-handle storage, or a position
 						// that no longer resolves) falls back to the first-match endpoint
 						// removal — unchanged behaviour.
 						// The column IS the handle since rmp #2317; it used to be a
@@ -407,7 +417,7 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 						// endpoints then come from the statement's own record of
 						// it (rmp #3793).
 						d, isReader := op.mutator.(DeletedRelReader)
-						relType, props := removeBoundRelationship(op.mutator, srcKey, dstKey, handle, !isReader)
+						relType := removeBoundRelationship(op.mutator, srcKey, dstKey, handle, !isReader)
 						if relType != "" {
 							snapRel.Type = relType
 						}
@@ -416,10 +426,9 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 								snapRel = gone
 							}
 						}
-						snapRel.Properties = props
 					}
 				}
-				*out = op.markRowDeletedRel(childRow, snapRel, snapRel.Properties)
+				*out = markDeletedRel(childRow, op.schema, op.nodeVar, snapRel)
 				return true, nil
 			}
 		}
@@ -442,22 +451,6 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 		return true, nil
 	}
 
-	// Snapshot labels and properties BEFORE removing them — these become
-	// the frozen view carried on the row's NodeValue after the entity is
-	// tombstoned, so `RETURN id(n)` still works but `RETURN n.foo` /
-	// `labels(n)` raise EntityNotFound on the Deleted flag (Return2 [15]
-	// / [16]).
-	deletedLabels := append([]string(nil), labelsInTx(op.mutator, nodeKey)...)
-	var deletedProps expr.MapValue
-	if raw := op.mutator.NodeProperties(nodeKey); len(raw) > 0 {
-		deletedProps = make(expr.MapValue, len(raw))
-		for k, pv := range raw {
-			if v, ok := lpgPropToExprBinding(pv); ok {
-				deletedProps[k] = v
-			}
-		}
-	}
-
 	// Guard: the node must not have any outgoing or incoming edges IN THIS
 	// TRANSACTION'S VIEW (rmp #2884). A relationship another transaction added
 	// and has not committed does not refuse the delete; that transaction's
@@ -473,11 +466,13 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 	// path's own relationship holds, and that is the deferral #2950 built for
 	// paths — so the node is deferred like a held path node and
 	// [DeleteNode.flushDeferredNodes] deletes it, or refuses the statement,
-	// once every row has been processed. The row carries the Deleted snapshot
+	// once every row has been processed. The row carries the deleted node
 	// now, exactly as an immediate delete would.
 	if hasRelationshipsInTx(op.mutator, nodeKey) {
-		op.deferredNodes = append(op.deferredNodes, nodeID)
-		*out = op.markRowDeleted(childRow, nodeID, deletedLabels, deletedProps)
+		if err := op.deferNode(nodeID); err != nil {
+			return false, err
+		}
+		*out = markDeletedNode(childRow, op.schema, op.nodeVar, nodeID)
 		return true, nil
 	}
 
@@ -509,55 +504,42 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 	// Order accessor no longer see it (Merge1 [14] / Merge5 [20]).
 	op.mutator.RemoveNode(nodeKey)
 
-	*out = op.markRowDeleted(childRow, nodeID, deletedLabels, deletedProps)
+	*out = markDeletedNode(childRow, op.schema, op.nodeVar, nodeID)
 	return true, nil
 }
 
-// markRowDeleted returns childRow with the column bound to op.nodeVar
-// replaced by a Deleted NodeValue snapshot, so downstream property /
-// label accessors raise EntityNotFound (Return2 [15]/[16]). The original
-// value at the column may be a NodeValue (canonical projection form) or
-// an IntegerValue (raw in-pipeline NodeID encoding); either is upgraded
-// to a Deleted NodeValue carrying the pre-tombstone labels and
-// properties so `id(n)` and similar identity accessors keep returning
-// the same value.
-func (op *DeleteNode) markRowDeleted(row Row, nodeID graph.NodeID, labels []string, props expr.MapValue) Row {
-	col, ok := op.schema[op.nodeVar]
-	if !ok || col >= len(row) {
-		return row
-	}
-	out := make(Row, len(row))
-	copy(out, row)
-	out[col] = expr.NodeValue{
-		ID:         uint64(nodeID),
-		Labels:     labels,
-		Properties: props,
-		Deleted:    true,
-	}
-	return out
+// markDeletedNode returns row with the column of name holding the deleted node id. Like every
+// other cell of a deleted entity it holds the identity alone, no labels and no properties, so a
+// result shows one form of the node however its rows held it (rmp #4090), and no read answers from
+// a value that an earlier projection made (rmp #3782); Neo4j returns "just a
+// bare id" too (community/cypher/runtime-util ValuePopulation.java, 2025.12.1). A read of the
+// labels or of a property fails on the Deleted flag (Return2 [15], [16]).
+func markDeletedNode(row Row, schema map[string]int, name string, id graph.NodeID) Row {
+	return withCell(row, schema, name, expr.NodeValue{ID: uint64(id), Deleted: true})
 }
 
-// markRowDeletedRel mirrors [markRowDeleted] for the relationship-target
-// branches of DeleteNode (DELETE r where r is a RelationshipValue). The
-// row's relationship-variable column is upgraded to a Deleted
-// RelationshipValue snapshot so RETURN r.foo / property access raise
-// EntityNotFound while RETURN type(r) keeps returning the relationship
-// type (Return2 [17]).
-func (op *DeleteNode) markRowDeletedRel(row Row, rel expr.RelationshipValue, props expr.MapValue) Row {
-	col, ok := op.schema[op.nodeVar]
+// markDeletedRel is [markDeletedNode] for a relationship, which keeps its type and endpoints:
+// type(r) answers after the deletion (Return2 [14], [17]).
+func markDeletedRel(row Row, schema map[string]int, name string, rel expr.RelationshipValue) Row {
+	rel.Properties, rel.Deleted = nil, true
+	return withCell(row, schema, name, rel)
+}
+
+// withCell returns a copy of row with v in the column of name, or row when it has none.
+func withCell(row Row, schema map[string]int, name string, v expr.Value) Row {
+	col, ok := schema[name]
 	if !ok || col >= len(row) {
 		return row
 	}
 	out := make(Row, len(row))
 	copy(out, row)
-	rel.Properties = props
-	rel.Deleted = true
-	out[col] = rel
+	out[col] = v
 	return out
 }
 
 // Close closes the child operator.
 func (op *DeleteNode) Close() error {
+	op.mem.end()
 	return op.child.Close()
 }
 
@@ -673,7 +655,7 @@ func (op *DeleteRelationship) Next(out *Row) (bool, error) {
 	// Resolve the bound parallel instance's stable handle from its forward-CSR
 	// edge position (when the endpoint/edge-position columns were wired via
 	// WithRelCols). A non-zero handle removes the EXACT instance plus its
-	// per-handle metadata and snapshots the deleted-row view by handle; a zero
+	// per-handle metadata; a zero
 	// handle (no RelCols, pre-handle storage, or a post-projection binding whose edge
 	// position is gone) falls back to the first-match endpoint removal —
 	// unchanged behaviour (rmp #2018).
@@ -684,30 +666,9 @@ func (op *DeleteRelationship) Next(out *Row) (bool, error) {
 		handle = resolveRelHandle(op.relCols, childRow, srcKey, dstKey, op.mutator)
 	}
 
-	// Snapshot the property map BEFORE removing the edge so the row's
-	// deleted-rel marker carries the pre-removal view, letting
-	// `RETURN type(r)` keep returning the type while `RETURN r.foo`
-	// raises EntityNotFound on the Deleted flag (Return2 [17]).
-	_, deletedProps := removeBoundRelationship(op.mutator, srcKey, dstKey, handle, false)
-
-	*out = op.markRowDeleted(childRow, rel, deletedProps)
+	removeBoundRelationship(op.mutator, srcKey, dstKey, handle, false)
+	*out = markDeletedRel(childRow, op.schema, op.relVar, rel)
 	return true, nil
-}
-
-// markRowDeleted returns childRow with the column bound to op.relVar
-// replaced by a Deleted RelationshipValue snapshot. See
-// [DeleteNode.markRowDeleted] for the rationale.
-func (op *DeleteRelationship) markRowDeleted(row Row, rel expr.RelationshipValue, props expr.MapValue) Row {
-	col, ok := op.schema[op.relVar]
-	if !ok || col >= len(row) {
-		return row
-	}
-	out := make(Row, len(row))
-	copy(out, row)
-	rel.Properties = props
-	rel.Deleted = true
-	out[col] = rel
-	return out
 }
 
 // Close closes the child operator.

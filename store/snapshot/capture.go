@@ -201,7 +201,7 @@ func (c *Capture[W]) CommitTS() uint64 { return c.commitTS }
 //
 // # It is at-or-BEFORE the payload bytes, which is the safe direction
 //
-// [captureIndexes] serialises the live [index.Manager] rather than reading it as
+// Capture serialises the live [index.Manager] rather than reading it as
 // of `at`, so a payload can carry entries for a transaction that committed
 // during this serialisation. Those transactions are all ABOVE the watermark, so
 // they are in the WAL suffix a recovery replays, and the recovery's own

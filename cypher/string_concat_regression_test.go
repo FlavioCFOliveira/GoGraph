@@ -82,6 +82,7 @@ func assertConcat(t *testing.T, cases []struct {
 // TestStringNumberConcat_ReturnsNull_1794. On the old code every mixed
 // STRING + scalar case returned null.
 func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
+	t.Parallel()
 	assertConcat(t, []struct {
 		q    string
 		want expr.Value
@@ -107,6 +108,7 @@ func TestStringPlusScalar_ConcatenatesViaToString_3365(t *testing.T) {
 // TestStringPlusUnprintable_3365 pins that an operand toString() refuses is an error; it
 // was null before rmp #3920.
 func TestStringPlusUnprintable_3365(t *testing.T) {
+	t.Parallel()
 	eng := concatEngine(t)
 	res, err := eng.RunInTxAny(context.Background(), `CREATE (:A)-[:R]->(:B)`, nil)
 	if err != nil {
@@ -132,6 +134,7 @@ func TestStringPlusUnprintable_3365(t *testing.T) {
 // empty STRING + v, and v + the empty STRING, for every kind toString()
 // supports.
 func TestToStringEqualsEmptyStringPlus_3365(t *testing.T) {
+	t.Parallel()
 	eng := concatEngine(t)
 	for _, v := range []string{
 		`'abc'`,
@@ -173,6 +176,7 @@ func TestToStringEqualsEmptyStringPlus_3365(t *testing.T) {
 // TestDoubleBarConcat_3368 pins the || results. On the old code every query
 // failed to parse (`unexpected "|"`).
 func TestDoubleBarConcat_3368(t *testing.T) {
+	t.Parallel()
 	assertConcat(t, []struct {
 		q    string
 		want expr.Value
@@ -199,6 +203,7 @@ func TestDoubleBarConcat_3368(t *testing.T) {
 // or mixed operand pair is a typed InvalidArgumentType error, never a
 // conversion and never null.
 func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
+	t.Parallel()
 	eng := concatEngine(t)
 	for _, q := range []string{
 		`RETURN 't' || 1 AS r`,
@@ -221,6 +226,7 @@ func TestDoubleBarConcat_NoConversion_3368(t *testing.T) {
 // *expr.EvalError as STRING + STRING (#1482). On the old code the "+" query
 // completed with null and the "||" query failed to parse.
 func TestConcatByteBudget_3365_3368(t *testing.T) {
+	t.Parallel()
 	eng := concatEngine(t)
 	budgetErr := func(q string) string {
 		_, err := concatScalar(t, eng, q)

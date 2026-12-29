@@ -43,10 +43,11 @@ import (
 //  2. the oldest revocable reader is revoked ([Retention], run by purge after
 //     every pass), so the history it alone held becomes purgeable;
 //  3. a new first write ([Store.Begin]) waits a bounded time — the backoff of
-//     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs — and
+//     the current engine's vacuum, 256 yields then 64 sleeps of 100 µs, or a
+//     second while purge makes room — and
 //     then fails with [ErrUndoSpace]; an in-flight writer that needs a new
-//     undo page fails with ErrUndoSpace at once and rolls back, which no
-//     undo limit stops ([RollbackPool]).
+//     undo page fails with ErrUndoSpace at once. No undo limit stops a
+//     rollback ([RollbackPool]).
 //
 // # Below the limit: writers wait for purge above the retention budget
 //
@@ -56,19 +57,44 @@ import (
 // new first write waits, within the same bound, while the live bytes exceed the
 // retention budget ([Retention]) and purge has not reached its horizon
 // ([Purger.behind]). It never fails for this, and it does not wait for history that a
-// reader holds: no wait frees that.
+// reader holds: no wait frees that. It waits in the same way while the commit-status
+// rings are half full, because one sequential writer of small transactions is already
+// faster than purge, whose passes end at each page latch the writer holds: the rings
+// then filled although no reader was open, and the writer was refused (rmp #3959).
+//
+// While half of the undo space is used, or all of it, and purge works on history that no reader
+// needs, the wait lasts until purge has made room, for at most a second: a transaction that begins
+// just below the limit is refused in the middle, so writers that are faster than purge are slowed
+// down to its pace and not refused (rmp #4064).
+//
+// A transaction that takes back what a failed one left ([Store.BeginPastLimit]) is not
+// refused, as a rollback is not: refused, it would leave the definition of a failed
+// CREATE in force (rmp #4038).
 //
 // The limit is soft by at most one page per stream: a writer admitted below
 // the limit may still link pages until its own MaxTxUndoBytes, but each new
 // page is refused once the limit is reached.
+//
+// # A disk that is full
+//
+// A rollback may have to log records that purge needs to find the index entries of what it
+// undoes ([CLRLogger.Tx]), and so may need a page when undo.bin cannot grow. The last pages
+// of the file are kept for that, one for each stream and at most maxReservePages: a writer
+// that would get one of them makes the file grow first, and fails when it cannot (rmp
+// #4091). The pages come back with purge. They can still run out, when a snapshot holds
+// purge back while write after write fails.
+
+// maxReservePages bounds the pages kept for rollbacks: half of a growth step of the file.
+const maxReservePages = pagefile.FileGrowthBytes / pagefile.PageSize / 2
 
 // Admission backoff of [Store.Begin] under space pressure: the bounded wait of
-// the current engine's vacuum (graph/lpg/mvcc_vacuum.go vacuumWaitYields,
-// vacuumWaitSleeps, vacuumWaitSleep).
+// the previous in-memory engine's vacuum.
 const (
 	admitYields = 256
 	admitSleeps = 64
 	admitSleep  = 100 * time.Microsecond
+	// roomSleeps is the number of sleeps while the space runs out and purge makes room.
+	roomSleeps = int(time.Second / admitSleep)
 )
 
 // LiveUndoBytes returns the live undo space, the space admission and the
@@ -92,6 +118,13 @@ func (s *Store) UndoSpaceLimit() int64 { return s.spaceLimit }
 
 // overSpace reports whether live undo space has reached the limit.
 func (s *Store) overSpace() bool { return s.LiveUndoBytes() >= s.spaceLimit }
+
+// halfFull reports whether half of the undo space is in use.
+func (s *Store) halfFull() bool { return s.LiveUndoBytes() >= s.spaceLimit/2 }
+
+// makesRoom reports whether it is worth waiting for purge: it is behind its horizon and does not
+// fail.
+func (p *Purger) makesRoom() bool { return p.behind() && p.Retrying() == nil && p.Err() == nil }
 
 // addLivePages adjusts the held page count by n (negative when purge frees).
 func (s *Store) addLivePages(n int64) { s.livePages.Add(n) }
@@ -123,8 +156,12 @@ func (s *Store) admit(ctx context.Context) error {
 	}
 	timer := time.NewTimer(admitSleep)
 	defer timer.Stop()
-	for i := range admitSleeps {
+	p := s.purger.Load()
+	for i := range roomSleeps {
 		if i > 0 {
+			if i >= admitSleeps && (p == nil || !p.makesRoom()) {
+				break
+			}
 			timer.Reset(admitSleep)
 		}
 		select {
@@ -135,18 +172,36 @@ func (s *Store) admit(ctx context.Context) error {
 		if !s.overSpace() {
 			return nil
 		}
+		s.wakePurge()
 	}
 	s.admitFail.Add(1)
-	return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit)
+	return s.spaceErr()
+}
+
+// spaceErr is the refusal of a write at the undo space limit. While purge keeps failing
+// it says so: waiting does not help then (rmp #3948).
+//
+// Otherwise it says for how long a snapshot has kept purge from the history.
+func (s *Store) spaceErr() error {
+	held := ""
+	if p := s.purger.Load(); p != nil {
+		held = p.heldText()
+		if cause := p.Retrying(); cause != nil {
+			return fmt.Errorf("%w: %d live undo bytes, limit %d; purge keeps failing: %v", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, cause) //nolint:errorlint // the class of this error is ErrUndoSpace alone
+		}
+	}
+	return fmt.Errorf("%w: %d live undo bytes, limit %d%s", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, held)
 }
 
 // pace makes a new writer wait, no longer than admit does, while the live undo bytes
-// exceed the retention budget and purge has history it may free. It fails only with
+// exceed the retention budget, or the commit-status rings are half full, and purge has
+// history it may free. It fails only with
 // ctx's error. The caller holds no latch; its snapshot holds the horizon at most where
 // it is, which purge can reach.
 func (s *Store) pace(ctx context.Context) error {
 	p := s.purger.Load()
-	if p == nil || p.ret == nil || !p.ret.Over() || !p.behind() {
+	over := func() bool { return p.overPace() || s.halfFull() }
+	if p == nil || !over() || !p.behind() {
 		return nil
 	}
 	s.paceWait.Add(1)
@@ -154,19 +209,22 @@ func (s *Store) pace(ctx context.Context) error {
 	passes, txs := p.reached.Load(), p.txs.Load()
 	// Two passes that ran to their end since the wait began and purged nothing:
 	// what is left waits for something else, such as the next page of a stream.
-	over := func() bool {
-		return !p.ret.Over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
+	done := func() bool {
+		return !over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
 	}
 	p.Notify()
 	for range admitYields {
 		runtime.Gosched()
-		if over() {
+		if done() {
 			return nil
 		}
 	}
 	timer := time.NewTimer(admitSleep)
 	defer timer.Stop()
-	for i := range admitSleeps {
+	for i := range roomSleeps {
+		if i >= admitSleeps && (!s.halfFull() || !p.makesRoom()) {
+			break
+		}
 		// Every time: with the writers waiting no commit wakes purge, which backs
 		// off after a busy latch.
 		p.Notify()
@@ -178,7 +236,7 @@ func (s *Store) pace(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if over() {
+		if done() {
 			return nil
 		}
 	}
@@ -195,7 +253,8 @@ type SpaceStats struct {
 	// waited; AdmitFailures those that gave up with [ErrUndoSpace].
 	AdmitWaits, AdmitFailures uint64
 	// PaceWaits counts new writers below the limit that waited because the live
-	// bytes exceeded the retention budget and purge was behind its horizon.
+	// bytes exceeded the retention budget, or the commit-status rings were half
+	// full, and purge was behind its horizon.
 	PaceWaits uint64
 }
 

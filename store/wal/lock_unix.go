@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // acquireLock creates (or opens) a LOCK file at path and acquires an
@@ -25,22 +27,45 @@ import (
 // sentinel avoids any interaction between the flock held here and the
 // O_APPEND writes the [Writer] makes to the WAL data file.
 func acquireLock(path string) (*os.File, error) {
-	//nolint:gosec // caller-supplied WAL directory path; walNoFollow rejects a symlinked LOCK component (CWE-59)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|walNoFollow, 0o600)
+	return lockFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+}
+
+// lockForReading takes the lock at path, which must exist, shared with others that only read:
+// flock(2) needs no permission to write.
+func lockForReading(path string) (*os.File, error) {
+	return lockFile(path, os.O_RDONLY, syscall.LOCK_SH)
+}
+
+// lockFile takes the lock how on the file at path opened with flag.
+func lockFile(path string, flag, how int) (*os.File, error) {
+	f, err := storefile.OpenFile(path, flag)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open lock file %q: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, ErrWALLocked
 		}
 		return nil, fmt.Errorf("wal: flock %q: %w", path, err)
 	}
-	return f, nil
+	// The creator of a store removes the lock file with its directory when it fails.
+	// A lock on the removed file would exclude nobody (rmp #3993).
+	held, err := f.Stat()
+	if err == nil {
+		var named os.FileInfo
+		if named, err = os.Lstat(path); err == nil && os.SameFile(held, named) {
+			return f, nil
+		}
+	}
+	releaseLock(f)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("wal: check lock file %q: %w", path, err)
+	}
+	return nil, ErrWALLocked
 }
 
-// releaseLock releases the exclusive flock held by f and closes the
+// releaseLock releases the flock held by f and closes the
 // file. Both operations are best-effort: a failure here means the OS
 // will release the lock when the process exits anyway.
 func releaseLock(f *os.File) {

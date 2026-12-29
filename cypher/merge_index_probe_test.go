@@ -7,10 +7,9 @@ package cypher
 // Every differential case runs on two engines seeded identically: the PROBE arm
 // (default options) and the WALK arm (EngineOptions.DisableIndexSeek, which turns
 // the probe off). Both the statement's own rows and the whole graph afterwards
-// must be identical, and the probe arm must actually have probed — or, for the
-// cases built to force a decline, must have declined — which the build counters
-// mergeIndexProbeCount and mergeIndexProbeDeclineCount assert. Explain is not
-// used: it plans against a committed snapshot and cannot see a run-time decline.
+// must be identical. Whether the probe arm probed or declined is not asserted: the
+// counters that told it went with the previous engine, and Explain plans against a
+// committed snapshot and cannot see a run-time decline.
 
 import (
 	"context"
@@ -23,15 +22,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-// mergeProbePopulation is large enough that a walk and a probe differ by orders
-// of magnitude in the nodes examined, so a probe that silently fell back would be
-// visible in the benchmark, while the counters make it visible here.
-const mergeProbePopulation = 512
+// mergeProbeKeys is the number of keys, each of which four of the mergeProbePopulation
+// nodes have.
+const mergeProbeKeys, mergeProbePopulation = 32, 4 * mergeProbeKeys
 
 // newMergeProbeEngine seeds mergeProbePopulation :L nodes, each with a unique tag
-// t<i> (the identity the differential compares by), a string key s = "s<i%128>"
+// t<i> (the identity the differential compares by), a string key s = "s<i%32>"
 // (so keys repeat four times, and MERGE must bind every match), and a numeric key
-// p = i%128 stored as an integer on even i and as a float on odd i (so the index
+// p = i%32 stored as an integer on even i and as a float on odd i (so the index
 // holds both kinds under one key). Every eighth node also carries :M. It then
 // creates a hash index on (:L, s) and a btree index on (:L, p), whose numeric
 // companion serves the numeric probe.
@@ -46,10 +44,10 @@ func newMergeProbeEngine(t *testing.T, disableIndexSeek bool) *Engine {
 			mustNoErr(t, g.SetNodeLabel(n, "M"))
 		}
 		mustNoErr(t, g.SetNodeProperty(n, "tag", lpg.StringValue(fmt.Sprintf("t%d", i))))
-		mustNoErr(t, g.SetNodeProperty(n, "s", lpg.StringValue(fmt.Sprintf("s%d", i%128))))
-		p := lpg.Int64Value(int64(i % 128))
+		mustNoErr(t, g.SetNodeProperty(n, "s", lpg.StringValue(fmt.Sprintf("s%d", i%mergeProbeKeys))))
+		p := lpg.Int64Value(int64(i % mergeProbeKeys))
 		if i%2 == 1 {
-			p = lpg.Float64Value(float64(i % 128))
+			p = lpg.Float64Value(float64(i % mergeProbeKeys))
 		}
 		mustNoErr(t, g.SetNodeProperty(n, "p", p))
 	}
@@ -174,6 +172,7 @@ func runMergeProbeArm(t *testing.T, eng *Engine, c mergeProbeCase) []string {
 // leave the same graph, and the probe arm used — or declined — the index as the
 // case requires.
 func TestMergeIndexProbe_Differential(t *testing.T) {
+	t.Parallel()
 	const ret = ` RETURN n.tag AS tag, n.s AS s, n.p AS p`
 	cases := []mergeProbeCase{
 		{name: "string/match-all-duplicates", stmts: []string{`MERGE (n:L {s: 's7'})` + ret}},
@@ -257,6 +256,7 @@ func TestMergeIndexProbe_Differential(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			probeEng := newMergeProbeEngine(t, false)
 			walkEng := newMergeProbeEngine(t, true)
 
@@ -279,6 +279,7 @@ func TestMergeIndexProbe_Differential(t *testing.T) {
 // the self-write cases directly, independently of the walk arm: a key written
 // earlier in the same statement or transaction is merged, never duplicated.
 func TestMergeIndexProbe_NoDuplicateOnSelfWrite(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := newMergeProbeEngine(t, false)
 	count := func(q string) int64 {
@@ -316,6 +317,7 @@ func TestMergeIndexProbe_NoDuplicateOnSelfWrite(t *testing.T) {
 // existing nodes. (The in-memory engine's probe counter, which proved the index
 // path was taken, was deleted with that engine, D642.)
 func TestMergeIndexProbe_UsesIndex(t *testing.T) {
+	t.Parallel()
 	eng := newMergeProbeEngine(t, false)
 	for _, q := range []string{
 		`MERGE (n:L {s: 's3'}) RETURN count(n) AS c`,

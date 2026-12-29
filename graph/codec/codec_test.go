@@ -235,7 +235,7 @@ func TestCodec_UUID_Roundtrip(t *testing.T) {
 }
 
 // labeledID is a custom type used to exercise the
-// [BinaryMarshalerCodec]. It carries a uint32 id and a string label,
+// [BinaryMarshaler] codec. It carries a uint32 id and a string label,
 // serialised back-to-back as length-prefixed fields. The receiver is
 // declared on the pointer so the value type itself is comparable.
 type labeledID struct {

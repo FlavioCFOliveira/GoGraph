@@ -64,7 +64,7 @@ var scopeShapes = []string{
 }
 
 // scopeGates are the families of defects that are open, by the shape of the
-// reduced statement ([cyphergen.ScopeQuery.Family]). Remove a line when its fix
+// reduced statement (package cyphergen, scope_family.go). Remove a line when its fix
 // is merged: the duel then fails on the family again.
 var scopeGates = map[string]string{}
 
@@ -1006,6 +1006,66 @@ func TestScopeDuel_Crossed(t *testing.T) {
 	env := testfw.Begin(t)
 	target := newScopeTarget(t, cyphergen.ScopeGraphs(env.Rand())[0])
 	runCrossed(t, target, readCrossed(t, env, crossedStatements(), crossedShort, crossedMin))
+}
+
+// boundEndGraph has two nodes B, which few relationships reach, and twelve nodes A with
+// many between them: a plan that walks from a bound B reads less than one that scans A, so
+// the planner takes it (rmp #3897). Labels, ends and types of the rest are random.
+func boundEndGraph(r *rand.Rand) *cyphergen.ScopeGraph {
+	g := &cyphergen.ScopeGraph{}
+	for i := range 14 {
+		n := cyphergen.ScopeGraphNode{Label: "A", Props: map[string]any{"i": int64(i), "k": 1 + r.Int64N(2)}}
+		if i < 2 {
+			n.Label, n.Props["k"] = "B", int64(i+1)
+		}
+		g.Nodes = append(g.Nodes, n)
+	}
+	for i := range 40 {
+		rel := cyphergen.ScopeGraphRel{Src: 2 + r.IntN(12), Dst: 2 + r.IntN(12), Type: "R", Props: map[string]any{"i": int64(i), "k": 1 + r.Int64N(2)}}
+		switch i % 10 {
+		case 0, 1:
+			rel.Dst = i % 2 // into a B
+		case 2, 3:
+			rel.Src = i % 2 // out of a B
+		case 4:
+			rel.Type = "S"
+			rel.Dst = r.IntN(2)
+		case 5:
+			rel.Src, rel.Dst = r.IntN(2), r.IntN(2) // between them, loops included
+		}
+		g.Rels = append(g.Rels, rel)
+	}
+	return g
+}
+
+// crossedBoundEnds ends a pattern at a node bound before it, in each kind of clause.
+func crossedBoundEnds() []string {
+	binds := []string{
+		"MATCH (v:B {k: 1})", "MATCH (v:B {k: 2})", "MATCH (v:B)", "MATCH (v:B {k: 1}) WITH v", "MATCH (v:B {k: 1}) WITH v, 1 AS o", "MATCH (v:B) WHERE v.k = 1",
+	}
+	ends := []string{"(c:A)-[r:R]->(v)", "(c:A)<-[r:R]-(v)", "(c)-[r:R]->(v)", "(c)<-[r:R]-(v)", "(c:A)-[r:R]-(v)", "(c:A)-[r]->(v)", "(c:B)-[r:R]->(v)", "()-[]->(c)-[r:R]->(v)", "(c:A {k: 1})-[r:R]->(v)", "(c)-[r:S]->(v)"}
+	clauses := []string{" MATCH %s", ", %s", " MATCH p = %s", " OPTIONAL MATCH %s", " OPTIONAL MATCH p = %s", " CALL { WITH v MATCH p = %s RETURN c, r, p }", " MATCH %s WHERE c.k = v.k"}
+	reads := []string{" RETURN c, r", " RETURN r.i AS x, v.i AS y", " RETURN c.k AS k, count(*) AS n", " MATCH (c)-[s]->(w) RETURN s, w", " WITH c, r RETURN r, c.i AS x", " RETURN p", " RETURN length(p) AS n, p"}
+	out := make([]string, 0, len(binds)*len(ends)*len(clauses)*len(reads))
+	for _, b := range binds {
+		for _, c := range clauses {
+			for _, e := range ends {
+				for _, r := range reads {
+					if !strings.HasSuffix(r, "p") || strings.Contains(c, "p = ") {
+						out = append(out, b+fmt.Sprintf(c, e)+r)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// TestScopeDuel_BoundEnds judges patterns that end at a bound node over a graph in which
+// walking from that node wins, which the four graphs of the other duels are too small for.
+func TestScopeDuel_BoundEnds(t *testing.T) {
+	env := testfw.Begin(t)
+	runCrossed(t, newScopeTarget(t, boundEndGraph(env.Rand())), readCrossed(t, env, crossedBoundEnds(), 250, 1000))
 }
 
 // scopeExamples holds a statement of each family that is or was open. The engine

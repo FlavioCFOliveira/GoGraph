@@ -96,6 +96,7 @@ func liveCountStmt(spoke int) string {
 // transactions wrote: writing the hub after a later commit changed it is a
 // write-write conflict, which MVCC correctly refuses.
 func TestLiveExpand_Isolation(t *testing.T) {
+	t.Parallel()
 	eng := newLiveTestEngine(t)
 	seedHub(t, eng, 10)
 	ctx := context.Background()

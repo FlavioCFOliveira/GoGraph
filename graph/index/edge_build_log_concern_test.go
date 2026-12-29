@@ -55,7 +55,7 @@ func TestEdgeBuildLog_NonConcerningChangeKeepsPairRecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			testfw.Begin(t)
 			m := NewManager()
-			// The resolver stands in for relprop.Index.Capture of an :R index:
+			// The resolver stands in for that of an index on :R:
 			// nil for a change of another type, the change's label otherwise.
 			l := m.BeginEdgeBuild(func(c Change, _ NodeState) any {
 				if c.Label != typeR {

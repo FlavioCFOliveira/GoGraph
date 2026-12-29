@@ -61,7 +61,7 @@ func TestBoundRelListIsWalked_3904(t *testing.T) {
 // TestBoundRelListAnswers_3904 checks what a bound list matches: ends, bounds, types,
 // maps, lists that are no path, and the clauses the pattern may stand in.
 func TestBoundRelListAnswers_3904(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const setup = "CREATE (a:A {i: 0}), (b:B {i: 1}), (c:C {i: 2}), (a)-[:R {i: 1}]->(b), (a)-[:R {i: 2}]->(b)," +
 		" (b)-[:S {i: 3}]->(c), (c)-[:S {i: 4}]->(a), (b)-[:S {i: 5}]->(b)"
 	const (
@@ -152,6 +152,7 @@ func TestBoundRelListAnswers_3904(t *testing.T) {
 // multigraph with the search it replaces: the rows of `-[es*]-` whose es is the list.
 func TestBoundRelListMatchesTheSearch_3904(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rnd := env.Rand()
 	matched := 0
 	for range 6 {

@@ -45,12 +45,14 @@ func (tx WriteTx) StartTS() uint64 {
 
 // Err returns the failure that opened or ended the storage transaction (a
 // failed begin, or a failed commit reported after [Graph.EndVersionedTx]), or
-// the failure of a write through a [WriteView] primitive that reports only a
-// bool (RemoveEdge, RemoveEdgeByHandle, RemoveAllEdgesFrom). Such a write
-// failure dooms the transaction: every later write through it is refused and
-// its end rolls it back and returns that failure. Err is nil otherwise,
-// including for the zero value: the failure of a write that returns an error is
-// returned by that write and does not doom the transaction.
+// that of a write that doomed it, and nil otherwise, including for the zero
+// value. A failed write dooms the transaction when it left a part of itself in
+// it, and always when it is one that reports only a bool ([WriteView.RemoveEdge],
+// [WriteView.RemoveEdgeByHandle], [WriteView.RemoveAllEdgesFrom]). Every later
+// write of a doomed transaction is refused with that failure, and its end rolls it
+// back and returns the failure; for a write that stopped half-way it wraps
+// paged.ErrWriteFailed and the error of the write. A write that returned an error and changed
+// nothing (a refused name or value) leaves the transaction usable, and Err nil.
 //
 // An embedder that drives the write bracket itself must check Err before it
 // makes anything durable.
@@ -80,8 +82,11 @@ func (tx WriteTx) Abandon() {
 
 // WriterViewOf returns the graph as write transaction tx reads it: its snapshot
 // plus the writes tx has made itself, read through the storage transaction tx
-// carries. The zero value, or an ended transaction, reads the newest committed
-// state.
+// carries. The zero value, or a transaction that has ended, gives a view of the
+// newest committed state.
+//
+// A view taken before the transaction ends must not be read after it: its reads
+// then find nothing, as in an empty graph, and report no error.
 //
 // Safe for concurrent use; the returned view is immutable.
 func (g *Graph[N, W]) WriterViewOf(tx WriteTx) *ReadView[N, W] {

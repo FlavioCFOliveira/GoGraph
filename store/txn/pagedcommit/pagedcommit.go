@@ -27,20 +27,25 @@
 //     with its type and properties ([paged.Tx.CreateRel]); the relationship
 //     type of the paged engine is fixed at creation.
 //   - A handle names the relationship an [txn.OpAddEdgeH] earlier in the buffer
-//     created, or else an existing relationship's record id. A (src, dst) pair
-//     names the first relationship from src to dst the transaction sees; a
-//     label or property op on a pair with no relationship is a no-op, as in
-//     the in-memory engine.
+//     created, or else the record id of an existing relationship of the op's
+//     (src, dst) pair; an id of another pair names nothing.
+//   - A property op on a (src, dst) pair changes every relationship from src to
+//     dst that the transaction sees, those it created included; [txn.OpRemoveEdge]
+//     deletes one of them ([applier.removeFirst]). With no relationship, an op on a
+//     pair is a no-op, as in the in-memory engine.
 //   - A property value that is a list holding a list is refused with an error
 //     wrapping [txn.ErrNestedPropertyList], as in the in-memory engine.
-//   - A label op on an existing relationship succeeds only when it names the
-//     relationship's type; [txn.OpRemoveEdgeInstanceByHandle] (metadata
+//   - A label op gives its type to the relationships without a type that the same
+//     buffer creates: that of the handle, or all of the pair ([applier.planTypes]).
+//     On an existing relationship it succeeds only when it names the type that the
+//     relationship, or for a pair one of the relationships, has; [txn.OpRemoveEdgeInstanceByHandle] (metadata
 //     without adjacency) and the schema-DDL ops are refused with an error
 //     wrapping [txn.ErrNotSupportedByPagedStore]: the paged record model has
 //     no form for them here (schema DDL is the paged schema API's).
 package pagedcommit
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +54,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -130,7 +136,10 @@ func (b *Backend[N, W]) CommitOps(ctx context.Context, ops []txn.Op[N, W]) error
 //
 // It exists for the offline migration (internal/migrate, task 3464), whose
 // later transactions name a relationship created by an earlier one by the
-// handle the old store gave it.
+// handle the old store gave it. It writes the property ops that follow one another on one
+// node or relationship as one version of it, so many of them cost no more than their
+// values; a value that a later one of them replaces is not checked against the constraints
+// (rmp #4068).
 func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W], created func(handle, id uint64)) error {
 	if len(ops) == 0 {
 		return nil
@@ -139,6 +148,7 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 	if !ok {
 		a = &applier[N, W]{g: b.g}
 	}
+	a.grouping = true
 	err := b.update(ctx, a, ops)
 	if err == nil && created != nil {
 		// a.handles holds the creations of the attempt that committed: Update
@@ -153,7 +163,7 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 }
 
 // update applies ops in one bounded storage transaction and commits it
-// ([paged.Graph.UpdateTS]). UpdateTS waits out a transaction still writing
+// ([paged.Graph.Update]). Update waits out a transaction still writing
 // what the attempt writes, and re-runs at once an attempt refused because a
 // version it overwrites was committed after its snapshot (first-committer-
 // wins), keeping its place ahead of later writers (tasks 3550, 3553), until
@@ -164,21 +174,9 @@ func (b *Backend[N, W]) CommitOpsCreated(ctx context.Context, ops []txn.Op[N, W]
 // target by user key, handle or record id, so a re-run applies the same ops
 // to the newest committed state, as the in-memory engine's commit re-runs
 // its apply (txn.Tx.CommitCtx; sprint decision 557). A committed attempt is
-// never re-run.
+// never re-run, and an error never stands for a committed one, whenever ctx ends.
 func (b *Backend[N, W]) update(ctx context.Context, a *applier[N, W], ops []txn.Op[N, W]) error {
-	ts, err := b.g.UpdateTS(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
-	if ts != 0 && err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		// The attempt committed — durable and published — and only the
-		// wait for it to become visible was cut short by ctx
-		// ([paged.Graph.UpdateTS]). The commit stands, so it is reported as
-		// committed: an error here would tell the caller that a committed
-		// transaction failed (a ghost commit). The visibility wait is
-		// finished without ctx so the commit is still visible on return
-		// (D577); it ends once every earlier commit has published, which
-		// those commits do on their own.
-		return b.g.AwaitVisible(context.WithoutCancel(ctx), ts)
-	}
-	return err
+	return b.g.Update(ctx, func(tx *paged.Tx[N, W]) error { return a.apply(ctx, tx, ops) })
 }
 
 // pendingEdge is an edge creation held back so the label and property ops
@@ -194,6 +192,24 @@ type pendingEdge[N comparable, W any] struct {
 	relType  string
 	typed    bool
 	props    []paged.Property
+	at       map[string]int // the place of each key in props, once there are many
+}
+
+// manyProps is the number of pending properties from which their places are kept in a map.
+const manyProps = 32
+
+// propGroup holds back the property ops that follow one another on one existing node or
+// relationship, so that they are written as one version of it.
+type propGroup[N comparable] struct {
+	active bool
+	node   bool
+	set    bool   // it sets a value: an absent node is created
+	key    N      // of the node, or of the source of the relationship
+	dst    N      // the target of the relationship
+	handle uint64 // the relationship ([applier.relOfHandle])
+	// props are the ops in their order; the zero value stands for a removal.
+	props   []paged.Property
+	removes bool // there is a removal
 }
 
 // applier is the working state of one CommitOps attempt. It is owned by one
@@ -209,11 +225,54 @@ type applier[N comparable, W any] struct {
 	// their record ids.
 	handles map[uint64]uint64
 	pending pendingEdge[N, W]
+	// made lists the relationships the attempt created, in their order, and madeAt is the
+	// place of each of the first len(madeAt) of them ([applier.own]).
+	made   []madeRel
+	madeAt map[uint64]int
+	// pair is the pair that an op without a handle named last.
+	pair pairRels[N]
+	// types is the type that a later label op gives to the creation of an op, by the
+	// place of that op in the buffer ([applier.planTypes]).
+	types map[int]string
+	plan  typePlan[N]
+	// grouping writes consecutive property ops on one entity as one version of it
+	// ([Backend.CommitOpsCreated]).
+	grouping bool
+	group    propGroup[N]
+}
+
+// madeRel is a relationship the attempt created.
+type madeRel struct{ id, handle uint64 }
+
+// pairRels is what the attempt knows of the stored relationships of one pair. The pending
+// creation is not among them.
+type pairRels[N comparable] struct {
+	valid    bool
+	src, dst N
+	snap     uint64 // the snapshot it was read at
+	// rels are in the order in which [txn.OpRemoveEdge] takes them: those that were there
+	// before the attempt by their ids, then those it created.
+	rels []typedRel
+	// types counts the relationships of each type.
+	types map[string]int
+}
+
+// typedRel is a stored relationship with its type.
+type typedRel struct {
+	id  uint64
+	typ string
+}
+
+// typePlan is the working state of [applier.planTypes]: the creations without a type so far.
+type typePlan[N comparable] struct {
+	pairs   map[[2]N][]int
+	handles map[uint64]int
 }
 
 // trim drops oversized working memory before the applier is pooled.
 func (a *applier[N, W]) trim() {
-	a.tx = nil
+	a.tx, a.grouping = nil, false
+	a.dropGroup()
 	if len(a.ids) > maxRetainedEntries {
 		a.ids = nil
 	}
@@ -223,26 +282,44 @@ func (a *applier[N, W]) trim() {
 	if cap(a.pending.props) > maxRetainedEntries {
 		a.pending.props = nil
 	}
+	if cap(a.made) > maxRetainedEntries {
+		a.made, a.madeAt = nil, nil
+	}
+	if len(a.types) > maxRetainedEntries {
+		a.types, a.plan = nil, typePlan[N]{}
+	}
+	if cap(a.pair.rels) > maxRetainedEntries {
+		a.pair = pairRels[N]{}
+	}
+	a.clear()
+}
+
+// clear empties the working memory of an attempt and keeps it for the next one.
+func (a *applier[N, W]) clear() {
 	clear(a.ids)
 	clear(a.handles)
 	clear(a.pending.props)
 	a.pending = pendingEdge[N, W]{props: a.pending.props[:0]}
+	a.made = a.made[:0]
+	clear(a.madeAt)
+	clear(a.types)
+	clear(a.pair.types)
+	clear(a.pair.rels)
+	a.pair = pairRels[N]{rels: a.pair.rels[:0], types: a.pair.types}
 }
 
 // reset prepares the applier for one attempt on tx: Update may rerun the
 // attempt on a fresh transaction, so nothing of an earlier attempt is kept.
 func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 	a.tx = tx
+	a.dropGroup()
 	if a.ids == nil {
 		a.ids = make(map[N]uint64)
 	}
 	if a.handles == nil {
 		a.handles = make(map[uint64]uint64)
 	}
-	clear(a.ids)
-	clear(a.handles)
-	clear(a.pending.props)
-	a.pending = pendingEdge[N, W]{props: a.pending.props[:0]}
+	a.clear()
 }
 
 // apply writes ops, in order, through tx. Each op is a statement at the
@@ -255,6 +332,7 @@ func (a *applier[N, W]) reset(tx *paged.Tx[N, W]) {
 // its endpoints again ([applier.flush]).
 func (a *applier[N, W]) apply(ctx context.Context, tx *paged.Tx[N, W], ops []txn.Op[N, W]) error {
 	a.reset(tx)
+	a.planTypes(ops)
 	for i := range ops {
 		moved, err := tx.AdvanceSnapshot()
 		if err != nil {
@@ -265,6 +343,9 @@ func (a *applier[N, W]) apply(ctx context.Context, tx *paged.Tx[N, W], ops []txn
 		}
 		if err := a.applyOp(ctx, &ops[i]); err != nil {
 			return fmt.Errorf("pagedcommit: op %d (kind %d): %w", i, ops[i].Kind, err)
+		}
+		if t, ok := a.types[i]; ok { // op i holds its creation pending
+			a.pending.relType, a.pending.typed = t, true
 		}
 	}
 	if _, err := tx.AdvanceSnapshot(); err != nil {
@@ -278,6 +359,11 @@ func (a *applier[N, W]) applyOp(ctx context.Context, op *txn.Op[N, W]) error {
 	switch op.Kind {
 	case txn.OpSetNodeProperty, txn.OpSetEdgeProperty, txn.OpSetEdgePropertyByHandle:
 		if err := checkFlatList(op.Value); err != nil {
+			return err
+		}
+	}
+	if a.grouping {
+		if done, err := a.groupOp(ctx, op); done || err != nil {
 			return err
 		}
 	}
@@ -317,93 +403,99 @@ func (a *applier[N, W]) edgeOp(ctx context.Context, op *txn.Op[N, W]) error {
 		return a.beginEdge(ctx, op.Src, op.Dst, op.Weight, op.Handle)
 
 	case txn.OpSetEdgeLabelByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			return a.typePending(op.Label)
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		return a.checkType(ctx, a.relOfHandle(op.Handle), op.Label)
-	case txn.OpSetEdgeLabel:
-		if a.pendingPair(op.Src, op.Dst) {
-			return a.typePending(op.Label)
-		}
-		if err := a.flush(ctx); err != nil {
-			return err
-		}
-		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil || !ok {
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
 			return err
 		}
 		return a.checkType(ctx, id, op.Label)
+	case txn.OpSetEdgeLabel:
+		return a.typePair(ctx, op)
 
 	case txn.OpSetEdgePropertyByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			a.setPendingProp(op.Key, op.Value)
 			return nil
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		return a.tx.SetRelProperty(ctx, a.relOfHandle(op.Handle), op.Key, op.Value)
-	case txn.OpSetEdgeProperty:
-		if a.pendingPair(op.Src, op.Dst) {
-			a.setPendingProp(op.Key, op.Value)
-			return nil
-		}
-		if err := a.flush(ctx); err != nil {
-			return err
-		}
-		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil || !ok {
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
 			return err
 		}
 		return a.tx.SetRelProperty(ctx, id, op.Key, op.Value)
+	case txn.OpSetEdgeProperty:
+		pending, rels, err := a.pairTarget(ctx, op)
+		if err != nil {
+			return err
+		}
+		for _, rel := range rels.rels {
+			if err := a.tx.SetRelProperty(ctx, rel.id, op.Key, op.Value); err != nil {
+				return err
+			}
+		}
+		if pending {
+			a.setPendingProp(op.Key, op.Value)
+		}
+		return nil
 
 	case txn.OpDelEdgePropertyByHandle:
-		if a.pendingHandle(op.Handle) {
+		if a.pendingHandle(op) {
 			a.delPendingProp(op.Key)
 			return nil
 		}
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		_, err := a.tx.RemoveRelProperty(ctx, a.relOfHandle(op.Handle), op.Key)
-		return err
-	case txn.OpDelEdgeProperty:
-		if a.pendingPair(op.Src, op.Dst) {
-			a.delPendingProp(op.Key)
-			return nil
-		}
-		if err := a.flush(ctx); err != nil {
-			return err
-		}
-		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil || !ok {
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if err != nil {
 			return err
 		}
 		_, err = a.tx.RemoveRelProperty(ctx, id, op.Key)
 		return err
+	case txn.OpDelEdgeProperty:
+		pending, rels, err := a.pairTarget(ctx, op)
+		if err != nil {
+			return err
+		}
+		for _, rel := range rels.rels {
+			if _, err := a.tx.RemoveRelProperty(ctx, rel.id, op.Key); err != nil {
+				return err
+			}
+		}
+		if pending {
+			a.delPendingProp(op.Key)
+		}
+		return nil
 
 	case txn.OpRemoveEdgeByHandle:
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		id := a.relOfHandle(op.Handle)
+		id, err := a.relOfHandle(ctx, op.Src, op.Dst, op.Handle)
+		if errors.Is(err, paged.ErrRelNotFound) {
+			return nil // the pair has no such relationship, and another one keeps its handle
+		}
+		if err != nil {
+			return err
+		}
 		if err := a.tx.DeleteRel(ctx, id); err != nil && !errors.Is(err, paged.ErrRelNotFound) {
 			return err
 		}
 		delete(a.handles, op.Handle)
+		a.pair.valid = false
 		return nil
 	case txn.OpRemoveEdge:
 		if err := a.flush(ctx); err != nil {
 			return err
 		}
-		id, ok, err := a.pairRel(ctx, op.Src, op.Dst)
-		if err != nil || !ok {
-			return err
-		}
-		return a.tx.DeleteRel(ctx, id)
+		return a.removeFirst(ctx, op.Src, op.Dst)
 	}
 	return nil
 }
@@ -505,9 +597,9 @@ func (a *applier[N, W]) beginEdge(ctx context.Context, srcKey, dstKey N, w W, ha
 	return nil
 }
 
-// pendingHandle reports whether handle names the pending creation.
-func (a *applier[N, W]) pendingHandle(handle uint64) bool {
-	return a.pending.active && handle != 0 && a.pending.handle == handle
+// pendingHandle reports whether the handle and the pair of op name the pending creation.
+func (a *applier[N, W]) pendingHandle(op *txn.Op[N, W]) bool {
+	return op.Handle != 0 && a.pending.handle == op.Handle && a.pendingPair(op.Src, op.Dst)
 }
 
 // pendingPair reports whether (src, dst) names the pending creation.
@@ -529,29 +621,171 @@ func (a *applier[N, W]) typePending(label string) error {
 	return fmt.Errorf("%w: a second relationship type %q on a relationship of type %q", txn.ErrNotSupportedByPagedStore, label, p.relType)
 }
 
-// setPendingProp sets property key of the pending creation.
-func (a *applier[N, W]) setPendingProp(key string, v lpg.PropertyValue) {
-	for i := range a.pending.props {
-		if a.pending.props[i].Key == key {
-			a.pending.props[i].Value = v
-			return
+// groupOp takes a property op on an existing entity into the group, after it has written the
+// group of another entity. done is false for every other op, before which the group is
+// written.
+func (a *applier[N, W]) groupOp(ctx context.Context, op *txn.Op[N, W]) (done bool, err error) {
+	g := &a.group
+	switch op.Kind {
+	case txn.OpSetNodeProperty, txn.OpDelNodeProperty:
+		if !g.active || !g.node || g.key != op.Src {
+			if err := a.flush(ctx); err != nil {
+				return true, err
+			}
+			g.active, g.node, g.key = true, true, op.Src
+		}
+	case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle:
+		if a.pendingHandle(op) {
+			return false, nil
+		}
+		if !g.active || g.node || g.handle != op.Handle || g.key != op.Src || g.dst != op.Dst {
+			if err := a.flush(ctx); err != nil {
+				return true, err
+			}
+			g.active, g.node, g.key, g.dst, g.handle = true, false, op.Src, op.Dst, op.Handle
+		}
+	default:
+		return false, a.flushGroup(ctx)
+	}
+	p := paged.Property{Key: op.Key}
+	switch op.Kind {
+	case txn.OpSetNodeProperty, txn.OpSetEdgePropertyByHandle:
+		if op.Value.Kind() == 0 {
+			return true, fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, op.Key)
+		}
+		p.Value, g.set = op.Value, true
+	default:
+		g.removes = true
+	}
+	g.props = append(g.props, p)
+	return true, nil
+}
+
+// flushGroup writes the group, if any.
+func (a *applier[N, W]) flushGroup(ctx context.Context) error {
+	g := &a.group
+	if !g.active {
+		return nil
+	}
+	defer a.dropGroup()
+	if !g.node {
+		// Resolved here and not when the ops came: the snapshot may have moved since.
+		rel, err := a.relOfHandle(ctx, g.key, g.dst, g.handle)
+		if err != nil {
+			return err
+		}
+		_, _, err = a.tx.EditRelProperties(ctx, rel, g.edit())
+		return err
+	}
+	var (
+		id  uint64
+		ok  = true
+		err error
+	)
+	if g.set {
+		id, err = a.merge(ctx, g.key)
+	} else {
+		id, ok, err = a.lookup(ctx, g.key)
+	}
+	if err != nil || !ok {
+		return err
+	}
+	_, _, err = a.tx.EditNodeProperties(ctx, id, g.edit())
+	return err
+}
+
+// edit returns the change that the ops of the group make together: the last op of a key
+// counts.
+func (g *propGroup[N]) edit() paged.PropEdit {
+	if !g.removes {
+		return paged.PropEdit{Set: g.props} // a repeated key keeps its last value
+	}
+	last := make(map[string]int, len(g.props))
+	for i := range g.props {
+		last[g.props[i].Key] = i
+	}
+	var e paged.PropEdit
+	for i, p := range g.props {
+		switch {
+		case last[p.Key] != i:
+		case p.Value.Kind() == 0:
+			e.Remove = append(e.Remove, p.Key)
+		default:
+			e.Set = append(e.Set, p)
 		}
 	}
-	a.pending.props = append(a.pending.props, paged.Property{Key: key, Value: v})
+	return e
+}
+
+// dropGroup empties the group and keeps its buffer, unless it is large.
+func (a *applier[N, W]) dropGroup() {
+	props := a.group.props
+	if cap(props) > maxRetainedEntries {
+		props = nil
+	}
+	clear(props)
+	a.group = propGroup[N]{props: props[:0]}
+}
+
+// pendingAt returns the place of key in the properties of the pending creation, or -1.
+func (a *applier[N, W]) pendingAt(key string) int {
+	p := &a.pending
+	if len(p.props) < manyProps {
+		return slices.IndexFunc(p.props, func(q paged.Property) bool { return q.Key == key })
+	}
+	if len(p.at) != len(p.props) {
+		p.at = make(map[string]int, 2*len(p.props))
+		for i := range p.props {
+			p.at[p.props[i].Key] = i
+		}
+	}
+	if i, ok := p.at[key]; ok {
+		return i
+	}
+	return -1
+}
+
+// setPendingProp sets property key of the pending creation.
+func (a *applier[N, W]) setPendingProp(key string, v lpg.PropertyValue) {
+	p := &a.pending
+	if i := a.pendingAt(key); i >= 0 {
+		p.props[i].Value = v
+		return
+	}
+	if len(p.props) >= manyProps {
+		p.at[key] = len(p.props)
+	}
+	p.props = append(p.props, paged.Property{Key: key, Value: v})
 }
 
 // delPendingProp removes property key of the pending creation.
 func (a *applier[N, W]) delPendingProp(key string) {
-	for i := range a.pending.props {
-		if a.pending.props[i].Key == key {
-			a.pending.props = slices.Delete(a.pending.props, i, i+1)
-			return
-		}
+	p := &a.pending
+	i := a.pendingAt(key)
+	if i < 0 {
+		return
+	}
+	// The order of the properties means nothing: the last one takes the free place.
+	last := len(p.props) - 1
+	p.props[i] = p.props[last]
+	p.props[last] = paged.Property{}
+	p.props = p.props[:last]
+	if last < manyProps {
+		p.at = nil
+		return
+	}
+	delete(p.at, key)
+	if i < last {
+		p.at[p.props[i].Key] = i
 	}
 }
 
-// flush writes the pending creation, if any, with its type and properties.
+// flush writes the group, if any, and the pending creation, if any, with its type and
+// properties. At most one of them is there.
 func (a *applier[N, W]) flush(ctx context.Context) error {
+	if err := a.flushGroup(ctx); err != nil {
+		return err
+	}
 	p := &a.pending
 	if !p.active {
 		return nil
@@ -571,20 +805,22 @@ func (a *applier[N, W]) flush(ctx context.Context) error {
 	}
 	id, err := a.tx.CreateRel(ctx, p.src, p.dst, p.relType, p.w, p.props)
 	clear(p.props)
-	p.props = p.props[:0]
+	p.props, p.at = p.props[:0], nil
 	if err != nil {
 		return err
 	}
 	if p.handle != 0 {
 		a.handles[p.handle] = id
 	}
+	a.made = append(a.made, madeRel{id: id, handle: p.handle})
+	if q := &a.pair; q.valid && q.src == p.srcKey && q.dst == p.dstKey {
+		q.add(id, p.relType)
+	}
 	return nil
 }
 
 // checkFlatList refuses a list property value with a list element, with an
-// error wrapping [txn.ErrNestedPropertyList] — the in-memory engine's refusal
-// (store/txn checkFlatPropertyList), so a caller tests one sentinel on both
-// engines. It inspects only the first level: any list element is refused.
+// error wrapping [txn.ErrNestedPropertyList]. It inspects only the first level: any list element is refused.
 func checkFlatList(v lpg.PropertyValue) error {
 	if v.Kind() != lpg.PropList {
 		return nil
@@ -598,33 +834,363 @@ func checkFlatList(v lpg.PropertyValue) error {
 	return nil
 }
 
-// relOfHandle returns the relationship a handle names: one created by this
-// attempt, or else the relationship whose record id is the handle.
-func (a *applier[N, W]) relOfHandle(handle uint64) uint64 {
-	if id, ok := a.handles[handle]; ok {
-		return id
+// relOfHandle returns the relationship from srcKey to dstKey that handle names: one
+// created by this attempt, or else the one whose record id is the handle. Record ids
+// are used again after a deletion, so a handle the caller kept can have become that of
+// another pair: that is an error wrapping [paged.ErrRelNotFound], as for a handle
+// nothing has (rmp #4077). The answer holds until the attempt ends: its transaction
+// keeps the id of a relationship it saw from being used again.
+func (a *applier[N, W]) relOfHandle(ctx context.Context, srcKey, dstKey N, handle uint64) (uint64, error) {
+	id, own := a.handles[handle]
+	if !own {
+		id = handle
 	}
-	return handle
+	ok, err := joins(ctx, a.g, a.tx.Snapshot(), id, srcKey, dstKey, a.lookup)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: %d", paged.ErrRelNotFound, handle)
+	}
+	return id, nil
 }
 
-// pairRel returns the first relationship from src to dst that the
-// transaction sees; false when an endpoint or the relationship is absent.
-func (a *applier[N, W]) pairRel(ctx context.Context, srcKey, dstKey N) (uint64, bool, error) {
-	src, ok, err := a.lookup(ctx, srcKey)
-	if err != nil || !ok {
-		return 0, false, err
+// joins reports whether relationship id exists at snap and goes from the node keyed
+// srcKey to the one keyed dstKey, whose ids nodeID returns.
+func joins[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], snap mvcc.Snapshot, id uint64, srcKey, dstKey N, nodeID func(context.Context, N) (uint64, bool, error)) (bool, error) {
+	cur := g.Kernel().RelCursor()
+	found, err := cur.Single(ctx, snap, id)
+	var from, to uint64
+	if found {
+		from, to = cur.Source(), cur.Target()
 	}
-	dst, ok, err := a.lookup(ctx, dstKey)
+	cur.Close()
+	if err != nil || !found {
+		return false, err
+	}
+	src, ok, err := nodeID(ctx, srcKey)
+	if err != nil || !ok || src != from {
+		return false, err
+	}
+	dst, ok, err := nodeID(ctx, dstKey)
+	return ok && dst == to, err
+}
+
+// Joins reports whether relationship id exists at the newest committed state and goes
+// from the node keyed src to the one keyed dst.
+//
+// Safe for concurrent use.
+func (b *Backend[N, W]) Joins(ctx context.Context, src, dst N, id uint64) (bool, error) {
+	v, done, err := b.view(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	return joins(ctx, b.g, v.Snapshot(), id, src, dst, func(ctx context.Context, key N) (uint64, bool, error) {
+		id, ok, err := v.NodeIDOf(ctx, key)
+		return uint64(id), ok, err
+	})
+}
+
+// RelRef is a relationship and its type: a plain value, safe for concurrent reads.
+type RelRef struct {
+	Type string
+	ID   uint64
+}
+
+// RelsOfPair returns the relationships from the node keyed src to the one keyed dst at the
+// newest committed state, in traversal order, which is not that of their creation.
+//
+// Safe for concurrent use.
+func (b *Backend[N, W]) RelsOfPair(ctx context.Context, src, dst N) ([]RelRef, error) {
+	v, done, err := b.view(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	s, ok, err := v.NodeIDOf(ctx, src)
 	if err != nil || !ok {
-		return 0, false, err
+		return nil, err
+	}
+	d, ok, err := v.NodeIDOf(ctx, dst)
+	if err != nil || !ok {
+		return nil, err
+	}
+	rels, err := v.RelsBetween(ctx, s, d)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RelRef, len(rels))
+	for i, r := range rels {
+		out[i] = RelRef{Type: r.Type, ID: r.Handle}
+	}
+	return out, nil
+}
+
+// RelType returns the type of relationship id at the newest committed state, and whether it
+// exists.
+//
+// Safe for concurrent use.
+func (b *Backend[N, W]) RelType(ctx context.Context, id uint64) (string, bool, error) {
+	v, done, err := b.view(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer done()
+	cur := b.g.Kernel().RelCursor()
+	defer cur.Close()
+	ok, err := cur.Single(ctx, v.Snapshot(), id)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	name, _, err := b.g.Tokens().Resolve(ctx, record.TokenRelType, cur.Type())
+	return name, true, err
+}
+
+// Retype replaces relationship id by one of type typ with the same nodes, weight and
+// properties, in one transaction, and returns the id of the new one. A type is fixed at the
+// creation, so a caller that keeps ids has to follow. It exists for the offline migration,
+// whose log can type a relationship after its creation.
+//
+// Safe for concurrent use.
+func (b *Backend[N, W]) Retype(ctx context.Context, id uint64, typ string) (created uint64, err error) {
+	err = b.g.Update(ctx, func(tx *paged.Tx[N, W]) error {
+		cur := b.g.Kernel().RelCursor()
+		ok, err := cur.Single(ctx, tx.Snapshot(), id)
+		if err != nil || !ok {
+			cur.Close()
+			if err == nil {
+				err = fmt.Errorf("%w: %d", paged.ErrRelNotFound, id)
+			}
+			return err
+		}
+		src, dst := cur.Source(), cur.Target()
+		var w W
+		if c := b.g.WeightCodec(); c != nil {
+			if raw := cur.Weight(); len(raw) > 0 {
+				w, _, err = c.Decode(raw)
+			}
+		}
+		cur.Close()
+		if err != nil {
+			return fmt.Errorf("pagedcommit: weight of relationship %d: %w", id, err)
+		}
+		vals, err := tx.View().RelPropertiesOf(ctx, id)
+		if err != nil {
+			return err
+		}
+		props := make([]paged.Property, 0, len(vals))
+		for k, v := range vals {
+			props = append(props, paged.Property{Key: k, Value: v})
+		}
+		if err := tx.DeleteRel(ctx, id); err != nil {
+			return err
+		}
+		created, err = tx.CreateRel(ctx, src, dst, typ, w, props)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return created, nil
+}
+
+// view opens a read view at the newest committed state; done closes it.
+func (b *Backend[N, W]) view(ctx context.Context) (v *paged.ReadView[N, W], done func(), err error) {
+	view, err := b.g.View(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	v, ok := view.(*paged.ReadView[N, W])
+	if !ok {
+		view.Close()
+		return nil, nil, fmt.Errorf("pagedcommit: unexpected view %T", view)
+	}
+	return v, view.Close, nil
+}
+
+// pairTarget returns the stored relationships of the pair of op, and whether the pending
+// creation is one of the pair too; a pending creation of another pair is written first.
+func (a *applier[N, W]) pairTarget(ctx context.Context, op *txn.Op[N, W]) (pending bool, rels *pairRels[N], err error) {
+	if pending = a.pendingPair(op.Src, op.Dst); !pending {
+		if err := a.flush(ctx); err != nil {
+			return false, nil, err
+		}
+	}
+	rels, err = a.relsOfPair(ctx, op.Src, op.Dst)
+	return pending, rels, err
+}
+
+// relsOfPair returns the stored relationships from srcKey to dstKey that the transaction
+// sees. It reads them once for the ops that name the same pair at one snapshot.
+func (a *applier[N, W]) relsOfPair(ctx context.Context, srcKey, dstKey N) (*pairRels[N], error) {
+	q := &a.pair
+	if q.valid && q.src == srcKey && q.dst == dstKey && q.snap == a.tx.StartTS() {
+		return q, nil
+	}
+	clear(q.types)
+	*q = pairRels[N]{src: srcKey, dst: dstKey, snap: a.tx.StartTS(), rels: q.rels[:0], types: q.types}
+	src, ok, err := a.lookup(ctx, srcKey)
+	if err != nil {
+		return nil, err
+	}
+	var dst uint64
+	if ok {
+		if dst, ok, err = a.lookup(ctx, dstKey); err != nil {
+			return nil, err
+		}
+	}
+	if !ok {
+		q.valid = true
+		return q, nil
 	}
 	cur := a.g.Kernel().RelTraversalCursor()
 	defer cur.Close()
-	cur.InitInto(ctx, a.tx.Snapshot(), src, record.Outgoing, nil, dst)
-	if cur.Next() {
-		return cur.RelID(), true, nil
+	last, name := uint32(0), "" // relationships that follow one another mostly have one type
+	own := false
+	for cur.InitInto(ctx, a.tx.Snapshot(), src, record.Outgoing, nil, dst); cur.Next(); {
+		if t := cur.Type(); t != last || len(q.rels) == 0 {
+			if name, _, err = a.g.Tokens().Resolve(ctx, record.TokenRelType, t); err != nil {
+				return nil, err
+			}
+			last = t
+		}
+		q.add(cur.RelID(), name)
+		if !own && len(a.made) > 0 {
+			own = a.own(cur.RelID()) > 0
+		}
 	}
-	return 0, false, cur.Err()
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	if own {
+		slices.SortStableFunc(q.rels, func(x, y typedRel) int { return cmp.Compare(a.own(x.id), a.own(y.id)) })
+	}
+	q.valid = true
+	return q, nil
+}
+
+// add appends relationship id of type typ.
+func (q *pairRels[N]) add(id uint64, typ string) {
+	q.rels = append(q.rels, typedRel{id: id, typ: typ})
+	if q.types == nil {
+		q.types = make(map[string]int)
+	}
+	q.types[typ]++
+}
+
+// own returns the place of relationship id among those the attempt created, from 1 on, and
+// 0 for another one.
+func (a *applier[N, W]) own(id uint64) int {
+	if a.madeAt == nil {
+		a.madeAt = make(map[uint64]int, len(a.made))
+	}
+	for i := len(a.madeAt); i < len(a.made); i++ {
+		a.madeAt[a.made[i].id] = i + 1
+	}
+	return a.madeAt[id]
+}
+
+// removeFirst deletes one relationship from srcKey to dstKey: of those that were there
+// before the attempt the one with the smallest id, which need not be the oldest, or else the
+// first one that the attempt created.
+func (a *applier[N, W]) removeFirst(ctx context.Context, srcKey, dstKey N) error {
+	rels, err := a.relsOfPair(ctx, srcKey, dstKey)
+	if err != nil || len(rels.rels) == 0 {
+		return err
+	}
+	first := rels.rels[0]
+	if err := a.tx.DeleteRel(ctx, first.id); err != nil {
+		return err
+	}
+	rels.rels = rels.rels[1:]
+	rels.types[first.typ]--
+	if i := a.own(first.id); i > 0 {
+		delete(a.handles, a.made[i-1].handle)
+	}
+	return nil
+}
+
+// typePair writes a label op on a pair. The previous engine gave the type to every
+// relationship of the pair without one; when all had one, it did nothing if one of them had
+// this type, and gave a second type to the pair otherwise. The relationships the buffer
+// creates got their type at the creation ([applier.planTypes]). A relationship has one type,
+// fixed at its creation, so the op fails, and changes nothing, where the previous engine
+// would have changed the type of a relationship that exists.
+func (a *applier[N, W]) typePair(ctx context.Context, op *txn.Op[N, W]) error {
+	pending, rels, err := a.pairTarget(ctx, op)
+	if err != nil {
+		return err
+	}
+	untyped := rels.types[paged.DefaultRelType]
+	if untyped > 0 && op.Label != paged.DefaultRelType {
+		return fmt.Errorf("%w: changing the type of %d relationships without a type to %q", txn.ErrNotSupportedByPagedStore, untyped, op.Label)
+	}
+	if pending && !a.pending.typed {
+		return a.typePending(op.Label)
+	}
+	if rels.types[op.Label] > 0 || pending && a.pending.relType == op.Label || !pending && len(rels.rels) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: a second relationship type %q on a pair whose relationships have other types", txn.ErrNotSupportedByPagedStore, op.Label)
+}
+
+// planTypes finds the type that the label ops of the buffer give to each relationship it
+// creates: a type is fixed at the creation, which may come well before the label op. A
+// buffer whose only creation is followed at once by its label op needs no plan.
+func (a *applier[N, W]) planTypes(ops []txn.Op[N, W]) {
+	creations, labels := 0, 0
+	for i := range ops {
+		switch ops[i].Kind {
+		case txn.OpAddEdge, txn.OpAddEdgeWeighted, txn.OpAddEdgeH:
+			creations++
+		case txn.OpSetEdgeLabel, txn.OpSetEdgeLabelByHandle:
+			labels++
+			if creations == 1 && labels == 1 {
+				if k := ops[i-1].Kind; k == txn.OpAddEdge || k == txn.OpAddEdgeWeighted || k == txn.OpAddEdgeH {
+					labels = 0
+				}
+			}
+		}
+	}
+	if creations == 0 || labels == 0 {
+		return
+	}
+	if a.types == nil {
+		a.types = make(map[int]string)
+	}
+	pl := &a.plan
+	if pl.pairs == nil {
+		pl.pairs, pl.handles = make(map[[2]N][]int), make(map[uint64]int)
+	}
+	defer func() {
+		clear(pl.pairs)
+		clear(pl.handles)
+	}()
+	for i := range ops {
+		op := &ops[i]
+		pair := [2]N{op.Src, op.Dst}
+		switch op.Kind {
+		case txn.OpAddEdge, txn.OpAddEdgeWeighted, txn.OpAddEdgeH:
+			pl.pairs[pair] = append(pl.pairs[pair], i)
+			if op.Handle != 0 {
+				pl.handles[op.Handle] = i
+			}
+		case txn.OpSetEdgeLabelByHandle:
+			if at, ok := pl.handles[op.Handle]; ok {
+				if _, typed := a.types[at]; !typed {
+					a.types[at] = op.Label
+				}
+			}
+		case txn.OpSetEdgeLabel:
+			for _, at := range pl.pairs[pair] {
+				if _, typed := a.types[at]; !typed {
+					a.types[at] = op.Label
+				}
+			}
+			delete(pl.pairs, pair)
+		}
+	}
 }
 
 // checkType accepts a label op on existing relationship id only when it names

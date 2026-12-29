@@ -56,11 +56,7 @@ package cypher
 // depth) alone is UNSOUND: over the single relationship a — b,
 // (a)-[:R]-(b)-[:R*1..1]-(a) fails from (b, 0) with that relationship used and
 // would succeed from the same (node, depth) with it free. The full state almost
-// never repeats, so it is not memoised either. What is memoised is a function of
-// the snapshot and one node alone: the relationship slots INTO a node, which this
-// evaluator finds by reading the entry of every source the in-edge index records
-// for it ([patternEvaluator.scanIncoming]), are cached for the duration of one
-// top-level evaluation ([patternEvaluator.incomingSlotsOf]).
+// never repeats, so it is not memoised either.
 //
 // # Bound end node
 //
@@ -289,7 +285,8 @@ func (pe *patternEvaluator) varLenExists(ctx context.Context, vs *varLenSearch, 
 // accepted when a node dequeued at depth d < max carries a qualifying
 // relationship back to it.
 func (pe *patternEvaluator) varLenReach(ctx context.Context, vs *varLenSearch, ps exec.PagedSource, mem *memtrack.Local, from graph.NodeID, cycle bool) (bool, error) {
-	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel)
+	var typeBuf [hopTypeRoom]uint32
+	types, fillable, err := pagedHopTypes(ctx, ps, vs.s.rel, typeBuf[:0])
 	if err != nil {
 		return false, err
 	}

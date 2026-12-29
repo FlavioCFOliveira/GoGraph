@@ -137,7 +137,7 @@ type ChainStoreConfig struct {
 	Dyn *DynStore
 	// Pack enables packed chains for writes that ask for them
 	// ([ChainWrite.Pack]): the store's format is 1.1
-	// ([pagefile.FileHeader.PacksChains]). It requires Dyn.
+	// or later. It requires Dyn.
 	Pack bool
 }
 
@@ -337,11 +337,11 @@ func (s *ChainStore) writeHead(ctx, nc context.Context, sc *chainScratch, w *Cha
 		if sp.fresh {
 			var page uint64
 			page, err = s.alloc.Alloc(ctx, stream, func(a pagefile.Allocation) error {
-				// Make the space-map page resident while holding nothing
-				// (§15.1).
-				if _, err := s.pager.Fault(ctx, pagefile.FileKindProps, a.MapPage); err != nil {
+				pin, err := s.pinMap(ctx, a.MapPage)
+				if err != nil {
 					return err
 				}
+				defer s.unpinMap(pin)
 				sp.page, sp.mapPage, sp.first = a.Page, a.MapPage, 0
 				var lerr error
 				ref, lerr = s.writeHeadLatched(ctx, nc, sc, w, true)
@@ -446,10 +446,11 @@ func (s *ChainStore) writeHeadLatched(ctx, nc context.Context, sc *chainScratch,
 // it, mark it ALLOCATED in the space map, and log all three in one record.
 // nc is ctx without cancellation, used once the undo tail has changed.
 func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *ChainWrite, a pagefile.Allocation, next, total uint64, payload []byte) error {
-	// Make the space-map page resident while holding nothing (§15.1).
-	if _, err := s.pager.Fault(ctx, pagefile.FileKindProps, a.MapPage); err != nil {
+	pin, err := s.pinMap(ctx, a.MapPage)
+	if err != nil {
 		return err
 	}
+	defer s.unpinMap(pin)
 	f, err := s.pager.NewPage(ctx, pagefile.FileKindProps, a.Page)
 	if err != nil {
 		return err
@@ -487,17 +488,7 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	lower := encodeChainPage(sc, w.Owner, next, total, payload)
 	s.arena.StoreWords(f, 0, sc.words[:])
 
-	// Space map: the header words first when the page is still all zero
-	// (its first change is then logged as a full image, LSN 0 ≤ horizon).
 	s.logger.BeginChange(mf)
-	var hw [4]uint64
-	for i := range hw {
-		hw[i] = atomic.LoadUint64(&mwords[i])
-	}
-	if pagefile.HeaderFromWords(hw).Type == pagefile.PageTypeNone {
-		h := pagefile.SpaceMapHeader(a.Group).Words()
-		s.arena.StoreWords(mf, 1, h[1:])
-	}
 	atomic.StoreUint64(&mwords[word], pagefile.WithSpaceCode(mw, shift, pagefile.SpaceAllocated))
 
 	ops := &sc.ops
@@ -526,12 +517,39 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	return w.Undo.LogChainAlloc(&sc.credits, wal.RecSys, sc.main, sc.changes[:2])
 }
 
+// pinMap makes a space-map page resident, while the caller holds nothing (§15.1), and keeps
+// it so until [ChainStore.unpinMap]. The page is latched after the undo tail has
+// changed, when a failure stops the store: were it only read in, eviction could take it
+// before that, and a full disk would then leave no frame to read it again (rmp #4045).
+func (s *ChainStore) pinMap(ctx context.Context, page uint64) (heldPin, error) {
+	b := pagecache.MakeBinding(uint8(pagefile.FileKindProps), page)
+	for {
+		f, err := s.pager.Fault(ctx, pagefile.FileKindProps, page)
+		if err != nil {
+			return heldPin{}, err
+		}
+		if !s.frames.Pin(f) {
+			return heldPin{}, nil // MaxPins others hold it
+		}
+		if s.frames.Binding(f) == b {
+			return heldPin{frame: f, held: true}, nil
+		}
+		s.frames.Unpin(f) // eviction gave the frame to another page
+	}
+}
+
+func (s *ChainStore) unpinMap(p heldPin) {
+	if p.held {
+		s.frames.Unpin(p.frame)
+	}
+}
+
 // chainRecordCredits is the WAL space of one chain page's SYS OVF_WRITE
 // record: the chain page's INIT (at most one page), the undo tail's APPEND and
 // the map page's MAP_SET (each at most one full-page image) — within
 // wal.MaxWriteRecordBytes, three page images plus headers — and its frame
 // header.
-const chainRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const chainRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // encodeChainPage builds the chain page image in sc.page and sc.words: common
 // header (LSN 0, CRC 0, set later by the logger and the write-back), nextPage,
@@ -608,6 +626,31 @@ func (s *ChainStore) WalkChain(ctx context.Context, ref ChainRef, owner uint64, 
 	sc := s.scratch()
 	defer s.pool.Put(sc)
 	return s.walkParts(ctx, sc, ref, owner, nil, func(page uint64, _ int) bool { return yield(page) })
+}
+
+// wholePages returns the part of the chain ref, owned by record owner, that whole pages
+// hold, as a chain of its own: ref itself, or what follows the head run of a packed chain
+// (§10.5). ok is false when there is none.
+func (s *ChainStore) wholePages(ctx context.Context, ref ChainRef, owner uint64) (pages ChainRef, ok bool, err error) {
+	if !ref.Packed() {
+		return ref, true, nil
+	}
+	if err := ref.check(); err != nil {
+		return ref, false, err
+	}
+	sc := s.scratch()
+	defer s.pool.Put(sc)
+	n, _ := PackedHeadBytes(ref.Total)
+	var dh [dynHeadWords]uint64
+	if _, err := s.dyn.readRun(ctx, nil, ref.Ptr, owner, OwnerChain, 8+n, &dh, sc.run.words[:]); err != nil {
+		return ref, false, err
+	}
+	next, rest := sc.run.words[DynRunHeaderBytes/8], ref.Total-uint64(n) //nolint:gosec // G115: n < ChainPayloadBytes
+	if rest == 0 {
+		return ref, false, nil
+	}
+	pages, err = s.pageRef(next, rest)
+	return pages, err == nil, err
 }
 
 // AllocOwner returns the owner id stored in the chain page or head run that first,

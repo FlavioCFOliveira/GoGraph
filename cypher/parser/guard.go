@@ -1,5 +1,13 @@
 package parser
 
+import (
+	"errors"
+
+	"github.com/antlr4-go/antlr/v4"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+)
+
 // This file implements the pre-parse input guard. A Cypher query is parsed by
 // building an ANTLR parse tree and walking it with a recursive visitor (see
 // visitor.go). Each level of bracket/paren/brace nesting consumes one Go stack
@@ -95,14 +103,89 @@ const (
 // typed nil is deliberately avoided (callers compare the interface against nil).
 func CheckQueryLength(query string) *ParseError {
 	if len(query) > maxQueryBytes {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query too large: " + itoa(len(query)) +
-				" bytes exceeds the limit of " + itoa(maxQueryBytes) + " bytes",
-		}
+		return tooComplex("query too large: " + itoa(len(query)) +
+			" bytes exceeds the limit of " + itoa(maxQueryBytes) + " bytes")
 	}
 	return nil
+}
+
+// ErrTooComplex is the condition every limit on the size or the shape of a statement
+// reports: length, bracket nesting, operators, CASE, steps and expression depth. The
+// error a parse returns is a [*ParseError] that wraps it, so that
+// errors.Is(err, ErrTooComplex) tells a statement the parser refuses to handle from one
+// that is wrong.
+var ErrTooComplex = errors.New("statement too complex")
+
+// The limits a [Limits] field of zero selects.
+const (
+	// DefaultMaxSteps bounds [ast.Complexity.Steps].
+	DefaultMaxSteps = 20_000
+	// DefaultMaxExpressionDepth bounds [ast.Complexity.Depth].
+	DefaultMaxExpressionDepth = 2_000
+)
+
+// The highest values [Limits] can set: they keep every recursion over a statement
+// inside the stack Go gives a goroutine. The measurements are in
+// docs/design-statement-limits.md.
+const (
+	// MaxStepsCeiling is the highest effective [Limits.MaxSteps].
+	MaxStepsCeiling = 30_000
+	// MaxExpressionDepthCeiling is the highest effective [Limits.MaxExpressionDepth].
+	MaxExpressionDepthCeiling = 10_000
+)
+
+// Limits bounds the shape of a statement a parse accepts. The recursions of a
+// compilation, of the plan and of the evaluation follow the length of a statement, not
+// only its brackets: one level for each clause, hop, or `.name` of a chain. Go ends the
+// process when a stack is full, so the parse refuses what would fill it, once, and
+// nothing after it needs a check.
+type Limits struct {
+	// MaxSteps bounds the [ast.Complexity.Steps] of the statement. Zero or less selects
+	// [DefaultMaxSteps]; the effective value is at most [MaxStepsCeiling].
+	MaxSteps int
+	// MaxExpressionDepth bounds the [ast.Complexity.Depth] of the statement. Zero or
+	// less selects [DefaultMaxExpressionDepth]; the effective value is at most
+	// [MaxExpressionDepthCeiling]. A chain of infix operators has the lower, fixed
+	// limits of [guardInput] and of the semantic analysis.
+	MaxExpressionDepth int
+}
+
+// effective returns the limits l selects.
+func (l Limits) effective() Limits {
+	if l.MaxSteps <= 0 {
+		l.MaxSteps = DefaultMaxSteps
+	}
+	if l.MaxExpressionDepth <= 0 {
+		l.MaxExpressionDepth = DefaultMaxExpressionDepth
+	}
+	return Limits{
+		MaxSteps:           min(l.MaxSteps, MaxStepsCeiling),
+		MaxExpressionDepth: min(l.MaxExpressionDepth, MaxExpressionDepthCeiling),
+	}
+}
+
+// check returns the error of a query that exceeds l, and nil for any other.
+func (l Limits) check(q ast.Query) error {
+	l = l.effective()
+	c := ast.Measure(q, l.MaxSteps, l.MaxExpressionDepth)
+	switch {
+	case c.Depth > l.MaxExpressionDepth:
+		return tooDeep(l.MaxExpressionDepth)
+	case c.Steps > l.MaxSteps:
+		return tooComplex("statement too long: more than " + itoa(l.MaxSteps) +
+			" clauses, pattern parts, relationships and updated items")
+	}
+	return nil
+}
+
+// tooDeep returns the error of an expression of more than levels levels.
+func tooDeep(levels int) *ParseError {
+	return tooComplex("expression too deep: more than " + itoa(levels) + " levels")
+}
+
+// tooComplex returns the error of a statement over a limit.
+func tooComplex(msg string) *ParseError {
+	return &ParseError{Line: 1, Message: msg, cause: ErrTooComplex}
 }
 
 // guardInput validates a raw query string before lexing and parsing. It returns
@@ -117,37 +200,107 @@ func CheckQueryLength(query string) *ParseError {
 // comments so that a legitimate query such as RETURN '(((' AS s is never
 // rejected.
 //
+// It refuses a string, an escaped name or a comment that never ends first: the scanners
+// take the rest of the text for its content, while the lexer reads that rest as code. One
+// open backtick hid 400,000 parentheses from them, on which the parser overflowed the
+// stack (rmp #4027). [guardTokens] repeats the two counts that bound a recursion over the
+// tokens the lexer produced, so that no other disagreement can pass them.
+//
 // guardInput runs in O(n) time over the query bytes and allocates nothing on
 // the success path beyond the returned error value on rejection.
 func guardInput(query string) *ParseError {
 	if err := CheckQueryLength(query); err != nil {
 		return err
 	}
+	if err := checkClosed(query); err != nil {
+		return err
+	}
 	if depth := maxBracketDepth(query); depth > maxNestingDepth {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query nesting too deep: bracket depth " + itoa(depth) +
-				" exceeds the limit of " + itoa(maxNestingDepth),
-		}
+		return tooComplex("query nesting too deep: bracket depth " + itoa(depth) +
+			" exceeds the limit of " + itoa(maxNestingDepth))
 	}
 	if count := countCASEKeywords(query); count > maxCASEKeywords {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query nesting too deep: CASE keyword count " + itoa(count) +
-				" exceeds the limit of " + itoa(maxCASEKeywords),
-		}
+		return tooComplex("query nesting too deep: CASE keyword count " + itoa(count) +
+			" exceeds the limit of " + itoa(maxCASEKeywords))
 	}
 	if count := countBinaryOpTokens(query); count > maxBinaryOpTokens {
-		return &ParseError{
-			Line:   1,
-			Column: 0,
-			Message: "query expression too complex: binary operator count " + itoa(count) +
-				" exceeds the limit of " + itoa(maxBinaryOpTokens),
-		}
+		return tooComplex("query expression too complex: binary operator count " + itoa(count) +
+			" exceeds the limit of " + itoa(maxBinaryOpTokens))
 	}
 	return nil
+}
+
+// checkClosed returns the error of a query with a string, an escaped name or a block
+// comment that never ends, and nil for any other.
+func checkClosed(query string) *ParseError {
+	state, start := stateNormal, 0
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		switch state {
+		case stateNormal:
+			start = i
+			switch {
+			case c == '\'':
+				state = stateSingle
+			case c == '"':
+				state = stateDouble
+			case c == '`':
+				state = stateBacktick
+			case c == '/' && i+1 < len(query) && query[i+1] == '/':
+				state = stateLineComment
+				i++
+			case c == '/' && i+1 < len(query) && query[i+1] == '*':
+				state = stateBlockComment
+				i++
+			}
+		case stateSingle, stateDouble:
+			switch c {
+			case '\\':
+				i++ // skip the escaped byte
+			case query[start]:
+				state = stateNormal
+			}
+		case stateBacktick:
+			if c == '`' {
+				state = stateNormal
+			}
+		case stateLineComment:
+			if c == '\n' || c == '\r' {
+				state = stateNormal
+			}
+		case stateBlockComment:
+			if c == '*' && i+1 < len(query) && query[i+1] == '/' {
+				state = stateNormal
+				i++
+			}
+		}
+	}
+	e := &ParseError{OffendingToken: query[start:min(start+1, len(query))]}
+	switch state {
+	case stateSingle, stateDouble:
+		e.Message = "unterminated string literal"
+	case stateBacktick:
+		e.Message = "unterminated escaped name"
+	case stateBlockComment:
+		e.OffendingToken, e.Message = "/*", "unterminated comment"
+	default:
+		return nil
+	}
+	e.Line, e.Column = lineColumn(query, start)
+	return e
+}
+
+// guardTokens is the part of [guardInput] that keeps the parser from recursing without
+// a bound, counted on the tokens it is about to read. The byte scan refuses the same
+// statements before they are lexed; a statement that only this check refuses is one the
+// scan read otherwise than the lexer, or one with a chain of subscripts and names deeper
+// than l allows.
+func guardTokens(stream *antlr.CommonTokenStream, l Limits) *ParseError {
+	var m tokenMeter
+	for _, tok := range stream.GetAllTokens() {
+		m.add(tok.GetTokenType(), tok.GetChannel())
+	}
+	return m.check(l)
 }
 
 // scanState enumerates the lexical contexts the bracket scanner tracks. Brackets

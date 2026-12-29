@@ -15,7 +15,9 @@ package cypher
 //     from the snapshot, then calls [Result.CheckRow] before it uses the row, so
 //     the per-row box and its maps are never built.
 //
-// A cell is valid only until the next Next: the projection rewrites it.
+// A cell is valid only until the next Next: the projection rewrites it. So no operator that
+// compares, hashes or keeps a row may stand between the projection and the Result; the plan
+// builder gives cells only to a projection for which that holds ([buildPlanEngine], rmp #4098).
 
 import (
 	"context"
@@ -25,6 +27,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -110,7 +113,12 @@ func (c *entityCell) Kind() expr.Kind {
 }
 
 // Equal implements expr.Value on entity identity, like the boxed forms.
-func (c *entityCell) Equal(other expr.Value) expr.Value { return c.box().Equal(other) }
+func (c *entityCell) Equal(other expr.Value) expr.Value {
+	if o, ok := other.(*entityCell); ok {
+		other = o.box()
+	}
+	return c.box().Equal(other)
+}
 
 // Hash implements expr.Value, matching the boxed forms.
 func (c *entityCell) Hash() uint64 { return c.id ^ (c.id >> 32) }
@@ -188,7 +196,7 @@ func (e Entity) Labels() []string {
 func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	c := e.c
 	sized := func(key string, v lpg.PropertyValue) {
-		c.charge(int64(len(key)) + estimatePropertySize(v))
+		c.charge(int64(len(key)) + streamedPropertySize(v))
 		visit(key, v)
 	}
 	ps := pagedOf(c.g)
@@ -197,7 +205,7 @@ func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	}
 	if err := pagedVisitProperties(ps, c.rel, c.id, sized); err != nil {
 		ps.PagedReadFailed(err)
-		return err
+		return storeerr.Map(err)
 	}
 	return nil
 }
@@ -227,7 +235,7 @@ func (c *entityCell) pagedBox(ps exec.PagedSource) expr.Value {
 // false) or the relationship-record id (rel true) at ps's snapshot, with the
 // value as stored. An entity absent at the snapshot has none.
 func pagedVisitProperties(ps exec.PagedSource, rel bool, id uint64, visit func(string, lpg.PropertyValue)) error {
-	ctx := context.Background()
+	ctx := pagedReadContext(ps)
 	pc := ps.PagedKernel().PropertyCursor()
 	defer pc.Close()
 	var exists bool
@@ -275,9 +283,9 @@ func pagedVisitCursor(ctx context.Context, ts *record.TokenStore, pc *kernel.Pro
 // RelationshipValue properties hold it.
 func PropertyToValue(v lpg.PropertyValue) expr.Value { return lpgPropToExpr(v) }
 
-// estimatePropertySize is [estimateValueSize] of [lpgPropToExpr](v), computed
-// without converting v.
-func estimatePropertySize(v lpg.PropertyValue) int64 {
+// streamedPropertySize is [streamedValueSize] of [lpgPropToExpr](v), computed without
+// converting v.
+func streamedPropertySize(v lpg.PropertyValue) int64 {
 	switch v.Kind() {
 	case lpg.PropString:
 		if s, ok := v.String(); ok {
@@ -287,7 +295,7 @@ func estimatePropertySize(v lpg.PropertyValue) int64 {
 		if elems, ok := v.List(); ok {
 			total := perValueOverhead
 			for _, el := range elems {
-				total += estimatePropertySize(el)
+				total += streamedPropertySize(el)
 			}
 			return total
 		}

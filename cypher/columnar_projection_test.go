@@ -96,6 +96,7 @@ func singleValGraph(t *testing.T, v lpg.PropertyValue, set bool) *lpg.Graph[stri
 }
 
 func TestColumnarProjection_ByteIdentity_Scalars(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		set  bool
@@ -174,6 +175,7 @@ func TestColumnarProjection_ByteIdentity_Scalars(t *testing.T) {
 // temporal, NULL for absent). The columnar and row results must be element-wise
 // byte-identical over the shared scan order.
 func TestColumnarProjection_ByteIdentity_Heterogeneous(t *testing.T) {
+	t.Parallel()
 	build := func() *lpg.Graph[string, float64] {
 		g := lpgtest.StringFloat64(t)
 		add := func(key string, v lpg.PropertyValue, set bool) {

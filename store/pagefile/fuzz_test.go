@@ -12,7 +12,7 @@ func pageFrom(data []byte, pageNo uint64, k FileKind, seal bool) *[PageSize]byte
 	var p [PageSize]byte
 	copy(p[:], data)
 	if seal && k.Valid() {
-		SetCRC(&p, pageNo, k)
+		SetCRC(&p, pageNo, k, 0)
 	}
 	return &p
 }
@@ -66,7 +66,9 @@ func FuzzDecodeFileHeader(f *testing.F) {
 		}
 		// Every accepted page is canonical: re-encoding it gives the same bytes.
 		var again [PageSize]byte
-		if err := EncodeFileHeader(h, &again); err != nil || again != *page {
+		err = EncodeFileHeader(h, &again) // the stamps are not part of the header
+		copy(again[HeaderBlockBytes:stampsEnd], page[HeaderBlockBytes:stampsEnd])
+		if err != nil || again != *page {
 			t.Fatalf("accepted file header does not re-encode identically: %v", err)
 		}
 	})
@@ -74,13 +76,13 @@ func FuzzDecodeFileHeader(f *testing.F) {
 
 func FuzzDecodeMeta(f *testing.F) {
 	var p [PageSize]byte
-	_ = EncodeEmptyMeta(&p, FileKindIndex)
+	_ = EncodeEmptyMeta(&p, FileKindIndex, 0)
 	f.Add(p[:96], uint8(FileKindIndex), true)
 	f.Add(p[:96], uint8(FileKindIndex), false)
 	f.Fuzz(func(t *testing.T, data []byte, kind uint8, seal bool) {
 		k := FileKind(kind)
 		page := pageFrom(data, MetaPageNo, k, seal)
-		m, err := DecodeMeta(page, k)
+		m, err := DecodeMeta(page, k, 0)
 		if err != nil {
 			if !corruptionOrFormat(err) {
 				t.Fatalf("DecodeMeta = %v, want a typed error", err)
@@ -88,7 +90,7 @@ func FuzzDecodeMeta(f *testing.F) {
 			return
 		}
 		var again [PageSize]byte
-		if err := EncodeEmptyMeta(&again, k); err != nil {
+		if err := EncodeEmptyMeta(&again, k, 0); err != nil {
 			t.Fatal(err)
 		}
 		copy(again[0:8], page[0:8])
@@ -98,7 +100,7 @@ func FuzzDecodeMeta(f *testing.F) {
 				again[64+8*i+j] = byte(s >> (8 * j))
 			}
 		}
-		SetCRC(&again, MetaPageNo, k)
+		SetCRC(&again, MetaPageNo, k, 0)
 		if again != *page {
 			t.Fatal("accepted meta page does not re-encode identically")
 		}

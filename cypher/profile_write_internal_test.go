@@ -35,6 +35,10 @@ func operatorTypes(op exec.Operator) []string {
 }
 
 func TestProfileWrite_WrapperIsAbsentFromAnUnprofiledWriteBuild(t *testing.T) {
+	t.Parallel()
+	if invariantsOn {
+		t.Skip("the invariant build wraps every operator to check the width of its rows")
+	}
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)
 	t.Cleanup(func() { _ = eng.Close() })

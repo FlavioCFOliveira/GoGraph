@@ -222,6 +222,7 @@ func TestSharedEntryShapesAnswerCorrectlySerially(t *testing.T) {
 // between two executions would show up as a data race on the map header long
 // before it showed up as a wrong count.
 func TestSharedEntryConcurrentExecutionOfOneCachedPlan(t *testing.T) {
+	t.Parallel()
 	eng := newSharedEntryRig(t)
 	ctx := context.Background()
 
@@ -292,6 +293,7 @@ func TestSharedEntryConcurrentExecutionOfOneCachedPlan(t *testing.T) {
 // The read control at the end is what stops the test passing vacuously by
 // refusing everything.
 func TestSharedEntryContainsWriteMemoRejectsEveryWriteShape(t *testing.T) {
+	t.Parallel()
 	eng := newSharedEntryRig(t)
 	ctx := context.Background()
 	writes := []string{
@@ -346,6 +348,7 @@ func TestSharedEntryContainsWriteMemoRejectsEveryWriteShape(t *testing.T) {
 // It also pins the half that matters for correctness: a nil memo must still be
 // READ safely, which is what makes the lazy shape legal at all.
 func TestSubqueryEvaluatorMemosAreLazy(t *testing.T) {
+	t.Parallel()
 	eng := newSharedEntryRig(t)
 	snap := eng.g.BeginRead()
 	defer eng.g.EndRead(snap)
@@ -392,6 +395,7 @@ func TestSubqueryEvaluatorMemosAreLazy(t *testing.T) {
 // single allocation, and that the evaluators built on first use (rmp #3100) are
 // bound to them, built once, and reached through buildOpts.
 func TestReadBuildScaffoldWiring(t *testing.T) {
+	t.Parallel()
 	eng := newSharedEntryRig(t)
 	snap := eng.g.BeginRead()
 	defer eng.g.EndRead(snap)
@@ -476,6 +480,7 @@ func TestReadBuildScaffoldWiring(t *testing.T) {
 // build reaches, so it compares the two answers rather than trusting that a pure
 // function is pure.
 func TestCountVarRewriteMemoIsConsultedAndAgrees(t *testing.T) {
+	t.Parallel()
 	eng := newSharedEntryRig(t)
 	eng.countMemoHitsForTest = true // the memo hit counters are off in production (rmp #3363)
 	ctx := context.Background()
@@ -723,7 +728,9 @@ var (
 // PURPOSE, so the gate now measures the loaded condition on a quiet host instead
 // of waiting for the full parallel run to produce it by accident.
 func TestReadPathAllocationCeiling(t *testing.T) {
-	t.Skip("deferred: paged engine allocates more, rmp #3570 (D656)")
+	if invariantsOn {
+		t.Skip("allocation gate: the invariant build wraps every operator and recycles no cursor")
+	}
 	if os.Getenv(readPathAllocChildEnv) == "1" {
 		runReadPathAllocChild(t)
 		return

@@ -41,7 +41,7 @@ func checkAnswers(t *testing.T, setup string, cases [][2]string) {
 	t.Helper()
 	for _, c := range cases {
 		t.Run(c[0], func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := deletedRelEngine(t, setup)
 			var rows []string
 			res, err := eng.RunAny(context.Background(), c[0], nil)
@@ -73,7 +73,7 @@ func checkAnswers(t *testing.T, setup string, cases [][2]string) {
 }
 
 func TestMixedPath_3841(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const ks = "[n IN nodes(p) | n.k]"
 	checkAnswers(t, twoCycle, [][2]string{
 		{"MATCH p = (:A)-[*1..1]->()-->(:A) RETURN " + ks, "[1, 2, 1]"},
@@ -100,7 +100,7 @@ func TestMixedPath_3841(t *testing.T) {
 }
 
 func TestBoundRelationshipBothWays_3842(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	checkAnswers(t, twoCycle, [][2]string{
 		{"MATCH ()-[r:R]->() MATCH ()-[r]-() RETURN count(*)", "2"},
 		{"MATCH ()-[r:R]->() WITH r MATCH ()-[r]-() RETURN count(*)", "2"},
@@ -123,7 +123,7 @@ func TestBoundRelationshipBothWays_3842(t *testing.T) {
 }
 
 func TestNumberIsNoEntity_3843(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	// Every id a statement below could take for an entity's is 1. The list comes from a
 	// variable: the elements of a literal are refused at compile time (rmp #3850).
 	for _, stmt := range []string{
@@ -171,7 +171,7 @@ func TestNumberIsNoEntity_3843(t *testing.T) {
 
 // TestYieldedNumberIsNoEntity_3843 yields an Integer equal to the id of a node.
 func TestYieldedNumberIsNoEntity_3843(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, twoCycle)
 	sig := procs.Signature{Namespace: []string{"test"}, Name: "one", Outputs: []procs.NamedType{{Name: "v", Kind: expr.KindInteger}}}
 	if err := eng.Procs().Register(sig, func(context.Context, []expr.Value) ([][]expr.Value, error) {

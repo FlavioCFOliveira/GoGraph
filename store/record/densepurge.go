@@ -38,7 +38,7 @@ import (
 // densePurgeCredits is the WAL credit of one dense PURGE REMOVE record: one
 // leaf block (a full-page image or an op stream of at most a page), its
 // reference, the record header, the main data and the frame header.
-const densePurgeCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const densePurgeCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // DensePurger implements [undo.RecordPurger] for dense-entry UPDATE records
 // and passes every other target kind to Next. Plug it in as

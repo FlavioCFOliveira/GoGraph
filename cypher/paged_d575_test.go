@@ -21,6 +21,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -40,6 +41,7 @@ func openPagedD575(t *testing.T, seed ...string) (*cypher.Engine, func(cypher.En
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close paged store: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	eng := cypher.NewEngineWithOpened(o)
 	for _, q := range seed {
@@ -80,6 +82,7 @@ func estOf(plan, op string) int {
 }
 
 func TestPagedD575_ExplainEstimatesFromPagedStore(t *testing.T) {
+	t.Parallel()
 	eng, _ := openPagedD575(t,
 		`UNWIND range(0, 199) AS i CREATE (:Pkg {name: 'pkg-' + toString(i)})`,
 		`UNWIND range(0, 29) AS i CREATE (:Lib {name: 'lib-' + toString(i)})`,
@@ -122,6 +125,7 @@ func TestPagedD575_ExplainEstimatesFromPagedStore(t *testing.T) {
 }
 
 func TestPagedD575_ProfileScoresStaleEstimate(t *testing.T) {
+	t.Parallel()
 	eng, _ := openPagedD575(t,
 		`UNWIND range(0, 99) AS i CREATE (:Person {grp: 'hot', rank: i})`,
 		`UNWIND range(0, 1299) AS i CREATE (:Person {grp: 'cold' + toString(i), rank: -1})`,
@@ -146,6 +150,7 @@ func TestPagedD575_ProfileScoresStaleEstimate(t *testing.T) {
 }
 
 func TestPagedD575_CountStoreCells(t *testing.T) {
+	t.Parallel()
 	eng, _ := openPagedD575(t, `CREATE (:A)-[:R]->(:B)`)
 	if got := eng.CountStoreCells(); got <= 0 {
 		t.Fatalf("CountStoreCells = %d, want > 0 after committed writes", got)
@@ -256,6 +261,7 @@ func TestPagedD575_FusedCyclicMatchesTwoExpand(t *testing.T) {
 }
 
 func TestPagedD575_ExpandIntoSeekAndFilterAgree(t *testing.T) {
+	t.Parallel()
 	eng, with := openPagedD575(t, d575Graph...)
 	filter := with(cypher.EngineOptions{DisableExpandIntoSeek: true})
 	const q = `MATCH (a:N)-[:F]->(b:N)-[:F]->(a) RETURN id(a), id(b)`
@@ -278,6 +284,7 @@ func TestPagedD575_ExpandIntoSeekAndFilterAgree(t *testing.T) {
 }
 
 func TestPagedD575_StartEndNodeMaterialise(t *testing.T) {
+	t.Parallel()
 	eng, _ := openPagedD575(t, `CREATE (:Person {name: 'a'})-[:KNOWS]->(:Person {name: 'b'})`)
 	cases := []struct{ name, query, want string }{
 		{"read", `MATCH (:Person)-[r:KNOWS]->(:Person) RETURN startNode(r).name, endNode(r).name`, `"a","b"`},

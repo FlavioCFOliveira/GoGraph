@@ -103,7 +103,7 @@ func TestFileHeaderAndMeta(t *testing.T) {
 		fks := pagefile.FileKinds()
 		k := testfw.Pick(r, fks[:])
 		h := pagefile.FileHeader{Kind: k, StoreID: randgen.Uint64(r, 1, ^uint64(0)), CreatedUnixNano: randgen.Int64(r, -1<<63, 1<<63-1),
-			Weight: drawWeight(r), FormatMinor: uint16(r.IntN(int(pagefile.FormatMinor) + 1))}
+			Weight: drawWeight(r), Codecs: pagefile.CodecNames{Key: strings.Repeat("k", r.IntN(pagefile.MaxCodecNameBytes+1)), Weight: strings.Repeat("é", r.IntN(pagefile.MaxCodecNameBytes/2+1))}}
 		if !h.Weight.Valid() {
 			t.Fatalf("drawn weight encoding %+v is not Valid", h.Weight)
 		}
@@ -129,14 +129,17 @@ func TestFileHeaderAndMeta(t *testing.T) {
 			t.Fatalf("EncodeFileHeader accepted a 17-byte fixed weight")
 		}
 
-		if err := pagefile.EncodeEmptyMeta(&page, k); err != nil {
+		if err := pagefile.EncodeEmptyMeta(&page, k, 0); err != nil {
 			t.Fatalf("EncodeEmptyMeta(%s): %v", k, err)
 		}
-		m, err := pagefile.DecodeMeta(&page, k)
-		if err != nil || m != (pagefile.MetaPage{}) {
+		m, err := pagefile.DecodeMeta(&page, k, 0)
+		var want pagefile.MetaPage
+		if k.HasSpaceMap() {
+			want.Slots[pagefile.MetaSlotMapGroups] = 1
+		}
+		if err != nil || m != want {
 			t.Fatalf("DecodeMeta of an empty meta page: %+v %v", m, err)
 		}
-		var want pagefile.MetaPage
 		for range 1 + r.IntN(8) {
 			s := r.IntN(pagefile.MetaSlots)
 			w, ok := pagefile.MetaSlotWord(s)
@@ -146,16 +149,16 @@ func TestFileHeaderAndMeta(t *testing.T) {
 			want.Slots[s] = u64(r)
 			binary.LittleEndian.PutUint64(page[8*w:], want.Slots[s])
 		}
-		pagefile.SetCRC(&page, pagefile.MetaPageNo, k)
-		if m, err := pagefile.DecodeMeta(&page, k); err != nil || m != want {
+		pagefile.SetCRC(&page, pagefile.MetaPageNo, k, 0)
+		if m, err := pagefile.DecodeMeta(&page, k, 0); err != nil || m != want {
 			t.Fatalf("DecodeMeta after slot stores: %+v %v, want %+v", m, err, want)
 		}
 		if _, ok := pagefile.MetaSlotWord(pagefile.MetaSlots); ok {
 			t.Fatalf("MetaSlotWord(%d) is ok", pagefile.MetaSlots)
 		}
 		page[40] = 1 // bytes 32-63 are reserved zero (§5.2)
-		pagefile.SetCRC(&page, pagefile.MetaPageNo, k)
-		if _, err := pagefile.DecodeMeta(&page, k); !errors.Is(err, pagefile.ErrCorrupt) {
+		pagefile.SetCRC(&page, pagefile.MetaPageNo, k, 0)
+		if _, err := pagefile.DecodeMeta(&page, k, 0); !errors.Is(err, pagefile.ErrCorrupt) {
 			t.Fatalf("DecodeMeta of a meta page with a reserved byte set: %v, want pagefile.ErrCorrupt", err)
 		}
 	}

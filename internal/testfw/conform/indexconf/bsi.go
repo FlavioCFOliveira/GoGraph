@@ -116,7 +116,7 @@ func expectBSI(st *state) bsiContent {
 func RunBSI(t *testing.T, factory BSIFactory) {
 	t.Helper()
 	sub := subject[BSIIndex, bsiContent]{
-		kind: "bsi", fam: nodeOps,
+		kind: "bsi",
 		fresh: func(w *world) (BSIIndex, error) {
 			return factory(bsi.Binding{
 				Label: nameA, Property: nameX, LabelID: labelA, PropertyID: propX,
@@ -342,7 +342,7 @@ func testBSIFold(t *testing.T, env *testfw.Env, sub subject[BSIIndex, bsiContent
 	if err := w.m.CreateIndex("subject", idx); err != nil {
 		t.Fatalf("indexconf: CreateIndex: %v", err)
 	}
-	g := newGen(r, nodeOps, 200)
+	g := newGen(r, 200)
 	const perCommit = 64
 	writes := 0
 	for writes <= bsi.MaxDelta+perCommit {

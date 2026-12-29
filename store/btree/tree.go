@@ -2,10 +2,12 @@ package btree
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -186,6 +188,10 @@ func (e *env) releasePath(p *path) {
 // errEmpty is the internal signal of a descent into a tree with no root page.
 var errEmpty = errors.New("btree: empty tree")
 
+// testPointMetaOpened is the test point between the opening of the meta page and the
+// load of the root layer's root page number (rmp #4015).
+const testPointMetaOpened = "btree.root-layer.meta-opened"
+
 // openRoot opens the page holding t's root page number and returns it with
 // the root page number (0: empty tree).
 func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *waitFrame) error {
@@ -220,6 +226,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 		if err != nil {
 			return err
 		}
+		crashpoint.Breakpoint(testPointMetaOpened) // the frame may change from here on
 		p.holder, p.holderAt = h, metaRootWord()
 		root := h.load(p.holderAt)
 		if root != 0 && !e.checkPage(root) {
@@ -274,7 +281,7 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 // root is S-latched before its parent is released. On success the path's
 // deepest step is open (optimistic or S) and every ancestor has been validated
 // or released. A tree lower than toLevel stops at its root. errEmpty reports a
-// tree without root (the holder is open).
+// tree without root; the holder is open and was valid when it said so.
 //
 // In shared mode the root holder is released before the root is latched:
 // structure modifications latch the root before its holder (format §15.1,
@@ -284,13 +291,36 @@ func (t *Tree) openRoot(ctx context.Context, mode readMode, p *path, failed *wai
 // holder may then be stale; a latched root that no longer conforms or lost its
 // ROOT flag restarts the descent when the holder names another root now, and
 // is corruption only when the holder still names it ([Tree.staleRoot]).
+//
+// A caller releases the path after an error too. A panic of ctx releases it
+// here.
 func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
+	returned := false
+	defer func() {
+		if !returned {
+			t.env.releasePath(p)
+		}
+	}()
+	err := t.descendPath(ctx, key, toLevel, mode, p, failed)
+	returned = true
+	return err
+}
+
+// descendPath is the walk of [Tree.descend].
+func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
 	e := t.env
 	p.depth = 0
 	if err := t.openRoot(ctx, mode, p, failed); err != nil {
 		return err
 	}
 	if p.root == 0 {
+		// The frame may hold another page by now: a 0 read from it says nothing. A
+		// caller that took it for an empty tree returned no entries, and no error
+		// (rmp #4015).
+		if !e.valid(&p.holder) {
+			*failed = p.holder.waitFrame()
+			return errRestart
+		}
 		return errEmpty
 	}
 	page, parent, expect := p.root, &p.holder, -1
@@ -381,15 +411,14 @@ func (r *fref) u16At(off int) uint16 {
 	return lo16(r.load(off/8) >> (8 * uint(off%8)))
 }
 
-// beChunk returns bytes [8j, 8j+8) of key as a big-endian word, zero-padded.
-func beChunk(key []byte, j int) uint64 {
-	if 8*j+8 <= len(key) {
-		return uint64(key[8*j])<<56 | uint64(key[8*j+1])<<48 | uint64(key[8*j+2])<<40 | uint64(key[8*j+3])<<32 |
-			uint64(key[8*j+4])<<24 | uint64(key[8*j+5])<<16 | uint64(key[8*j+6])<<8 | uint64(key[8*j+7])
+// beWord returns the first 8 bytes of key as a big-endian word, zero-padded.
+func beWord(key []byte) uint64 {
+	if len(key) >= 8 {
+		return binary.BigEndian.Uint64(key)
 	}
 	var v uint64
-	for i := 8 * j; i < len(key) && i < 8*j+8; i++ {
-		v |= uint64(key[i]) << (56 - 8*uint(i-8*j))
+	for i, c := range key {
+		v |= uint64(c) << (56 - 8*uint(i))
 	}
 	return v
 }
@@ -398,10 +427,17 @@ func beChunk(key []byte, j int) uint64 {
 // off with key (§11.4). Page padding is zero, so zero-padded chunk compares
 // followed by the length compare give memcmp order.
 func cmpBytesFrame(r *fref, off, klen int, key []byte) int {
-	n := (min(klen, len(key)) + 7) / 8
-	for j := range n {
-		a, b := bits.ReverseBytes64(r.load(off/8+j)), beChunk(key, j)
-		if a != b {
+	at, both := off/8, min(klen, len(key))
+	for ; both >= 8 && len(key) >= 8; at, both, key, klen = at+1, both-8, key[8:], klen-8 {
+		if a, b := bits.ReverseBytes64(r.load(at)), binary.BigEndian.Uint64(key); a != b {
+			if a < b {
+				return -1
+			}
+			return 1
+		}
+	}
+	if both > 0 { // the last word of the shorter key
+		if a, b := bits.ReverseBytes64(r.load(at)), beWord(key); a != b {
 			if a < b {
 				return -1
 			}

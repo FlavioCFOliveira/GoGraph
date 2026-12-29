@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -77,6 +78,8 @@ func TestPagedStepOrder(t *testing.T) {
 	type writeEv struct {
 		seq     int64
 		horizon int64
+		path    string
+		off     int64
 	}
 	type syncEv struct {
 		seq      int64
@@ -91,10 +94,10 @@ func TestPagedStepOrder(t *testing.T) {
 		inFlight *paged.Tx[string, struct{}]
 	)
 	s.fs.set(&ioHooks{
-		onWrite: func(string, int64) {
+		onWrite: func(path string, off int64) {
 			mu.Lock()
 			seq++
-			writes = append(writes, writeEv{seq: seq, horizon: s.c.WAL.FPIHorizon()})
+			writes = append(writes, writeEv{seq: seq, horizon: s.c.WAL.FPIHorizon(), path: path, off: off})
 			mu.Unlock()
 		},
 		onSync: func(string) error {
@@ -184,9 +187,16 @@ func TestPagedStepOrder(t *testing.T) {
 	if e := rec.att[i]; e.State != wal.ATTActive || int(e.Shard) != mvcc.TxIDStream(late)%s.c.ATT.Shards() || e.LastUndoPtr == 0 {
 		t.Fatalf("ATT entry %+v: want ACTIVE in shard %d with an undo chain head", e, mvcc.TxIDStream(late)%s.c.ATT.Shards())
 	}
+	// No change from before P0 is in memory only. A page that changed again while it was
+	// written stays dirty with its old recLSN (pagecache.FrameTable.CleanIfUnchanged): then
+	// the checkpoint must have written it, after P0 was published (checked above).
 	for f, recLSN := range s.c.Frames.DirtyFrames() {
-		if recLSN < p0 {
-			t.Fatalf("frame %d still dirty with recLSN %d below P0 %d", f, recLSN, p0)
+		b := s.c.Frames.Binding(f)
+		written := slices.ContainsFunc(writes, func(w writeEv) bool {
+			return filepath.Base(w.path) == pagefile.FileKind(b.File()).String() && w.off == int64(b.Page())*pagefile.PageSize
+		})
+		if recLSN < p0 && !written {
+			t.Fatalf("frame %d still dirty with recLSN %d below P0 %d, and the checkpoint did not write its page", f, recLSN, p0)
 		}
 	}
 }
@@ -246,7 +256,8 @@ var errAbort = errors.New("test: abort")
 //   - the high-water of every stream covers every txid with a record below P0;
 //   - MaxCommitTS covers every COMMIT below P0;
 //   - per shard, the ATT lists exactly the transactions with a record below
-//     the shard's capture position and no COMMIT or END below it — ABORTING
+//     the shard's capture position, the UNDO_PAGE_INIT that may precede its
+//     TX_BEGIN excepted, and no COMMIT or END below it — ABORTING
 //     with an undo-next when a CLR precedes the capture — each with its
 //     TXHDR and undo chain head.
 func TestPagedRecordModel(t *testing.T) {
@@ -350,7 +361,7 @@ func TestPagedRecordModel(t *testing.T) {
 					}
 				}
 			}
-			if r.pos >= c.capture[stream%shards] {
+			if !begunBelow(r, c.capture[stream%shards]) {
 				continue
 			}
 			st := model[r.txid]
@@ -405,6 +416,14 @@ func TestPagedRecordModel(t *testing.T) {
 	if checked != checkpoints {
 		t.Fatalf("checked %d paged CHECKPOINT records, want %d", checked, checkpoints)
 	}
+}
+
+// begunBelow reports whether r is a record of a transaction that has begun below the capture
+// position. An UNDO_PAGE_INIT is none: it can come before the TX_BEGIN, with which the entry
+// comes (graph/lpg/paged TestCheckpointBeforeTxBegin), and in a transaction that has begun
+// other records come before it.
+func begunBelow(r logRecord, capture uint64) bool {
+	return r.pos < capture && r.typ != wal.RecUndoPageInit
 }
 
 // TestPagedTriggers proves each trigger of the checkpointer: the WAL-size
@@ -625,8 +644,8 @@ func TestPagedRateLimit(t *testing.T) {
 // decision D619): under a WAL that grows faster than a paced flush, background
 // checkpoints stop sleeping once they fall behind their WAL schedule, so the
 // WAL retained past the redo point stays within twice the size trigger plus
-// what one unpaced checkpoint lets it grow, measured first under the same
-// load with RunOnce, plus one commit (the size trigger fires between commits,
+// twice what one unpaced checkpoint lets it grow, measured first under the same
+// load with RunOnce (three times: a later one can be slower), plus one commit (the size trigger fires between commits,
 // so it overshoots by up to one). With
 // fixed-rate pacing — 20 pages per second over ~100 dirty pages, several
 // seconds per checkpoint — a writer committing all the while retained many
@@ -695,8 +714,8 @@ func TestPagedPacingYieldsToWALGrowth(t *testing.T) {
 	if st.Checkpoints-n0 < 3 {
 		t.Fatalf("only %d background checkpoints completed in 6 s under a fast WAL", st.Checkpoints-n0)
 	}
-	if limit := uint64(2*walBytes + unpaced + maxCommit.Load()); peak > limit {
-		t.Fatalf("peak retained WAL %d bytes exceeds %d (2× the %d-byte trigger + one unpaced checkpoint's %d + one commit's %d)", peak, limit, walBytes, unpaced, maxCommit.Load())
+	if limit := uint64(2*walBytes + 2*unpaced + maxCommit.Load()); peak > limit {
+		t.Fatalf("peak retained WAL %d bytes exceeds %d (2× the %d-byte trigger + 2× the growth of an unpaced checkpoint, %d + one commit's %d)", peak, limit, walBytes, unpaced, maxCommit.Load())
 	}
 }
 

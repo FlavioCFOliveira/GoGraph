@@ -13,7 +13,9 @@ import (
 
 // TestCloseReleasesBuffersAtTheNextCollection_3620 proves that a closed store
 // leaves none of its large buffers reachable: after Close, ONE collection
-// frees its WAL ring and, in the race build, its Go-heap page-cache arena.
+// frees its WAL ring. In the race build the page-cache arena is Go memory, which a
+// late reader may still use, so it goes with the last reference to the store: at
+// the SECOND collection, when the pools below have let go of it (rmp #4010).
 //
 // The store objects embed sync.Pools, which the runtime keeps reachable for
 // one collection after their last use (the victim generation), together with
@@ -65,6 +67,9 @@ func TestCloseReleasesBuffersAtTheNextCollection_3620(t *testing.T) {
 		}
 	}()
 	runtime.GC()
+	if raceEnabled {
+		runtime.GC()
+	}
 	runtime.ReadMemStats(&ms)
 	var retained uint64
 	if ms.HeapAlloc > base {

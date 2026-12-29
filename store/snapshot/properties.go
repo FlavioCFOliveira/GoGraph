@@ -309,7 +309,7 @@ func encodePropertyValue(v value.PropertyValue) ([]byte, error) {
 func encodeListPropertyValue(v value.PropertyValue) ([]byte, error) {
 	elems, _ := v.List()
 	var buf []byte
-	//nolint:gosec // G115: 2^32 elements imply len(buf) >= 5*2^32; every consumer of encodePropertyValue now fail-stops the result at maxValueLen (1 GiB) before its length prefix is emitted — properties.go via checkSnapshotValueLen in writeNodePropRecord/writeEdgePropRecord, edgehandles.go via the same check at its per-property header (rmp #2743 closed the edgehandles hole this note used to name)
+	//nolint:gosec // G115: 2^32 elements imply len(buf) >= 5*2^32; maxValueLen (1 GiB) is far below that (rmp #2743)
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(elems)))
 	for _, elem := range elems {
 		if elem.Kind() == value.PropList {
@@ -320,7 +320,7 @@ func encodeListPropertyValue(v value.PropertyValue) ([]byte, error) {
 			return nil, err
 		}
 		buf = append(buf, byte(elem.Kind()))
-		//nolint:gosec // G115: payload is appended to buf, so len(payload) >= 2^32 implies len(buf) > MaxUint32; buf is in turn fail-stopped at maxValueLen by checkSnapshotValueLen on BOTH consumers, properties.go and edgehandles.go (rmp #2743)
+		//nolint:gosec // G115: payload is appended to buf, so len(payload) >= 2^32 implies len(buf) > MaxUint32; maxValueLen (1 GiB) is far below that (rmp #2743)
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(payload)))
 		buf = append(buf, payload...)
 	}

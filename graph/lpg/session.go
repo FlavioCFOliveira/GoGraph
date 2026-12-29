@@ -4,12 +4,14 @@ package lpg
 //
 // # What a session is, and why the module needs the concept at all
 //
-// Until this file, GoGraph had transactions and no sessions. That was enough while
-// a commit became visible before it was acknowledged — but the commit frontier is
-// CONTIGUOUS, so a commit at instant T stays invisible while any earlier allocated
-// timestamp is still in flight, and [Graph.ApplyVersioned] returns before T
-// publishes. The caller is then told its write committed and its very next
-// transaction can start BELOW T.
+// Since rmp #4148 no commit is acknowledged before it is visible, so a caller sees its own commits,
+// and those it was told of, without a session. A Session keeps that promise by name for one caller,
+// also for a commit of which it learned only through [Session.Observe]. What follows is why it was
+// made.
+//
+// The commit frontier is CONTIGUOUS, so a commit at instant T stays invisible while any earlier
+// allocated timestamp is still in flight, and a commit used to return before T was visible. Its caller
+// was then told that its write committed, and its very next transaction could start BELOW T.
 //
 // Two symptoms were measured at the sprint-334 head, with twelve writers on
 // DISJOINT keys — no contention by construction:
@@ -28,26 +30,11 @@ package lpg
 // is a property of a CLIENT's sequence of operations and there is nothing else for it
 // to be a property of.
 //
-// # Where the wait lives, and what it does not cost
-//
-// PostgreSQL and Memgraph both publish a commit before returning from it, so their
-// committer waits. GoGraph does not: that wait is on every earlier in-flight commit,
-// which is the convoy rmp #2302 and rmp #2193 removed to make writes scale. Instead
-// the session carries its commit instant as a FLOOR and its NEXT operation waits for
-// the frontier to reach it ([mvcc.Clock.AwaitVisible]).
-//
-//   - a writer that does not immediately read never waits at all;
-//   - a session whose commit is already visible pays one atomic load;
-//   - the snapshot is still taken at a contiguous frontier point, so it can never
-//     observe a state no serial order produced. A snapshot pinned ABOVE the frontier
-//     could, which is why the floor is a wait and not an assignment.
-//
 // # The guarantee, stated
 //
 // Within one Session, every operation observes every commit that Session has already
-// made. Across two Sessions nothing is promised beyond snapshot isolation, which is
-// the same contract a connection gives in any client-server database — and the
-// reason the type is exported rather than hidden.
+// made. Across two Sessions, and without one, every operation observes every commit that was
+// acknowledged before it began.
 //
 // A Session is NOT a transaction. It holds no locks, pins no versions, and costs
 // nothing to keep open.

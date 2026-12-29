@@ -134,34 +134,45 @@ func (*RelationshipPattern) astNode() {}
 
 // String returns the Cypher relationship pattern (including direction arrows).
 func (r *RelationshipPattern) String() string {
-	inner := "["
+	props := ""
+	if r.Properties != nil {
+		props = r.Properties.String()
+	}
+	return r.text(asWritten, props)
+}
+
+// text writes r with name for each of its names and props for its property map. It writes into
+// one buffer: joined one by one, a list of types took time with the square of its length
+// (rmp #4131).
+func (r *RelationshipPattern) text(name func(string) string, props string) string {
+	var b strings.Builder
+	if r.Direction == RelDirectionIncoming {
+		b.WriteByte('<')
+	}
+	b.WriteString("-[")
 	if userWritten(r.Variable) {
-		inner += *r.Variable
+		b.WriteString(name(*r.Variable))
 	}
 	for i, t := range r.Types {
 		if i == 0 {
-			inner += ":"
+			b.WriteByte(':')
 		} else {
-			inner += "|"
+			b.WriteByte('|')
 		}
-		inner += t
+		b.WriteString(name(t))
 	}
 	if r.Range != nil {
-		inner += r.Range.String()
+		b.WriteString(r.Range.String())
 	}
 	if r.Properties != nil {
-		inner += " " + r.Properties.String()
+		b.WriteByte(' ')
+		b.WriteString(props)
 	}
-	inner += "]"
-
-	switch r.Direction {
-	case RelDirectionOutgoing:
-		return "-" + inner + "->"
-	case RelDirectionIncoming:
-		return "<-" + inner + "-"
-	default:
-		return "-" + inner + "-"
+	b.WriteString("]-")
+	if r.Direction == RelDirectionOutgoing {
+		b.WriteByte('>')
 	}
+	return b.String()
 }
 
 // PathElement is one alternating step in a path: node (rel node)*.
@@ -174,10 +185,7 @@ type PathElement struct {
 
 // ShortestKind classifies a path pattern wrapped in shortestPath(...) or
 // allShortestPaths(...). ShortestNone (the zero value) means an ordinary
-// (non-shortest) path. The parser records the kind by stripping the wrapper
-// keyword in a pre-lex normalizer and stamping it back onto the matching named
-// PathPattern after the AST is built (rmp #1690): the grammar itself is left
-// untouched, so the proven TCK-green parser is unchanged.
+// (non-shortest) path.
 type ShortestKind uint8
 
 const (
@@ -197,8 +205,7 @@ type PathPattern struct {
 	Pos      Position
 	EndPos   Position
 	// Shortest classifies a shortestPath()/allShortestPaths() wrapper around
-	// this path (ShortestNone for an ordinary path). Set by the parser's
-	// post-AST shortest-path pass (rmp #1690).
+	// this path (ShortestNone for an ordinary path).
 	Shortest ShortestKind
 }
 

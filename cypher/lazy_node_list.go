@@ -9,7 +9,7 @@ package cypher
 // map, every label — although a statement often reads the list only through
 // properties of its elements. Q032 of the Portal BASE catalogue reads
 // `collect(DISTINCT c)` with `reduce(total = 0.0, x IN cs | total + x.price)`:
-// 1.26 GiB allocated at N=1, 1.21 GiB of it in nodePropsToExprMap under the
+// 1.26 GiB allocated at N=1, 1.21 GiB of it building property maps under the
 // collect argument (q-fixes-prof/n1/allocs). rmp #3335 carries the list as ids
 // when size() or UNWIND are its only readers; any other reader kept it whole.
 //
@@ -17,7 +17,7 @@ package cypher
 //
 // On a read-only statement at a pinned snapshot ([buildOpts.pinnedRead]) the
 // argument of collect(n), n a plain node binding, is a DETACHED
-// [expr.LazyNodeValue]: the node id plus a [listNodeResolver] over the
+// [expr.LazyNodeValue]: the node id plus a [pagedListNodeResolver] over the
 // statement's read view, which answers a property or label read on its own and
 // builds the whole node on request ([expr.NodeMaterializer]). A list rmp #3335
 // carries as ids keeps that form.
@@ -40,11 +40,11 @@ package cypher
 //   - a row cell: [evalRow] never returns a bare detached lazy node, so a WITH
 //     or RETURN item, a grouping or sort key, a pattern endpoint and every
 //     operator that reads a cell see a whole node; UNWIND resolves each element
-//     ([resolveLazyElements]);
+//     as it makes its row ([resolveLazyElement]);
 //   - a procedure argument ([buildProcedureCallOperator]);
 //   - the result: [Result.materialize] and a streamed Result's Next resolve
 //     every cell, at any depth, while the snapshot is held, so no lazy value
-//     leaves the statement.
+//     leaves the statement. Both charge the nodes while they build them.
 //
 // Lists, maps and the lazy nodes inside them may otherwise pass through WITH,
 // subqueries (whose seed keeps a lazy node's id), aggregation and sorting
@@ -74,7 +74,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// pagedListNodeResolver is [listNodeResolver] on the paged engine (task 3456):
+// pagedListNodeResolver answers the reads of a lazy node of a list (task 3456):
 // single reads through [pagedNodeResolver], the whole node as
 // [pagedUpgradeNodeID] builds it, all at the statement's snapshot. Safe for
 // concurrent use.
@@ -135,46 +135,96 @@ func newLazyCollectArgEval(
 	}
 }
 
-// resolveLazyElements returns lv with every detached lazy node it holds as an
-// element replaced by the node it stands for; lv itself when it holds none.
-// Nested lists and maps are left as they are: an element that is a list does
-// not become a node cell.
-func resolveLazyElements(lv expr.ListValue) expr.ListValue {
-	var out expr.ListValue
-	for i, e := range lv {
-		lz, ok := e.(*expr.LazyNodeValue)
-		if !ok {
-			if out != nil {
-				out[i] = e
-			}
-			continue
+// resolveLazyElement returns the node that the element e of an unwound list stands for, and
+// any other element as it is: one that is a list or a map does not become a node cell. The
+// elements are built one at a time, as their rows are made: the list can stand for far more
+// than it holds (rmp #4123).
+func resolveLazyElement(e expr.Value) (expr.Value, error) {
+	if lz, ok := e.(*expr.LazyNodeValue); ok {
+		if nv, built := lz.Materialize(); built {
+			return nv, nil
 		}
-		nv, built := lz.Materialize()
-		if !built {
-			if out != nil {
-				out[i] = e
-			}
-			continue
-		}
-		if out == nil {
-			out = make(expr.ListValue, len(lv))
-			copy(out, lv[:i])
-		}
-		out[i] = nv
 	}
-	if out == nil {
-		return lv
-	}
-	return out
+	return e, nil
 }
 
-// resolveLazyCells replaces, in place, every cell of row that holds a detached
-// lazy node by the value [expr.ResolveLazyNodes] makes of it.
-func resolveLazyCells(row []expr.Value) {
-	for i, v := range row {
-		switch v.(type) {
-		case *expr.LazyNodeValue, expr.ListValue, expr.MapValue:
-			row[i] = expr.ResolveLazyNodes(v)
+// holdsLazy reports whether v is of a kind that is or holds a detached lazy node.
+func holdsLazy(v expr.Value) bool {
+	switch v.(type) {
+	case *expr.LazyNodeValue, expr.ListValue, expr.MapValue:
+		return true
+	}
+	return false
+}
+
+// rowNodes builds the nodes in the rows of a kept result, and charges them while it does
+// (rmp #4123): the lists of a row can stand for far more than any limit.
+type rowNodes struct {
+	expr.NodeBuilder
+	r      *Result
+	before int64 // bytes of the rows before, for the byte cap
+	built  int64 // bytes built for this row, charged already
+}
+
+func newRowNodes(r *Result) *rowNodes {
+	n := &rowNodes{r: r}
+	n.Hold = n.hold
+	return n
+}
+
+func (n *rowNodes) hold(_ expr.Value, bytes int64) error {
+	n.built += bytes
+	if n.r.maxBytes > 0 && n.before+n.built > n.r.maxBytes {
+		return ErrResultBytesExceeded
+	}
+	if n.r.charged() {
+		return n.r.charge(bytes)
+	}
+	return nil
+}
+
+// streamedNodes builds the nodes in the row in hand of a streamed result. They count for the
+// statement until the next row, and for the byte cap with their size as data, as the row does.
+type streamedNodes struct {
+	expr.NodeBuilder
+	mem   listMemory
+	given int64 // size as data of the rows before
+	size  int64 // of the nodes built for this row
+	max   int64 // 0: no cap
+}
+
+func (n *streamedNodes) hold(node expr.Value, bytes int64) error {
+	if nv, ok := node.(expr.NodeValue); ok {
+		if n.size += streamedNodeSize(&nv); n.max > 0 && n.given+n.size > n.max {
+			return ErrResultBytesExceeded
 		}
 	}
+	return n.mem.grow(bytes)
+}
+
+// resolveRowNodes replaces, in place, every cell of the current row of a streamed result that
+// holds a detached lazy node by the value [expr.ResolveLazyNodes] makes of it.
+func (r *Result) resolveRowNodes() error {
+	n := r.life.nodes
+	if n != nil {
+		n.mem.reset() // the row before is gone
+		n.given, n.size = r.streamBytes, 0
+	}
+	row := r.rs.Row()
+	for i, v := range row {
+		if !holdsLazy(v) {
+			continue
+		}
+		if n == nil {
+			n = &streamedNodes{mem: listMemory{ctx: r.life.ctx, open: r.life.open}, given: r.streamBytes, max: r.maxBytes}
+			n.Hold = n.hold
+			r.life.nodes = n
+		}
+		nv, err := n.Resolve(v)
+		if err != nil {
+			return err
+		}
+		row[i] = nv
+	}
+	return nil
 }

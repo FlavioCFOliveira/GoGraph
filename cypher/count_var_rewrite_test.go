@@ -176,6 +176,9 @@ func countVarRewriteVerdict(t *testing.T, q string) (candidates, rewritten int) 
 // ones, which no leaf pushdown can serve.
 func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 	t.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	eng := NewEngine(countVarGraph(t))
 	cases := []struct {
 		name string
@@ -238,8 +241,7 @@ func TestCountVarRewrite_SamePlanAsCountStar(t *testing.T) {
 				t.Fatalf("the guard refused %q (%d of %d candidates rewritten), so it never "+
 					"became count(*)", tc.varQ, rewritten, cands)
 			}
-			// Process-global counter: only ever asserted to have MOVED, because sibling
-			// tests run in parallel and share it.
+			// A counter of the process, which runs nothing else.
 			before := countVarToCountStarCount.Load()
 			varPlan := explainOK(t, eng, tc.varQ)
 			if countVarToCountStarCount.Load() == before {

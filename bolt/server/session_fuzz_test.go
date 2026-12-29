@@ -462,7 +462,7 @@ func FuzzSessionSequence(f *testing.F) {
 
 		eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 		sess := newSession(eng, auth, "127.0.0.1:7687")
-		sess.setLogger(logger)
+		sess.setLog(newClientLog(logger))
 		sess.setBoltVersion(fzVersions[c.Intn(len(fzVersions))])
 
 		var ledger fzWriteLedger

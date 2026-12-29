@@ -15,7 +15,7 @@ import (
 // leaf; a space-map page), each a full-page image at worst, the record
 // header and block references, the 8-byte main data and the frame header
 // (format §14.7).
-const clrCredits = 3*(pagefile.PageSize+64) + 64 + 8 + wal.HeaderSizeV2
+const clrCredits = 3*(pagefile.PageSize+64) + 64 + 8 + wal.PagedHeaderSize
 
 // CrashpointCLRLogged is the crashpoint (internal/crashpoint) hit after each
 // CLR is logged and its ABORTING entry recorded: a rollback, by a caller or by
@@ -72,8 +72,8 @@ func (l *CLRLogger) bind(tx *Tx) {
 // undo record before it changes anything: one that rollback ignores and that purge
 // of the transaction reads (store/index, rmp #3972). The caller holds no latch and
 // has not taken the credits of the step. The undo limits of a transaction and of
-// the store do not apply to such a record; a full disk still refuses the undo page
-// it may need. After a crash the record is either lost with the rest of the step or
+// the store do not apply to such a record, and undo.bin keeps pages for it (space.go); a
+// full disk refuses it once they are used up. After a crash the record is either lost with the rest of the step or
 // passed over, and the step runs again.
 func (l *CLRLogger) Tx(ctx context.Context) (*Tx, error) {
 	if !l.active || l.taken {
@@ -162,15 +162,15 @@ func (l *CLRLogger) LogChanges(changes []pagecache.PageChange) error {
 	s := l.s
 	l.main = wal.AppendCLRMain(l.main[:0], uint64(l.undoNxt))
 	l.prec = pagecache.PageRecord{Main: l.main, Changes: changes, TxID: l.txid, Type: wal.RecCLR}
-	s.att.LockTx(l.txid)
-	_, err := s.logger.LogWith(&l.credits, &l.log, &l.prec)
-	if err == nil {
-		err = s.att.SetLocked(wal.ATTEntry{
+	err := s.underATT(l.txid, func() error {
+		if _, err := s.logger.LogWith(&l.credits, &l.log, &l.prec); err != nil {
+			return err
+		}
+		return s.att.SetLocked(wal.ATTEntry{
 			TxID: l.txid, TxHdrPtr: uint64(l.txHdr), LastUndoPtr: uint64(l.tx.last),
 			UndoNxtPtr: uint64(l.undoNxt), State: wal.ATTAborting,
 		})
-	}
-	s.att.UnlockTx(l.txid)
+	})
 	l.prec = pagecache.PageRecord{}
 	if err != nil {
 		return s.fail(fmt.Errorf("log CLR of %#x: %w", l.txid, err))

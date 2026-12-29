@@ -13,6 +13,8 @@ import (
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodeLabelsByIDAsOf(id graph.NodeID, s *Snapshot) []string {
 
 	return g.bLabelsByID(s, nil, id)
@@ -37,6 +39,8 @@ func (g *Graph[N, W]) NodeLabelsAsOf(n N, s *Snapshot) []string {
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) HasNodeLabelByIDAsOf(id graph.NodeID, name string, s *Snapshot) bool {
 
 	return slices.Contains(g.bLabelsByID(s, nil, id), name)
@@ -63,6 +67,8 @@ func (g *Graph[N, W]) HasNodeLabelAsOf(n N, name string, s *Snapshot) bool {
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertiesByIDAsOf(id graph.NodeID, s *Snapshot) map[string]PropertyValue {
 
 	return g.bPropsByID(s, nil, id)
@@ -88,6 +94,8 @@ func (g *Graph[N, W]) NodePropertiesAsOf(n N, s *Snapshot) map[string]PropertyVa
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertyByIDAsOf(id graph.NodeID, key string, s *Snapshot) (PropertyValue, bool) {
 
 	return g.bPropByID(s, nil, id, key)
@@ -104,6 +112,8 @@ func (g *Graph[N, W]) NodePropertyByIDAsOf(id graph.NodeID, key string, s *Snaps
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s *Snapshot) (PropertyScalar, bool) {
 
 	pv, ok := g.bPropByID(s, nil, id, key)
@@ -128,6 +138,8 @@ func (g *Graph[N, W]) NodePropertyScalarByIDAsOf(id graph.NodeID, key string, s 
 //
 // On a graph with a storage backend ([BackendData]) it reads the store and is
 // lossy: a storage failure yields the empty result (backend_data.go, D564).
+//
+// An id is valid only while its node exists: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) NodePropertyScalarsByIDAsOf(id graph.NodeID, keys []string, s *Snapshot, out []PropertyScalar, present []bool) {
 
 	g.bScalars(s, nil, id, keys, out, present)

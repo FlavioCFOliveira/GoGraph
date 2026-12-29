@@ -220,16 +220,9 @@ func tryBuildIndexNestedLoopJoin(
 	// because its per-row proof fails for the same reason. A build with no proof (no
 	// snapshot-bound view) keeps the unguarded behaviour, as every other access
 	// path does.
-	var covered bool
-	if ps := pagedOf(lw.g); ps != nil {
-		covered = pagedNumericIndexCoversScan(ctx, ps, innerLabel, propKey, innerRows)
-	} else {
-		covered = numericIndexCoversScan(numIdx, innerRows)
-	}
-	if !covered {
-		return nil, false, nil
-	}
-	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
+	//
+	// The cost comparison comes first: it is arithmetic on known numbers, and it bounds
+	// the count of the paged engine.
 	_, span := bopts.indexOf(apply)
 	outerRows, ok := estimateOuterRows(apply.Outer, span.lead, labelSrc, params)
 	if !ok {
@@ -241,6 +234,16 @@ func tryBuildIndexNestedLoopJoin(
 	if !indexNestedLoopWins(outerRows, innerRows) {
 		return nil, false, nil
 	}
+	var covered bool
+	if ps := pagedOf(lw.g); ps != nil {
+		covered = pagedNumericIndexCoversScan(ctx, ps, innerLabel, propKey, coverageSample(outerRows, innerRows))
+	} else {
+		covered = numericIndexCoversScan(numIdx, innerRows)
+	}
+	if !covered {
+		return nil, false, nil
+	}
+	coverageProven := coverageDescribesSnapshot(bopts.idxSnap)
 
 	g := lw.g
 
@@ -336,34 +339,46 @@ func numericIndexCoversScan(numIdx boundNumericRange, scanRows int) bool {
 	return entries >= uint64(scanRows)
 }
 
-// pagedNumericIndexCoversScan is [numericIndexCoversScan] on the paged engine
-// (task 3458): the catalogued companion is an empty descriptor there, so the
-// coverage count is the paged index's on (label, prop) at the reader's
-// snapshot, over its numeric key ranges — every INTEGER, then every FLOAT from
-// −∞ to +∞ (the two classes are distinct ranges of the ordered key, D10a).
-// NaN is not counted, which can only make the proof fail. An index the paged
-// store cannot serve at the snapshot, or a read failure, reports no coverage,
-// which keeps the hash join.
+// coverageEntriesPerLevel is how many index entries [coverageSample] admits for each index
+// level the seeks of the join go down. A count passes a leaf of several hundred entries at the
+// price of one page, so the count stays a small part of the seeks.
+const coverageEntriesPerLevel = 16
+
+// coverageSample returns how many numeric entries the paged index must show before the join
+// is built: one for each inner row, but no more than are cheap beside the seeks of outerRows
+// rows, so that a batch of 100 keys does not read the index of a million nodes.
+func coverageSample(outerRows, innerRows int) int {
+	most := coverageEntriesPerLevel * float64(outerRows) * math.Log2(float64(innerRows))
+	if most >= float64(innerRows) {
+		return innerRows
+	}
+	return int(most)
+}
+
+// pagedNumericIndexCoversScan reports whether the paged index on (label, prop) has at least
+// scanRows numeric entries: the range from −∞ to +∞ holds every INTEGER and every FLOAT
+// (two key ranges of the ordered key, D10a) but NaN.
+//
+// On this engine it is evidence for the choice of the plan and not a proof: old versions
+// count too ([exec.PagedPropIndex.CountRange]) and scanRows is a sample
+// ([coverageSample]). The answer does not rest on it, because the join never takes it as proven
+// ([coverageDescribesSnapshot]), nor does the cost, because the join seeks a key of any
+// kind in the paged index. An index the paged
+// store cannot serve at the snapshot reports no coverage, which keeps the hash
+// join. A read failure ends the statement ([planReadFailed]).
 func pagedNumericIndexCoversScan(ctx context.Context, ps exec.PagedSource, label, prop string, scanRows int) bool {
 	if scanRows <= 0 {
 		return false
 	}
-	budget := uint64(scanRows) + 1
-	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
-	ints, exact, err := idx.CountRange(ctx,
-		&sindex.Bound{Value: lpg.Int64Value(math.MinInt64)}, &sindex.Bound{Value: lpg.Int64Value(math.MaxInt64)}, budget)
-	if err != nil || !exact {
+	// The budget ends the count at the entry that completes the sample; an index of no use
+	// counts nothing.
+	n, _, err := exec.NewPagedNodeIndex(ps, label, prop, nil).CountRange(ctx,
+		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, uint64(scanRows)-1)
+	if err != nil {
+		planReadFailed(ps, err)
 		return false
 	}
-	if ints >= uint64(scanRows) {
-		return true
-	}
-	floats, exact, err := idx.CountRange(ctx,
-		&sindex.Bound{Value: lpg.Float64Value(math.Inf(-1))}, &sindex.Bound{Value: lpg.Float64Value(math.Inf(1))}, budget-ints)
-	if err != nil || !exact {
-		return false
-	}
-	return ints+floats >= uint64(scanRows)
+	return n >= uint64(scanRows)
 }
 
 // coverageDescribesSnapshot reports whether a coverage count just read from a

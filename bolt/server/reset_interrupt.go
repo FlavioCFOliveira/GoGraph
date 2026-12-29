@@ -74,12 +74,18 @@ func (ri *resetInterrupt) observe(raw []byte) bool {
 		return false
 	}
 	ri.pending.Add(1)
+	ri.stop()
+	return true
+}
+
+// stop cancels the context of the message the loop is executing, if any. The
+// reader goroutine calls it.
+func (ri *resetInterrupt) stop() {
 	if ri.busy.Load() {
 		if c := ri.cancel.Load(); c != nil {
 			(*c)()
 		}
 	}
-	return true
 }
 
 // interruptedResponse answers msg while a RESET that jumped the queue is
@@ -97,10 +103,10 @@ func (s *Session) interruptedResponse(msg any) ([]any, bool) {
 	case *proto.Hello, *proto.Logon, *proto.Logoff:
 		s.enterFailed()
 		s.state = StateDefunct
-		return []any{&proto.Failure{
+		return []any{s.failure(&proto.Failure{
 			Code:    "Neo.ClientError.Request.Invalid",
 			Message: fmt.Sprintf("illegal message %T while a RESET is pending", msg),
-		}}, true
+		})}, true
 	default:
 		return nil, false
 	}
@@ -134,10 +140,11 @@ func (s *Session) interruptedRun(result *cypher.Result) error {
 // COMMIT returned. A cancellation caused by a RESET that jumped the queue is
 // reported as RequestInterrupted (rmp #3709 DECISION 6632); [FailureCode]
 // alone would report Transaction.Terminated, the code of an operator
-// termination.
+// termination. An error that leaves writes behind keeps the code that no driver
+// repeats (rmp #4147).
 func (s *Session) errFailure(err error) *proto.Failure {
-	if s.interrupt.pending.Load() > 0 && errors.Is(err, context.Canceled) {
-		return &proto.Failure{Code: codeRequestInterrupted, Message: "the request was interrupted by a RESET"}
+	if s.interrupt.pending.Load() > 0 && errors.Is(err, context.Canceled) && !mayBeStored(err) {
+		return s.failure(&proto.Failure{Code: codeRequestInterrupted, Message: "the request was interrupted by a RESET"})
 	}
-	return &proto.Failure{Code: FailureCode(err), Message: s.sanitiseErr(err)}
+	return s.failure(&proto.Failure{Code: FailureCode(err), Message: s.sanitiseErr(err)})
 }

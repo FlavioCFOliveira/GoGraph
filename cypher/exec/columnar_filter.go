@@ -38,6 +38,10 @@ import (
 // back to the boxed row path.
 const metricColumnarFilterBatch = "cypher.exec.columnar_filter.batch"
 
+// filterPoll is the number of rows of a batch between two looks at the context. A
+// predicate over a hundred thousand labels takes tens of milliseconds for one row.
+const filterPoll = 16
+
 // ChunkPredicate decides, WITHOUT boxing, whether source row `row` of `src`
 // passes the filter predicate. It returns (keep, decided): decided=true means
 // keep is authoritative (the predicate was fully evaluated over the unboxed
@@ -69,7 +73,7 @@ type ColumnarFilter struct {
 	boxScratch Row    // reused boxed-row buffer for the fallback predicate
 	scratchPos int    // cursor into scratch: index of the next row to examine
 	scratchLen int    // number of rows currently held in scratch
-	scanDone   bool   // true once the child returned a short batch (end-of-stream)
+	scanDone   bool   // true once the child returned a short batch without the mark of [Chunk.TakePartial] (end-of-stream)
 }
 
 // NewColumnarFilter creates a ColumnarFilter over a [ChunkProducer] child. predFn
@@ -145,15 +149,20 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 				return appended, err
 			}
 			op.scratchLen = n
-			if n < op.scratch.Cap() {
-				op.scanDone = true // a short child batch is end-of-stream
+			if !op.scratch.TakePartial() && n < op.scratch.Cap() {
+				op.scanDone = true // a short child batch is end-of-stream, unless it is marked
 			}
 			if n == 0 {
-				return appended, nil
+				continue
 			}
 		}
 		row := op.scratchPos
 		op.scratchPos++
+		if row%filterPoll == filterPoll-1 {
+			if err := op.ctx.Err(); err != nil {
+				return appended, err
+			}
+		}
 
 		keep, decided := false, false
 		if op.pred != nil {
@@ -167,7 +176,9 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			if err != nil {
 				return appended, err
 			}
-			keep = expr.IsTruthy(v)
+			if keep, err = expr.Holds(v); err != nil {
+				return appended, err
+			}
 		}
 		if !keep {
 			// The reject branch the operator already takes, and the ONLY place the

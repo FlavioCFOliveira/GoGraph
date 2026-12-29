@@ -14,6 +14,8 @@
 // does not embed the previous engine's recovery (D641): a tail only that
 // recovery can replay is refused with [ErrTailNeedsOldRecovery], and the
 // operator folds it into the snapshot with GoGraph v0.19.0 before migrating.
+// A store of which a part is missing is refused ([ErrSourceIncomplete]), and so is, unless
+// accepted, one whose log may lack its last records ([ErrTornTail]).
 // It owns no record layout: snapshot
 // components are decoded by store/snapshot (through internal/snapstream),
 // frames and op bodies by store/recovery ([legacylog.ScanTail]); the paged
@@ -24,6 +26,45 @@
 // is translated. It is internal, so it adds no public API, and it retires
 // with the previous engine (D16a).
 //
+// # The states of the publication
+//
+// A migration works in <dir>.migrating (staging) and keeps the old store as <dir>.v2-backup
+// (backup). An empty directory in the staging store marks it: building until the end of the old
+// log is in it; then complete, with a print of the original (names, sizes and times of its files),
+// durable before the first rename; then published, when a rerun has found it at <dir> and makes the
+// names anew. The mark goes away after the fsync that makes the names of the store and the backup
+// durable.
+//
+//	<dir>              staging    backup     state, and what a run does
+//	old store          -          -          nothing begun: migrates
+//	old store          building   -          interrupted: discards the staging store, migrates
+//	old store          complete   -          interrupted before the renames: does both, when the
+//	                                         print is that of <dir>
+//	absent or empty    complete   old store  interrupted between them: does the second, when the
+//	                                         print is that of the backup
+//	absent or empty    published  old store  a rerun was interrupted: the same
+//	absent or empty    published  -          the same, and the backup had been deleted: the second
+//	marked store       -          old store  the names may not be durable: makes them anew, when the
+//	                                         print is that of the backup
+//	marked store       -          -          the same, and the backup has been deleted
+//	store, no mark     -          any        done: ErrAlreadyMigrated
+//	old store          any but complete  any but -   ErrBackupExists: move the backup away
+//	anything else                            ErrInconsistentLayout or ErrStoreInTheWay, with what to do
+//
+// An open refuses the old store (store.ErrLegacyFormat), a marked store wherever it is
+// (store.ErrMigrationUnfinished), and an absent or empty <dir> beside one of the others
+// (store.ErrDataBeside). So nothing is acknowledged before a run has reported success. The operator
+// runs the migration again until it does, and follows its message when it cannot go on. A mark that
+// comes back after a power failure means one more run.
+//
+// A run deletes only what is marked as building, or was never committed. A store without a mark can
+// hold commits, whatever its name is, and a complete one is all there is of a finished migration:
+// for both, and for anything it does not know, the message says to move, never to delete.
+//
+// An fsync that failed is not repeated and trusted: it can have dropped what it had to write (rmp
+// #4050). A run that finds a mark cannot know whether the fsync behind it succeeded, so it changes
+// the names once more before it syncs them.
+//
 // # Resource bounds
 //
 // The streaming path is bounded by [Config.MemoryBytes]: half for the
@@ -32,9 +73,12 @@
 // the staged store's page cache. Per node and per relationship pair it holds
 // one entity's facts: its labels and properties, and the pair's distinct
 // overflow and cell types (schema-sized), per direction when folding, and one
-// handle's two arcs. The tail step holds one old transaction at a time plus
-// one map entry per relationship the tail creates and per snapshot
-// relationship it references, bounded by the tail.
+// handle's two arcs. The tail step holds a window of about 8 MiB of operations
+// and at most one old transaction more (window.go), plus one map entry per
+// relationship the tail creates and per snapshot relationship it references,
+// bounded by the tail.
+// One record larger than a quarter of a sort buffer, a value of some MiB, is held beside
+// the budget while it passes (extsort.go).
 //
 // # Concurrency
 //

@@ -5,9 +5,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-func newTestEntry(tag string) *planCacheEntry { return &planCacheEntry{plan: nil, semaErr: nil} } // tag aids future debugging
+// newTestEntry returns an entry with no plan; a test tells entries apart by
+// identity.
+func newTestEntry() *planCacheEntry { return &planCacheEntry{} }
 
 // TestPlanCache_HitMissEviction pins the hit / miss / eviction contract of ONE
 // shard.
@@ -25,7 +30,7 @@ func TestPlanCache_HitMissEviction(t *testing.T) {
 	if _, ok := c.get("a"); ok {
 		t.Fatalf("get on empty cache returned hit")
 	}
-	got, existed := c.loadOrStore("a", newTestEntry("a"))
+	got, existed := c.loadOrStore("a", newTestEntry())
 	if existed {
 		t.Fatalf("loadOrStore reported existing entry on first insert")
 	}
@@ -37,8 +42,8 @@ func TestPlanCache_HitMissEviction(t *testing.T) {
 	}
 
 	// Fill to capacity.
-	c.loadOrStore("b", newTestEntry("b"))
-	c.loadOrStore("c", newTestEntry("c"))
+	c.loadOrStore("b", newTestEntry())
+	c.loadOrStore("c", newTestEntry())
 	if c.Len() != 3 {
 		t.Fatalf("Len = %d; want 3", c.Len())
 	}
@@ -47,7 +52,7 @@ func TestPlanCache_HitMissEviction(t *testing.T) {
 	// eviction promotes it to the main queue and the victim is "b", the oldest
 	// key not reused.
 	c.get("a")
-	c.loadOrStore("d", newTestEntry("d"))
+	c.loadOrStore("d", newTestEntry())
 	if c.Len() != 3 {
 		t.Fatalf("Len after eviction = %d; want 3", c.Len())
 	}
@@ -75,8 +80,8 @@ func TestPlanCache_NonPositiveCapacity_UsesDefault(t *testing.T) {
 func TestPlanCache_LoadOrStore_IsIdempotent(t *testing.T) {
 	t.Parallel()
 	c := newPlanCache(4)
-	first := newTestEntry("a")
-	second := newTestEntry("a")
+	first := newTestEntry()
+	second := newTestEntry()
 
 	got1, existed1 := c.loadOrStore("a", first)
 	if existed1 || got1 != first {
@@ -99,7 +104,7 @@ func TestPlanCache_BoundedUnderChurn(t *testing.T) {
 	)
 	c := newPlanCache(cap)
 	for i := 0; i < distinct; i++ {
-		c.loadOrStore(fmt.Sprintf("q-%d", i), newTestEntry("x"))
+		c.loadOrStore(fmt.Sprintf("q-%d", i), newTestEntry())
 		if got := c.Len(); got > cap {
 			t.Fatalf("insert %d: Len = %d exceeds the declared total bound %d", i, got, cap)
 		}
@@ -137,7 +142,7 @@ func TestPlanCache_ConcurrentLoadOrStore(t *testing.T) {
 				} else {
 					key = fmt.Sprintf("g%d-%d", g, i)
 				}
-				_, existed := c.loadOrStore(key, newTestEntry("x"))
+				_, existed := c.loadOrStore(key, newTestEntry())
 				if existed {
 					hits.Add(1)
 				} else {
@@ -159,11 +164,12 @@ func TestPlanCache_ConcurrentLoadOrStore(t *testing.T) {
 	}
 }
 
+// TestEngineOptions_PlanCacheCapacity_Applied builds an Engine with each value of
+// the option and reads the capacity from the engine's own cache.
 func TestEngineOptions_PlanCacheCapacity_Applied(t *testing.T) {
-	t.Parallel()
-	// We do not need a populated graph for this test: NewEngineWithOptions
-	// only inspects opts to size the cache.
-	cases := []struct {
+	testfw.Begin(t).Parallel()
+	g := lpgtest.StringFloat64(t)
+	for _, tc := range []struct {
 		name    string
 		opt     int
 		wantCap int
@@ -172,12 +178,11 @@ func TestEngineOptions_PlanCacheCapacity_Applied(t *testing.T) {
 		{"negative falls back", -7, DefaultPlanCacheCapacity},
 		{"positive applied", 128, 128},
 		{"small applied", 1, 1},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newPlanCache(tc.opt)
-			if got := c.Capacity(); got != tc.wantCap {
-				t.Fatalf("Capacity = %d; want %d", got, tc.wantCap)
+			e := NewEngineWithOptions(g, EngineOptions{PlanCacheCapacity: tc.opt})
+			if got := e.cache.Capacity(); got != tc.wantCap {
+				t.Fatalf("the engine's plan cache holds %d entries; want %d", got, tc.wantCap)
 			}
 		})
 	}

@@ -5,9 +5,14 @@ package cypher_test
 //
 // Layer: short.
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+)
 
 func TestWithFiltersItsResults_3844(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const a = "MATCH (a) WITH a.k AS k ORDER BY k "
 	checkScopeCases(t, []scopeCase{
 		{query: a + "LIMIT 1 WHERE k = 2 RETURN collect(k)", want: "[]"},
@@ -36,6 +41,7 @@ func TestWithFiltersItsResults_3844(t *testing.T) {
 
 // The filter must read the value the clause returns, not compute another one.
 func TestWithFiltersTheProjectedValue_3844(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const rows = "UNWIND range(1, 200) AS i WITH "
 	checkScopeCases(t, []scopeCase{
 		{query: rows + "rand() AS r WHERE r > 0.5 WITH r WHERE r <= 0.5 RETURN count(r)", want: "0"},
@@ -46,6 +52,7 @@ func TestWithFiltersTheProjectedValue_3844(t *testing.T) {
 }
 
 func TestWhereAfterCollapse_3845(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const (
 		undefined = "UndefinedVariable"
 		grouped   = "MATCH (a) WITH a.k AS k, count(*) AS n WHERE "
@@ -89,6 +96,7 @@ func TestWhereAfterCollapse_3845(t *testing.T) {
 }
 
 func TestLoneStarIsAnalysed_3846(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const undefined = "UndefinedVariable"
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (n) RETURN * ORDER BY zz", err: undefined},
@@ -109,6 +117,7 @@ func TestLoneStarIsAnalysed_3846(t *testing.T) {
 }
 
 func TestUnionColumns_3847(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	const different = "DifferentColumnsInUnion"
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (n) RETURN * UNION MATCH (m) RETURN *", err: different},

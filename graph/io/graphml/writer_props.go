@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"time"
 	"unicode/utf8"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/jsontext"
+	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -109,9 +112,9 @@ func serialisePropertyValue(v lpg.PropertyValue) (string, error) {
 }
 
 const (
-	// maxEncodedListDepth bounds list-property nesting during serialisation,
-	// guarding the recursive encoder's stack (matches packstream's maxValueDepth).
-	maxEncodedListDepth = 128
+	// maxListNestingDepth bounds the nesting of a list value for the writer and the reader:
+	// 64 lists in one another. The text doubles with each level, so none fits an element.
+	maxListNestingDepth = 64
 	// maxEncodedPropertyBytes caps the serialised size of a single property
 	// value. The list encoding embeds each nested level as a re-escaped JSON
 	// string, so serialised size grows ~4x per nesting level (#1792); without a
@@ -129,9 +132,6 @@ var (
 )
 
 func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error) {
-	if depth > maxEncodedListDepth {
-		return "", ErrPropertyNestingTooDeep
-	}
 	switch v.Kind() {
 	case lpg.PropString:
 		s, _ := v.String()
@@ -185,6 +185,9 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 		}
 		return string(text), nil
 	case lpg.PropList:
+		if depth >= maxListNestingDepth {
+			return "", ErrPropertyNestingTooDeep
+		}
 		elems, _ := v.List()
 		// Encode as a JSON array of [kindString, encodedValueString] pairs.
 		// This mirrors the JSONL wire format so the two encoders stay in sync.
@@ -217,6 +220,10 @@ func serialisePropertyValueDepth(v lpg.PropertyValue, depth int) (string, error)
 // [graphMLAttrType] ("time", "bytes", "list") are decoded back to their
 // original PropertyKind so that round-trips are lossless.
 func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
+	return deserialisePropertyValueDepth(attrType, s, 0)
+}
+
+func deserialisePropertyValueDepth(attrType, s string, depth int) (lpg.PropertyValue, error) {
 	switch attrType {
 	case "long", "int":
 		i, err := strconv.ParseInt(s, 10, 64)
@@ -268,17 +275,20 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 		return lpg.PointValue(p), nil
 	case "list":
 		// The value is a JSON array of [attrTypeString, encodedValueString] pairs.
-		var pairs [][2]string
-		if err := json.Unmarshal([]byte(s), &pairs); err != nil {
-			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %q: %w", s, err)
+		if depth >= maxListNestingDepth {
+			return lpg.PropertyValue{}, ErrPropertyNestingTooDeep
 		}
-		elems := make([]lpg.PropertyValue, len(pairs))
-		for i, p := range pairs {
-			elem, err := deserialisePropertyValue(p[0], p[1])
+		var elems []lpg.PropertyValue
+		err := jsontext.EachPair([]byte(s), func(i int, kind, text string) error {
+			elem, err := deserialisePropertyValueDepth(kind, text, depth+1)
 			if err != nil {
-				return lpg.PropertyValue{}, fmt.Errorf("graphml: list[%d]: %w", i, err)
+				return fmt.Errorf("[%d]: %w", i, err)
 			}
-			elems[i] = elem
+			elems = append(elems, elem)
+			return nil
+		})
+		if err != nil {
+			return lpg.PropertyValue{}, fmt.Errorf("graphml: parse list %s: %w", storeio.Brief(s), surrogateErr(err))
 		}
 		return lpg.ListValue(elems), nil
 	default:
@@ -287,12 +297,26 @@ func deserialisePropertyValue(attrType, s string) (lpg.PropertyValue, error) {
 	}
 }
 
-// WriteWithProps writes a GraphML document to w for the LPG g.
+// surrogateErr makes an error for a lone surrogate escape in the JSON text of a
+// list or of the labels match [ErrInvalidXMLChar]: a surrogate is no XML character.
+func surrogateErr(err error) error {
+	if errors.Is(err, jsontext.ErrLoneSurrogate) {
+		return fmt.Errorf("%w: %w", ErrInvalidXMLChar, err)
+	}
+	return err
+}
+
+// WriteWithProps writes a GraphML document to w: the nodes of g with their labels and
+// properties, and its relationships with their types, weights and properties.
+// [ReadWithProps] reads the same graph back, except what the format does not hold:
+// indexes and constraints, the ids of nodes and relationships, and the time zone of a
+// PropTime value, which the store does not keep either.
+//
 // A <key> declaration is emitted for every (property name, kind) pair
-// encountered across all nodes, with attr.type set to the GraphML
+// encountered across all nodes, and for every one across all relationships, with attr.type set to the GraphML
 // equivalent of the kind. Properties are serialised as <data> child
-// elements of their respective <node> elements. Edge weights are written
-// with the standard id="w" key.
+// elements of their respective <node> and <edge> elements. Edge weights are written
+// with the standard id="w" key, relationship types with id="reltype".
 //
 // The export is [WriteStoreWithProps] over the paged store behind g: it reads
 // one snapshot, pinned for the whole export, so the document is a
@@ -341,21 +365,54 @@ func encodeDataElem(enc *xml.Encoder, key, value string) error {
 
 // labelsKeyID is the reserved <key id> carrying a node's labels (#1793). Like
 // the "w" weight key it has no "p_" prefix, so it never collides with a
-// property key (which graphMLKeyID always prefixes with "p_").
+// property key (which assignKeyIDs always prefixes with "p_").
 const labelsKeyID = "labels"
 
-// graphMLKeyID returns the <key id="..."> for property (name, kind). We prefix
-// with "p_" to avoid collision with the reserved "w" edge-weight key. A name
-// observed with a single kind keeps the legacy "p_<name>" id so homogeneous
-// exports are byte-identical; a name observed with multiple kinds gets a
-// per-kind id "p_<name>_<attrType>" so each value round-trips with its own
-// type (#1791). attr.type values are drawn from a fixed underscore-free
-// vocabulary, so distinct (name, kind) pairs always yield distinct ids.
-func graphMLKeyID(name string, kind lpg.PropertyKind, multiKind bool) string {
-	if multiKind {
-		return "p_" + name + "_" + graphMLAttrType(kind)
+// relTypeKeyID is the reserved <key id> of a relationship's type (rmp #4069). Property keys
+// of relationships begin with "e_", so it never collides with one.
+const relTypeKeyID = "reltype"
+
+// keyRef names one <key> declaration of the writer: a property name with a kind.
+type keyRef struct {
+	name string
+	kind lpg.PropertyKind
+}
+
+// assignKeyIDs returns the <key id="..."> of every (property name, kind) pair. The
+// prefix, "p_" for nodes and "e_" for relationships, keeps them apart from the reserved "w" and "labels" keys. A name with a
+// single kind keeps the legacy id "p_<name>", so homogeneous exports are
+// byte-identical; a name with several kinds gets one id per kind,
+// "p_<name>_<attrType>", so each value round-trips with its own type (#1791).
+//
+// The second form can spell the first one of another name: a property "a" of kinds
+// long and string, and a property "a_long". A "_" is then appended until the id is
+// free; with one id for both, a reader took the values of one property for the other
+// (rmp #4000).
+func assignKeyIDs(prefix string, names []string, kinds map[string]map[lpg.PropertyKind]struct{}) map[keyRef]string {
+	ids := make(map[keyRef]string, len(names))
+	used := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			for kind := range kinds[name] {
+				ids[keyRef{name, kind}] = prefix + name
+			}
+			used[prefix+name] = struct{}{}
+		}
 	}
-	return "p_" + name
+	for _, name := range names {
+		if len(kinds[name]) == 1 {
+			continue
+		}
+		for _, kind := range sortedKinds(kinds[name]) {
+			id := prefix + name + "_" + graphMLAttrType(kind)
+			for _, taken := used[id]; taken; _, taken = used[id] {
+				id += "_"
+			}
+			used[id] = struct{}{}
+			ids[keyRef{name, kind}] = id
+		}
+	}
+	return ids
 }
 
 // sortedNames returns the map keys in a stable lexicographic order so the
@@ -365,14 +422,7 @@ func sortedNames[V any](m map[string]V) []string {
 	for k := range m {
 		out = append(out, k)
 	}
-	// Insertion-sort: key count is typically small (< 64 properties).
-	for i := 1; i < len(out); i++ {
-		j := i
-		for j > 0 && out[j-1] > out[j] {
-			out[j-1], out[j] = out[j], out[j-1]
-			j--
-		}
-	}
+	slices.Sort(out)
 	return out
 }
 
@@ -395,9 +445,9 @@ func sortedKinds(set map[lpg.PropertyKind]struct{}) []lpg.PropertyKind {
 }
 
 // ReadWithProps parses a GraphML document from r and returns an
-// [lpg.Graph] with typed node properties derived from <key>
+// [lpg.Graph] with typed properties of nodes and relationships derived from <key>
 // declarations and <data> elements. Edge weights are read via the
-// standard "weight" key. The second return value is the number of
+// standard "weight" key, relationship types via the key with id "reltype". The second return value is the number of
 // edges added.
 func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 	g, n, err := ReadWithPropsCtx(context.Background(), r)
@@ -408,8 +458,9 @@ func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 }
 
 // ReadWithPropsCtx is the context-aware variant of [ReadWithProps]. The
-// input is capped at [DefaultMaxBytes]; use [ReadWithPropsCappedCtx] for
-// an explicit ceiling.
+// graph is built in a private directory under the temporary directory and
+// memory does not grow with the document, so the document has no ceiling; use
+// [ReadWithPropsCappedCtx] for one.
 //
 // On any error — a parse error, context cancellation, or the
 // [ErrInputTooLarge] cap — the returned graph is nil; the import is
@@ -419,7 +470,7 @@ func ReadWithProps(r io.Reader) (*lpg.Graph[string, int64], int, error) {
 // fails). On success the caller owns the returned graph and must close it
 // ([lpg.Graph.Close]).
 func ReadWithPropsCtx(ctx context.Context, r io.Reader) (*lpg.Graph[string, int64], int, error) {
-	return ReadWithPropsCappedCtx(ctx, r, DefaultMaxBytes)
+	return ReadWithPropsCappedCtx(ctx, r, 0)
 }
 
 // ReadWithPropsCappedCtx is [ReadWithPropsCtx] with an explicit
@@ -434,110 +485,17 @@ func ReadWithPropsCtx(ctx context.Context, r io.Reader) (*lpg.Graph[string, int6
 // GraphML typed-property read: key index + node props + edge decode + ctx tick
 func ReadWithPropsCappedCtx(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
 	defer metrics.Time("graph.io.graphml.ReadWithProps").Stop()
-	g, added, err := readWithProps(ctx, r, maxBytes)
+	g, err := newPropsGraph(ctx)
 	if err != nil {
 		metrics.IncCounter("graph.io.graphml.ReadWithPropsCtx.errors", 1)
-		if g != nil {
-			if cerr := g.Close(); cerr != nil {
-				err = errors.Join(err, cerr)
-			}
-		}
-		return nil, added, err
+		return nil, 0, err
 	}
-	if g == nil {
-		// No <graph> element: an empty directed graph (matches the prior
-		// len(doc.Graphs) == 0 behaviour).
-		if g, err = newPropsGraph(ctx); err != nil {
-			metrics.IncCounter("graph.io.graphml.ReadWithPropsCtx.errors", 1)
-			return nil, 0, err
-		}
+	added, err := storeio.Fill(ctx, g, func(sink storeio.Sink) (int, error) { return readDocument(ctx, r, maxBytes, sink) })
+	if err != nil {
+		metrics.IncCounter("graph.io.graphml.ReadWithPropsCtx.errors", 1)
+		return nil, added, errors.Join(err, g.Close())
 	}
 	return g, added, nil
-}
-
-// readWithProps is the body of [ReadWithPropsCappedCtx]: it returns the graph
-// it built (nil when the document has no <graph> element) even on error, so
-// the caller closes it.
-func readWithProps(ctx context.Context, r io.Reader, maxBytes int64) (*lpg.Graph[string, int64], int, error) {
-	var (
-		g         *lpg.Graph[string, int64]
-		keyIndex  map[string]keyDecl
-		weightKey string
-		added     int
-	)
-	err := streamGraphMLFirstGraph(ctx, r, maxBytes,
-		func(keys []keyDecl) error {
-			// Index <key> declarations by id so data elements resolve in O(1);
-			// track the weight key separately. Keys precede <graph> per the
-			// GraphML spec and this package's writer, so the index is complete
-			// before any node/edge is folded.
-			keyIndex = make(map[string]keyDecl, len(keys))
-			for _, k := range keys {
-				keyIndex[k.ID] = k
-			}
-			weightKey = findWeightKey(keys)
-			var err error
-			g, err = newPropsGraph(ctx)
-			return err
-		},
-		func(n *nodeElement) error {
-			if err := g.AddNode(n.ID); err != nil {
-				return fmt.Errorf("graphml: AddNode(%q): %w", n.ID, err)
-			}
-			for _, d := range n.Data {
-				// Reserved node-label key (#1793): the value is a JSON array of
-				// label strings; restore them via SetNodeLabel rather than
-				// decoding a property. Handled before the keyIndex lookup so it
-				// works even if a writer ever omits the <key> declaration.
-				if d.Key == labelsKeyID {
-					var labels []string
-					if err := json.Unmarshal([]byte(d.Value), &labels); err != nil {
-						return fmt.Errorf("graphml: node %q labels: %w", n.ID, err)
-					}
-					for _, lbl := range labels {
-						if err := g.SetNodeLabel(n.ID, lbl); err != nil {
-							return fmt.Errorf("graphml: node %q SetNodeLabel(%q): %w", n.ID, lbl, err)
-						}
-					}
-					continue
-				}
-				decl, ok := keyIndex[d.Key]
-				if !ok {
-					continue
-				}
-				// Skip the edge-weight key if it appears on a node.
-				if d.Key == weightKey {
-					continue
-				}
-				pv, err := deserialisePropertyValue(decl.AttrType, d.Value)
-				if err != nil {
-					return fmt.Errorf("graphml: node %q key %q: %w", n.ID, decl.AttrName, err)
-				}
-				if err := g.SetNodeProperty(n.ID, decl.AttrName, pv); err != nil {
-					return fmt.Errorf("graphml: SetNodeProperty(%q, %q): %w", n.ID, decl.AttrName, err)
-				}
-			}
-			return nil
-		},
-		func(e *edgeElement) error {
-			var w int64
-			for _, d := range e.Data {
-				if d.Key == weightKey && weightKey != "" {
-					v, err := strconv.ParseInt(d.Value, 10, 64)
-					if err != nil {
-						return fmt.Errorf("graphml: edge (%q,%q) weight %q: %w", e.Source, e.Target, d.Value, err)
-					}
-					w = v
-				}
-			}
-			if err := g.AddEdge(e.Source, e.Target, w); err != nil {
-				return fmt.Errorf("graphml: AddEdge(%q, %q): %w", e.Source, e.Target, err)
-			}
-			added++
-			return nil
-		},
-	)
-	return g, added, err
 }
 
 // newPropsGraph returns the empty graph [ReadWithPropsCappedCtx] fills:

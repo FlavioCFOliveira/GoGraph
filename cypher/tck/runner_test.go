@@ -662,7 +662,7 @@ import (
 //     VarLengthExpand) report only their own (RelVar, ToVar) additions
 //     from [LogicalPlan.Vars]; a non-recursive `child.Vars()` therefore
 //     missed leading-bound nodes (e.g. the NodeByLabelScan beneath a
-//     chain of Expands). [newOptionalInnerCtx] and the
+//     chain of Expands). The inner context of an OPTIONAL MATCH and the
 //     [matchPattern] boundVars seed now use the new [collectAllVars]
 //     helper that walks the whole plan subtree, so OPTIONAL MATCH and
 //     multi-pattern MATCH correctly classify the leading node of a
@@ -1093,9 +1093,7 @@ import (
 //     ([+-]Y+(-MM(-DD)?)?) and ParseLocalDateTime accepts a bare
 //     date with no T separator. fnDurationInSeconds /
 //     fnDurationInDays now go through elapsedSecsAndNanos, which
-//     returns (secs, nanos) without overflowing int64-nanos;
-//     the both-local date-bearing branch uses Julian-Day-Number
-//     arithmetic (julianDayGregorian) outside ±200 years.
+//     returns (secs, nanos) without overflowing int64-nanos.
 //     formatDuration decomposes (Seconds, Nanos) into H/M/S on
 //     the seconds axis directly so the toString of a ±10^9-year
 //     duration no longer saturates. Closes Temporal10 [9]

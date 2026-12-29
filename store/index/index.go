@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
@@ -35,7 +36,7 @@ const (
 // before the tree latches its leaf (§15.1, 3390 C8): one B+tree leaf block and
 // the undo tail of a WRITE record (§14.7 MaxWriteRecordBytes), or the single
 // leaf block of a PURGE record, plus the frame header.
-const recordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const recordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // No-flip obligation records (rmp #3739). An add over a bit or entry that is
 // already present changes no leaf, but its transaction logs an undo-only WRITE
@@ -75,6 +76,10 @@ var (
 	// and float elements compare equal across kinds while their encodings
 	// differ). The caller scans instead.
 	ErrUnsupportedSeek = errors.New("index: seek not supported by the index")
+	// ErrEntryUnsettled reports an entry a build ([Writer.Build]) found present and
+	// that the rollback of a transaction in flight may remove. Nothing was written;
+	// the build inserts it again once that transaction has ended.
+	ErrEntryUnsettled = errors.New("index: the entry may be removed by a transaction in flight")
 )
 
 // corrupt returns the corruption error of a structure check that failed in
@@ -160,10 +165,16 @@ type Config struct {
 // recheckSeam is the test seam of [Purger]'s re-check of no-flip records:
 // hook, when set, runs on the purge goroutine as a re-check starts and
 // returns a function run as it ends; rechecks counts the re-checks that
-// walked an entity and reads the undo records their walks read.
+// walked an entity and reads the undo records their walks read. head, when
+// set, runs on the purge goroutine when a walk has read the newest version of
+// entity id, under its stripe. ahead, when
+// set, stands for maxAhead (ahead.go).
 type recheckSeam struct {
 	hook            atomic.Pointer[func() func()]
+	head            atomic.Pointer[func(id uint64)]
 	rechecks, reads atomic.Uint64
+	looked          atomic.Uint64 // versions read by [Purger.lookOver] and [Purger.known]
+	ahead           atomic.Int64
 }
 
 // stripe is one entity-range mutex, padded to a cache line.
@@ -208,11 +219,12 @@ type Indexes struct {
 	cat   atomic.Pointer[catalog]
 
 	// seam observes and steers purge's re-check of no-flip records in tests
-	// (export_test.go); in production only its two counters move.
+	// (export_test.go), and the bound of what it keeps; in production only its
+	// counters move.
 	seam recheckSeam
 
-	tokCursors  sync.Pool // *TokenCursor
-	propCursors sync.Pool // *PropCursor
+	tokCursors  sync.Pool // *tokenScan
+	propCursors sync.Pool // *propScan
 	lookups     sync.Pool // *lookup
 	undone      sync.Pool // *undoneLog
 }
@@ -252,10 +264,22 @@ func New(ctx context.Context, cfg Config) (*Indexes, error) { //nolint:gocritic 
 	x.labels = TokenIndex{x: x, tree: lt, treeID: btree.TreeLabelIndex, entity: EntityNode}
 	x.types = TokenIndex{x: x, tree: rt, treeID: btree.TreeRelTypeIndex, entity: EntityRel}
 	x.cat.Store(&catalog{byTree: map[uint32]*PropIndex{}, byToken: [2]map[uint32][]*PropIndex{{}, {}}})
-	x.tokCursors.New = func() any { return new(TokenCursor) }
-	x.propCursors.New = func() any { return new(PropCursor) }
+	x.tokCursors.New = func() any { return new(tokenScan) }
+	x.propCursors.New = func() any { return new(propScan) }
 	x.lookups.New = func() any { return new(lookup) }
 	return x, nil
+}
+
+// errCursorClosed is the error of a closed [TokenCursor] or [PropCursor].
+var errCursorClosed = errors.New("index: cursor is closed")
+
+// readable returns why a cursor at s must not read on: ctx's error, or that the reader of s
+// has ended.
+func readable(ctx context.Context, s mvcc.Snapshot) error {
+	if s.Ended() {
+		return graph.ErrViewClosed
+	}
+	return ctx.Err()
 }
 
 // openSystemTree opens system tree id, creating it (one SMO record) the first
@@ -294,6 +318,19 @@ func (x *Indexes) Register(ctx context.Context, def PropDef) (*PropIndex, error)
 // register is [Indexes.Register]; a newly registered index starts populating
 // (populate.go) when populating is set.
 func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*PropIndex, error) {
+	if p, ok := x.Property(def.TreeID); ok && p.def == def {
+		return p, nil
+	}
+	t, err := x.OpenTree(ctx, def)
+	if err != nil {
+		return nil, err
+	}
+	return x.enrol(def, t, populating)
+}
+
+// OpenTree opens the tree of def and checks that it is one of a property index. It may wait for
+// page I/O, honouring ctx; [Indexes.EnrolPopulating] then registers the index without waiting.
+func (x *Indexes) OpenTree(ctx context.Context, def PropDef) (*btree.Tree, error) {
 	if !def.Entity.valid() || def.TreeID < btree.FirstUserTree || def.TreeID >= btree.MaxTrees {
 		return nil, fmt.Errorf("%w: property index %+v", ErrInvalidConfig, def)
 	}
@@ -304,6 +341,11 @@ func (x *Indexes) register(ctx context.Context, def PropDef, populating bool) (*
 	if t.Descriptor() != PropertyDescriptor() {
 		return nil, fmt.Errorf("%w: tree %d has shape %+v", ErrInvalidConfig, def.TreeID, t.Descriptor())
 	}
+	return t, nil
+}
+
+// enrol puts the index of def over its open tree t into the registry.
+func (x *Indexes) enrol(def PropDef, t *btree.Tree, populating bool) (*PropIndex, error) {
 	x.regMu.Lock()
 	defer x.regMu.Unlock()
 	old := x.cat.Load()
@@ -413,6 +455,11 @@ type Writer struct {
 	// CID is the write sequence of the current statement; every record an
 	// index write logs carries it.
 	CID uint32
+	// Build says that the writer adds the entries of a build: those of versions
+	// others wrote, which it does not claim. An insert then fails with
+	// [ErrEntryUnsettled] over an entry that the rollback of another transaction
+	// may still remove.
+	Build bool
 
 	credits wal.Credits
 	log     writeLog
@@ -431,6 +478,45 @@ func (w *Writer) begin(ctx context.Context, n int) error {
 		return fmt.Errorf("%w: an index write needs the transaction's undo handle", ErrInvalidConfig)
 	}
 	return w.Tx.Reserve(ctx, n)
+}
+
+// present ends an insert of entry (value, id) that found key in p's tree already.
+// The caller holds the stripe of id.
+//
+// A writer of a record version logs the no-flip record. A build has written no
+// version, so it owes none; but it must not take an entry for its own that will go.
+// While an index is built, the first entry of a value that committed data holds may
+// be that of a transaction in flight that wrote the value again, and its rollback
+// removes what it added ([Indexes.UndoInsert], rmp #4035). Such a transaction shows:
+// it writes the version before the entry, and its rollback removes the entry, under
+// this stripe, before the version. So when the newest version is nobody's in flight,
+// the entry stays for as long as a version needs it.
+//
+// An entry that is not there needs no such care: the build adds it, and only the rollback of
+// the build removes it. No older transaction can name it by the id of the tree, since that id
+// was not given out before the rollbacks of such transactions had ended
+// (store/record treerelease.go, rmp #4040).
+func (w *Writer) present(ctx context.Context, p *PropIndex, id uint64, key []byte) error {
+	if !w.Build {
+		return w.logNoFlipInsert(ctx, p.def.TreeID, key)
+	}
+	return p.settled(ctx, id)
+}
+
+// settled decides for a build whether an entry of entity id that is there stays there
+// ([Writer.present]); the caller holds the stripe of id.
+func (p *PropIndex) settled(ctx context.Context, id uint64) error {
+	h, err := p.x.header(ctx, p.def.Entity, id)
+	if err != nil || !h.Uncommitted() {
+		return err
+	}
+	switch st, _ := p.x.status.Resolve(h.Stamp); st {
+	case mvcc.StatusCommitted, mvcc.StatusAbsent:
+		return nil
+	case mvcc.StatusInvalid:
+		return corrupt("version stamped by a txid never minted")
+	}
+	return ErrEntryUnsettled
 }
 
 // takeCredits takes the record's WAL credits. The caller holds the stripes of

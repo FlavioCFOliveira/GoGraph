@@ -7,7 +7,7 @@
 //
 // A relationship's type is resolved per slot: a by-handle record is
 // authoritative for its slot, else the slot's label column, else the pair's
-// overflow list (lpg's slotCarriesTypeAsOf). The public pair-level read,
+// overflow list. The public pair-level read,
 // lpg.ReadView.EdgeLabels, returns only the column and overflow union, so a
 // relationship typed by handle alone — every relationship store/bulkimport and
 // store/txn create — was invisible to the pattern evaluator's type gate, and

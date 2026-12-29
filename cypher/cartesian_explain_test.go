@@ -15,6 +15,7 @@ import (
 )
 
 func TestDisconnectedMatchExplainCartesian_1807(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 

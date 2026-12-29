@@ -289,6 +289,9 @@ type DenseStore struct {
 	wal        *wal.Writer
 	weightCopy bool
 
+	// vis resolves the node version a writer's snapshot sees ([DenseStore.denseHere]).
+	vis *Visibility
+
 	// rolledBack holds, by undo stream, the transaction whose last relationship
 	// its rollback has dealt with ([RollbackRouter.dropUnusedSubtrees]). A stream
 	// has one transaction at a time; one that shares its place with another only
@@ -312,7 +315,12 @@ func NewDenseStore(cfg DenseStoreConfig) (*DenseStore, error) {
 	if sub.Descriptor() != btree.DenseDescriptor(wc) {
 		return nil, fmt.Errorf("%w: dense sub-tree shape does not match the weight option", ErrInvalidConfig)
 	}
+	vis, err := NewVisibility(VisibilityConfig{Status: cfg.Status, Undo: cfg.Undo, Nodes: cfg.Nodes})
+	if err != nil {
+		return nil, err
+	}
 	return &DenseStore{
+		vis:        vis,
 		forest:     cfg.Forest,
 		nodes:      cfg.Nodes,
 		undo:       cfg.Undo,
@@ -335,7 +343,8 @@ func (s *DenseStore) WeightCopy() bool { return s.weightCopy }
 // A DenseCursor is owned by one goroutine and is not safe for concurrent use.
 // Entry is valid until the next call to Next. Close must be called.
 type DenseCursor struct {
-	c          *btree.Cursor
+	c          btree.Cursor
+	open       bool // c is set and not closed
 	err        error
 	ent        DenseEntry
 	node       uint64
@@ -355,7 +364,7 @@ func (s *DenseStore) Seek(ctx context.Context, node uint64, t uint32, dir Direct
 		return DenseCursor{err: fmt.Errorf("%w: traversal direction %d", ErrInvalidNode, dir)}
 	}
 	tree := s.forest.Subtree(node)
-	return DenseCursor{c: tree.Seek(ctx, lo[:], hi[:]), node: node, dirs: allDirs, weightCopy: s.weightCopy}
+	return DenseCursor{c: *tree.Seek(ctx, lo[:], hi[:]), open: true, node: node, dirs: allDirs, weightCopy: s.weightCopy}
 }
 
 // SeekAll returns a cursor over node's entries of every type for traversal
@@ -371,7 +380,7 @@ func (s *DenseStore) SeekAll(ctx context.Context, node uint64, dir Direction) De
 		dirs |= 1 << d
 	}
 	tree := s.forest.Subtree(node)
-	return DenseCursor{c: tree.Seek(ctx, nil, nil), node: node, dirs: dirs, weightCopy: s.weightCopy}
+	return DenseCursor{c: *tree.Seek(ctx, nil, nil), open: true, node: node, dirs: dirs, weightCopy: s.weightCopy}
 }
 
 // SeekNbr returns a cursor over node's entries (t, d, nbr, *): the parallel
@@ -383,14 +392,14 @@ func (s *DenseStore) SeekNbr(ctx context.Context, node uint64, t uint32, d Dir, 
 	}
 	lo, hi := DenseNbrRange(t, d, nbr)
 	tree := s.forest.Subtree(node)
-	return DenseCursor{c: tree.Seek(ctx, lo[:], hi[:]), node: node, dirs: allDirs, weightCopy: s.weightCopy}
+	return DenseCursor{c: *tree.Seek(ctx, lo[:], hi[:]), open: true, node: node, dirs: allDirs, weightCopy: s.weightCopy}
 }
 
 // Next advances to the next entry and reports whether there is one. It
 // returns false at the end of the range or on an error (see Err). It
 // allocates nothing.
 func (c *DenseCursor) Next() bool {
-	if c.c == nil || c.err != nil {
+	if !c.open || c.err != nil {
 		return false
 	}
 	for c.c.Next() {
@@ -421,10 +430,8 @@ func (c *DenseCursor) Err() error { return c.err }
 // Close ends the iteration and releases the underlying tree cursor. The
 // cursor must not be used afterwards; Close is idempotent.
 func (c *DenseCursor) Close() {
-	if c.c != nil {
-		c.c.Close()
-		c.c = nil
-	}
+	c.c.Close()
+	c.open = false
 }
 
 // Get returns the newest version of node's entry k and true, or false when the

@@ -60,8 +60,7 @@ func newCountStoreEngine(t *testing.T) *cypher.Engine {
 // so the whole-graph count pushdown must walk instead.
 //
 // label is the label the uncommitted node carries, and it matters: a write under
-// the label being counted also makes lpg.Graph.LabelCountAsOf take its bitmap
-// arm, while a write elsewhere leaves it on the raw counter.
+// the label being counted changes that count, a write elsewhere does not.
 func countStoreOpenTx(t *testing.T, eng *cypher.Engine, label string) {
 	t.Helper()
 	tx, err := eng.BeginTx(context.Background())

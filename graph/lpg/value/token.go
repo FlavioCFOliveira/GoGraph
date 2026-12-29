@@ -49,3 +49,20 @@ func CheckToken(what, name string) error {
 func errTokenTooLong(what string, n int) error {
 	return fmt.Errorf("%w: %s is %d bytes, maximum %d", ErrTokenTooLong, what, n, MaxTokenLen)
 }
+
+// MaxNodeLabels is the largest number of labels of one node: the store keeps the
+// number in 16 bits.
+const MaxNodeLabels = 1<<16 - 1
+
+// ErrTooManyLabels is the sentinel every refusal of a node with more than
+// [MaxNodeLabels] labels wraps. The node keeps the labels it had.
+var ErrTooManyLabels = errors.New("too many labels")
+
+// CheckLabelCount returns an error that wraps [ErrTooManyLabels] when a node cannot
+// carry n labels.
+func CheckLabelCount(n int) error {
+	if n > MaxNodeLabels {
+		return fmt.Errorf("%w: a node would have %d, maximum %d", ErrTooManyLabels, n, MaxNodeLabels)
+	}
+	return nil
+}

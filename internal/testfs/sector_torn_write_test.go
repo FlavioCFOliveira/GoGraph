@@ -39,8 +39,8 @@ func TestFS_SectorTornPageWrite(t *testing.T) {
 			for i := range oldImg {
 				oldImg[i], newImg[i] = 0x55, 0xAA
 			}
-			pagefile.SetCRC(&oldImg, pageNo, pagefile.FileKindNodes)
-			pagefile.SetCRC(&newImg, pageNo, pagefile.FileKindNodes)
+			pagefile.SetCRC(&oldImg, pageNo, pagefile.FileKindNodes, 0)
+			pagefile.SetCRC(&newImg, pageNo, pagefile.FileKindNodes, 0)
 			off := int64(pageNo) * pagefile.PageSize
 			if _, err := f.WriteAt(oldImg[:], off); err != nil {
 				t.Fatal(err)
@@ -59,7 +59,7 @@ func TestFS_SectorTornPageWrite(t *testing.T) {
 			if !bytes.Equal(got[:cut], newImg[:cut]) || !bytes.Equal(got[cut:], oldImg[cut:]) {
 				t.Fatal("the page does not hold exactly the leading sectors of the new image over the old one")
 			}
-			if _, err := pagefile.VerifyCRC(&got, pageNo, pagefile.FileKindNodes); err == nil {
+			if _, err := pagefile.VerifyCRC(&got, pageNo, pagefile.FileKindNodes, 0); err == nil {
 				t.Fatal("a sector-torn page passes its checksum")
 			}
 		})

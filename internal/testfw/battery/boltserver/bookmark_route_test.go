@@ -227,7 +227,11 @@ func TestRoute(t *testing.T) {
 // bookmarkNumber parses the counter of a bookmark "FB:kXXXXXXXX".
 func bookmarkNumber(t *testing.T, bm string) uint64 {
 	t.Helper()
-	n, err := strconv.ParseUint(strings.TrimPrefix(bm, "FB:k"), 16, 64)
+	number := bm
+	if parts := strings.SplitN(bm, ":", 3); len(parts) == 3 { // the store and the instant follow
+		number = parts[0] + ":" + parts[1]
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(number, "FB:k"), 16, 64)
 	if err != nil || !strings.HasPrefix(bm, "FB:k") {
 		t.Fatalf("bookmark %q is not FB:k<hex>: %v", bm, err)
 	}

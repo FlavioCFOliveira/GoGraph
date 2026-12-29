@@ -4,7 +4,7 @@ package server
 // (#1502). The Bolt encode path is not part of the curated bench-history set,
 // so this benchmark isolates the chain that the seam fix targets: a real
 // `MATCH (n) RETURN n` query materialises NodeValues from storage through
-// cypher (upgradeNodeIDToValue → nodePropsToExprMap), the Bolt PULL path reads
+// cypher (upgradeNodeIDToValue), the Bolt PULL path reads
 // each row positionally via Result.ValueAt, and exprValueToPackstream encodes
 // every value into the wire map.
 //

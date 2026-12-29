@@ -28,6 +28,7 @@ type pagedRelCell struct {
 }
 
 func TestPagedRelProjection_3483(t *testing.T) {
+	t.Parallel()
 	eng := openPagedFilterEngine(t, []string{
 		`CREATE (:A {n: 1})-[:T {id: 7}]->(:B {n: 2}), (:A {n: 3})-[:U {w: 'x'}]->(:B {n: 4})`,
 	})

@@ -42,9 +42,9 @@ package cypher
 // D(label,relType,dir), so a reverse-INTRODUCING swap could be slower than the
 // written order and could not be faithfully costed. An OUT-ward swap instead
 // REMOVES the reverse overhead, so the modelled win was a lower bound on the real
-// win — no regression. The reverse-CSR build cost is O(V+E) but paid
-// unconditionally on every expand (csrPairFromGraph builds both directions), so it
-// cancels between the two anchors.
+// win — no regression. The engine these measurements were made on built both CSR
+// directions on every expand, so that O(V+E) cost cancelled between the two anchors;
+// the paged engine builds neither.
 //
 // #2142 made both lookups binary searches over a destination-ordered run, and that
 // is a change in KIND, not merely in magnitude. An unmodelled Θ(out-degree) term
@@ -68,29 +68,26 @@ package cypher
 //
 // A swap is admitted only when ALL hold. The node counts come from the query's
 // label resolver, read at the snapshot the build pinned
-// ([lpgLabelResolver.ResolveLabelCountPlan]); the degree cells and their dirty
-// flags come from the engine's live [count.Store], whose lock-free cell reads
-// are safe for concurrent use. No barrier is taken (a read takes none since rmp
-// #2344), so a commit can move a cell between two of these reads. That affects
-// the plan choice only, never the answer: the swap is result-identical
-// ([mirrorAnchorSite]).
+// ([lpgLabelResolver.ResolveLabelCountPlan]); the degrees come from the paged
+// store's durable relationship counters, read at the same snapshot
+// ([degreeCardinalityEstimate]). A counter that is not exact there declines. The
+// inputs affect the plan choice only, never the answer: the swap is
+// result-identical ([mirrorAnchorSite]).
 //
 //   - Directed: the written expand is DirIn (Incoming) or DirOut (Outgoing).
 //     Undirected (Both) is vetoed.
 //   - Exactly one relationship type: D is a per-type statistic; an any-type or
 //     multi-type expand has no single exact D cell → not a candidate.
-//   - Every cost input EstExact ∧ ¬dirty. Both node counts N(fromLabel),
-//     N(toLabel) (always exact), plus the two degree cells the direction needs:
-//     D(fromLabel,R,IN) and D(toLabel,R,OUT) for an OUT-ward swap, or
-//     D(fromLabel,R,OUT) and D(toLabel,R,IN) for an IN-ward one. A dirty D cell
-//     (a relabel dirties the IN family — count-store design §3.3.1) yields
-//     EstFallback, which the trustworthiness veto rejects. This is where the
-//     count-store's dirty-veto is first exercised.
+//   - Every cost input EstExact. Both node counts N(fromLabel), N(toLabel), plus
+//     the two degrees the direction needs: D(fromLabel,R,IN) and D(toLabel,R,OUT)
+//     for an OUT-ward swap, or D(fromLabel,R,OUT) and D(toLabel,R,IN) for an
+//     IN-ward one. A counter that is not exact at the snapshot yields
+//     EstFallback, which the trustworthiness veto rejects.
 //
 //     The IN-ward direction needs D(fromLabel,R,OUT) TWICE — as the written cost
 //     AND as the probe-depth input — so the same veto covers both; without an
-//     exact, non-dirty from-side out-degree the probe depth is unknown and the
-//     candidate is not costable at all.
+//     exact from-side out-degree the probe depth is unknown and the candidate is
+//     not costable at all.
 //   - Order-safe: SuppressReorder(spine) == false (§4), reusing the #2092
 //     predicate. Baked into the candidate set at parse time.
 //   - Strict cost win under the margin: modeledCost(anchor-B)·margin ≤
@@ -215,6 +212,9 @@ type anchorSite struct {
 	// [collectAnchorSwapCandidates] mints from the plan's namespace (rmp #2604).
 	// Empty only on a site no collector has seen, which is never mirrored.
 	mirrorFrom string
+	// end is set for a hop that ends at a bound node ([matchBoundEnd]), nil for a
+	// pattern that stands alone. scan is nil there when fromVar has no label.
+	end *boundEnd
 }
 
 // matchAnchorSite recognises the single-edge shape
@@ -241,9 +241,14 @@ type anchorSite struct {
 //     first and only hop);
 //   - the expand's child must be a bare single-label NodeByLabelScan of the
 //     expand's FromVar (a property/extra-label Selection below → decline).
+//
+// It also recognises a hop that ends at a bound node ([matchBoundEnd]).
 func matchAnchorSite(sel *ir.Selection) (anchorSite, bool) {
 	lp, ok := sel.PredicateExpr.(*ast.LabelPredicate)
-	if !ok || len(lp.Labels) != 1 {
+	if !ok {
+		return matchBoundEnd(sel)
+	}
+	if len(lp.Labels) != 1 {
 		return anchorSite{}, false
 	}
 	toVarExpr, ok := lp.Receiver.(*ast.Variable)
@@ -328,6 +333,9 @@ func reverseSingleEdgeDir(d ir.Direction) ir.Direction {
 // of the written query reads (it was anonymous) and the collector chose free of
 // the plan's namespace. TestReverseSingleEdge_Structural_AnonymousHead* pin it.
 func mirrorAnchorSite(s *anchorSite) ir.LogicalPlan {
+	if s.end != nil {
+		return mirrorBoundEnd(s)
+	}
 	from := s.mirrorFrom
 	if from == "" {
 		from = s.fromVar
@@ -341,15 +349,20 @@ func mirrorAnchorSite(s *anchorSite) ir.LogicalPlan {
 		from,
 		newScan,
 	)
+	return anchorLabelSelection(from, s.fromLabel, newExp)
+}
+
+// anchorLabelSelection returns child filtered by the label of the variable v.
+func anchorLabelSelection(v, label string, child ir.LogicalPlan) *ir.Selection {
 	lp := &ast.LabelPredicate{
-		Receiver: &ast.Variable{Name: from},
-		Labels:   []string{s.fromLabel},
+		Receiver: &ast.Variable{Name: v},
+		Labels:   []string{label},
 	}
 	// The rendering of a one-label predicate, in one concatenation: the builder
 	// LabelPredicate.String uses grows past its first buffer for a receiver as
 	// long as a minted `__anon_N`, which cost the anonymous spelling one more
 	// allocation per build than the named one (rmp #2604).
-	return ir.NewSelectionExpr("("+lp.Receiver.String()+":"+s.fromLabel+")", lp, newExp)
+	return ir.NewSelectionExpr("("+lp.Receiver.String()+":"+label+")", lp, child)
 }
 
 // collectAnchorSwapCandidates returns every structurally-qualifying,
@@ -508,17 +521,14 @@ func addProjectionAliases(p *ast.Projection, add func(*string)) {
 	}
 }
 
-// computeAnchorSwaps applies the live count-store cost gate to the memoised,
+// computeAnchorSwaps applies the cost gate over the store's counters to the memoised,
 // order-safe candidates and returns the set of Expand nodes whose pattern should
 // be re-rooted at build time. It returns nil when nothing qualifies.
 //
-// The gate (design §1, §2, §5.1): OUT-ward only (written direction Incoming),
-// every cost input EstExact ∧ ¬dirty (else the trustworthiness veto keeps the
-// written order), and a strict cost win under [anchorSwapMargin]. Node counts are
-// read through labelSrc at the snapshot the caller pinned; degree cells and their
-// dirty flags are read from the live count store with no barrier, so they need
-// not share that instant. A stale input can only change which result-identical
-// plan is chosen.
+// The gate (design §1, §2, §5.1): every cost input EstExact (else the
+// trustworthiness veto keeps the written order), and a strict cost win under
+// [anchorSwapMargin]. Node counts and degrees are read through labelSrc at the
+// snapshot the caller pinned.
 func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir.Expand]string {
 	if len(sites) == 0 {
 		return nil
@@ -530,9 +540,19 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 	}
 	cs := labelSrc
 	var swaps map[*ir.Expand]string
-	for _, s := range sites {
+	for i := range sites {
+		s := &sites[i]
 		if s.mirrorFrom == "" {
 			continue // never collected, so there is no name to mirror under
+		}
+		if s.end != nil {
+			if boundEndWins(s, labelSrc) {
+				if swaps == nil {
+					swaps = make(map[*ir.Expand]string, len(sites))
+				}
+				swaps[s.exp] = s.mirrorFrom
+			}
+			continue
 		}
 		nFrom := labelCardinalityEstimate(labelSrc, s.fromLabel)
 		nTo := labelCardinalityEstimate(labelSrc, s.toLabel)
@@ -545,8 +565,7 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			// walk D(to, R, OUT).
 			dFromIn := degreeCardinalityEstimate(cs, s.fromLabel, s.relType, count.In)
 			dToOut := degreeCardinalityEstimate(cs, s.toLabel, s.relType, count.Out)
-			// §1 trustworthiness veto: any non-exact / dirty input keeps written order.
-			// A relabel-dirtied D cell surfaces here as EstFallback and vetoes.
+			// §1 trustworthiness veto: any input that is not exact keeps written order.
 			if planStaysDefault(nFrom, nTo, dFromIn, dToOut) {
 				continue
 			}
@@ -567,7 +586,7 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			// The veto covers dFromOut, which this direction needs TWICE — for the
 			// written cost and as the probe-depth input. That is the extra
 			// trustworthiness condition the reverse-introducing direction requires:
-			// without an exact, non-dirty from-side out-degree the probe depth is
+			// without an exact from-side out-degree the probe depth is
 			// unknown and the candidate is not costable.
 			if planStaysDefault(nFrom, nTo, dFromOut, dToIn) {
 				continue

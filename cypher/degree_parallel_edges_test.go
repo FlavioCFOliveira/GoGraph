@@ -18,7 +18,7 @@ import (
 //
 // Root cause, for the reader who finds this test failing again: the adjacency
 // label column holds at most ONE label per (src, dst) pair, because
-// AdjList.SetEdgeLabelSlot scans for the first dst-matching slot and stops. The
+// the previous engine wrote it to the first dst-matching slot and stopped. The
 // authoritative per-edge type lives in the handle-keyed store that
 // CreateRelationship writes (SetEdgeLabelByHandle), which is what
 // Graph.slotCarriesType consults first.
@@ -44,6 +44,7 @@ func parallelFixture(t *testing.T, spec ...string) (*lpg.Graph[string, float64],
 // binds a relationship variable and therefore enumerates rather than taking any
 // degree shortcut.
 func TestDegreeRewrite_ParallelEdges_AgreeWithEnumeratingOracle(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		spec []string
@@ -95,6 +96,7 @@ func TestDegreeRewrite_ParallelEdges_AgreeWithEnumeratingOracle(t *testing.T) {
 // The untyped degree reads the adjacency column length, which counts slots and
 // so never had the collision.
 func TestDegreeRewrite_ParallelEdges_UntypedIsUnaffected(t *testing.T) {
+	t.Parallel()
 	_, eng := parallelFixture(t, "K", "M", "K", "M")
 	if got := degreeRun(t, eng, "MATCH (a:P {id: 0}) RETURN COUNT { (a)-->() }"); got[0] != "4\x1f" {
 		t.Errorf("COUNT { (a)-->() } = %v, want 4", got)
@@ -106,6 +108,7 @@ func TestDegreeRewrite_ParallelEdges_UntypedIsUnaffected(t *testing.T) {
 // counting, never about WHICH edges count. A cap above the true count must give
 // the true count.
 func TestDegreeRewrite_ParallelEdges_BoundedAndUnboundedAgree(t *testing.T) {
+	t.Parallel()
 	_, eng := parallelFixture(t, "K", "K", "K", "M")
 
 	// The bounded walk is reached through a comparison against a literal; the
@@ -137,6 +140,7 @@ func TestDegreeRewrite_ParallelEdges_BoundedAndUnboundedAgree(t *testing.T) {
 // SemiApply carrying its own Selection — which is why only an expression-position
 // case can catch this.
 func TestExistsSubquery_HonoursInlineWhere(t *testing.T) {
+	t.Parallel()
 	eng := NewEngine(degreeFixture(t, 60))
 
 	// n1's only :K edge lands on n2, and n2 does not carry :Q. Established

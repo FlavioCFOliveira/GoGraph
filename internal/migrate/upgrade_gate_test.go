@@ -9,8 +9,8 @@ package migrate_test
 // TestMigrateUpgradeGate: every legacy fixture is refused by
 // store.OpenPagedCtx with ErrLegacyFormat before its migration, the directory
 // byte-identical afterwards; it then migrates and matches its model modulo
-// ids (D550) with multi-typed relationships split (D551). A legacy WAL without
-// a control file and a version-1 control file are refused the same way.
+// ids (D550) with multi-typed relationships split (D551). A version-1 control file
+// is refused the same way; WAL segments without a control file are damage.
 //
 // TestPagedOpenRefusesUnknownVersions: a paged store whose WAL control file or
 // data-file header carries a version this build does not know is refused with
@@ -66,7 +66,8 @@ func openLegacyRefused(t *testing.T, dir string, wantVersion uint16) {
 func controlPath(dir string) string { return wal.ControlPath(filepath.Join(dir, paged.WALFileName)) }
 
 // restampControl rewrites the version of the WAL control file of dir and its
-// CRC32C (store/wal control layout: version at 4, CRC of bytes 0–55 at 56).
+// CRC32C (store/wal control layout: version at 4, CRC in the last 4 bytes of a 256-byte
+// file, of bytes 0–55 at 56 in a 64-byte one).
 func restampControl(t *testing.T, dir string, v uint16) {
 	t.Helper()
 	p := controlPath(dir)
@@ -75,7 +76,11 @@ func restampControl(t *testing.T, dir string, v uint16) {
 		t.Fatal(err)
 	}
 	binary.LittleEndian.PutUint16(b[4:6], v)
-	binary.LittleEndian.PutUint32(b[56:60], crc32.Checksum(b[0:56], crc32.MakeTable(crc32.Castagnoli)))
+	crcAt := 56
+	if len(b) == 256 {
+		crcAt = 252
+	}
+	binary.LittleEndian.PutUint32(b[crcAt:crcAt+4], crc32.Checksum(b[0:crcAt], crc32.MakeTable(crc32.Castagnoli)))
 	if err := os.WriteFile(p, b, 0o600); err != nil { //nolint:gosec // G703: a fixture file under t.TempDir
 		t.Fatal(err)
 	}
@@ -127,7 +132,14 @@ func TestMigrateUpgradeGate(t *testing.T) {
 		if err := os.Remove(controlPath(dir)); err != nil {
 			t.Fatal(err)
 		}
-		openLegacyRefused(t, dir, 0)
+		// The segments hold data of a committed store, whichever engine wrote it:
+		// damage, not a store to migrate (rmp #3995).
+		before := treeDigest(t, dir)
+		_, err := store.OpenPagedCtx(context.Background(), dir, gateOpts(), pagedOptions())
+		if !errors.Is(err, store.ErrCorruption) || errors.Is(err, store.ErrLegacyFormat) {
+			t.Fatalf("open: %v, want store.ErrCorruption", err)
+		}
+		assertSameTree(t, "the store after the refused open", dir, before)
 	})
 }
 
@@ -151,13 +163,11 @@ func TestPagedOpenRefusesUnknownVersions(t *testing.T) {
 		patch func(t *testing.T, dir string)
 		want  error
 	}{
-		{"WAL control version 4", func(t *testing.T, dir string) { restampControl(t, dir, wal.ControlVersionPaged+1) }, wal.ErrControlCorrupt},
-		{"WAL control version 65535", func(t *testing.T, dir string) { restampControl(t, dir, 0xffff) }, wal.ErrControlCorrupt},
-		{"data-file format major 2", func(t *testing.T, dir string) { restampHeader(t, dir, 36, 2) }, pagefile.ErrFormat},
-		// Format 1.1 (packed chains, task 3524) is the newest minor; 1.0 is
-		// accepted only when every data file carries it.
-		{"data-file format minor 2", func(t *testing.T, dir string) { restampHeader(t, dir, 38, pagefile.FormatMinor+1) }, pagefile.ErrFormat},
-		{"data-file format minor 0 in one file", func(t *testing.T, dir string) { restampHeader(t, dir, 38, pagefile.FormatMinorWholeChains) }, pagefile.ErrFormat},
+		{"a newer WAL control version", func(t *testing.T, dir string) { restampControl(t, dir, wal.ControlVersionPaged+1) }, pagefile.ErrFormat},
+		{"WAL control version 65535", func(t *testing.T, dir string) { restampControl(t, dir, 0xffff) }, pagefile.ErrFormat},
+		{"data-file format major 3", func(t *testing.T, dir string) { restampHeader(t, dir, 36, pagefile.FormatMajor+1) }, pagefile.ErrFormat},
+		// Every development revision of 2.0 reads only its own.
+		{"another data-file revision", func(t *testing.T, dir string) { restampHeader(t, dir, 38, pagefile.FormatMinor+1) }, pagefile.ErrFormat},
 	}
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
@@ -195,7 +205,7 @@ func restampHeader(t *testing.T, dir string, off int, v uint16) {
 		t.Fatal(err)
 	}
 	binary.LittleEndian.PutUint16(page[off:off+2], v)
-	pagefile.SetCRC(&page, 0, pagefile.FileKindNodes)
+	pagefile.SetCRC(&page, 0, pagefile.FileKindNodes, 0)
 	if _, err := f.WriteAt(page[:], 0); err != nil {
 		t.Fatal(err)
 	}

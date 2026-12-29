@@ -44,7 +44,7 @@ package cypher_test
 //
 // # The fix, and what it must not silence
 //
-// Result.rollbackUnderBarrier drops the counter set alongside the effects it
+// The rollback drops the counter set alongside the effects it
 // undoes, so the report and the graph agree by construction. The controls at the
 // end are what keeps this honest: a SUCCEEDING write must still report its
 // effects, a read must still report nil, and the statement AFTER a failure must
@@ -69,8 +69,8 @@ const failedCountersSeed = `CREATE (a:FC {key:'a'}), (b:FC {key:'b'})`
 
 // failingWriteCase is one statement that must fail, with the effects the
 // pre-#2823 engine reported for it. preFix is not asserted — it is the record of
-// what the defect looked like, so a reader can reproduce it by reverting the one
-// line in rollbackUnderBarrier.
+// what the defect looked like, so a reader can reproduce it by keeping the
+// counters of a statement that is rolled back.
 type failingWriteCase struct {
 	name    string
 	query   string

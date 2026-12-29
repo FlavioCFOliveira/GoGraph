@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,12 +27,16 @@ func TestAnchorPaths(t *testing.T) {
 		{"key that reads a variable", `(x {k: b.k})-->(b)`, `(b)<--(x {k: b.k})`},
 		{"range predicate", `(x)-->(b) WHERE x.k > 1`, `(b)<--(x)`},
 		{"key of another node", `(x)-->(b) WHERE b.k = 1`, `(b)<--(x)`},
+		{"named path", `p = (x)-[r:A]->()<-[:B]-(b)`, `p = (b)-[:B]->()<-[r:A]-(x)`},
+		{"named path of an anonymous node", `p = (:L)-->(b)`, `p = (b)<--(m0:L)`},
 		{"first node twice", `(x)-->(b)-->(x)`, `(b)<--(x), (b)-->(x)`},
 
 		{"first node bound", `(b)-->(x)-->(c)`, ""},
 		{"no bound node", `(x)-->(y)`, ""},
 		{"one node", `(x)`, ""},
-		{"named path", `p = (x)-->(b)`, ""},
+		{"named path bound before its end", `p = (x)-->(b)-->(y)`, ""},
+		{"named path of variable length", `p = (x)-[*1..2]->(b)`, ""},
+		{"named path with a constant key", `p = (x {k: 1})-->(b)`, ""},
 		{"named variable length", `(x)-[r*1..2]->(b)`, ""},
 		{"shortest path", `p = shortestPath((x)-[*]->(b))`, ""},
 		{"constant key in the map", `(x {k: 1})-->(b)`, ""},
@@ -47,12 +52,15 @@ func TestAnchorPaths(t *testing.T) {
 			m := q.(*ast.SingleQuery).ReadingClauses[0].(*ast.Match)
 			written := m.Pattern.String()
 			minted := 0
-			got := anchorPaths(m.Pattern, wherePredicate(m.Where),
+			got, reversed := anchorPaths(m.Pattern, wherePredicate(m.Where),
 				func(v string) bool { return v == "b" || v == "c" },
 				func() string { minted++; return "m" + strconv.Itoa(minted-1) })
 			want := c.want
 			if want == "" {
 				want = written
+			}
+			if back := strings.HasPrefix(c.want, "p = "); back != slices.Equal(reversed, []string{"p"}) {
+				t.Errorf("reversed paths %v", reversed)
 			}
 			// The empty brackets of a bare relationship are left out of the table.
 			if text := bare.Replace(got.String()); text != bare.Replace(want) {
@@ -79,6 +87,7 @@ func TestAnchorPaths_PlansPerRow(t *testing.T) {
 		{"second path of an OPTIONAL MATCH", `MATCH (b:L) OPTIONAL MATCH (b)-->(y), (x)-->(y) RETURN x`, 0},
 		{"EXISTS of a pattern", `MATCH (b:L) WHERE EXISTS { (x)-[:A]->(b) } RETURN b`, 0},
 		{"EXISTS of a body", `MATCH (b:L) WHERE EXISTS { MATCH (b)-->(y) MATCH (x)-[:A]->(y) RETURN x } RETURN b`, 0},
+		{"named path of an OPTIONAL MATCH", `MATCH (b:L) OPTIONAL MATCH p = (x)<-[:A]-(y)<-[:B]-(b) RETURN p`, 0},
 		{"pattern comprehension", `MATCH (b:L) RETURN [(x)-[:A]->(b) | x.k] AS l`, 0},
 		{"MATCH", `MATCH (b:L) MATCH (x)-[:A]->(b) RETURN x`, 1},
 		{"MATCH after an EXISTS", `MATCH (b:L) WHERE EXISTS { (x)-[:A]->(b) } MATCH (x)-[:A]->(b) RETURN x`, 1},

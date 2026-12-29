@@ -19,6 +19,8 @@ package mvcc
 import (
 	"errors"
 	"fmt"
+	"math"
+	"sync/atomic"
 )
 
 // ErrInvalidStamp reports a record stamp that names a transaction id the
@@ -34,7 +36,7 @@ const AllOwnWrites = ^uint32(0)
 // Snapshot is what a reader of paged records reads at: its snapshot, its own
 // transaction and the write sequence it captured (gap analysis §13.7).
 //
-// Snapshot is a plain value and safe for concurrent use.
+// Snapshot is a plain value, comparable with ==, and safe for concurrent use.
 type Snapshot struct {
 	// StartTS is the visible frontier the reader started at ([Clock.ReadTS]).
 	StartTS uint64
@@ -48,13 +50,27 @@ type Snapshot struct {
 	// slot is the horizon slot of the reader plus one, 0 when the snapshot
 	// names no reader ([Snapshot.WithSlot]).
 	slot uint32
+	// end is set when the reader has ended, nil when the snapshot is bound to none
+	// ([Snapshot.WithEnd]).
+	end *atomic.Bool
 }
+
+// WithEnd returns s bound to a reader that sets end when it ends. From then on nothing
+// holds back what the snapshot reads, so a read path refuses it ([Snapshot.Ended]).
+func (s Snapshot) WithEnd(end *atomic.Bool) Snapshot {
+	s.end = end
+	return s
+}
+
+// Ended reports whether the reader s is bound to has ended; false for a snapshot bound to
+// none. One atomic load.
+func (s Snapshot) Ended() bool { return s.end != nil && s.end.Load() }
 
 // WithSlot returns s bound to the reader registered in horizon slot slot, so a
 // read path can tell, when a check fails, whether that reader was revoked
-// ([Horizon.SnapshotRevoked]). A slot outside the horizon returns s unbound.
+// ([Horizon.SnapshotRevoked]). A number that is no slot returns s unbound.
 func (s Snapshot) WithSlot(slot int) Snapshot {
-	if slot < 0 || slot >= horizonSlots {
+	if slot < 0 || slot >= math.MaxUint32 {
 		s.slot = 0
 		return s
 	}

@@ -16,6 +16,9 @@
 //   - busy: an Out or In started while an iteration is open yields nothing,
 //     the open iteration still yields all its arcs, and Err then reports
 //     search.ErrSourceBusy;
+//   - kept: a sequence that is kept while Out and In are called for other nodes,
+//     or ranged over twice, yields the arcs of its own node, with Err nil;
+//     ranged over while an iteration is open it yields nothing, as in busy;
 //   - break-reset: an iteration broken early, then a new one over the same
 //     node, yields every arc, and a new iteration resets Err;
 //   - cancel (Caps.Cancel): an iteration under a cancelled context ends with
@@ -24,7 +27,7 @@
 //     iteration ends with an error wrapping mvcc.ErrSnapshotTooOld.
 //
 // [Asserting] wraps any source: it records protocol misuse (an iteration
-// started while one is open, a stale sequence ranged after a newer call),
+// started while one is open),
 // counts Out and In calls and the arcs yielded, and can cancel a context after
 // k arcs, for bounded-cancellation harnesses.
 //

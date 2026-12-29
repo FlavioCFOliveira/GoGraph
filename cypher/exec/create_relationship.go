@@ -322,10 +322,13 @@ func lpgPropToExprBinding(pv lpg.PropertyValue) (expr.Value, bool) {
 		}
 	case lpg.PropList:
 		if elems, ok := pv.List(); ok {
-			lv := make(expr.ListValue, 0, len(elems))
-			for _, el := range elems {
+			lv := make(expr.ListValue, len(elems))
+			for i, el := range elems {
+				// An element without a Cypher value (time, bytes) reads as null,
+				// as everywhere else; leaving it out would shorten the list.
+				lv[i] = expr.Null
 				if v, ok2 := lpgPropToExprBinding(el); ok2 {
-					lv = append(lv, v)
+					lv[i] = v
 				}
 			}
 			return lv, true

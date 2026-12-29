@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"errors"
-	"iter"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/csr"
@@ -455,13 +454,7 @@ func bibfsExpandSource[W any](ctx context.Context, s AdjacencySource[W], out boo
 	newDepth := same.depth + 1
 	same.next = same.next[:0]
 	for _, n := range same.front {
-		var seq iter.Seq[Arc[W]]
-		if out {
-			seq = s.Out(ctx, n)
-		} else {
-			seq = s.In(ctx, n)
-		}
-		for a := range seq {
+		for a := range (nodeArcs[W]{s: s, ctx: ctx, node: n, in: !out}).each {
 			nb := a.To
 			if _, seen := same.reached[nb]; seen {
 				continue

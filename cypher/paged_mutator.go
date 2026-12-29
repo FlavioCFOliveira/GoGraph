@@ -69,6 +69,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -221,6 +222,9 @@ type pagedStmtSource struct {
 	// ([pagedStmtSource.deletedRel]).
 	startCID uint32
 	ownRels  map[uint64]expr.RelationshipValue // guarded by mu
+	// first is the first part of a `CALL { … } IN TRANSACTIONS` statement, whose
+	// rows this batch reads; nil otherwise.
+	first *firstPart
 }
 
 // exec.PagedSource contract.
@@ -230,7 +234,7 @@ var _ exec.PagedSource = (*pagedStmtSource)(nil)
 func (s *pagedStmtSource) init(tx *paged.Tx[string, float64]) {
 	s.v, s.tx = tx.View(), tx
 	s.dirty.Store(false)
-	s.startCID, s.ownRels = tx.CID(), nil
+	s.startCID, s.ownRels, s.first = tx.CID(), nil, nil
 }
 
 // wrote records that the statement wrote since the last snapshot it handed
@@ -270,32 +274,15 @@ func (s *pagedStmtSource) PagedReadFailed(err error) { s.v.PagedReadFailed(err) 
 func (s *pagedStmtSource) Err() error { return s.v.Err() }
 
 // pagedTxState is the part of a paged write transaction's state that spans its
-// statements: what the commit-time constraint checks need, and the effects to
-// publish once it commits.
+// statements.
 //
 // It is owned by the transaction's goroutine and not safe for concurrent use.
 type pagedTxState struct {
-	// conGen is the constraint catalogue generation when the transaction
-	// started; a constraint added later is re-checked against the entities the
-	// transaction wrote ([pagedCommitChecks]).
-	conGen uint64
-	// nodes and rels are the entities the transaction created or whose labels
-	// or properties it wrote, possibly repeated; the commit-time checks sort
-	// and deduplicate them.
-	nodes []uint64
-	rels  []uint64
 	// ops counts the transaction's writes in the granularity of a
 	// store/txn op — a node or relationship created or deleted, and each
 	// label or property written or removed — for the store's per-transaction
 	// op cap ([pagedCheckTxnOps]).
 	ops int
-}
-
-// reset prepares s for a new transaction started at catalogue generation gen.
-func (s *pagedTxState) reset(gen uint64) {
-	s.conGen = gen
-	s.nodes, s.rels = s.nodes[:0], s.rels[:0]
-	s.ops = 0
 }
 
 // pagedConstraintNames resolves the token ids a paged constraint violation
@@ -390,7 +377,6 @@ func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, flo
 	a := &pagedMutatorAdapter{eng: e, pg: pg, tx: tx, ctx: ctx}
 	a.src.init(tx)
 	if st == nil {
-		a.stStore.reset(pg.Constraints().Generation())
 		st = &a.stStore
 	}
 	a.st = st
@@ -463,30 +449,13 @@ func (a *pagedMutatorAdapter) readFail(err error) {
 // value is read again when it is observed (rmp #3222, #3878).
 func (a *pagedMutatorAdapter) changedNode(id uint64) {
 	a.written.addNode(id)
-	a.touchNode(id)
+	a.src.wrote()
 }
 
 // changedRel is changedNode for a relationship.
 func (a *pagedMutatorAdapter) changedRel(id uint64) {
 	a.written.addRel(id)
-	a.touchRel(id)
-}
-
-// touchNode records a write to node id: the statement's next snapshot sees it, and
-// the commit-time checks consider the node.
-func (a *pagedMutatorAdapter) touchNode(id uint64) {
 	a.src.wrote()
-	if n := len(a.st.nodes); n == 0 || a.st.nodes[n-1] != id {
-		a.st.nodes = append(a.st.nodes, id)
-	}
-}
-
-// touchRel records a write to relationship id (see touchNode).
-func (a *pagedMutatorAdapter) touchRel(id uint64) {
-	a.src.wrote()
-	if n := len(a.st.rels); n == 0 || a.st.rels[n-1] != id {
-		a.st.rels = append(a.st.rels, id)
-	}
 }
 
 // Effect counters (#2212): each attempt counts on its own adapter, so an
@@ -604,11 +573,10 @@ func (a *pagedMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
 
 // ─── node reads (every own write visible) ──────────────────────────────────
 
-// nodeExists reports whether node id exists as the transaction sees it.
+// nodeExists reports whether node id exists as the transaction sees it. It
+// reads the node's slot, never its body (kernel.Kernel.NodeExists).
 func (a *pagedMutatorAdapter) nodeExists(id uint64) (bool, error) {
-	nc := a.kernel().NodeCursor()
-	defer nc.Close()
-	ok, err := nc.Single(a.ctx, a.tx.Snapshot(), id)
+	ok, err := a.kernel().NodeExists(a.ctx, a.tx.Snapshot(), id)
 	if err != nil {
 		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
@@ -797,7 +765,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		a.minted.add(n, id)
 		a.counters.NodesCreated++
 		a.st.ops++
-		a.touchNode(id)
+		a.src.wrote()
 		return graph.NodeID(id), nil
 	}
 	id, created, err := a.tx.MergeNode(a.ctx, n)
@@ -807,7 +775,7 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	if created {
 		a.counters.NodesCreated++
 		a.st.ops++
-		a.touchNode(id)
+		a.src.wrote()
 	}
 	return graph.NodeID(id), nil
 }
@@ -855,17 +823,34 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 	a.minted.add(key, id)
 	a.counters.NodesCreated++
 	a.st.ops += 1 + len(labels) + len(props)
-	for i, l := range labels {
-		if !slices.Contains(labels[:i], l) {
-			a.countLabelAdded()
-		}
+	for range distinctNames(labels) {
+		a.countLabelAdded()
 	}
 	for range props {
 		a.countPropertySet()
 	}
-	a.touchNode(id)
+	a.src.wrote()
 	a.recordStatsCreate(id, props)
 	return graph.NodeID(id), nil
+}
+
+// distinctNames returns how many different names there are.
+func distinctNames(names []string) int {
+	const few = 12 // up to here a scan costs less than a map
+	if len(names) > few {
+		set := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			set[name] = struct{}{}
+		}
+		return len(set)
+	}
+	n := 0
+	for i, name := range names {
+		if !slices.Contains(names[:i], name) {
+			n++
+		}
+	}
+	return n
 }
 
 // addNodeSequential is AddNodeWith's route for a key that is not a fresh
@@ -916,6 +901,35 @@ func (a *pagedMutatorAdapter) SetNodeLabel(n, label string) error {
 	return nil
 }
 
+// SetNodeLabels implements [exec.ListWriter]; see SetNodeLabel.
+func (a *pagedMutatorAdapter) SetNodeLabels(n string, labels []string) error {
+	for _, l := range labels {
+		if err := lpg.CheckToken("node label", l); err != nil {
+			return err
+		}
+	}
+	id, err := a.ensureNode(n)
+	if err != nil {
+		return err
+	}
+	added, err := a.tx.AddLabels(a.ctx, id, labels)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	if added == 0 {
+		return nil
+	}
+	for range added {
+		a.countLabelAdded()
+	}
+	a.st.ops += added
+	a.changedNode(id)
+	return nil
+}
+
 // RemoveNodeLabel implements [exec.GraphMutator]. During a DELETE's teardown
 // (counting suppressed) it writes nothing: the node's delete stamp, written
 // next by RemoveNode, retires its labels with it.
@@ -942,6 +956,35 @@ func (a *pagedMutatorAdapter) RemoveNodeLabel(n, label string) error {
 		a.st.ops++
 		a.changedNode(id)
 	}
+	return nil
+}
+
+// RemoveNodeLabels implements [exec.ListWriter]; see RemoveNodeLabel.
+func (a *pagedMutatorAdapter) RemoveNodeLabels(n string, labels []string) error {
+	for _, l := range labels {
+		if err := lpg.CheckToken("node label", l); err != nil {
+			return err
+		}
+	}
+	if a.countingOff {
+		return nil
+	}
+	id, ok, err := a.nodeOf(n)
+	if err != nil || !ok {
+		return err
+	}
+	removed, err := a.tx.RemoveLabels(a.ctx, id, labels)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil || removed == 0 {
+		return err
+	}
+	for range removed {
+		a.countLabelRemoved()
+	}
+	a.st.ops += removed
+	a.changedNode(id)
 	return nil
 }
 
@@ -1003,9 +1046,156 @@ func (a *pagedMutatorAdapter) SetNodeProperty(n, key string, value lpg.PropertyV
 	return nil
 }
 
+// UniqueProperties implements [exec.ListWriter]. Without a UNIQUE constraint it is one
+// atomic load.
+func (a *pagedMutatorAdapter) UniqueProperties(labels []string) (keys []string, err error) {
+	c := a.pg.Components().Constraints
+	if !c.AnyUnique() {
+		return nil, nil
+	}
+	ts := a.pg.Tokens()
+	var of []*pagedindex.Constraint
+	if labels == nil {
+		of = c.Since(0, nil)
+	}
+	for _, l := range labels {
+		tok, found, err := ts.Lookup(a.ctx, record.TokenLabel, l)
+		if err != nil {
+			return nil, fmt.Errorf("cypher: label token of %q: %w", l, err)
+		}
+		if found { // else no constraint names it
+			of = append(of, c.For(pagedindex.EntityNode, tok)...)
+		}
+	}
+	for _, k := range of {
+		if k.Index == nil {
+			continue // not UNIQUE
+		}
+		key, named, err := ts.Resolve(a.ctx, record.TokenPropKey, k.PropKey)
+		if err != nil {
+			return nil, fmt.Errorf("cypher: property key token %d: %w", k.PropKey, err)
+		}
+		if named {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+// EditNodeProperties implements [exec.ListWriter]; see SetNodeProperty and DelNodeProperty.
+func (a *pagedMutatorAdapter) EditNodeProperties(n string, e *exec.PropsEdit) error {
+	if err := checkEditKeys("node property key", e); err != nil {
+		return err
+	}
+	var id uint64
+	var err error
+	if len(e.Set) > 0 {
+		if id, err = a.ensureNode(n); err != nil {
+			return err
+		}
+	} else {
+		var ok bool
+		if id, ok, err = a.nodeOf(n); err != nil || !ok {
+			return err
+		}
+	}
+	stats := a.editStats(id, e)
+	had, removed, err := a.tx.EditNodeProperties(a.ctx, id, a.storageEdit(e))
+	clear(a.pprops)
+	if errors.Is(err, paged.ErrNodeDeleted) {
+		return nil
+	}
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	if a.countEdit(e, had, removed) {
+		a.changedNode(id)
+	}
+	for i := range stats {
+		a.recordStatsWrite(stats[i].st, id, stats[i].hadPrev)
+	}
+	return nil
+}
+
+// statsWrite is one write a statistic tracks: hadPrev says that a value went.
+type statsWrite struct {
+	st      pagedStatsTarget
+	hadPrev bool
+}
+
+// editStats returns the writes of e to node id that a statistic tracks. It is called
+// before them: whether a value goes is read from the node as it is.
+func (a *pagedMutatorAdapter) editStats(id uint64, e *exec.PropsEdit) (writes []statsWrite) {
+	if c := a.eng.statsCollector.Load(); c == nil || !c.Tracking() {
+		return nil
+	}
+	set := make(map[string]struct{}, len(e.Set))
+	add := func(key string, isSet bool) {
+		if st, tracked := a.statsTarget(key); tracked {
+			if had := a.hadValue(st, id); had || isSet {
+				writes = append(writes, statsWrite{st, had})
+			}
+		}
+	}
+	for i := range e.Set {
+		if _, twice := set[e.Set[i].Key]; !twice {
+			set[e.Set[i].Key] = struct{}{}
+			add(e.Set[i].Key, true)
+		}
+	}
+	gone := e.Remove
+	if e.Replace {
+		_, props, _, err := a.nodeState(id, false, true)
+		a.readFail(err)
+		gone = slices.Collect(maps.Keys(props))
+	}
+	for _, key := range gone {
+		if _, ok := set[key]; !ok {
+			add(key, false)
+		}
+	}
+	return writes
+}
+
+// checkEditKeys is [lpg.CheckToken] for every key of e.
+func checkEditKeys(what string, e *exec.PropsEdit) error {
+	for i := range e.Set {
+		if err := lpg.CheckToken(what, e.Set[i].Key); err != nil {
+			return err
+		}
+	}
+	for _, key := range e.Remove {
+		if err := lpg.CheckToken(what, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storageEdit returns e for the store. Its properties are in the buffer of a.
+func (a *pagedMutatorAdapter) storageEdit(e *exec.PropsEdit) paged.PropEdit {
+	return paged.PropEdit{Set: a.storageProps(e.Set), Remove: e.Remove, Replace: e.Replace}
+}
+
+// countEdit counts the effects of e, and reports whether it had one: had of the properties
+// it set had a value before, and removed are gone.
+func (a *pagedMutatorAdapter) countEdit(e *exec.PropsEdit, had, removed int) bool {
+	if e.Replace && e.CountReplaced {
+		removed += had
+	}
+	a.st.ops += len(e.Set) + removed
+	for range e.Set {
+		a.countPropertySet()
+	}
+	for range removed {
+		a.countPropertyRemoved()
+	}
+	return len(e.Set)+removed > 0
+}
+
 // DelNodeProperty implements [exec.GraphMutator]. A NOT NULL constraint is not
 // checked here: it holds on the transaction's final state, checked at commit
-// ([pagedCommitChecks] over the touched nodes), so a later clause of the same
+// (paged.Tx.CommitTS), so a later clause of the same
 // transaction may still remove the constrained label or set the property again
 // (REMOVE n.email REMOVE n:Acct). During a DELETE's teardown it writes nothing
 // (see RemoveNodeLabel).
@@ -1039,16 +1229,6 @@ func (a *pagedMutatorAdapter) DelNodeProperty(n, key string) error {
 }
 
 // ─── constraints at the write ───────────────────────────────────────────────
-
-// pagedInsertUnique is the UNIQUE insert of tx ([paged.Tx.InsertUnique]),
-// a violation rendered as the engine's constraint error. A conflict with a
-// transaction still in flight is returned as it is (retriable).
-func pagedInsertUnique(ctx context.Context, tx *paged.Tx[string, float64], k *pagedindex.Constraint, v lpg.PropertyValue, id uint64, names pagedConstraintNames) error {
-	if err := tx.InsertUnique(ctx, k, v, id); err != nil {
-		return exec.FromPagedConstraintError(err, names)
-	}
-	return nil
-}
 
 // ─── relationship reads ─────────────────────────────────────────────────────
 
@@ -1407,7 +1587,7 @@ func (a *pagedMutatorAdapter) AddEdgeTypedWith(src, dst string, w float64, relTy
 	for range props {
 		a.countPropertySet()
 	}
-	a.touchRel(id)
+	a.src.wrote()
 	a.lastRel.id, a.lastRel.typ, a.lastRel.ok = id, relType, true
 	return graph.NodeID(s), graph.NodeID(d), id, nil
 }
@@ -1596,6 +1776,22 @@ func (a *pagedMutatorAdapter) delRelProp(id uint64, key string) error {
 // SetEdgePropertyByHandle implements [exec.GraphMutator].
 func (a *pagedMutatorAdapter) SetEdgePropertyByHandle(_, _ string, handle uint64, key string, value lpg.PropertyValue) error {
 	return a.setRelProp(handle, key, value)
+}
+
+// EditEdgePropertiesByHandle implements [exec.ListWriter]; see setRelProp and delRelProp.
+func (a *pagedMutatorAdapter) EditEdgePropertiesByHandle(_, _ string, handle uint64, e *exec.PropsEdit) error {
+	if err := checkEditKeys("edge property key", e); err != nil {
+		return err
+	}
+	had, removed, err := a.tx.EditRelProperties(a.ctx, handle, a.storageEdit(e))
+	clear(a.pprops)
+	if err != nil {
+		return exec.FromPagedConstraintError(err, a.names())
+	}
+	if a.countEdit(e, had, removed) {
+		a.changedRel(handle)
+	}
+	return nil
 }
 
 // DelEdgePropertyByHandle implements [exec.GraphMutator].

@@ -4,6 +4,13 @@ This document specifies the on-disk format of a GoGraph write-ahead log (WAL).
 All integers are little-endian. The design and its rationale are in
 `docs/design-wal-v2.md`.
 
+Two families of logs exist. The **legacy** family (frame versions 1 to 4) belongs to
+the snapshot + WAL stores of released versions; `cmd/gograph-migrate` reads it. The
+**paged** family (frame version 6, control file version 4, segment header version 3)
+belongs to the paged storage engine; `docs/storage-format-v1.md` specifies its control
+file (§3.4), its frame and records (§14) and the end of its log (§14.8). The sections
+below describe the legacy family, except where they name the other one.
+
 ## Store layout
 
 A store's log lives next to its base path `walPath` (`dir/wal` in a store
@@ -22,7 +29,7 @@ frames, and the first writable open migrates it.
 
 ## Frames
 
-Each frame is a header followed by `length` payload bytes. Four versions exist.
+Each frame is a header followed by `length` payload bytes. Four legacy versions exist.
 
 ### Versions 4 (written), 3 and 2 (read only)
 
@@ -105,7 +112,7 @@ Each segment starts with a 32-byte header:
 | Offset | Field | Size |
 |---|---|---|
 | 0 | magic `GGWS` | 4 |
-| 4 | version `2` | 2 |
+| 4 | version `2`, or `3` in the paged family | 2 |
 | 6 | header length `32` | 2 |
 | 8 | storeID | 8 |
 | 16 | segNo | 8 |
@@ -141,6 +148,10 @@ Reading starts at the first frame of the segment that holds OR. For every frame:
 
 A torn frame is benign only at the end of the last segment holding frames;
 elsewhere it is `ErrTornSegment`.
+
+A log of the paged family ends differently: what follows the last valid frame is a clean
+end, a tail that no fsync covered (`ErrTornFrame`, with `Log.Discarded`), or damage of
+durable bytes (`*LogDamageError`). The rules are in `docs/storage-format-v1.md` §14.8.
 
 ## Control records
 

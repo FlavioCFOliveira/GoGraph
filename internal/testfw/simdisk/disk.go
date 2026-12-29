@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	pathpkg "path"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -29,8 +29,8 @@ var ErrFault = errors.New("simdisk: injected disk fault")
 // Disk is an in-memory filesystem with a POSIX crash model and seed-driven
 // fault injection. Files live entirely in memory; each file carries a live
 // image (what the process reads) and a durable image (what survives a power
-// loss), every not-yet-durable directory-entry mutation is kept in one ordered
-// undo log, and a per-sector fault bitmap plus a per-Sync fault probability
+// loss), the changes of names that are not durable are kept apart (names.go),
+// and a per-sector fault bitmap plus a per-Sync fault probability
 // reproduce torn writes and failed flushes. The package documentation lists the
 // guarantees and the fidelity limits of the model.
 //
@@ -46,16 +46,11 @@ var ErrFault = errors.New("simdisk: injected disk fault")
 // interleaving, because they draw nothing from the seed.
 type Disk struct {
 	files map[string]*simFile
+	ticks uint64 // drives the times and numbers of files (identity.go)
 	seed  *source
-	// dirs tracks the dirent durability of DIRECTORIES that were published by
-	// a directory rename (the snapshot publish renames a whole staging
-	// directory onto the live name). The value is whether the directory's own
-	// name in its parent is durable; a directory absent from this map is
-	// implicitly durable (it came into being under a file that was written
-	// there, never via MkdirAll or a
-	// publish rename). A [Disk.Crash] drops every directory whose dirent is
-	// not yet durable, taking its entire subtree with it.
-	dirs map[string]bool
+	// dirs holds every directory by its path. A directory exists once MkdirAll or a rename made
+	// it, or once a file was made in it; one of the last kind is durable at once (names.go).
+	dirs map[string]*directory
 	// dirSyncFault / parentDirSyncFault are the two ONE-SHOT arms of the SAME
 	// primitive — a directory fsync that fails — and they differ only in the KEY
 	// each is matched against. dirSyncFault is keyed on the directory being
@@ -74,7 +69,11 @@ type Disk struct {
 	// is nonetheless the stronger statement — "every fsync of this directory
 	// fails" — and it therefore also fires for a ParentDirSync whose parent is
 	// that directory, because that call IS an fsync of it.
-	dirSyncFault       dirSyncArm
+	dirSyncFault dirSyncArm
+	// dirFaultLoses is [Disk.SetDirSyncFaultLoses].
+	dirFaultLoses bool
+	// syncFaultPath is the arm of [Disk.ArmSyncFaultForPath].
+	syncFaultPath      string
 	parentDirSyncFault dirSyncArm
 	// dirSyncFaults counts how many times a directory-fsync fault actually FIRED,
 	// through EITHER entry point — they are one primitive, so they share one
@@ -160,40 +159,18 @@ type Disk struct {
 	// of the OTHER branch of the crash-window non-determinism a rename has: see
 	// [Disk.ArmRenameWritebackForPath].
 	renameWritebackArmed bool
-	// direntUndos is the ONE ORDERED log of directory-entry mutations whose
-	// effect is not yet on stable storage, newest last. It holds renames (rmp
-	// #2514) and unlinks (rmp #2536) TOGETHER, and that is the load-bearing part
-	// of its design: both are metadata mutations of the same directories, a
-	// journalling filesystem commits metadata in ORDER, and therefore an unlink
-	// issued after a rename cannot be durable while that rename is not. One log
-	// with ONE durable-prefix draw is the only shape that guarantees it. Two
-	// independent logs with two draws would let a crash keep an unlink while
-	// rolling back a rename issued before it — an interleaving no filesystem can
-	// produce, which is exactly the class of outcome this model exists to
-	// eliminate.
-	//
-	// Each record carries what is needed to reverse its operation, including the
-	// dirent durability the affected names carried at the instant of the
-	// operation, so [Disk.Crash] can put the filesystem back exactly as it
-	// was — and so that a name that was never durable is NOT resurrected,
-	// because losing it is legal precisely when it had never been
-	// crash-survivable.
-	//
-	// A record leaves the log when its effect becomes durable (a
-	// [Disk.DirSync] of the affected parent directory) or when a later
-	// operation makes its undo inapplicable (see
-	// [Disk.pinDirentUndosLocked]). Both drop the record AND every record
-	// before it, which is what keeps the surviving log a SUFFIX of the mutation
-	// history, and both APPLY the durability the drop declares (see
-	// [Disk.hardenDurableDirentLocked]) rather than only forgetting the
-	// record.
-	direntUndos []direntUndo
-	// direntSeed is the deterministic sub-stream the crash-outcome choice draws
-	// from. It is derived from the disk seed's VALUE (xor direntCrashSeedMix),
-	// so the choice is a pure function of the
-	// disk seed and replays bit-for-bit — while drawing NOTHING from d.seed, so
-	// turning the model on never perturbs the reproducible torn-write/Sync fault
-	// stream that every other arm here is careful to leave alone.
+	// names holds the changes of names that are not durable yet, oldest first (names.go).
+	names []*nameOp
+	// roots are the directories "." and "/".
+	roots map[string]*directory
+	// lostRenames are the renames that a failed fsync dropped (names.go).
+	lostRenames []*nameOp
+	// outcomes are the things a power failure may leave (outcomes.go).
+	outcomes outcomeSet
+	// freed holds blocks of removed files, for [OutcomeStaleBlocks].
+	freed [][]byte
+	// direntSeed draws which changes of names a host crash keeps. It is derived from the seed of
+	// the disk and separate from d.seed, so it does not move the stream of faults.
 	direntSeed *source
 	// renameRollbackPath / renameRevokePath are the DESTINATION paths of the two
 	// crash-outcome arms that pin a rename's crash outcome instead of letting
@@ -468,20 +445,13 @@ func (d *Disk) ArmSyncGateAt(at int64) *SyncGate {
 // simFile is the in-memory backing store for one path. data holds the file
 // bytes; faulted marks, per sector index, whether writes into that sector are
 // corrupted.
-//
-// direntDurable models POSIX directory-entry durability: it is the in-memory
-// analogue of whether the name->inode link of this path is on stable storage.
-// A create or rename links a name with direntDurable=false; only a
-// [Disk.DirSync] of the containing directory (the fsync(2)-on-a-directory
-// primitive the snapshot/csrfile publish protocol relies on) flips it true. A
-// [Disk.Crash] drops every dirent that is not yet durable, exactly as a
-// real crash within the kernel writeback window loses a rename whose parent
-// directory was never fsync'd. The file's DATA durability is modelled
-// separately by the per-Sync fault and the torn-write sector bitmap; this flag
-// is only about the name's link surviving a crash.
+// The name of a file is no part of it: names belong to directories (names.go).
 type simFile struct {
-	faulted map[int]bool
-	data    []byte
+	// allocated is the end of the space that [FileHandle.Preallocate] took for the file; it
+	// counts against the capacity of the disk until the file is truncated.
+	allocated int64
+	faulted   map[int]bool
+	data      []byte
 	// durableData is the EXPLICIT durable image, materialised lazily and nil in
 	// the common case. While it is nil the durable image is data[:durableLen] —
 	// the O(1) watermark representation that costs an append-only writer such as
@@ -506,14 +476,25 @@ type simFile struct {
 	// the next successful Sync. See [simFile.truncatePendingTo].
 	truncPending   bool
 	truncPendingTo int64
-	// writebackLost records that an fsync on this file FAILED. Once set, the
-	// durable prefix can never advance again: see [FileHandle.Sync].
-	writebackLost bool
+	// lost holds the pages that a failed fsync marked clean without writing them
+	// (disk_lost.go).
+	lost          map[int64]struct{}
 	tornTailSet   bool
 	tornTailStart int64
 	tornTailKeep  int64
 	tornTailEnd   int64
-	direntDurable bool
+	// dirty has a bit for each sector written since the last fsync, older what such a sector
+	// held in between, and begun says that an fsync was in flight when its process died
+	// (outcomes.go). syncing counts the fsyncs in flight.
+	dirty   []uint64
+	older   map[int64]*versions
+	begun   bool
+	syncing int
+
+	// The identity of the file (wal.IdentityFS). mod advances with every change of the
+	// content; durableMod is what a host crash leaves of it.
+	ino, birth      uint64
+	mod, durableMod time.Time
 }
 
 // durableSize returns the length of this file's durable image — the number of
@@ -611,6 +592,11 @@ func (f *simFile) truncatePendingTo(size int64) {
 	f.preserveDurableBelow(size)
 	f.truncPending = true
 	f.truncPendingTo = size
+	f.dropLostAbove(size)
+	for s := (size + sectorSize - 1) / sectorSize; s < int64(len(f.dirty))*64; s++ {
+		f.dirty[s/64] &^= 1 << (s % 64)
+		delete(f.older, s)
+	}
 }
 
 // applyDurableTruncate shortens the durable image to size. It is called when a
@@ -641,6 +627,7 @@ func (f *simFile) applyDurableTruncate(size int64) {
 // out of order, and an earlier, smaller round completing last must not un-harden
 // what a later one already made durable.
 func (f *simFile) markSyncedTo(n int64) {
+	f.durableMod = f.mod
 	// A successful fsync flushes metadata, so it is what makes a pending
 	// truncation durable. Applied FIRST, so the watermark logic below sees the
 	// shortened image (#2542).
@@ -654,6 +641,8 @@ func (f *simFile) markSyncedTo(n int64) {
 	if n < 0 {
 		n = 0
 	}
+	f.clean(0, n)
+	f.begun = false
 	if n <= f.durableSize() {
 		// The fsync covered a prefix already deemed durable. It still REFRESHES
 		// that prefix's content — a durable byte rewritten in place and then
@@ -680,6 +669,9 @@ func (f *simFile) markSyncedTo(n int64) {
 // [FileHandle.Truncate] does clear marks for vanished sectors is a separate,
 // pre-existing modelling choice — audit finding F13.)
 func (f *simFile) revertToDurable() int64 {
+	f.lost, f.dirty, f.older = nil, nil, nil
+	f.begun, f.syncing = false, 0
+	f.mod = f.durableMod
 	img := f.durableImage()
 	buf := make([]byte, len(img))
 	copy(buf, img)
@@ -708,6 +700,7 @@ func (f *simFile) revertToDurable() int64 {
 
 	discarded := int64(len(f.data)) - int64(len(buf))
 	f.data = buf
+	f.allocated = 0
 	f.durableData = nil
 	f.durableLen = int64(len(buf))
 	// A truncation that never reached stable storage did not happen (#2542).
@@ -748,176 +741,6 @@ func fillGarbage(dst []byte, off int64) {
 // crash has to adjudicate.
 const direntCrashSeedMix uint64 = 0x2514_A70D_5E11_C0DE
 
-// direntUndoKind identifies which operation a [direntUndo] reverses. The two
-// kinds share one log and one durable-prefix draw (see the direntUndos field
-// docs on [Disk]) and differ only in how a record is undone and in how it is
-// recognised as durable.
-type direntUndoKind uint8
-
-const (
-	// direntUndoRename reverses a [Disk.Rename]; the payload is rec.rename.
-	direntUndoRename direntUndoKind = iota
-	// direntUndoUnlink reverses a [Disk.Remove] or [Disk.RemoveAll]; the
-	// payload is rec.unlink.
-	direntUndoUnlink
-)
-
-// direntUndo is one entry of the shared ordered undo log: a directory-entry
-// mutation whose effect has not yet reached stable storage, tagged with the kind
-// of operation that produced it.
-//
-// The two payloads are held inline rather than behind a pointer or an interface:
-// the log is bounded by the number of metadata operations inside one crash
-// window (single digits in every scenario the harness drives), so the untaken
-// payload costs nothing that matters, and keeping the concrete types visible
-// keeps each one's own documentation and undo function where they belong.
-type direntUndo struct {
-	rename renameUndo
-	unlink unlinkUndo
-	kind   direntUndoKind
-}
-
-// pinsRollback reports whether an arm has pinned this record to the rolled-back
-// branch, which lowers the durable-prefix boundary to it (see
-// [Disk.rollbackDirentUndosLocked]).
-func (u *direntUndo) pinsRollback() bool {
-	if u.kind == direntUndoUnlink {
-		return u.unlink.forceRestore
-	}
-	return u.rename.forceRollback
-}
-
-// unlinkUndo is one removal whose unlink has not yet reached stable storage,
-// recorded so [Disk.Crash] can put the removed name — or the whole removed
-// subtree — back.
-//
-// It exists because unlink(2) and rmdir(2) mutate a DIRECTORY, which puts them in
-// the same durability class as the create and the rename this model already
-// treats carefully. Neither POSIX nor the Linux man pages address removal
-// durability directly; the applicable rule is the general one in Linux
-// fsync(2) — an fsync of a file "does not necessarily ensure that the entry in
-// the directory containing the file has also reached disk" — strengthened by
-// POSIX Issue 8 XBD §3.368, which states that "an operation that modifies a
-// directory is considered to be a write operation, and a directory's entries are
-// considered to be the data read or written", bringing directory-entry changes,
-// removals included, formally inside synchronized I/O. Two reference
-// implementations treat a deletion as a durability event outright: RocksDB gives
-// it its own reason code (DirFsyncOptions::FsyncReason::kFileDeleted, and
-// PosixDirectory::FsyncWithDirOptions really does fsync the directory for it,
-// even on btrfs where it elides the fsync for a newly synced file), and SQLite
-// makes a deletion the commit point itself (atomiccommit.html §3.11: deleting the
-// rollback journal "is the instant where the transaction commits", with §9.3
-// flagging that assumption as load-bearing). ALICE decomposes unlink into
-// "delete dir entry + truncate if last link", so a removal is not even atomic in
-// its default persistence model.
-//
-// Unlike a rename, a removal has NO illegal crash outcome: the name is either
-// still there or gone, and both are states a filesystem produces. That is why
-// there is no unlink counterpart to [Disk.ArmRenameRevokeBothForPath].
-type unlinkUndo struct {
-	// path is the name the caller removed. For [Disk.RemoveAll] it is the root
-	// of the removed subtree.
-	path string
-	// files / dirs are the file and directory-durability entries the removal
-	// deleted, captured before the deletion. The *simFile values are shared, not
-	// cloned — an undo restores NAMES, and the inode a name points at is the same
-	// object either way — which is also why no separate dirent-durability field
-	// is needed for the files: each simFile carries its own, so restoring the
-	// object restores the durability the name had at the instant of the unlink.
-	files map[string]*simFile
-	dirs  map[string]bool
-	// prunedDirs holds the directory-durability entries the removal deleted
-	// because unlinking this name emptied the directory that held it (see
-	// [Disk.pruneGhostDirEntriesLocked]). Restoring the removal puts a name
-	// back INTO that directory, so the entry is put back to describe it again,
-	// with its original value. It is nil in the common case, where the directory
-	// still holds other names. This is the record [Disk.Remove] discarded
-	// until rmp #2536, when it had no undo record to put it on.
-	//
-	// Stated precisely, because the obvious justification for it is no longer
-	// true: restoring the entry is NOT what keeps the crash from losing less than
-	// a real one, and it is not observable in any post-crash state. Measured over
-	// 96 seeds, for this record and for [renameUndo.prunedDirs] alike, suppressing
-	// the restore leaves the durable image identical. The reason is that every
-	// record which leaves the undo log now has its durability APPLIED
-	// ([Disk.dropDirentUndoPrefixLocked]), so "a non-durable directory entry
-	// with no live record behind it" — the state whose restore would have
-	// mattered — is unreachable by construction. It is kept because the undo pass
-	// walks the log backwards over LIVE state ([Disk.undoRenameLocked] re-reads
-	// the current subtree), so an intermediate state that misdescribed a
-	// directory's durability would be a trap for the next record's undo.
-	prunedDirs map[string]bool
-	// subtree distinguishes a [Disk.RemoveAll] from a [Disk.Remove]. It is
-	// carried for diagnostics and for the shape observables; the undo itself is
-	// the same map restore either way.
-	subtree bool
-	// forceRestore pins this record's outcome to the restored branch instead of
-	// letting the seed choose ([Disk.ArmRemoveRollbackForPath]).
-	forceRestore bool
-}
-
-// renameUndo is one rename whose new directory entry is not yet durable,
-// recorded so [Disk.Crash] can put the filesystem back the way it was before
-// that rename.
-//
-// It exists because a crash immediately after rename(2) has exactly TWO legal
-// outcomes — the new name is there, or the OLD name is still there — and the
-// second one cannot be produced by revoking the new dirent alone: the old name
-// was deleted when the rename was applied, so without a record of it the crash
-// loses both names, which no filesystem does (rmp #2514).
-//
-// The undo restores names, never data. A rolled-back rename leaves the file's
-// bytes exactly as they are: the inode is the same object either way, and what
-// reached stable storage inside it is governed by the per-Sync fault and the
-// torn-write sector bitmap, not by which name points at it.
-type renameUndo struct {
-	// oldPath / newPath are the rename's source and destination.
-	oldPath string
-	newPath string
-	// replacedFiles / replacedDirs are the destination entries this rename
-	// unlinked by replacing them (rename(2) replaces an existing destination).
-	// Rolling the rename back must put them back, because the rename that
-	// removed them never happened. Both are nil when the destination was empty,
-	// which is the common case in the publish protocol.
-	replacedFiles map[string]*simFile
-	replacedDirs  map[string]bool
-	// oldDurable is the dirent durability the SOURCE name carried at the instant
-	// of the rename. Restoring it — rather than restoring the name as durable —
-	// is what keeps the "both names lost" outcome available in the one case
-	// where it IS legal: a source whose own name had never been fsync'd was
-	// never crash-survivable, so the ordinary revoke pass drops it again.
-	oldDurable bool
-	// oldDirTracked reports whether d.dirs held an entry for oldPath before the
-	// rename. A directory absent from d.dirs is implicitly durable, so restoring
-	// "absent" and restoring "false" are different states and must not be
-	// conflated.
-	oldDirTracked bool
-	// prunedDirs holds the directory-durability entries this rename deleted
-	// because moving the name emptied the directory that held it (see
-	// [Disk.pruneGhostDirEntriesLocked]). Rolling the rename back puts a name
-	// back INTO that directory, so the entry is put back to describe it again,
-	// with its original value. It is nil in the common case, where the directory
-	// still holds other names.
-	//
-	// Its original justification — that without the restore a host crash would
-	// keep a subtree whose own name never reached stable storage — was measured
-	// FALSE once pinning became coherent, and the reasoning is set out in full on
-	// [unlinkUndo.prunedDirs]: the restore changes no post-crash state, and the
-	// field is kept only because the undo pass walks the log backwards over live
-	// state, so an intermediate entry that misdescribed a directory's durability
-	// would be a trap for the next record's undo.
-	prunedDirs map[string]bool
-	// dirRename distinguishes a whole-subtree rename from a single-file one.
-	dirRename bool
-	// forceRollback pins this record's outcome to the rolled-back branch instead
-	// of letting the seed choose ([Disk.ArmRenameRollbackForPath]).
-	forceRollback bool
-	// revokeBoth additionally suppresses the restore of the old name, producing
-	// the physically IMPOSSIBLE outcome on purpose
-	// ([Disk.ArmRenameRevokeBothForPath]).
-	revokeBoth bool
-}
-
 // NewDisk returns an empty in-memory filesystem. faultRate is the
 // probability (clamped to [0,1]) that any individual Sync fails with
 // [ErrFault] and that a freshly written sector is marked faulted. seed drives
@@ -932,16 +755,19 @@ func NewDisk(seed uint64, faultRate float64) *Disk {
 	if faultRate > 1 {
 		faultRate = 1
 	}
+	roots := map[string]*directory{".": {disk: map[string]entry{}}, "/": {disk: map[string]entry{}}}
 	return &Disk{
 		files:            make(map[string]*simFile),
 		faultRate:        faultRate,
 		seed:             newSource(seed),
-		dirs:             make(map[string]bool),
+		roots:            roots,
+		dirs:             maps.Clone(roots),
 		removeHitsByPath: make(map[string]int64),
 		// Derived sub-stream for the dirent crash-outcome choice: a pure
 		// function of the same seed value, drawn independently of the fault
 		// stream (see the direntSeed field docs).
 		direntSeed: newSource(seed ^ direntCrashSeedMix),
+		outcomes:   newOutcomes(seed),
 	}
 }
 
@@ -1150,10 +976,13 @@ func (d *Disk) SyncCount() int64 {
 func (d *Disk) totalBytesLocked() int64 {
 	var total int64
 	for _, f := range d.files {
-		total += int64(len(f.data))
+		total += f.held()
 	}
 	return total
 }
+
+// held returns the space the file takes from the disk.
+func (f *simFile) held() int64 { return max(int64(len(f.data)), f.allocated) }
 
 // enospc builds the ENOSPC [os.PathError] the eager and delayed paths return.
 // It matches the shape internal/testfs uses, so both errors.Is(err,
@@ -1199,21 +1028,18 @@ func (d *Disk) OpenFile(path string, flag int) (*FileHandle, error) {
 		if flag&os.O_CREATE == 0 {
 			return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
 		}
-		// A freshly linked name's dirent is not yet durable: it survives a
-		// crash only after a DirSync of its parent directory. The exception is
-		// a root-level file (parent ".") such as the WAL: those are governed by
-		// the long-standing data-durability model (per-Sync fault), not the
-		// dirent model the snapshot/csrfile publish protocol exercises, so they
-		// are treated as durably linked on creation (see [isRootLevel]).
-		f = &simFile{faulted: make(map[int]bool), direntDurable: isRootLevel(path)}
-		d.pinRemovedAncestorsLocked(path)
+		f = d.newFileLocked()
+		in := d.dirLocked(pathpkg.Dir(path))
 		d.files[path] = f
+		// A name at the root is durable at once (see [isRootLevel]).
+		d.changeNamesLocked(&nameOp{kind: nameMade, changes: []nameChange{{in, pathpkg.Base(path), entry{file: f}}}}, isRootLevel(path))
 	}
 	if flag&os.O_TRUNC != 0 {
 		// Visible at once, durable only at the next successful fsync — the same
 		// rule the other two truncation sites take (#2542).
 		f.truncatePendingTo(0)
 		f.data = f.data[:0]
+		f.mod = d.tickLocked()
 		f.faulted = make(map[int]bool)
 	}
 	h := &FileHandle{
@@ -1227,385 +1053,6 @@ func (d *Disk) OpenFile(path string, flag int) (*FileHandle, error) {
 		h.pos = int64(len(f.data))
 	}
 	return h, nil
-}
-
-// Rename atomically moves oldPath to newPath, replacing any existing
-// destination. It handles both a single file (oldPath is a file key) and a
-// directory (oldPath has child keys prefixed oldPath+"/"): the snapshot
-// publish protocol renames a whole staging directory onto the live name, so a
-// directory rename must move every child key, re-rooting its prefix. The moved
-// dirent(s) become NOT durable — only a [Disk.DirSync] of the new parent
-// makes the new name crash-survivable — which is what lets the simulator crash
-// in the publish window between the rename and the parent-dir fsync. It returns
-// an error wrapping fs.ErrNotExist when the source is absent.
-//
-// # Crash outcome
-//
-// A rename whose new name is not yet durable is recorded in an undo log (see
-// [renameUndo]) so that a [Disk.Crash] lands on one of the TWO outcomes a
-// real filesystem can produce — the new name, or the old name — rather than on
-// the impossible third one of losing both. Which of the two a given crash
-// selects is chosen deterministically from the seed unless an arm pins it
-// ([Disk.ArmRenameWritebackForPath], [Disk.ArmRenameRollbackForPath],
-// [Disk.ArmRenameRevokeBothForPath]).
-func (d *Disk) Rename(oldPath, newPath string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// One-shot injected failure of the rename(2) call itself (see
-	// [Disk.ArmRenameFaultForPath]). It fires before the source is looked up,
-	// so it models the syscall failing rather than a missing source.
-	if d.renameFaultArmed && d.renameFaultPath == newPath {
-		d.renameFaultArmed = false
-		d.renameFaultPath = ""
-		d.renameFaults++
-		return ErrFault
-	}
-	// One-shot selection of the "this rename reached stable storage" branch of
-	// the crash window (see [Disk.ArmRenameWritebackForPath]).
-	durable := isRootLevel(newPath)
-	if d.renameWritebackArmed && d.renameWritebackPath == newPath {
-		d.renameWritebackArmed = false
-		d.renameWritebackPath = ""
-		d.renameWritebacks++
-		durable = true
-	}
-	// One-shot pinning of the OTHER legal branch, and of the deliberately
-	// illegal one. Both are consumed here even when the rename turns out to be
-	// durable (and therefore records nothing), so an arm is one-shot in the same
-	// sense as every other arm on this disk.
-	rec := renameUndo{oldPath: oldPath, newPath: newPath}
-	if d.renameRollbackArmed && d.renameRollbackPath == newPath {
-		d.renameRollbackArmed = false
-		d.renameRollbackPath = ""
-		d.renameRollbacks++
-		rec.forceRollback = true
-	}
-	if d.renameRevokeArmed && d.renameRevokePath == newPath {
-		d.renameRevokeArmed = false
-		d.renameRevokePath = ""
-		d.renameRevokes++
-		rec.forceRollback = true
-		rec.revokeBoth = true
-	}
-	// pin marks the records this rename invalidates. A rename consumes BOTH
-	// names, so any pending record that created either of them — or an ancestor
-	// of them — can no longer be rolled back without resurrecting a path this
-	// call has just moved away; those records, and every record before them, go
-	// into the durable prefix. It runs only once the rename is known to succeed:
-	// a call that returns an error moved nothing and must therefore make nothing
-	// durable.
-	pin := func() {
-		d.pinDirentUndosLocked(oldPath)
-		d.pinDirentUndosLocked(newPath)
-	}
-
-	if f, ok := d.files[oldPath]; ok {
-		// Single-file rename: replace any destination, link the new name with
-		// a not-yet-durable dirent (unless root-level — see [isRootLevel] and
-		// the rationale in OpenFile — so the WAL's own renames stay governed by
-		// the data-durability model, not the dirent model).
-		pin()
-		delete(d.files, oldPath)
-		if prev, replaced := d.files[newPath]; replaced {
-			rec.replacedFiles = map[string]*simFile{newPath: prev}
-		}
-		rec.oldDurable = f.direntDurable
-		f.direntDurable = durable
-		d.files[newPath] = f
-		// Moving the last name out of a directory published by rename empties
-		// that directory, so its own entry must go with it or it becomes the
-		// ghost of rmp #2538 — measured destroying a fully durable file at this
-		// exact site. It runs AFTER the destination is installed, so a
-		// same-directory rename (every rename the engine actually issues:
-		// path+".tmp" -> path) leaves the directory populated and prunes nothing.
-		rec.prunedDirs = d.pruneGhostDirEntriesLocked(oldPath)
-		if durable {
-			// This rename's dirent is already on stable storage, so by journal
-			// order every pending mutation before it is too.
-			d.pinAllDirentUndosLocked()
-		} else {
-			d.direntUndos = append(d.direntUndos, direntUndo{kind: direntUndoRename, rename: rec})
-		}
-		return nil
-	}
-
-	// Directory rename: move every child key under oldPath/ to newPath/,
-	// preserving each child's own dirent durability — children travel inside
-	// the moved directory inode, so a prior DirSync(oldPath) that made them
-	// durable still holds. What is NOT yet durable is the directory's own name
-	// in its parent: tracked in d.dirs, set false here and made durable only
-	// by a later ParentDirSync(newPath). A crash before that parent fsync
-	// drops the whole subtree (the rename is lost), exactly the window the
-	// publish protocol's post-rename parent fsync closes.
-	prefix := oldPath + "/"
-	moved := make(map[string]*simFile)
-	for p, f := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			moved[newPath+"/"+p[len(prefix):]] = f
-		}
-	}
-	if len(moved) == 0 {
-		return &fs.PathError{Op: "rename", Path: oldPath, Err: fs.ErrNotExist}
-	}
-	// Directory entries nested inside the moved tree travel with it and keep
-	// their own dirent durability, for the same reason the child files do: their
-	// names live inside the moved inode, which this rename does not touch. They
-	// are collected before anything is mutated, so a rename that returns an
-	// error still moves nothing. Re-rooting them is also what makes the forward
-	// rename symmetric with [Disk.undoRenameLocked], which already re-roots
-	// them on the way back, and it stops the source path from keeping an entry
-	// whose subtree has left (see [Disk.removeSubtreeLocked]).
-	var movedDirs map[string]bool
-	for dp, dur := range d.dirs {
-		if strings.HasPrefix(dp, prefix) {
-			if movedDirs == nil {
-				movedDirs = make(map[string]bool)
-			}
-			movedDirs[newPath+"/"+dp[len(prefix):]] = dur
-		}
-	}
-	rec.dirRename = true
-	pin()
-	// Capture the destination subtree BEFORE replace semantics drop it, so a
-	// rolled-back rename can put it back.
-	rec.replacedFiles, rec.replacedDirs = d.captureSubtreeLocked(newPath)
-	// Drop any pre-existing destination subtree (replace semantics): both its
-	// file keys and its directory-durability entries, since replacing a
-	// directory unlinks the names inside it too.
-	d.removeSubtreeLocked(newPath)
-	rec.oldDurable, rec.oldDirTracked = d.dirs[oldPath]
-	delete(d.dirs, oldPath)
-	for p := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			delete(d.files, p)
-		}
-	}
-	for dp := range d.dirs {
-		if strings.HasPrefix(dp, prefix) {
-			delete(d.dirs, dp)
-		}
-	}
-	for np, f := range moved {
-		d.files[np] = f
-	}
-	for np, dur := range movedDirs {
-		d.dirs[np] = dur
-	}
-	// Moving a whole subtree out of a published directory can empty it too; the
-	// entry for oldPath itself is already gone above, so this catches only its
-	// ancestors.
-	rec.prunedDirs = d.pruneGhostDirEntriesLocked(oldPath)
-	// The directory's own dirent under its parent is not durable until a
-	// ParentDirSync(newPath); root-level directories are durably linked on
-	// creation, mirroring root-level files (see [isRootLevel]). An armed
-	// write-back (see above) links it durably here instead.
-	d.dirs[newPath] = durable
-	if durable {
-		d.pinAllDirentUndosLocked()
-	} else {
-		d.direntUndos = append(d.direntUndos, direntUndo{kind: direntUndoRename, rename: rec})
-	}
-	return nil
-}
-
-// captureSubtreeLocked returns an independent copy of the file and directory
-// entries at path and under path/, or (nil, nil) when there are none. It records
-// the destination a rename is about to replace, so a rolled-back rename can put
-// it back. The *simFile values are shared, not cloned: rolling a rename back
-// restores NAMES, and the file objects those names point at are the same inodes
-// either way. The caller holds d.mu.
-func (d *Disk) captureSubtreeLocked(path string) (map[string]*simFile, map[string]bool) {
-	var files map[string]*simFile
-	var dirs map[string]bool
-	prefix := path + "/"
-	for p, f := range d.files {
-		if p == path || strings.HasPrefix(p, prefix) {
-			if files == nil {
-				files = make(map[string]*simFile)
-			}
-			files[p] = f
-		}
-	}
-	for dp, dur := range d.dirs {
-		if dp == path || strings.HasPrefix(dp, prefix) {
-			if dirs == nil {
-				dirs = make(map[string]bool)
-			}
-			dirs[dp] = dur
-		}
-	}
-	return files, dirs
-}
-
-// pinDirentUndosLocked pins into the durable prefix every pending RENAME whose
-// new name is path, or lies under path — that is, every record whose undo would
-// now resurrect a name this operation is about to move — together with every
-// record BEFORE it, of either kind.
-//
-// Dropping the earlier records too is not incidental: a journalling filesystem
-// commits its metadata in order, so the durable mutations are always a PREFIX of
-// the issued ones. Keeping the log a suffix is what makes the crash outcomes
-// compose — rolling back the publish rename of an archive/publish pair yields
-// the stranded-backup state, and there is no interleaving in which the publish
-// survives while the archive that made room for it does not.
-//
-// Only rename records are MATCHED. A removal's undo stays applicable when a later
-// operation touches the same path, because the records are undone newest first:
-// the later record is reversed before the earlier one, which puts the path back
-// in the state that earlier undo expects. An unlink record therefore leaves the
-// log only through the prefix rule, or when its own directory is fsync'd.
-//
-// The caller holds d.mu.
-func (d *Disk) pinDirentUndosLocked(path string) {
-	last := -1
-	for i := range d.direntUndos {
-		rec := &d.direntUndos[i]
-		if rec.kind != direntUndoRename {
-			continue
-		}
-		if rec.rename.newPath == path || strings.HasPrefix(rec.rename.newPath, path+"/") {
-			last = i
-		}
-	}
-	d.dropDirentUndoPrefixLocked(last)
-}
-
-// pinRemovedAncestorsLocked pins into the durable prefix every pending removal
-// of a strict ancestor of path — a directory removed and now being recreated
-// because a name is created beneath it — together with every record before it.
-//
-// Without it a crash could roll the removal back after the recreated
-// directory's contents had become durable, and the undo pass, which re-reads
-// the live subtree at each record, would carry those contents along with the
-// restored predecessor: a rolled-back directory rename then moves a file that
-// was only ever created at path to the rename's source, a name it never had.
-// The opaque-key model cannot tell the removed directory from its successor, so
-// it declares the removal durable instead. That keeps effects a real crash
-// could undo (missing coverage), never loses a durable one. A removal pinned to
-// the restored branch by [Disk.ArmRemoveRollbackForPath] is not matched, so the
-// arm keeps its effect. Removals of path itself are not matched either: a file
-// re-created under the same name is replaced by the restored one, which is a
-// legal outcome. The caller holds d.mu.
-func (d *Disk) pinRemovedAncestorsLocked(path string) {
-	last := -1
-	for i := range d.direntUndos {
-		rec := &d.direntUndos[i]
-		if rec.kind != direntUndoUnlink || rec.unlink.forceRestore {
-			continue
-		}
-		if strings.HasPrefix(path, rec.unlink.path+"/") {
-			last = i
-		}
-	}
-	d.dropDirentUndoPrefixLocked(last)
-}
-
-// pruneDurableDirentUndosLocked drops every pending record whose effect has since
-// become durable, and every record before it (see [Disk.pinDirentUndosLocked]
-// for why the log stays a suffix). It is called after a directory fsync of dir,
-// the only operation that makes a dirent durable.
-//
-// A rename is recognised as durable by inspecting the name it created. An unlink
-// cannot be: the name is gone, so there is nothing left to carry a flag. What
-// makes an unlink durable is an fsync of the directory the name was removed FROM,
-// which is what dir is compared against here. The two recognitions have to live
-// in the same pass, because the prefix rule spans both kinds.
-//
-// The caller holds d.mu.
-func (d *Disk) pruneDurableDirentUndosLocked(dir string) {
-	last := -1
-	for i := range d.direntUndos {
-		rec := &d.direntUndos[i]
-		if rec.kind == direntUndoUnlink {
-			if pathpkg.Dir(rec.unlink.path) == dir {
-				last = i
-			}
-			continue
-		}
-		if rec.rename.dirRename {
-			if dur, tracked := d.dirs[rec.rename.newPath]; tracked && dur {
-				last = i
-			}
-			continue
-		}
-		if f, ok := d.files[rec.rename.newPath]; ok && f.direntDurable {
-			last = i
-		}
-	}
-	d.dropDirentUndoPrefixLocked(last)
-}
-
-// dropDirentUndoPrefixLocked removes records [0, last] from the log and APPLIES
-// the durability that dropping them declares. A record with no undo left is a
-// record whose effect a crash can no longer reverse, which is precisely the
-// definition of durable, so the state has to say so too.
-//
-// Forgetting the record without hardening its dirent was a real defect, not a
-// theoretical one: a chained rename (a -> b, then b -> c) pinned the first record
-// while leaving b's dirent non-durable, so a crash that rolled back the second
-// rename restored b and the ordinary revoke pass then deleted it — losing BOTH
-// names of a rename, the exact outcome rmp #2514 exists to eliminate, reachable
-// with no arming at all on 23 of 64 sampled seeds. The same hole opened through
-// the prune path, where an fsync of one directory declares an earlier rename in a
-// DIFFERENT directory durable by the prefix rule; and it would have opened a
-// third time through rmp #2536, since a removal of a pending rename's destination
-// pins that rename and the restored name would then have been dropped. Applying
-// the durability at the single point where records leave the log closes all
-// three. last < 0 means nothing matched. The caller holds d.mu.
-// pinAllDirentUndosLocked declares the ENTIRE pending log durable. It is called
-// when an operation's own effect is durable the instant it is issued — a
-// root-level name (see [isRootLevel]) or an armed write-back
-// ([Disk.ArmRenameWritebackForPath], [Disk.ArmRemoveWritebackForPath]) —
-// because metadata reaches the journal in ORDER: if this mutation is on stable
-// storage then every mutation issued before it is too.
-//
-// Without it a write-back arm manufactured the impossible interleaving it exists
-// to avoid. Arming the publish rename of the snapshot protocol while the archive
-// rename before it stayed pending left the crash free to roll the archive back
-// while keeping the publish — a durable prefix with a hole in it, which no
-// journalling filesystem produces — and it needed no second arm to do it, only
-// the ordinary seed draw over the one remaining record. The caller holds d.mu,
-// and must call it only once the operation is known to have succeeded: a call
-// that returns an error mutated nothing and must therefore make nothing durable.
-func (d *Disk) pinAllDirentUndosLocked() {
-	d.dropDirentUndoPrefixLocked(len(d.direntUndos) - 1)
-}
-
-func (d *Disk) dropDirentUndoPrefixLocked(last int) {
-	if last < 0 {
-		return
-	}
-	for i := 0; i <= last; i++ {
-		d.hardenDurableDirentLocked(&d.direntUndos[i])
-	}
-	d.direntUndos = append(d.direntUndos[:0:0], d.direntUndos[last+1:]...)
-}
-
-// hardenDurableDirentLocked marks the names a record created as crash-survivable,
-// which is what "this record's effect reached stable storage" means in the state
-// rather than merely in the log.
-//
-// For a rename it hardens the destination — for a DIRECTORY rename only the
-// directory's OWN name, because the dirents inside it keep whatever durability
-// they had: a staging tree published without its own directory fsync still loses
-// its components, and a publish rename surviving never implies the component
-// creates did. For an unlink there is nothing to harden: the name is absent, and
-// a durable unlink is exactly an absence the crash can no longer undo. The caller
-// holds d.mu.
-func (d *Disk) hardenDurableDirentLocked(rec *direntUndo) {
-	if rec.kind != direntUndoRename {
-		return
-	}
-	if rec.rename.dirRename {
-		if _, tracked := d.dirs[rec.rename.newPath]; tracked {
-			d.dirs[rec.rename.newPath] = true
-		}
-		return
-	}
-	if f, ok := d.files[rec.rename.newPath]; ok {
-		f.direntDurable = true
-	}
 }
 
 // ArmRenameFaultForPath arms a ONE-SHOT fault on [Disk.Rename]: the next
@@ -1668,8 +1115,8 @@ func (d *Disk) ArmRenameFaultForPath(newPath string) {
 // rename reached disk, the publish rename did not" branch of the window, which
 // is what strands a backup for recovery to promote.
 //
-// Firing it also declares every mutation still pending at that instant durable
-// (see [Disk.pinAllDirentUndosLocked]), because metadata reaches the journal in
+// Firing it also declares the mutations that this one needs durable
+// (see [nameOp]), because metadata reaches the journal in
 // order. Without that, arming the LATER rename of a pair — the publish rather
 // than the archive — left the crash free to roll the earlier one back while
 // keeping this one, a durable prefix with a hole in it that no filesystem
@@ -1725,9 +1172,8 @@ func (d *Disk) RenameWritebackCount() int64 {
 // seed-chosen outcome from the same two — but a test that must assert ONE of
 // them unconditionally needs the choice pinned rather than sampled.
 //
-// Because the durable renames of a journalling filesystem are always a prefix of
-// the issued ones, pinning a rename to the rolled-back branch also rolls back
-// every LATER pending rename; it never rolls back an earlier one.
+// Pinning a rename to the rolled-back branch also rolls back every later change that
+// needs it (see [nameOp]); it never rolls back an earlier one.
 //
 // It draws nothing from the seed or from the rename sub-stream, so arming
 // never perturbs either reproducible stream, and it must be called from the
@@ -1811,8 +1257,8 @@ func (d *Disk) RenameRevokeBothCount() int64 {
 // [Disk.DirSync] would harden every name in that directory too, so the
 // assertion would no longer be about the removal.
 //
-// Firing it also declares every mutation still pending at that instant durable
-// (see [Disk.pinAllDirentUndosLocked]): an unlink that reached the journal
+// Firing it also declares the mutations that this one needs durable
+// (see [nameOp]): an unlink that reached the journal
 // implies everything issued before it did, so pinning the prefix is what stops
 // this arm from producing the one interleaving the shared undo log exists to
 // forbid — an unlink kept while a rename issued before it is rolled back.
@@ -1849,10 +1295,8 @@ func (d *Disk) ArmRemoveWritebackForPath(path string) {
 // how a scenario then proves the tolerant cleanup really found something rather
 // than running as a no-op.
 //
-// Because the durable metadata mutations of a journalling filesystem are always a
-// prefix of the issued ones, pinning a removal to the restored branch also rolls
-// back every LATER pending record, rename or removal alike; it never rolls back an
-// earlier one.
+// Pinning a removal to the restored branch also rolls back every later change that
+// needs it (see [nameOp]); it never rolls back an earlier one.
 //
 // It draws nothing from the seed or from the dirent sub-stream, and must be
 // called from the controlling goroutine before the removal it targets.
@@ -1918,7 +1362,7 @@ func (d *Disk) RemoveHitCountForPath(path string) int64 {
 func (d *Disk) PendingRemoveCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.countPendingLocked(direntUndoUnlink)
+	return d.countPendingLocked(nameRemoved)
 }
 
 // LastCrashRemoveOutcome reports what the most recent [Disk.Crash] adjudicated
@@ -1941,21 +1385,20 @@ func (d *Disk) LastCrashRemoveOutcome() (pending, restored int) {
 // adjudicate. A scenario reads it to prove it really is INSIDE a rename window
 // before crashing, instead of assuming the timing worked out.
 //
-// Renames and removals share ONE ordered log (see the direntUndos field docs on
-// [Disk]), but they are counted separately here because a scenario asserts
+// Renames and removals share one log, but they are counted separately here because a scenario asserts
 // about the operation it issued.
 func (d *Disk) PendingRenameCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.countPendingLocked(direntUndoRename)
+	return d.countPendingLocked(nameRenamed)
 }
 
-// countPendingLocked returns how many records of the given kind the shared undo
-// log currently holds. The caller holds d.mu.
-func (d *Disk) countPendingLocked(kind direntUndoKind) int {
+// countPendingLocked returns how many changes of names of the given kind are not durable. The
+// caller holds d.mu.
+func (d *Disk) countPendingLocked(kind nameOpKind) int {
 	n := 0
-	for i := range d.direntUndos {
-		if d.direntUndos[i].kind == kind {
+	for _, op := range d.names {
+		if op.kind == kind {
 			n++
 		}
 	}
@@ -1977,195 +1420,6 @@ func (d *Disk) LastCrashRenameOutcome() (pending, rolledBack int) {
 	return d.crashPendingRenames, d.crashRolledBackRenames
 }
 
-// removeSubtreeLocked deletes path and every key under path/, files and
-// directory-durability entries alike. The caller holds d.mu.
-//
-// Clearing d.dirs HERE, rather than at each call site, is what makes "no subtree
-// removal leaves a d.dirs entry behind" hold by construction: every path that
-// unlinks a whole subtree goes through this one body. The name-level unlinks are
-// covered by [Disk.pruneGhostDirEntriesLocked]; together the two give the
-// invariant that a non-durable entry never outlives its subtree. Maintaining it
-// by hand was violable and duly violated — [Disk.Rename] and
-// [Disk.undoRenameLocked]
-// hand-deleted the entries while Remove/RemoveAll did not, so a directory that
-// had once been published by rename and was then removed left an entry behind
-// with its value false. If a directory was later created in place at that same
-// path and fully fsync'd, [Disk.CrashHost] still honoured the stale entry and
-// deleted the whole subtree — a loss of data whose bytes AND whose dirent were
-// both on stable storage, which no filesystem produces. The simulator would then
-// have manufactured a durability violation and the oracle would have charged it
-// to the engine, the same false-accusation class as the rename model repaired
-// under rmp #2514 (rmp #2538, audit finding F4).
-func (d *Disk) removeSubtreeLocked(path string) {
-	delete(d.files, path)
-	delete(d.dirs, path)
-	prefix := path + "/"
-	for p := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			delete(d.files, p)
-		}
-	}
-	// A nested entry goes too, whatever its own durability: its name lives
-	// inside a directory this call has just unlinked, so nothing under it is
-	// reachable any more.
-	for dp := range d.dirs {
-		if strings.HasPrefix(dp, prefix) {
-			delete(d.dirs, dp)
-		}
-	}
-}
-
-// MkdirAll creates dir and every missing parent, registering each newly created
-// component in the dirent model. perm is ignored.
-//
-// # What it used to be, and what that cost
-//
-// It returned nil and registered nothing. Two consequences followed (audit
-// finding F9, rmp #2543). A newly created directory was IMPLICITLY DURABLE,
-// needing no parent fsync, unlike every other name in the model — so a crash
-// could never take one away. And an EMPTY directory was UNREPRESENTABLE, because
-// [Disk.Stat] inferred a directory purely from a key prefix and
-// [Disk.Exists] never saw directories at all — so the state "the snapshot
-// directory exists but is empty or incomplete" could not be reached.
-//
-// Neither was a live defect: today's recovery probe keys on the manifest FILE
-// rather than on the directory (store/recovery), so it is robust to the gap. The
-// exposure was prospective — any future check of the form "does the snapshot
-// directory exist" would have been silently inert under simulation, and
-// partial-publish states stayed out of reach.
-//
-// # Why only NEWLY created components are registered
-//
-// A component that already exists — tracked in d.dirs, or implied by a file
-// beneath it — is left exactly as it was. MkdirAll on an existing directory
-// creates nothing and needs no fsync, and registering it afresh as not-yet-
-// durable would let a crash delete a subtree that was already durable. That is
-// not a stricter model; it is a wrong one.
-func (d *Disk) MkdirAll(dir string, _ fs.FileMode) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if dir == "" || dir == "." || dir == "/" {
-		return nil
-	}
-	for _, c := range dirComponents(dir) {
-		if d.dirExistsLocked(c) {
-			continue
-		}
-		// A created directory's own name lives in its parent, so it is durable
-		// only once that parent is fsynced — exactly like a file. Root-level
-		// names keep the exemption settled by #2539: nothing can fsync the root.
-		d.pinRemovedAncestorsLocked(c)
-		d.dirs[c] = isRootLevel(c)
-	}
-	return nil
-}
-
-// dirComponents returns dir and every ancestor of it, outermost first, so
-// MkdirAll can register each one it creates.
-func dirComponents(dir string) []string {
-	dir = pathpkg.Clean(dir)
-	var out []string
-	for p := dir; p != "." && p != "/" && p != ""; p = pathpkg.Dir(p) {
-		out = append(out, p)
-		if pathpkg.Dir(p) == p {
-			break
-		}
-	}
-	// Reverse: outermost first, so a parent is registered before its child.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
-	return out
-}
-
-// dirHasChildrenLocked reports whether the directory at path holds anything —
-// a file, or a tracked subdirectory. The caller holds d.mu.
-func (d *Disk) dirHasChildrenLocked(path string) bool {
-	prefix := path + "/"
-	for p := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	for dp := range d.dirs {
-		if strings.HasPrefix(dp, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// dirExistsLocked reports whether path names a directory that already exists,
-// either tracked explicitly or implied by a file beneath it. The caller holds
-// d.mu.
-func (d *Disk) dirExistsLocked(path string) bool {
-	if _, tracked := d.dirs[path]; tracked {
-		return true
-	}
-	prefix := path + "/"
-	for p := range d.files {
-		if strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// Remove deletes the file at path. Removing an absent path is a no-op, matching
-// the tolerant cleanup the snapshot writer relies on.
-//
-// # Crash outcome
-//
-// The unlink is a mutation of the containing DIRECTORY, so until that directory
-// is fsync'd a crash may legally leave the name in place. It is recorded in the
-// shared dirent undo log (see [unlinkUndo] and the direntUndos field docs on
-// [Disk]) so a [Disk.Crash] can restore it; which of the two legal
-// outcomes a given crash selects is drawn from the seed unless an arm pins it
-// ([Disk.ArmRemoveWritebackForPath], [Disk.ArmRemoveRollbackForPath]).
-func (d *Disk) Remove(path string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	f, ok := d.files[path]
-	if !ok {
-		// Not a file. It may still be a DIRECTORY, and os.Remove handles that by
-		// falling back to rmdir: an EMPTY directory is removed and a non-empty one
-		// returns ENOTEMPTY (os/file_unix.go, Remove — unlink then rmdir).
-		//
-		// This used to return nil for both, so a caller that meant to delete a
-		// directory received success and no deletion, and the model would never
-		// have revealed the mistake (audit finding F11, rmp #2545). Directories
-		// only became distinguishable from absent paths with #2543.
-		if d.dirExistsLocked(path) {
-			if d.dirHasChildrenLocked(path) {
-				return &fs.PathError{Op: "remove", Path: path, Err: syscall.ENOTEMPTY}
-			}
-			return d.removeAllLocked(path)
-		}
-		// ABSENT: tolerated, deliberately. The snapshot writer's best-effort
-		// cleanup relies on it, and that half of the behaviour is preserved
-		// unchanged. Nothing was unlinked, so there is no metadata mutation to
-		// record and no cleanup to count as having found anything.
-		return nil
-	}
-	d.noteRemoveHitLocked(path)
-	rec := unlinkUndo{path: path, files: map[string]*simFile{path: f}}
-	durable := d.consumeRemoveArmsLocked(path, &rec)
-	delete(d.files, path)
-	// Recorded rather than discarded, which closes the note rmp #2538 left here: a
-	// restored name returns into a directory whose entry this prune may have
-	// deleted, so the entry travels on the record. See [unlinkUndo] for why the
-	// post-crash state is nonetheless insensitive to it.
-	rec.prunedDirs = d.pruneGhostDirEntriesLocked(path)
-	if durable {
-		// This unlink is already on stable storage, so by journal order every
-		// pending mutation before it is too.
-		d.pinAllDirentUndosLocked()
-	} else {
-		d.direntUndos = append(d.direntUndos, direntUndo{kind: direntUndoUnlink, unlink: rec})
-	}
-	return nil
-}
-
 // consumeRemoveArmsLocked applies the two one-shot unlink arms to a removal of
 // path and reports whether the unlink is to be treated as already durable, in
 // which case the caller records no undo at all.
@@ -2176,7 +1430,7 @@ func (d *Disk) Remove(path string) error {
 // creation and its renames (see [isRootLevel]): the WAL's own unlinks stay
 // governed by the data-durability model, not the dirent model, which keeps
 // WAL-only scenarios byte-compatible. The caller holds d.mu.
-func (d *Disk) consumeRemoveArmsLocked(path string, rec *unlinkUndo) bool {
+func (d *Disk) consumeRemoveArmsLocked(path string, op *nameOp) bool {
 	durable := isRootLevel(path)
 	if d.removeWritebackArmed && d.removeWritebackPath == path {
 		d.removeWritebackArmed = false
@@ -2188,7 +1442,7 @@ func (d *Disk) consumeRemoveArmsLocked(path string, rec *unlinkUndo) bool {
 		d.removeRollbackArmed = false
 		d.removeRollbackPath = ""
 		d.removeRollbacks++
-		rec.forceRestore = true
+		op.pinnedLost = true
 	}
 	return durable
 }
@@ -2198,100 +1452,6 @@ func (d *Disk) consumeRemoveArmsLocked(path string, rec *unlinkUndo) bool {
 func (d *Disk) noteRemoveHitLocked(path string) {
 	d.removeHits++
 	d.removeHitsByPath[path]++
-}
-
-// pruneGhostDirEntriesLocked drops every not-yet-durable directory entry that the
-// removal of the name path has left without a subtree, and returns what it
-// deleted so a caller able to undo the removal can put it back. It is the
-// counterpart of [Disk.removeSubtreeLocked] for the paths that unlink a single
-// NAME instead of a whole tree — [Disk.Remove] and a [Disk.Rename] that
-// moves the last name out of a directory — and it closes the same hole: an entry
-// whose value is false and whose subtree is gone destroys whatever is created at
-// that path next (rmp #2538).
-//
-// Only path itself or an ancestor of path can be affected, and only entries that
-// are still non-durable: a DURABLE entry left over an empty directory is a
-// legitimate residue — a publish rename that reached stable storage while the
-// components inside it did not — and, being durable, it can never delete
-// anything. Forgetting a non-durable empty directory loses nothing observable,
-// since an empty directory has no representation in the opaque-key model at all
-// (see [Disk.Stat]). The caller holds d.mu.
-func (d *Disk) pruneGhostDirEntriesLocked(path string) map[string]bool {
-	var pruned map[string]bool
-	for dp, durable := range d.dirs {
-		if durable || (dp != path && !strings.HasPrefix(path, dp+"/")) {
-			continue
-		}
-		if !d.hasSubtreeLocked(dp) {
-			if pruned == nil {
-				pruned = make(map[string]bool)
-			}
-			pruned[dp] = durable
-			delete(d.dirs, dp)
-		}
-	}
-	return pruned
-}
-
-// hasSubtreeLocked reports whether any file key sits at dir or under dir + "/",
-// which is what "the directory exists" means in the opaque-key model. The caller
-// holds d.mu.
-func (d *Disk) hasSubtreeLocked(dir string) bool {
-	prefix := dir + "/"
-	for p := range d.files {
-		if p == dir || strings.HasPrefix(p, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// RemoveAll deletes path and every file under path/. Removing an absent path is
-// a no-op, matching os.RemoveAll and the staging/backup cleanup the snapshot
-// writer relies on.
-//
-// # Crash outcome
-//
-// Same as [Disk.Remove], extended to the subtree: the whole removal is one
-// record in the shared dirent undo log, so a crash either keeps it or restores
-// the entire subtree with each name's original dirent durability. It is one
-// record and not one per name because the caller issued one removal, and a crash
-// that restored half a subtree would model an interleaving os.RemoveAll's
-// callers never see.
-func (d *Disk) RemoveAll(path string) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.removeAllLocked(path)
-}
-
-// removeAllLocked is [Disk.RemoveAll]'s body. It is factored out so
-// [Disk.Remove] can reuse it for the rmdir half of its contract without
-// re-taking the lock. The caller holds d.mu.
-func (d *Disk) removeAllLocked(path string) error {
-	files, dirs := d.captureSubtreeLocked(path)
-	if len(files) == 0 && len(dirs) == 0 {
-		return nil
-	}
-	if len(files) > 0 {
-		// A subtree of directory entries alone (an emptied publish directory that
-		// still carries its durability entry) is a metadata mutation worth
-		// reversing, but it never removed a NAME a tolerant cleanup could have
-		// found, so it is not counted as a hit.
-		d.noteRemoveHitLocked(path)
-	}
-	rec := unlinkUndo{path: path, files: files, dirs: dirs, subtree: true}
-	durable := d.consumeRemoveArmsLocked(path, &rec)
-	d.removeSubtreeLocked(path)
-	// The subtree's own root is gone, so only an ANCESTOR can be left describing
-	// an empty directory; the capture above already holds every entry at or under
-	// path (see [Disk.pruneGhostDirEntriesLocked]).
-	rec.prunedDirs = d.pruneGhostDirEntriesLocked(path)
-	if durable {
-		d.pinAllDirentUndosLocked()
-	} else {
-		d.direntUndos = append(d.direntUndos, direntUndo{kind: direntUndoUnlink, unlink: rec})
-	}
-	return nil
 }
 
 // Stat reports a minimal [fs.FileInfo] for a file at path. It returns an error
@@ -2310,7 +1470,7 @@ func (d *Disk) Stat(path string) (fs.FileInfo, error) {
 	// implicitly-created directory relies on) OR when it was created explicitly
 	// through MkdirAll — which is what makes an EMPTY directory representable
 	// (#2543).
-	if d.dirExistsLocked(path) {
+	if _, ok := d.dirs[path]; ok {
 		return simFileInfo{name: baseName(path), dir: true}, nil
 	}
 	return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
@@ -2333,29 +1493,19 @@ func (d *Disk) ReadDir(dir string) ([]fs.DirEntry, error) {
 	if _, isFile := d.files[dir]; isFile {
 		return nil, &fs.PathError{Op: "readdirent", Path: dir, Err: syscall.ENOTDIR}
 	}
-	if !d.dirExistsLocked(dir) {
+	if _, ok := d.dirs[dir]; !ok {
 		return nil, &fs.PathError{Op: "open", Path: dir, Err: fs.ErrNotExist}
 	}
-	prefix := dir + "/"
 	children := make(map[string]simFileInfo)
 	for p, f := range d.files {
-		rest, ok := strings.CutPrefix(p, prefix)
-		if !ok {
-			continue
-		}
-		if name, _, nested := strings.Cut(rest, "/"); nested {
-			children[name] = simFileInfo{name: name, dir: true}
-		} else {
-			children[name] = simFileInfo{name: name, size: int64(len(f.data))}
+		if pathpkg.Dir(p) == dir {
+			children[pathpkg.Base(p)] = simFileInfo{name: pathpkg.Base(p), size: int64(len(f.data))}
 		}
 	}
-	for dp := range d.dirs {
-		rest, ok := strings.CutPrefix(dp, prefix)
-		if !ok {
-			continue
+	for p := range d.dirs {
+		if pathpkg.Dir(p) == dir && p != dir {
+			children[pathpkg.Base(p)] = simFileInfo{name: pathpkg.Base(p), dir: true}
 		}
-		name, _, _ := strings.Cut(rest, "/")
-		children[name] = simFileInfo{name: name, dir: true}
 	}
 	names := make([]string, 0, len(children))
 	for name := range children {
@@ -2398,6 +1548,7 @@ func (d *Disk) TruncatePath(path string, size int64) error {
 		return errors.New("simdisk: negative truncate size")
 	}
 	if size <= int64(len(f.data)) {
+		f.mod = d.tickLocked()
 		f.truncatePendingTo(size)
 		f.data = f.data[:size]
 		// F13, settled: drop the fault marks for sectors that no longer exist,
@@ -2595,61 +1746,23 @@ func (d *Disk) ParentDirSync(childPath string) error {
 	return d.dirSyncLocked(pathpkg.Dir(childPath), childPath)
 }
 
-// dirSyncLocked is the ONE body behind both directory-fsync entry points: dir is
-// the directory being fsync'd and child is the path whose dirent the caller is
-// making durable, or "" when the caller named the directory itself. The caller
-// holds d.mu.
+// dirSyncLocked is the body of both directory fsyncs: dir is the directory, and child the path
+// whose name the caller wants durable, or "". The caller holds d.mu.
 //
-// A failed directory fsync must compose with the two crash-model refinements
-// that surround it, and it does so by returning BEFORE any of the durability
-// work below:
-//
-//   - Dirents. Nothing becomes durable. POSIX states that when fsync fails
-//     "outstanding I/O operations are not guaranteed to have been completed", so
-//     the harness must assume no directory entry reached stable storage. This is
-//     also the stricter direction, which is the standing rule for this model.
-//
-//   - Rename undo log (rmp #2514). The pending renames are NOT pruned. Pruning
-//     is precisely the act of declaring a rename durable and therefore no longer
-//     rollback-able; a fsync that failed declares the opposite. Were the log
-//     pruned here, a later [Disk.CrashHost] would be obliged to KEEP a publish
-//     rename whose staging tree was never made durable — which is exactly the
-//     state the snapshot writer's staging-fsync branch exists to prevent, so the
-//     harness would have manufactured the defect it is meant to detect.
-//
-//   - Durable shadow (rmp #2535). A directory fsync never advances a file's
-//     durable watermark, on the success path or the failure path: fsync(2) on a
-//     directory descriptor hardens metadata, not file contents, and only
-//     [FileHandle.Sync] -> [Disk.completeSync] moves durableLen. So after a
-//     failed DirSync a component can hold durable DATA under a name that is not
-//     durable; [Disk.CrashHost] then deletes it outright, since it revokes
-//     unsynced dirents before reverting data. That is the physically correct
-//     outcome — blocks on the platter that no directory entry points at are
-//     unreachable — and it is what makes the staging-fsync gate meaningful.
-//
-// Unlike [FileHandle.Sync] there is no issue/complete split and no
-// hostCrashGen stamp: this body runs entirely under d.mu, which [Disk.Crash]
-// also takes, so no crash can land inside a directory fsync.
+// A failed one makes nothing durable. It moves no content on either path: a file with synced
+// content and an unsynced name cannot be reached after a power failure.
 func (d *Disk) dirSyncLocked(dir, child string) error {
+	in := d.dirs[pathpkg.Clean(dir)]
 	if d.dirSyncFault.fire(dir) || d.parentDirSyncFault.fire(child) {
 		d.dirSyncFaults++
+		if d.dirFaultLoses && in != nil {
+			d.loseNamesLocked(in)
+		}
 		return ErrFault
 	}
-	for p, f := range d.files {
-		if pathpkg.Dir(p) == dir {
-			f.direntDurable = true
-		}
+	if in != nil {
+		d.syncNamesLocked(in)
 	}
-	// A directory whose parent is dir has its own name made durable too: this
-	// is how the post-publish ParentDirSync(live) durabilises the live
-	// snapshot directory's name.
-	for dp := range d.dirs {
-		if pathpkg.Dir(dp) == dir {
-			d.dirs[dp] = true
-		}
-	}
-	// A mutation that has reached stable storage can no longer be reversed.
-	d.pruneDurableDirentUndosLocked(dir)
 	return nil
 }
 
@@ -2681,10 +1794,10 @@ func (d *Disk) CrashProcess() {
 	d.lastCrashTornSectors = 0
 	// Every file descriptor the dead process held is gone with it (rmp #2544).
 	d.crashGen++
-	// The undo log is untouched, but the shape observables still report what this
+	// The changes of names stay pending, but the shape observables still report what this
 	// crash SAW, so a gate can prove it landed inside a publish window.
-	d.crashPendingRenames = d.countPendingLocked(direntUndoRename)
-	d.crashPendingRemoves = d.countPendingLocked(direntUndoUnlink)
+	d.crashPendingRenames = d.countPendingLocked(nameRenamed)
+	d.crashPendingRemoves = d.countPendingLocked(nameRemoved)
 	d.crashRolledBackRenames = 0
 	d.crashRestoredRemoves = 0
 	// hostCrashGen is deliberately NOT bumped: an fsync already issued to the
@@ -2716,54 +1829,16 @@ func (d *Disk) CrashProcess() {
 //
 // # Names
 //
-// It drops every dirent that is not yet
-// durable, exactly as a real crash within the kernel writeback window loses a
-// create or rename whose parent directory was never fsync'd. A name becomes
-// durable only after a [Disk.DirSync] of its parent; until then it is the
-// load-bearing job of the publish protocol's directory fsyncs to make the name
-// survive, and removing one of those fsyncs makes the corresponding name vanish
-// here — which is what the non-vacuity guard test asserts.
+// A change of a name that no fsync of its directory covered may be there or not: which are is
+// drawn from the seed, within the rules of names.go and the outcomes of outcomes.go. A rename
+// leaves the new name or the old one, never neither; a removed name may come back. A name whose
+// directory is lost is lost with it. [Disk.ArmRenameRollbackForPath] and
+// [Disk.ArmRemoveRollbackForPath] pin a change to be lost.
 //
-// # Renames are rolled back, not revoked
+// # Fsyncs in flight
 //
-// A rename is not a create, and revoking its new dirent is not enough: the old
-// name was unlinked when the rename was applied, so revoking alone loses BOTH
-// names. rename(2) is atomic, and a crash after it leaves either the new name or
-// the old one — never neither. Crash therefore ROLLS BACK the renames it does
-// not keep, restoring each source name with the dirent durability it carried at
-// the instant of the rename (see [renameUndo]). A source whose own name was
-// never durable is restored non-durable and then dropped by the ordinary revoke
-// pass below, which is the one case in which losing both names IS legal: that
-// name had never been crash-survivable.
-//
-// # Removals are restored, not applied unconditionally
-//
-// An unlink is a mutation of the containing directory, in the same durability
-// class as the create and the rename above, so a crash before that directory is
-// fsync'd may legally leave the removed name IN PLACE. Crash therefore restores
-// the removals it does not keep, each entry with the dirent durability it carried
-// at the instant of the unlink (see [unlinkUndo]). Both outcomes are legal here —
-// unlike a rename there is no impossible third one — and the branch that matters
-// is the restore: it is the only way the harness can reach the engine's tolerance
-// of a leftover "<dir>/snapshot.tmp" or "<dir>/snapshot.bak" FROM THE REMOVAL
-// SIDE, rather than by crashing before the removal was ever issued (rmp #2536).
-//
-// # One ordered log, one draw
-//
-// How much of the pending metadata is kept is drawn ONCE from the disk's dirent
-// sub-stream over the renames and the removals TOGETHER, so it is a reproducible
-// function of the run seed (see the direntSeed field docs) and the mutations that
-// survive are always a PREFIX of the issued ones, as a journalling filesystem
-// guarantees. Drawing per kind would let a crash keep an unlink while rolling back
-// a rename issued before it, which is not an interleaving a filesystem can
-// produce. An armed [Disk.ArmRenameRollbackForPath] or
-// [Disk.ArmRemoveRollbackForPath] pins the boundary at or before that record
-// instead of sampling it, and an armed [Disk.ArmRenameRevokeBothForPath]
-// deliberately produces the impossible both-names-lost outcome for tests of the
-// harness itself. Mutations already made durable — by a [Disk.DirSync] of the
-// affected directory, by [Disk.ArmRenameWritebackForPath] or
-// [Disk.ArmRemoveWritebackForPath], or by being root-level — are never
-// reversed.
+// An fsync that has not returned may have made any part of its file durable
+// ([OutcomePartialSync]).
 //
 // CrashHost mutates the Disk in place. It may run while another goroutine is
 // parked inside a gated [FileHandle.Sync]: that is the phantom-commit window,
@@ -2775,6 +1850,7 @@ func (d *Disk) CrashHost() {
 	defer d.incarnation.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.tearInFlightLocked()
 	d.crashHostLocked()
 }
 
@@ -2788,23 +1864,7 @@ func (d *Disk) crashHostLocked() {
 	d.hostCrashGen++
 	// And every open file descriptor with it (rmp #2544).
 	d.crashGen++
-	d.rollbackDirentUndosLocked()
-	// Drop directories whose own dirent never became durable, taking their
-	// whole subtree with them (a lost directory rename loses every child).
-	for dp, durable := range d.dirs {
-		if !durable {
-			// removeSubtreeLocked drops the entry itself, and any nested entry,
-			// along with the files: the invariant is maintained there so no call
-			// site has to remember it (see [Disk.removeSubtreeLocked]).
-			d.removeSubtreeLocked(dp)
-		}
-	}
-	// Drop individual files whose dirent never became durable.
-	for p, f := range d.files {
-		if !f.direntDurable {
-			delete(d.files, p)
-		}
-	}
+	d.crashNamesLocked()
 	// Revert the DATA of every file whose name survived. Reverting is idempotent,
 	// so a file reachable under two names (a rolled-back rename restores the
 	// same inode under its old name) is safe to visit twice.
@@ -2813,154 +1873,6 @@ func (d *Disk) crashHostLocked() {
 		discarded += f.revertToDurable()
 	}
 	d.lastCrashDiscardedBytes = discarded
-}
-
-// rollbackDirentUndosLocked undoes the trailing run of not-yet-durable dirent
-// mutations the crash did not keep, newest first, and clears the log. The caller
-// holds d.mu.
-//
-// keep is the number of leading records treated as durable. It is drawn ONCE,
-// uniformly from [0, n] over the WHOLE log — renames and removals together —
-// because a journalling filesystem commits metadata in order and the two are
-// metadata mutations of the same directories: an unlink issued after a rename
-// cannot be durable while that rename is not. A second, independent draw per kind
-// would produce exactly that impossible interleaving. Every prefix length is
-// equally likely, so for the publish protocol's archive/publish pair each of the
-// three reachable durable images is sampled. The boundary is then lowered to the
-// first record an arm pinned to the rolled-back branch, of either kind. The draw
-// is taken whenever the log is non-empty, armed or not, so the sub-stream's
-// position depends only on the sequence of crash log lengths and not on which arms
-// a scenario happened to install.
-//
-// Undoing newest first is what lets records of different kinds compose: a removal
-// of a name a pending rename created is reversed before that rename is, so the
-// rename's undo finds the path in the state it expects.
-func (d *Disk) rollbackDirentUndosLocked() {
-	n := len(d.direntUndos)
-	d.crashPendingRenames = d.countPendingLocked(direntUndoRename)
-	d.crashPendingRemoves = d.countPendingLocked(direntUndoUnlink)
-	d.crashRolledBackRenames = 0
-	d.crashRestoredRemoves = 0
-	if n == 0 {
-		return
-	}
-	keep := d.direntSeed.IntN(n + 1)
-	for i := range d.direntUndos {
-		if d.direntUndos[i].pinsRollback() {
-			// The earliest pinned record lowers the boundary; anything after it
-			// is rolled back by the prefix rule anyway.
-			if i < keep {
-				keep = i
-			}
-			break
-		}
-	}
-	for i := n - 1; i >= keep; i-- {
-		rec := &d.direntUndos[i]
-		if rec.kind == direntUndoUnlink {
-			d.undoUnlinkLocked(&rec.unlink)
-			d.crashRestoredRemoves++
-			continue
-		}
-		d.undoRenameLocked(&rec.rename)
-		d.crashRolledBackRenames++
-	}
-	// A record this crash KEPT is a mutation that reached stable storage, so the
-	// name it created must survive the revoke pass that follows. Without this the
-	// kept branch of a rename would revoke the new dirent while the old name has
-	// already been unlinked — the impossible both-names-lost outcome this whole
-	// model exists to eliminate. It is the same hardening a record gets when it
-	// leaves the log through a pin or a prune, so the three paths cannot drift.
-	for i := 0; i < keep; i++ {
-		d.hardenDurableDirentLocked(&d.direntUndos[i])
-	}
-	d.direntUndos = nil
-}
-
-// undoUnlinkLocked reverses one recorded removal: it puts every file and
-// directory-durability entry the removal deleted back where it was, each with the
-// dirent durability it carried at the instant of the unlink.
-//
-// A restored name whose own dirent was never durable is put back non-durable and
-// then dropped again by the ordinary revoke pass, which is correct rather than
-// wasteful: that name had never been crash-survivable, so its absence after the
-// crash is not the removal having stuck. The prunedDirs restore, by contrast,
-// changes no post-crash state at all — it keeps the intermediate state honest for
-// the next record's undo, and [unlinkUndo.prunedDirs] gives the measurement that
-// withdrew the stronger claim once made here. The caller holds d.mu.
-func (d *Disk) undoUnlinkLocked(rec *unlinkUndo) {
-	for p, f := range rec.files {
-		d.files[p] = f
-	}
-	for dp, dur := range rec.dirs {
-		d.dirs[dp] = dur
-	}
-	for dp, dur := range rec.prunedDirs {
-		d.dirs[dp] = dur
-	}
-}
-
-// undoRenameLocked reverses one recorded rename: it moves whatever the new name
-// currently designates back to the old name, restores that name's original
-// dirent durability, and re-links the destination the rename had replaced.
-//
-// It re-reads the CURRENT contents of the new name rather than a snapshot taken
-// at rename time, which is what makes nested renames compose: a directory
-// published under a new name and then written into is moved back with the
-// writes inside it, exactly as undoing the rename of a real directory inode
-// would. Records are undone newest first, so any nested rename recorded after
-// this one has already been reversed.
-//
-// A record armed with revokeBoth skips every restore, reproducing on purpose the
-// physically impossible outcome this model exists to eliminate. The caller holds
-// d.mu.
-func (d *Disk) undoRenameLocked(rec *renameUndo) {
-	if rec.dirRename {
-		files, dirs := d.captureSubtreeLocked(rec.newPath)
-		d.removeSubtreeLocked(rec.newPath)
-		if !rec.revokeBoth {
-			prefix := rec.newPath + "/"
-			for p, f := range files {
-				if p == rec.newPath {
-					// A file sitting at the directory's own name cannot exist in
-					// the opaque-key model; ignore it rather than mis-rooting it.
-					continue
-				}
-				d.files[rec.oldPath+"/"+p[len(prefix):]] = f
-			}
-			for dp, dur := range dirs {
-				if dp == rec.newPath {
-					continue
-				}
-				d.dirs[rec.oldPath+"/"+dp[len(prefix):]] = dur
-			}
-			if rec.oldDirTracked {
-				d.dirs[rec.oldPath] = rec.oldDurable
-			}
-		}
-	} else if f, ok := d.files[rec.newPath]; ok {
-		delete(d.files, rec.newPath)
-		if !rec.revokeBoth {
-			f.direntDurable = rec.oldDurable
-			d.files[rec.oldPath] = f
-		}
-	}
-	if rec.revokeBoth {
-		return
-	}
-	for p, f := range rec.replacedFiles {
-		d.files[p] = f
-	}
-	for dp, dur := range rec.replacedDirs {
-		d.dirs[dp] = dur
-	}
-	// The source directory holds a name again, so the entry that described it
-	// has to describe it again — including its NON-durability, which is what
-	// makes the following revoke pass drop a subtree whose directory name never
-	// reached stable storage.
-	for dp, dur := range rec.prunedDirs {
-		d.dirs[dp] = dur
-	}
 }
 
 // baseName returns the final path element, for the synthetic [fs.FileInfo].
@@ -3016,7 +1928,8 @@ func (d *Disk) Exists(path string) bool {
 	// Directories exist too, including empty ones (#2543). Before this, Exists
 	// never saw a directory at all, so "the snapshot directory exists but is
 	// incomplete" was not a state a scenario could observe.
-	return d.dirExistsLocked(path)
+	_, ok := d.dirs[path]
+	return ok
 }
 
 // Snapshot returns an independent deep copy of every file's contents keyed by
@@ -3173,8 +2086,8 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		//
 		// The partial record is emergent either way, because the bytes that fit
 		// are in the file before the error is returned.
-		if h.disk.wouldExceedLocked(oldLen, end) {
-			fits := h.disk.bytesThatFitLocked(oldLen, h.pos)
+		if held := h.file.held(); h.disk.wouldExceedLocked(held, end) {
+			fits := h.disk.bytesThatFitLocked(held, h.pos)
 			if fits <= 0 {
 				return 0, enospc("write", h.path)
 			}
@@ -3184,12 +2097,16 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		}
 		h.file.growTo(end)
 	}
+	h.file.mod = h.disk.tickLocked()
 	// A write back into already-durable bytes makes the page cache and the
 	// platter disagree, so the durable image must be pinned before the bytes
 	// change. A pure append — the WAL's whole access pattern — takes the early
 	// return inside preserveDurableBelow and copies nothing.
 	h.file.preserveDurableBelow(h.pos)
+	h.disk.keepOlderLocked(h.file, h.pos, end)
 	copy(h.file.data[h.pos:end], p)
+	h.file.setDirty(h.pos, end)
+	h.file.rewritten(h.pos, end)
 
 	// Decide, per touched sector, whether the write lands in a faulted sector
 	// and corrupt it. Iterating sectors in ascending index keeps the draw
@@ -3230,6 +2147,22 @@ func (h *FileHandle) Write(p []byte) (int, error) {
 		return len(p), enospc("write", h.path)
 	}
 	return len(p), nil
+}
+
+// Preallocate implements wal.Preallocator against the bound of [Disk.SetCapacity]: it fails
+// with ENOSPC when a file grown to off+n would not fit, and holds the space for the file until
+// a truncation or a crash.
+func (h *FileHandle) Preallocate(off, n int64) error {
+	h.disk.mu.Lock()
+	defer h.disk.mu.Unlock()
+	if err := h.deadLocked(); err != nil {
+		return err
+	}
+	if h.disk.wouldExceedLocked(h.file.held(), off+n) {
+		return enospc("fallocate", h.path)
+	}
+	h.file.allocated = max(h.file.allocated, off+n)
+	return nil
 }
 
 // bytesThatFitLocked returns how many bytes a write starting at pos can still
@@ -3307,7 +2240,9 @@ func (h *FileHandle) Truncate(size int64) error {
 	if err := h.deadLocked(); err != nil {
 		return err
 	}
+	h.file.allocated = 0
 	if size <= int64(len(h.file.data)) {
+		h.file.mod = h.disk.tickLocked()
 		h.file.truncatePendingTo(size)
 		h.file.data = h.file.data[:size]
 	} else {
@@ -3337,48 +2272,17 @@ func dropFaultMarksAbove(f *simFile, size int64) {
 // Sync fsyncs the file, granting durability to everything written before the
 // call returns.
 //
-// # A FAILED fsync is permanent, and a retry is a lie (rmp #2540)
+// # A failed fsync loses its pages, and a retry is a lie (rmp #2540, #4050)
 //
-// When Sync fails, this file's durable prefix is frozen for good: every later
-// Sync on it RETURNS SUCCESS AND ADVANCES NOTHING. That is not a simplification;
-// it is the behaviour the sources describe.
+// When Sync fails, every page of the file that was dirty is LOST: it reads as it was
+// written, every later Sync RETURNS SUCCESS WITHOUT WRITING IT, and a host crash takes it
+// away. Only writing the page again makes it dirty again. Later pages become durable as
+// usual, so the durable image can have holes. disk_lost.go gives the sources and the rest
+// of the rule: [Disk.EvictLost], [Disk.LostPages].
 //
-// On Linux, a write-back error marks the affected pages CLEAN and reports the
-// error to exactly one fsync caller, after which it is gone — so the dirty data
-// is discarded and a retried fsync returns success over bytes that no longer
-// exist anywhere. The canonical write-up is Rebello et al., "Can Applications
-// Recover from fsync Failures?" (USENIX ATC 2020), which measured this across
-// ext4, XFS and Btrfs and found the page state after a failure differs per
-// filesystem but is never "still dirty and retryable" on ext4 data=ordered.
-// PostgreSQL reached the same conclusion the expensive way and now PANICs rather
-// than retrying (its fsync failure handling, commit 9ccdd7f6 and the
-// "fsyncgate" thread of 2018).
-//
-// The audit that filed this was explicit that NO man page warns against retrying
-// fsync, so the behaviour is sourced to the measurements and to PostgreSQL's
-// response, never to a man page.
-//
-// # Why the model freezes the whole prefix
-//
-// The durable image is a contiguous PREFIX. The bytes the failed write-back was
-// carrying are gone, so nothing after them can be made durable either — there is
-// no way to express "durable, then a hole, then durable" in a watermark, and a
-// real reader stopping at the hole would see exactly the same thing.
-//
-// Bound: a caller that SEEKS BACK and rewrites the lost region could legitimately
-// make it durable again, and that is not modelled. No caller in this module does
-// — the WAL only appends — and modelling it would require tracking which bytes
-// were rewritten after the failure.
-//
-// # There is no live defect this protects against; it protects against a future one
-//
-// No current caller retries: the WAL poisons fail-stop, and RocksDB's equivalent
-// is structural, with seen_error short-circuiting every later call on the writer.
-// What the model could not express before was the consequence of INTRODUCING a
-// retry. An optimisation of the form "retry the fsync once before poisoning"
-// would have looked perfectly safe under DST and been a data-loss bug in
-// production. [TestSyncRetryAfterFailureLosesData] writes exactly that
-// optimisation and observes the loss.
+// A process that retries, or one that starts after it and reads the pages from the cache,
+// takes for durable what a power failure removes. [TestSyncRetryAfterFailureLosesData]
+// writes the first of these mistakes and observes the loss.
 func (h *FileHandle) Sync() error {
 	if err := h.dead(); err != nil {
 		return err
@@ -3399,14 +2303,11 @@ func (h *FileHandle) Sync() error {
 		// A failed fsync advances nothing: the bytes it was carrying are still
 		// only in the page cache, so a crash still loses them.
 		//
-		// It also POISONS the file's durable prefix permanently. On Linux a
-		// failed write-back marks the affected pages CLEAN and reports the error
-		// once, so the dirty data is discarded and a retried fsync returns
-		// SUCCESS over data that is already gone. Modelling the retry as a plain
-		// success would make "retry the fsync once before poisoning" look safe
-		// under simulation while being a data-loss bug in production (rmp #2540,
-		// audit finding F6).
-		h.disk.markWritebackLost(h.file)
+		// Its dirty pages are lost: a retried fsync returns SUCCESS and does not
+		// write them (disk_lost.go). Modelling the retry as a plain success would
+		// make "retry the fsync once before poisoning" look safe under simulation
+		// while being a data-loss bug in production (rmp #2540, audit finding F6).
+		h.disk.markWritebackLost(h.file, req)
 		return err
 	}
 	// The durability lands when the fsync RETURNS, not when it was issued. That
@@ -3446,6 +2347,7 @@ func (d *Disk) syncOutcome(path string, f *simFile) (*SyncGate, syncRequest, err
 	// Capture what this fsync covers BEFORE the lock is released. Bytes a
 	// concurrent committer appends while it runs belong to the next round.
 	req := syncRequest{covers: int64(len(f.data)), gen: d.hostCrashGen}
+	f.syncing++
 	return gate, req, d.syncResultLocked(path)
 }
 
@@ -3465,23 +2367,24 @@ func (d *Disk) completeSync(f *simFile, req syncRequest) {
 	if d.hostCrashGen != req.gen {
 		return
 	}
-	if f.writebackLost {
-		// A retry after a failed fsync RETURNS SUCCESS AND GRANTS NOTHING. The
-		// pages the failed write-back was carrying were marked clean and dropped,
-		// so the bytes between the old watermark and here are gone; a durable
-		// prefix is contiguous, so nothing beyond them can become durable either,
-		// however many times the caller retries.
+	f.syncing--
+	if len(f.lost) > 0 {
+		f.syncWithoutLost(req.covers)
 		return
 	}
 	f.markSyncedTo(req.covers)
 }
 
-// markWritebackLost records that an fsync on f failed, freezing its durable
-// prefix for good. The caller must not hold d.mu.
-func (d *Disk) markWritebackLost(f *simFile) {
+// markWritebackLost records that an fsync on f failed: its dirty pages are lost.
+// The caller must not hold d.mu.
+func (d *Disk) markWritebackLost(f *simFile, req syncRequest) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	f.writebackLost = true
+	if d.hostCrashGen != req.gen {
+		return // the machine went down in it
+	}
+	f.syncing--
+	f.loseDirtyPages()
 }
 
 // syncResultLocked returns the outcome the arms select for the Sync just
@@ -3493,6 +2396,10 @@ func (d *Disk) syncResultLocked(path string) error {
 	// perturbs the probabilistic fault stream.
 	if d.syncFaultArmed && d.syncCount == d.syncFaultAt {
 		d.syncFaultArmed = false
+		return ErrFault
+	}
+	if d.syncFaultPath != "" && d.syncFaultPath == path {
+		d.syncFaultPath = ""
 		return ErrFault
 	}
 	// Delayed-allocation disk-full: the bytes were buffered by Write but the

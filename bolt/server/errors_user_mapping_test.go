@@ -119,6 +119,9 @@ func TestFailure_UserErrorMapping(t *testing.T) {
 		}
 		f := runToFailure(t, newReadySessionFor(t, eng), "CREATE (:Person {name: 'a'})")
 		assertFailure(t, f, "Neo.ClientError.Schema.ConstraintValidationFailed", "UNIQUE constraint on (Person).name")
+		// In the middle of a list of writes to two nodes (rmp #4087).
+		f = runToFailure(t, newReadySessionFor(t, eng), "CREATE (a:Person), (b:W {w: 1}) REMOVE b.w SET a.name = 'a', a.y = 2, a.y = 3")
+		assertFailure(t, f, "Neo.ClientError.Schema.ConstraintValidationFailed", "UNIQUE constraint on (Person).name")
 	})
 
 	t.Run("result_row_cap", func(t *testing.T) {

@@ -160,6 +160,7 @@ func dirtyByReplacingGrp(t *testing.T, e *Engine, n int) {
 // profiled table ([Engine.ProfileTable]) — and a fix applied to one of them would
 // leave the other two presenting the same stale count as ground truth.
 func TestStatsEqualityFreshness_StaleMCVIsNotRenderedAsExact(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 	dirtyByReplacingGrp(t, e, 990)
 
@@ -201,6 +202,7 @@ func TestStatsEqualityFreshness_StaleMCVIsNotRenderedAsExact(t *testing.T) {
 // path outright: a count from a snapshot nothing has invalidated is still exact, and
 // still renders as a bare number on every surface.
 func TestStatsEqualityFreshness_FreshMCVIsStillRenderedAsExact(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 
 	tree, err := e.Explain(mcvQuery, nil)
@@ -237,6 +239,7 @@ func TestStatsEqualityFreshness_FreshMCVIsStillRenderedAsExact(t *testing.T) {
 // The window is narrow by construction and the premise is asserted, because a
 // fixture that drifted out of it would leave this gate passing while testing nothing.
 func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 0)
 	for i := 0; i < 100; i++ {
 		if _, err := e.RunInTx(context.Background(), `CREATE (p:Person {grp:'hot', rank:-1})`, nil); err != nil {
@@ -277,6 +280,7 @@ func TestStatsEqualityFreshness_GrowthAloneDemotesTheMCVCount(t *testing.T) {
 // counters stay at zero, the snapshot is pristine by its own measure, and the live
 // count is nevertheless zero.
 func TestStatsEqualityFreshness_EmptiedLabelDemotesAndNamesTheReason(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 0)
 	if _, err := e.RunInTx(context.Background(), `MATCH (p:Person) REMOVE p:Person`, nil); err != nil {
 		t.Fatalf("REMOVE label: %v", err)
@@ -346,6 +350,7 @@ func TestStatsEqualityFreshness_DemotionIsCountedAndNamed(t *testing.T) {
 // than argued, because "provably a no-op" is exactly the claim a later change to
 // either side would silently falsify.
 func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		dirty func(t *testing.T, e *Engine)
@@ -393,6 +398,7 @@ func TestReorderStatsFreshness_EqualityScreenIsRedundant(t *testing.T) {
 // stale snapshot makes `= NaN` match a row, so the demotion was a loss and its
 // removal is the correction.
 func TestStatsEqualityFreshness_NaNLiteralSurvivesStaleness(t *testing.T) {
+	t.Parallel()
 	e := seedMCVEngine(t, 1000, 400)
 	dirtyByReplacingGrp(t, e, 990)
 	src := liveResolver(t, e)

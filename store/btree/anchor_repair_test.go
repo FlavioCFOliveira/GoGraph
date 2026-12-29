@@ -409,7 +409,7 @@ func replayWAL(t *testing.T, path string, base *shadow, fn func(sh *shadow, typ 
 		if err != nil {
 			t.Fatalf("record at %d: %v", f.Pos, err)
 		}
-		if err := base.apply(rv, f.Pos+wal.HeaderSizeV2+uint64(len(f.Payload))); err != nil {
+		if err := base.apply(rv, f.Pos+wal.PagedHeaderSize+uint64(len(f.Payload))); err != nil {
 			t.Fatalf("redo of record %d (type %d): %v", n+1, rv.Type(), err)
 		}
 		n++

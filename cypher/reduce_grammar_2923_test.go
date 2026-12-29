@@ -26,6 +26,7 @@ import (
 )
 
 func TestReduceGrammar2923_Positions(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	for _, tc := range []struct {
@@ -62,6 +63,7 @@ func TestReduceGrammar2923_Positions(t *testing.T) {
 // accepted wherever an identifier is: as a variable, a property key, a label, a
 // relationship type, a map key and a map-projection subject.
 func TestReduceGrammar2923_IdentifierSurvives(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

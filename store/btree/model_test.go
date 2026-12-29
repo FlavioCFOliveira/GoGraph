@@ -153,6 +153,26 @@ type modelStats struct {
 }
 
 // runModel drives t through rapid-drawn operations and compares every result,
+// skipLeaves reads [lo, hi) with SkipLeaf after some of the entries, and requires that the cursor
+// stands on the entry that its count names, all being the entries of the range.
+func skipLeaves(ctx context.Context, rt *rapid.T, t *Tree, lo, hi []byte, all []kv) {
+	c := t.Seek(ctx, lo, hi)
+	defer c.Close()
+	at := 0
+	for c.Next() {
+		at++
+		if rapid.Bool().Draw(rt, "skip") {
+			at += c.SkipLeaf()
+		}
+		if at > len(all) || !bytes.Equal(c.Key(), all[at-1].k) || !bytes.Equal(c.Value(), all[at-1].v) || c.Flags() != all[at-1].f {
+			rt.Fatalf("seek [%x, %x): SkipLeaf stands on %x after %d of %d entries", lo, hi, c.Key(), at, len(all))
+		}
+	}
+	if c.Err() != nil || at != len(all) {
+		rt.Fatalf("seek [%x, %x): %d of %d entries with SkipLeaf, %v", lo, hi, at, len(all), c.Err())
+	}
+}
+
 // and the whole tree at the end (and every 16 steps), with the model.
 func runModel(ctx context.Context, rt *rapid.T, h *harness, t *Tree, g keyGen, st *modelStats, check func() ([]kv, int, error)) {
 	runModelFrom(ctx, rt, h, t, g, nil, st, check)
@@ -279,6 +299,7 @@ func runModelFrom(ctx context.Context, rt *rapid.T, h *harness, t *Tree, g keyGe
 			if err := sameEntries(got, m.rangeOf(lo, hi)); err != nil {
 				rt.Fatalf("seek [%x, %x): %v", lo, hi, err)
 			}
+			skipLeaves(ctx, rt, t, lo, hi, got)
 		},
 		"insertUnique": func(rt *rapid.T) {
 			e := Entry{Key: g.key(rt), Flags: g.flags(rt)}

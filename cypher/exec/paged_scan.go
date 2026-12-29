@@ -43,6 +43,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -68,6 +69,7 @@ const pagedScanCheckEvery = 4096
 type PagedNodeScan struct {
 	src    PagedSource
 	labels []string // nil: every node; one: a label scan; more: a conjunction
+	keep   []string // properties handed on with the rows ([KeepNodeProperties])
 	from   uint64
 	to     uint64
 
@@ -76,6 +78,7 @@ type PagedNodeScan struct {
 	nc   *kernel.NodeCursor      // the all-nodes form
 	lc   *kernel.LabelScanCursor // label and conjunction forms
 	toks []uint32                // token scratch, reused across Inits
+	kept *keptPlan               // of keep, those that exist as keys at this Init; nil: none
 	buf  [1]expr.Value
 	box  idBoxer
 	rows int
@@ -111,6 +114,10 @@ func (op *PagedNodeScan) Init(ctx context.Context) error {
 		return err
 	}
 	op.snap = op.src.PagedSnapshot()
+	if err := op.planKept(); err != nil {
+		op.done = true
+		return err
+	}
 	k := op.src.PagedKernel()
 	if op.labels == nil {
 		if op.nc == nil {
@@ -140,6 +147,39 @@ func (op *PagedNodeScan) Init(ctx context.Context) error {
 	return nil
 }
 
+// planKept resolves the properties to keep. A name that is no property key yet is left out: its
+// readers ask the store, which knows no node that holds it.
+func (op *PagedNodeScan) planKept() error {
+	op.kept = nil
+	if len(op.keep) == 0 {
+		return nil
+	}
+	p := &keptPlan{keys: make([]string, 0, len(op.keep)), toks: make([]uint32, 0, len(op.keep)), snap: op.snap}
+	for _, key := range op.keep {
+		tok, ok, err := pagedToken(op.ctx, op.src.PagedTokens(), record.TokenPropKey, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		at, _ := slices.BinarySearch(p.toks, tok)
+		p.toks, p.keys = slices.Insert(p.toks, at, tok), slices.Insert(p.keys, at, key)
+	}
+	if len(p.toks) > 0 {
+		op.kept = p
+	}
+	return nil
+}
+
+// propBlock returns the property block of the current node, or false when it is not at hand.
+func (op *PagedNodeScan) propBlock() ([]byte, bool) {
+	if op.labels == nil {
+		return op.nc.PropBlock()
+	}
+	return op.lc.PropBlock()
+}
+
 // advance returns the next node id of the scan, or false at its end.
 func (op *PagedNodeScan) advance() (uint64, bool, error) {
 	if op.done {
@@ -149,8 +189,9 @@ func (op *PagedNodeScan) advance() (uint64, bool, error) {
 		if op.nc.Next() {
 			return op.nc.ID(), true, nil
 		}
-		op.done = true
-		if err := op.nc.Err(); err != nil {
+		err := op.nc.Err()
+		op.release()
+		if err != nil {
 			return 0, false, fmt.Errorf("exec: paged node scan: %w", err)
 		}
 		return 0, false, nil
@@ -158,8 +199,9 @@ func (op *PagedNodeScan) advance() (uint64, bool, error) {
 	if op.lc.Next() {
 		return op.lc.ID(), true, nil
 	}
-	op.done = true
-	if err := op.lc.Err(); err != nil {
+	err := op.lc.Err()
+	op.release()
+	if err != nil {
 		return 0, false, fmt.Errorf("exec: paged label scan: %w", err)
 	}
 	return 0, false, nil
@@ -183,15 +225,24 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 // NewOutputChunk returns a [Chunk] with one static integer column for the node
 // ids. It implements [ChunkProducer].
 func (op *PagedNodeScan) NewOutputChunk(capacity int) *Chunk {
-	return newNodeIDChunk(capacity)
+	c := newNodeIDChunk(capacity)
+	if len(op.keep) > 0 && c.kept == nil {
+		c.kept = newKeptProps()
+	}
+	return c
 }
 
 // FillChunk appends up to maxRows more node ids, unboxed, into column 0 of dst
 // and returns the number appended (0 at end-of-stream): the same ids in the
-// same order as [PagedNodeScan.Next]. It implements [ChunkProducer].
+// same order as [PagedNodeScan.Next], with the properties to keep when dst takes them. It
+// implements [ChunkProducer].
 func (op *PagedNodeScan) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	if err := op.ctx.Err(); err != nil {
 		return 0, err
+	}
+	keep := op.kept != nil && dst.kept != nil
+	if keep && op.lc != nil {
+		op.lc.ReadWhole()
 	}
 	n := 0
 	for n < maxRows {
@@ -206,6 +257,10 @@ func (op *PagedNodeScan) FillChunk(dst *Chunk, maxRows int) (int, error) {
 		}
 		if !ok {
 			break
+		}
+		if keep {
+			block, whole := op.propBlock()
+			dst.kept.addBlock(dst.Len(), op.kept, block, whole)
 		}
 		dst.AppendInt64(0, int64(id))
 		n++
@@ -242,6 +297,14 @@ func (op *PagedNodeScan) storageAccesses() int64 { return int64(op.rows) }
 // Close returns the cursors to the kernel's pools. The operator may be
 // initialised again afterwards; it then takes fresh cursors.
 func (op *PagedNodeScan) Close() error {
+	op.release()
+	return nil
+}
+
+// release ends the scan and gives its cursors, with their page buffers, back. The end of
+// the rows does it too: a plan can hold thousands of scans, one for each pattern of the
+// statement, of which one works at a time (rmp #4048).
+func (op *PagedNodeScan) release() {
 	op.done = true
 	if op.nc != nil {
 		op.nc.Close()
@@ -251,7 +314,6 @@ func (op *PagedNodeScan) Close() error {
 		op.lc.Close()
 		op.lc = nil
 	}
-	return nil
 }
 
 // PagedNodeCount is a Volcano leaf operator that emits one row holding the

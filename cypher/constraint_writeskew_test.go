@@ -61,6 +61,7 @@ const (
 // Without it, a skew test that observed "no violation committed" would be satisfied
 // by a checker that never fires.
 func TestConstraint_NotNullViolationInOneTransactionIsRejected(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		stmts []string
@@ -106,6 +107,7 @@ func TestConstraint_NotNullViolationInOneTransactionIsRejected(t *testing.T) {
 // engine's test pinned: the two transactions never both commit, one of them
 // does, and the committed state satisfies the constraint (rmp #3532, lane E).
 func TestConstraint_NotNullWriteSkewAcrossSubstores(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		firstWriter string // which transaction writes the node first
@@ -175,6 +177,7 @@ func TestConstraint_NotNullWriteSkewAcrossSubstores(t *testing.T) {
 //
 // Two transactions doing the very same work on DIFFERENT nodes must both commit.
 func TestConstraint_DisjointNodesUnderConstraintDoNotConflict(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newLabelConflictEngine(t,
 		`CREATE CONSTRAINT acct_email_nn ON (n:Acct) ASSERT n.email IS NOT NULL`,
 		`CREATE (a:Plain {k:'a', email:'x'})`,
@@ -212,13 +215,12 @@ func TestConstraint_DisjointNodesUnderConstraintDoNotConflict(t *testing.T) {
 //	MATCH (n:Acct) RETURN n.k             -> one ROW, k='n1'
 //	MATCH (n {k:'n1'}) WHERE n:Acct       -> 0
 //
-// Not a bad count — an actual row. Graph.setNodeLabelInfo adds to the label bitmap
+// Not a bad count — an actual row. The previous engine added to the label bitmap
 // IMMEDIATELY, but its undo's removal was DEFERRED, stamped with the aborting
-// transaction's record, and then CANCELLED by withdrawAbortedIndexRemovals on the
+// transaction's record, and then CANCELLED on the
 // reasoning that "a removal the transaction never committed must not fire" — true
 // for new work, false for the withdrawal of the transaction's own add.
-// deferLabelIndexRemoval now declines to defer while the transaction is unwinding,
-// the same exemption writeCtx.undoing already grants the conflict test.
+// The fix did not defer while the transaction was unwinding.
 //
 // It is pinned by TestConstraint_NotNullWriteSkewAcrossSubstores above, whose
 // CONSISTENCY assertion fails against a build carrying the constraint stamp but not

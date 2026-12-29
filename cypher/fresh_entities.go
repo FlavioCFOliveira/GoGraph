@@ -1,6 +1,8 @@
 package cypher
 
 import (
+	"context"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 )
 
 // Fresh reads of the entities values hold (rmp #3222, #3878).
@@ -111,6 +114,70 @@ type freshReader struct {
 	rewritten sync.Map // ast.Expression → ast.Expression
 	// registries memoises the wrapping registry per base registry.
 	registries sync.Map // expr.FunctionRegistry → *freshRegistry
+	// handover is the state of [freshRows], nil for the reader of a statement.
+	handover *rowHandover
+}
+
+// rowHandover is what [freshRows], and a kept result for the lists and maps of one row, keep
+// while they read the entities again.
+type rowHandover struct {
+	ctx context.Context //nolint:containedctx // of the one call
+	// lists maps a list to what it became. Rows share the list a collect() made before an
+	// UNWIND, and it may hold every node of the graph: it is read once, and stays one list.
+	lists map[sharedList]expr.Value
+	// mem is charged with what is read, and left is what the byte cap leaves of it.
+	mem  *memtrack.Local
+	left int64
+	// result is the kept result, nil for [freshRows]. It is charged in the place of mem, with
+	// charged bytes for this row.
+	result  *Result
+	charged int64
+	// err ends the call: the first failed read, the end of ctx, or a refusal of memory.
+	err error
+}
+
+// sharedList identifies a list by its elements, which nobody changes.
+type sharedList struct {
+	first *expr.Value
+	n     int
+}
+
+// start begins the next row of the kept result r, whose rows take before bytes so far. It does
+// nothing on nil.
+func (h *rowHandover) start(r *Result, before int64) {
+	if h == nil {
+		return
+	}
+	clear(h.lists)
+	h.result, h.charged, h.left = r, 0, math.MaxInt64
+	if r.maxBytes > 0 {
+		h.left = r.maxBytes - before
+	}
+}
+
+// took accounts for an entity of size bytes that was read, or failed with err.
+func (h *rowHandover) took(size int64, err error) {
+	if h == nil || h.err != nil {
+		return
+	}
+	if err != nil && h.result != nil {
+		return // recorded on the view, which fails the statement
+	}
+	if err == nil {
+		err = h.ctx.Err()
+	}
+	switch {
+	case err != nil:
+	case h.result == nil:
+		err = h.mem.Grow(size)
+	case h.result.charged():
+		h.charged += size
+		err = h.result.charge(size)
+	}
+	if h.left -= size; err == nil && h.left < 0 {
+		err = ErrResultBytesExceeded
+	}
+	h.err = err
 }
 
 // newFreshReader returns the reader for a statement writing through mut, or nil when
@@ -186,10 +253,14 @@ func (f *freshReader) node(v *expr.NodeValue) (expr.NodeValue, bool) {
 	n, exists, err := r.node(v.ID, true, propsAll, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
+		f.handover.took(0, err)
 		return *v, false
 	}
 	if !exists {
 		return expr.NodeValue{ID: v.ID, Deleted: true}, true
+	}
+	if f.handover != nil {
+		f.handover.took(expr.HeapSize(n), nil)
 	}
 	return n, true
 }
@@ -204,11 +275,14 @@ func (f *freshReader) rel(v *expr.RelationshipValue) (expr.RelationshipValue, bo
 	n, exists, err := r.rel(v.ID, propsAll, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
+		f.handover.took(0, err)
 		return *v, false
 	}
 	if !exists {
 		n = *v
 		n.Properties, n.Deleted = nil, true
+	} else if f.handover != nil {
+		f.handover.took(expr.HeapSize(n), nil)
 	}
 	return n, true
 }
@@ -223,11 +297,27 @@ func (f *freshReader) value(v expr.Value) expr.Value {
 	return out
 }
 
-func (f *freshReader) deep(v expr.Value) (expr.Value, bool) {
+func (f *freshReader) deep(v expr.Value) (res expr.Value, changed bool) {
+	h := f.handover
+	if h != nil && h.err != nil {
+		return v, false
+	}
 	switch t := v.(type) {
 	case expr.NodeValue, expr.RelationshipValue:
 		return f.entity(v)
+	case *expr.LazyNodeValue:
+		// Only the rows of `CALL { … } IN TRANSACTIONS` bring one here. It reads through
+		// the view it was made for, so it is replaced whatever becomes of the read.
+		n, _ := f.node(&expr.NodeValue{ID: t.ID()})
+		return n, true
 	case expr.ListValue:
+		if h != nil && len(t) > 0 {
+			key := sharedList{&t[0], len(t)}
+			if done, ok := h.lists[key]; ok {
+				return done, true
+			}
+			defer func() { h.lists[key] = res }()
+		}
 		var out expr.ListValue
 		for i, e := range t {
 			n, changed := f.deep(e)
@@ -303,9 +393,19 @@ func (f *freshReader) path(p expr.PathValue) (expr.Value, bool) {
 
 // freshRows returns rows with every entity they hold read again from src, for the rows
 // one transaction of a statement hands to the next (`CALL { … } IN TRANSACTIONS`):
-// what changed in between is not recorded. The rows are not modified.
-func freshRows(rows []exec.Row, src exec.PagedSource) []exec.Row {
-	f := &freshReader{src: src}
+// what changed in between is not recorded. The rows are not modified, and no value of the
+// result reads through another view.
+//
+// It reads every entity of the rows once for each list, map, path or cell that holds it, and a
+// list that several rows share once. What it reads is charged to mem, which the caller closes
+// when it drops the rows, and may take maxBytes at most (0 is no limit). The first failed read
+// and the end of ctx end it.
+func freshRows(ctx context.Context, rows []exec.Row, src exec.PagedSource, maxBytes int64, mem *memtrack.Local) ([]exec.Row, error) {
+	if maxBytes <= 0 {
+		maxBytes = math.MaxInt64
+	}
+	h := &rowHandover{ctx: ctx, lists: map[sharedList]expr.Value{}, mem: mem, left: maxBytes}
+	f := &freshReader{src: src, handover: h}
 	var out []exec.Row
 	for i, row := range rows {
 		var fresh exec.Row
@@ -319,6 +419,9 @@ func freshRows(rows []exec.Row, src exec.PagedSource) []exec.Row {
 			}
 			fresh[j] = n
 		}
+		if h.err != nil {
+			return nil, h.err
+		}
 		if fresh == nil {
 			continue
 		}
@@ -328,9 +431,9 @@ func freshRows(rows []exec.Row, src exec.PagedSource) []exec.Row {
 		out[i] = fresh
 	}
 	if out == nil {
-		return rows
+		return rows, nil
 	}
-	return out
+	return out, nil
 }
 
 // freshRegistry resolves [freshEntityFunction] and the calls marked with

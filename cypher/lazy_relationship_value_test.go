@@ -50,8 +50,8 @@ var lazyRelTempProps = map[string]string{
 
 // buildLazyRelPerPairGraph seeds a graph the way examples/26_social_scale_bench
 // does — through the public Go API, which stamps an edge handle but records
-// properties in the PER-PAIR store only, leaving the by-handle store empty. That
-// is the route relLazyRoute reaches through its latch-is-false arm.
+// properties in the PER-PAIR store only, leaving the by-handle store empty.
+// The previous engine had a route of its own for each kind of graph.
 func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -99,9 +99,7 @@ func buildLazyRelPerPairGraph(t *testing.T) *lpg.Graph[string, float64] {
 
 // buildLazyRelByHandleGraph seeds the same shape through CYPHER, which records
 // the relationship's mandatory type by-handle and so routes every property read
-// to the PER-INSTANCE store. That is the route relLazyRoute reaches through its
-// hasByHandleEntry arm — and, measured at HEAD, the route 217 of the TCK's 218
-// value-key relationship materialisations take.
+// to the PER-INSTANCE store.
 func buildLazyRelByHandleGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
@@ -202,6 +200,7 @@ var lazyRelEscapeQueries = []string{
 // every cell of every row — recursing into lists, maps, nodes, relationships and
 // paths — and fails on the first lazy value found anywhere in the result.
 func TestLazyRelationshipNeverReachesAResultRow(t *testing.T) {
+	t.Parallel()
 	for _, route := range []struct {
 		name  string
 		build func(*testing.T) *lpg.Graph[string, float64]
@@ -257,6 +256,7 @@ func TestLazyRelationshipNeverReachesAResultRow(t *testing.T) {
 // whole-relationship use and so takes the eager path. Their projected values
 // must be identical for every property kind.
 func TestLazyRelationshipEndToEndMatchesTheEagerProjection(t *testing.T) {
+	t.Parallel()
 	base := []string{"p_str", "p_int", "p_bigint", "p_float", "p_bool", "p_list"}
 	keys := make([]string, 0, len(base)+len(lazyRelTempProps))
 	keys = append(keys, base...)
@@ -299,6 +299,7 @@ func TestLazyRelationshipEndToEndMatchesTheEagerProjection(t *testing.T) {
 // from the by-handle store to the per-pair coalesced union, the later sibling's
 // value would leak into the earlier one's answer.
 func TestLazyRelationshipRouteIsExclusive(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
 	runWrite(t, e, `CREATE (a:P {nm:'a'}), (b:P {nm:'b'})`)
@@ -343,6 +344,7 @@ func TestLazyRelationshipRouteIsExclusive(t *testing.T) {
 // swaps them before the property lookup. The lazy value must capture the SWAPPED
 // pair, or the reverse row reads an edge that does not exist and reports null.
 func TestLazyRelationshipReversedHopReadsTheStorageEndpoints(t *testing.T) {
+	t.Parallel()
 	for _, route := range []struct {
 		name  string
 		build func(*testing.T) *lpg.Graph[string, float64]
@@ -367,8 +369,9 @@ func TestLazyRelationshipReversedHopReadsTheStorageEndpoints(t *testing.T) {
 // TestLazyRelationshipEachBindingIsItsOwnInstance pins that two relationship
 // variables bound in one row are independent values on the freshly allocated
 // (arena-less) path. The pooled path's arena (rmp #3104) must keep the same
-// property; TestBorrowLazyRelDistinctSlotsAndFullRebind pins it there.
+// property.
 func TestLazyRelationshipEachBindingIsItsOwnInstance(t *testing.T) {
+	t.Parallel()
 	src1 := expr.RelSource{StartKey: "a", EndKey: "b"}
 	src2 := expr.RelSource{StartKey: "b", EndKey: "c"}
 	v1 := expr.NewLazyRelationshipValue(1, "R1", src1, nil)
@@ -426,11 +429,11 @@ func TestForWorkerClearsTheRelResolver(t *testing.T) {
 
 // TestLazyRelationshipDeletedRelationshipTakesTheEagerPath pins the
 // DeletedEntityAccess contract the lazy value preserves BY CONSTRUCTION: DELETE
-// stamps the row column with a Deleted RelationshipValue carrying a frozen
-// property snapshot, and populateRowCtx forwards that value before the lazy path
+// stamps the row column with a Deleted RelationshipValue, and populateRowCtx forwards that value before the lazy path
 // is reached. Reading a property off it must still raise the openCypher error
 // rather than silently resolving from storage.
 func TestLazyRelationshipDeletedRelationshipTakesTheEagerPath(t *testing.T) {
+	t.Parallel()
 	for _, route := range []struct {
 		name  string
 		build func(*testing.T) *lpg.Graph[string, float64]

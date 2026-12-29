@@ -1,7 +1,6 @@
 package indexconf
 
 import (
-	"cmp"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -10,15 +9,14 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 )
 
 // The interned ids and names of the model's schema. The bound pair of every
-// node index is (LabelA, PropX); every relationship index is bound to
-// (TypeR, PropX). The other ids produce changes an index must ignore.
+// node index is (LabelA, PropX). The other ids produce changes an index must
+// ignore.
 const (
 	labelA uint32 = 1
 	labelB uint32 = 2
@@ -30,8 +28,6 @@ const (
 
 	nameA = "A"
 	nameX = "x"
-	nameR = "R"
-	nameS = "S"
 )
 
 // allLabels returns the label ids of the model.
@@ -46,26 +42,13 @@ type node struct {
 
 func (n *node) has(l uint32) bool { return n.labels&(1<<l) != 0 }
 
-// inst is one relationship instance stored from a pair's start to its end.
-type inst struct {
-	val    value.PropertyValue
-	types  []string
-	handle uint64
-	hasVal bool
-}
-
-// pair is a stored (start, end) orientation.
-type pair struct{ start, end graph.NodeID }
-
-// state is the model: the live nodes and the relationship instances per
-// stored pair. It is owned by one goroutine.
+// state is the model: the live nodes. It is owned by one goroutine.
 type state struct {
 	nodes map[graph.NodeID]*node
-	edges map[pair][]inst
 }
 
 func newState() *state {
-	return &state{nodes: map[graph.NodeID]*node{}, edges: map[pair][]inst{}}
+	return &state{nodes: map[graph.NodeID]*node{}}
 }
 
 // clone returns a deep copy of s.
@@ -73,14 +56,6 @@ func (s *state) clone() *state {
 	c := newState()
 	for id, n := range s.nodes {
 		c.nodes[id] = &node{labels: n.labels, props: maps.Clone(n.props)}
-	}
-	for p, ins := range s.edges {
-		cp := make([]inst, len(ins))
-		for i, in := range ins {
-			cp[i] = in
-			cp[i].types = slices.Clone(in.types)
-		}
-		c.edges[p] = cp
 	}
 	return c
 }
@@ -95,25 +70,17 @@ const (
 	opDelProp
 	opAddLabel
 	opRemoveLabel
-	opCreateEdge
-	opSetEdgeProp
-	opDelEdgeProp
-	opRemoveEdge
 )
 
 // op is one model operation. A transaction is a slice of ops applied in order.
 type op struct {
 	val      value.PropertyValue
 	props    map[uint32]value.PropertyValue
-	types    []string
 	id       graph.NodeID
-	dst      graph.NodeID
-	handle   uint64
 	prop     uint32
 	label    uint32
 	labels   uint8
 	kind     opKind
-	hasVal   bool
 	propsFst bool
 }
 
@@ -129,16 +96,8 @@ func (o op) String() string {
 		return fmt.Sprintf("DelProp(%d, p%d)", o.id, o.prop)
 	case opAddLabel:
 		return fmt.Sprintf("AddLabel(%d, l%d)", o.id, o.label)
-	case opRemoveLabel:
-		return fmt.Sprintf("RemoveLabel(%d, l%d)", o.id, o.label)
-	case opCreateEdge:
-		return fmt.Sprintf("CreateEdge(%d->%d, h%d, %v, %s)", o.id, o.dst, o.handle, o.types, fmtOptVal(o.val, o.hasVal))
-	case opSetEdgeProp:
-		return fmt.Sprintf("SetEdgeProp(%d->%d, h%d, %s)", o.id, o.dst, o.handle, fmtVal(o.val))
-	case opDelEdgeProp:
-		return fmt.Sprintf("DelEdgeProp(%d->%d, h%d)", o.id, o.dst, o.handle)
 	default:
-		return fmt.Sprintf("RemoveEdge(%d->%d, h%d)", o.id, o.dst, o.handle)
+		return fmt.Sprintf("RemoveLabel(%d, l%d)", o.id, o.label)
 	}
 }
 
@@ -152,13 +111,6 @@ func fmtProps(m map[uint32]value.PropertyValue) string {
 		s += fmt.Sprintf("p%d:%s", k, fmtVal(m[k]))
 	}
 	return s + "}"
-}
-
-func fmtOptVal(v value.PropertyValue, ok bool) string {
-	if !ok {
-		return "novalue"
-	}
-	return fmtVal(v)
 }
 
 // fmtVal renders a property value compactly for failure messages.
@@ -240,76 +192,16 @@ func (s *state) apply(tx []op) []index.Change {
 		case opRemoveLabel:
 			s.nodes[o.id].labels &^= 1 << o.label
 			cs = append(cs, index.Change{Op: index.OpRemoveNodeLabel, Node: o.id, Label: o.label})
-		case opCreateEdge:
-			p := pair{o.id, o.dst}
-			s.edges[p] = append(s.edges[p], inst{handle: o.handle, types: slices.Clone(o.types), val: o.val, hasVal: o.hasVal})
-			types := o.types
-			if len(types) == 0 || o.handle == 0 {
-				// An unresolved instance (no handle or no type record) is
-				// legacy data the engine never creates through a change; the
-				// model creates it with a change naming the bound type, so
-				// that every relationship index reconciles the pair and can
-				// count it as unresolved.
-				types = []string{nameR}
-			}
-			for _, t := range types {
-				id := typeR
-				if t == nameS {
-					id = typeS
-				}
-				cs = append(cs, index.Change{Op: index.OpAddEdgeLabel, Node: o.id, Dst: o.dst, Label: id})
-			}
-			if o.hasVal {
-				cs = append(cs, index.Change{Op: index.OpSetEdgeProperty, Node: o.id, Dst: o.dst, Property: propX, NewValue: o.val})
-			}
-		case opSetEdgeProp, opDelEdgeProp:
-			p := pair{o.id, o.dst}
-			ins := s.edges[p]
-			for i := range ins {
-				if ins[i].handle != o.handle {
-					continue
-				}
-				var old any
-				if ins[i].hasVal {
-					old = ins[i].val
-				}
-				if o.kind == opSetEdgeProp {
-					ins[i].val, ins[i].hasVal = o.val, true
-					cs = append(cs, index.Change{Op: index.OpSetEdgeProperty, Node: o.id, Dst: o.dst, Property: propX, OldValue: old, NewValue: o.val})
-				} else {
-					ins[i].val, ins[i].hasVal = value.PropertyValue{}, false
-					cs = append(cs, index.Change{Op: index.OpDelEdgeProperty, Node: o.id, Dst: o.dst, Property: propX, OldValue: old})
-				}
-				break
-			}
-		case opRemoveEdge:
-			p := pair{o.id, o.dst}
-			ins := s.edges[p]
-			for i := range ins {
-				if ins[i].handle == o.handle {
-					ins = slices.Delete(ins, i, i+1)
-					break
-				}
-			}
-			if len(ins) == 0 {
-				delete(s.edges, p)
-			} else {
-				s.edges[p] = ins
-			}
-			cs = append(cs, index.Change{Op: index.OpRemoveEdge, Node: o.id, Dst: o.dst})
 		}
 	}
 	return cs
 }
 
-// view is the committed state of the model as an index.NodeState and a
-// relprop.PairState: what a commit-time delivery resolves against.
+// view is the committed state of the model as an index.NodeState: what a
+// commit-time delivery resolves against.
 type view struct{ s *state }
 
-var (
-	_ index.NodeState   = view{}
-	_ relprop.PairState = view{}
-)
+var _ index.NodeState = view{}
 
 func (v view) NodeValue(id graph.NodeID, p uint32) (any, bool) {
 	return v.NodeValueRetained(id, p)
@@ -332,39 +224,19 @@ func (v view) NodeEligible(id graph.NodeID, l uint32) bool {
 	return ok && n.has(l)
 }
 
-func (v view) RelationshipInstances(start, end graph.NodeID, _ string, fn func(relprop.Instance)) {
-	for _, in := range v.s.edges[pair{start, end}] {
-		ri := relprop.Instance{Handle: in.handle, Types: slices.Clone(in.types), HasValue: in.hasVal}
-		if in.hasVal {
-			ri.Value = in.val
-		}
-		fn(ri)
-	}
-}
-
-// family selects the operations a generator draws.
-type family uint8
-
-const (
-	nodeOps family = iota + 1
-	edgeOps
-)
-
 // gen draws transactions valid against a planning state it advances itself.
 type gen struct {
-	plan   *state
-	pool   []value.PropertyValue
-	ids    []graph.NodeID
-	fam    family
-	handle uint64
+	plan *state
+	pool []value.PropertyValue
+	ids  []graph.NodeID
 }
 
 // newGen returns a generator over a fresh planning state. The value pool
 // mixes every property kind (randgen, biased to extremes) with a bias to
 // strings and integers and repeats values, so that a key carries several
 // nodes. Node ids span several 2^16 parts.
-func newGen(r *rand.Rand, fam family, nodes uint64) *gen {
-	g := &gen{plan: newState(), fam: fam}
+func newGen(r *rand.Rand, nodes uint64) *gen {
+	g := &gen{plan: newState()}
 	for range 6 + r.IntN(10) {
 		var kinds []value.PropertyKind
 		switch r.IntN(6) {
@@ -426,12 +298,7 @@ func (g *gen) tx(r *rand.Rand, maxOps int) ([]op, []index.Change) {
 	tx := make([]op, 0, n)
 	cs := make([]index.Change, 0, 4*n)
 	for range n {
-		var o op
-		if g.fam == edgeOps {
-			o = g.edgeOp(r)
-		} else {
-			o = g.nodeOp(r)
-		}
+		o := g.nodeOp(r)
 		tx = append(tx, o)
 		cs = append(cs, g.plan.apply([]op{o})...)
 	}
@@ -470,55 +337,6 @@ func (g *gen) nodeOp(r *rand.Rand) op {
 		return op{kind: opAddLabel, id: id, label: l}
 	default:
 		return op{kind: opSetProp, id: id, prop: p, val: g.value(r)}
-	}
-}
-
-func (g *gen) edgeOp(r *rand.Rand) op {
-	pairs := slices.SortedFunc(maps.Keys(g.plan.edges), func(a, b pair) int {
-		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
-	})
-	if len(pairs) == 0 || r.IntN(3) == 0 {
-		start := testfw.Pick(r, g.ids)
-		end := testfw.Pick(r, g.ids)
-		if r.IntN(8) == 0 {
-			end = start // self-loop
-		}
-		if len(pairs) > 0 && r.IntN(3) == 0 {
-			p := testfw.Pick(r, pairs) // parallel instance on a known pair
-			start, end = p.start, p.end
-		}
-		g.handle++
-		h := g.handle
-		var types []string
-		switch {
-		case testfw.Rarely(r):
-			// no type record: unresolved
-		case r.IntN(3) == 0:
-			types = []string{nameS}
-		default:
-			types = []string{nameR}
-		}
-		if testfw.Rarely(r) {
-			h = 0 // no handle: unresolved
-		}
-		o := op{kind: opCreateEdge, id: start, dst: end, handle: h, types: types}
-		if r.IntN(4) != 0 {
-			o.val, o.hasVal = g.value(r), true
-		}
-		return o
-	}
-	p := testfw.Pick(r, pairs)
-	in := testfw.Pick(r, g.plan.edges[p])
-	switch r.IntN(4) {
-	case 0:
-		return op{kind: opRemoveEdge, id: p.start, dst: p.end, handle: in.handle}
-	case 1:
-		if in.hasVal {
-			return op{kind: opDelEdgeProp, id: p.start, dst: p.end, handle: in.handle}
-		}
-		fallthrough
-	default:
-		return op{kind: opSetEdgeProp, id: p.start, dst: p.end, handle: in.handle, val: g.value(r)}
 	}
 }
 

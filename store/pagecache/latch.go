@@ -45,6 +45,9 @@ const spinAttempts = 4
 // method addresses a frame by index; an index at or above NumFrames is a
 // programmer error and panics with an index-out-of-range error.
 type FrameTable struct {
+	// arena is the memory the table's frames stand for, set by [NewPager]. Nothing
+	// reads it: whoever still uses the table keeps the arena mapped.
+	arena   *Arena
 	state   []atomic.Uint64 // §16 state word per frame
 	binding []atomic.Uint64 // §16 binding word per frame; written under X only
 	recLSN  []atomic.Uint64 // §16 recLSN per frame; valid iff DIRTY
@@ -89,6 +92,22 @@ func NewFrameTable(numFrames uint32, acct *memtrack.Account) (*FrameTable, error
 // NumFrames returns the number of frames the table describes.
 func (t *FrameTable) NumFrames() uint32 {
 	return uint32(len(t.state)) //nolint:gosec // G115: len(state) is the numFrames argument of NewFrameTable.
+}
+
+// retire detaches frame f for good, for [Arena.Retire]: unbound, FREE and with a
+// new version. It reports false, leaving f as it is, when f is latched or pinned.
+func (t *FrameTable) retire(f uint32) bool {
+	if t.State(f).Pins() != 0 || !t.ExclusiveTryAcquire(f) {
+		return false
+	}
+	if t.State(f).Pins() != 0 { // pinned before the latch was taken
+		t.ExclusiveRelease(f)
+		return false
+	}
+	t.Bind(f, Unbound)
+	t.SetFrameState(f, FrameFree)
+	t.ExclusiveRelease(f)
+	return true
 }
 
 // Close returns the table's reservation to its budget account. It is called
@@ -432,10 +451,35 @@ func (t *FrameTable) ExclusiveAcquireBound(ctx context.Context, f uint32, b Bind
 }
 
 // exclusiveAcquire is ExclusiveAcquire; with want other than anyBinding it
-// gives up (false, nil) once f stops holding want.
+// gives up (false, nil) once f stops holding want. ctx is used on the blocked
+// path only.
 func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Binding) (bool, error) {
 	w := &t.state[f]
-	parked := false
+	if s := w.Load(); !exclusiveBlocked(s) && w.CompareAndSwap(s, (s|bitX)&^bitXPending) {
+		return true, nil
+	}
+	return t.exclusiveWait(ctx, f, want)
+}
+
+// exclusiveWait is exclusiveAcquire past its first attempt.
+func (t *FrameTable) exclusiveWait(ctx context.Context, f uint32, want Binding) (bool, error) {
+	w := &t.state[f]
+	parked, returned := false, false
+	defer func() {
+		if !returned && parked {
+			// A method of ctx panicked (rmp #3969): withdraw the X_PENDING of an
+			// earlier park, as a waiter that gives up does.
+			t.dropPending(f)
+		}
+	}()
+	ok, err := t.exclusiveLoop(ctx, w, f, want, &parked)
+	returned = true
+	return ok, err
+}
+
+// exclusiveLoop is the loop of exclusiveWait. It sets *parked once a park may
+// have set X_PENDING.
+func (t *FrameTable) exclusiveLoop(ctx context.Context, w *atomic.Uint64, f uint32, want Binding, parked *bool) (bool, error) {
 	for spins := 0; ; spins++ {
 		s := w.Load()
 		if !exclusiveBlocked(s) {
@@ -446,7 +490,7 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 		}
 		if want != anyBinding {
 			if !t.Holds(f, want) {
-				if parked {
+				if *parked {
 					// An earlier park set X_PENDING; a waiter that gives up
 					// withdraws it, or shared acquirers of the frame's next
 					// page would wait for a writer that never comes.
@@ -470,7 +514,7 @@ func (t *FrameTable) exclusiveAcquire(ctx context.Context, f uint32, want Bindin
 			}
 			return false, err
 		}
-		parked = true
+		*parked = true
 		spins = 0
 	}
 }

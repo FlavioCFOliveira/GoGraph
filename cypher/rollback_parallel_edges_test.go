@@ -193,6 +193,7 @@ func TestRollback_ParallelEdges_InMemory_2885(t *testing.T) {
 // reopened, and compared with the baseline, so a rollback that left a trace in
 // the data files shows after the reopen.
 func TestRollback_ParallelEdges_Durable_2885(t *testing.T) {
+	t.Parallel()
 	st := portINewStore(t, store.Options[string, float64]{})
 	eng := st.eng
 	seedParallelEdges(t, eng)

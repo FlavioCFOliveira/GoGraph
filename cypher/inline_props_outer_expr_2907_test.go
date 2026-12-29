@@ -93,7 +93,7 @@ var ipListValues = []string{
 
 var ipParams = map[string]expr.Value{"pk": expr.StringValue("a")}
 
-func ipEngine(t *testing.T, indexed bool) *cypher.Engine {
+func ipEngine(t testing.TB, indexed bool) *cypher.Engine {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
@@ -122,7 +122,7 @@ func ipEngine(t *testing.T, indexed bool) *cypher.Engine {
 	return eng
 }
 
-func ipExec(t *testing.T, eng *cypher.Engine, q string) {
+func ipExec(t testing.TB, eng *cypher.Engine, q string) {
 	t.Helper()
 	res, err := eng.RunInTx(context.Background(), q, nil)
 	if err != nil {
@@ -139,7 +139,7 @@ func ipExec(t *testing.T, eng *cypher.Engine, q string) {
 }
 
 // ipRows runs query and returns its column c, rendered and sorted.
-func ipRows(t *testing.T, eng *cypher.Engine, query, c string) []string {
+func ipRows(t testing.TB, eng *cypher.Engine, query, c string) []string {
 	t.Helper()
 	res, err := eng.Run(context.Background(), query, ipParams)
 	if err != nil {

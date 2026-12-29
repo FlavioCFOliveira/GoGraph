@@ -1,24 +1,23 @@
 package parser
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/antlr4-go/antlr/v4"
-
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser/gen"
 )
 
 // freshStreamDiagnostic is the second stage as it stood before rmp #2853: a
 // default-strategy parse over a FRESHLY lexed stream. It is the reference the
 // rewound retry must reproduce exactly.
-func freshStreamDiagnostic(normalized string) (tree string, err error) {
-	stream, lexErrListener := lexNormalized(normalized)
+func freshStreamDiagnostic(text string) (tree string, err error) {
+	stream, lexErrListener := lexText(text)
 	if len(lexErrListener.errs) > 0 {
 		return "", lexErrListener.errs[0]
 	}
 	parseErrListener := &errorListener{}
-	p := gen.NewCypherParser(stream)
+	p, _ := newParser(context.Background(), stream, antlr.PredictionModeLL)
 	p.RemoveErrorListeners()
 	p.AddErrorListener(parseErrListener)
 	p.BuildParseTrees = true
@@ -39,24 +38,19 @@ func freshStreamDiagnostic(normalized string) (tree string, err error) {
 // the invalid-statement goldens and every byte prefix of the corpus, which is
 // where a stream left in a bailed parser's state would show.
 func TestRewoundRetryAgreesWithFreshStream(t *testing.T) {
-	normalize := func(q string) string {
-		q, _ = rewriteShortestPath(q)
-		return applyNormalizers(q)
-	}
 	retried := 0
 	check := func(label, raw string) {
 		t.Helper()
-		if guardInput(raw) != nil || validateUnicodeEscapes(raw) != nil {
+		if guardInput(raw) != nil || validateEscapes(raw) != nil {
 			return
 		}
-		norm := normalize(raw)
-		_, stream, err := parseAcceptingStream(norm)
+		_, stream, err := parseAcceptingStream(raw)
 		if err != errParserBailed { //nolint:errorlint // the sentinel is returned unwrapped
 			return
 		}
 		retried++
 		gotTree, gotErr := parseDiagnostic(stream)
-		wantTree, wantErr := freshStreamDiagnostic(norm)
+		wantTree, wantErr := freshStreamDiagnostic(raw)
 		got, want := fmt.Sprintf("%#v", gotErr), fmt.Sprintf("%#v", wantErr)
 		if got != want {
 			t.Fatalf("%s: rewound retry diagnostic differs for %q\nrewound: %s\nfresh:   %s", label, raw, got, want)

@@ -28,7 +28,7 @@ import (
 
 // projectionRows runs stmt in its own transaction and returns its rows, each
 // rendered as its "|"-joined columns, in result order.
-func projectionRows(t *testing.T, eng *cypher.Engine, stmt string) []string {
+func projectionRows(t testing.TB, eng *cypher.Engine, stmt string) []string {
 	t.Helper()
 	res, err := eng.RunInTx(context.Background(), stmt, nil)
 	if err != nil {
@@ -52,7 +52,7 @@ func projectionRows(t *testing.T, eng *cypher.Engine, stmt string) []string {
 }
 
 func TestProjectionIsolation_3738(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	cases := []struct {
 		name    string
 		stmt    string
@@ -126,7 +126,7 @@ func TestProjectionIsolation_3738(t *testing.T) {
 // change. A read of the entity the row itself wrote — the leaf scan's node, a
 // node the row created — needs none, so bulk `SET … RETURN n` keeps streaming.
 func TestProjectionIsolationPlacement_3738(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	cases := []struct {
 		stmt  string
 		eager bool
@@ -191,7 +191,7 @@ func rootError(err error) error {
 // and the same error identity as the same violation in a plan without an
 // Eager (no operator prefix, errors.Is/As intact).
 func TestProjectionIsolationErrorTransparency_3738(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const (
 		// RETURN reads a.c after the SET: an Eager goes above the CREATE.
 		withEager = "UNWIND [1, 2] AS x MATCH (a:P) SET a.c = x CREATE (:U {k: 1}) RETURN a.c AS c"

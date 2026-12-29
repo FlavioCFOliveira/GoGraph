@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -32,10 +33,8 @@ import (
 // build for one key is in flight, every other caller for that key waits for it
 // instead of running its own.
 //
-// It is deterministic, not timing-based. The leader's build parks on `release`
-// and does not return until every other caller has been observed waiting, so a
-// group that failed to collapse would necessarily run a second build before
-// the test ever unblocks the first.
+// It does not depend on time. The leader's build parks on `release` until every
+// other caller waits for it, or has run a build of its own.
 func TestPlanBuildGroupCollapsesConcurrentBuilds(t *testing.T) {
 	t.Parallel()
 
@@ -45,7 +44,7 @@ func TestPlanBuildGroupCollapsesConcurrentBuilds(t *testing.T) {
 	var builds atomic.Int64
 	leaderIn := make(chan struct{})
 	release := make(chan struct{})
-	want := newTestEntry("shared")
+	want := newTestEntry()
 
 	build := func(string) (*planCacheEntry, error) {
 		if builds.Add(1) == 1 {
@@ -65,25 +64,22 @@ func TestPlanBuildGroupCollapsesConcurrentBuilds(t *testing.T) {
 
 	<-leaderIn // the leader is inside build and cannot finish yet
 
-	// Every follower must end up parked on the leader's completion. Waiting
-	// for the in-flight record to acquire them is not possible from outside,
-	// so instead the followers are started and the leader is held until they
-	// have all had ample opportunity to run: if the group did not collapse
-	// them, they would complete their own builds here and bump the counter.
+	// A follower that waits for the leader asks its context for Done, after it took the
+	// build of the leader. One that is not collapsed builds and returns.
+	settled := make(chan struct{}, 2*followers)
+	ctx := doneAsked{t.Context(), settled}
 	var fwg sync.WaitGroup
 	for i := 1; i <= followers; i++ {
-		fwg.Add(1)
-		go func(i int) {
-			defer fwg.Done()
-			got[i], _ = g.do("k", 0, build)
-		}(i)
+		fwg.Go(func() {
+			got[i], _ = g.doContext(ctx, "k", 0, func(key string) (*planCacheEntry, error) {
+				defer func() { settled <- struct{}{} }()
+				return build(key)
+			})
+		})
 	}
-
-	// Give the followers time to reach — and, on the defective behaviour, to
-	// finish — their own builds. This bound only risks a FALSE PASS if it is
-	// too short, never a false failure, and the assertions below are checked
-	// again after every follower has actually returned.
-	time.Sleep(50 * time.Millisecond)
+	for range followers {
+		<-settled
+	}
 	if n := builds.Load(); n != 1 {
 		close(release)
 		fwg.Wait()
@@ -103,6 +99,17 @@ func TestPlanBuildGroupCollapsesConcurrentBuilds(t *testing.T) {
 			t.Errorf("caller %d got entry %p, want the shared %p", i, e, want)
 		}
 	}
+}
+
+// doneAsked is a context that reports on asked each time its Done is called.
+type doneAsked struct {
+	context.Context //nolint:containedctx // it is a context itself
+	asked           chan<- struct{}
+}
+
+func (c doneAsked) Done() <-chan struct{} {
+	c.asked <- struct{}{}
+	return c.Context.Done()
 }
 
 // TestPlanBuildGroupSharesTheError pins that a failed compilation is shared
@@ -155,13 +162,13 @@ func TestPlanBuildGroupDoesNotBlockOtherKeys(t *testing.T) {
 		_, _ = g.do("a", 0, func(string) (*planCacheEntry, error) {
 			close(aIn)
 			<-bDone // "b" must be able to finish while "a" is still building
-			return newTestEntry("a"), nil
+			return newTestEntry(), nil
 		})
 	}()
 
 	<-aIn
 	if _, err := g.do("b", 0, func(string) (*planCacheEntry, error) {
-		return newTestEntry("b"), nil
+		return newTestEntry(), nil
 	}); err != nil {
 		t.Fatalf("do(b) while a was in flight: %v", err)
 	}
@@ -179,7 +186,7 @@ func TestPlanBuildGroupPanickingLeaderReleasesWaiters(t *testing.T) {
 	g := newPlanBuildGroup()
 	leaderIn := make(chan struct{})
 	release := make(chan struct{})
-	want := newTestEntry("rebuilt")
+	want := newTestEntry()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -231,7 +238,7 @@ func TestBuildPlanCacheEntryRoutesThroughTheGroup(t *testing.T) {
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"
-	planted := newTestEntry("planted")
+	planted := newTestEntry()
 
 	done := make(chan struct{})
 	close(done) // already complete: do must adopt the result without building
@@ -341,7 +348,7 @@ func TestBuildPlanCacheEntryDoesNotAdoptABuildFromBeforeAClear(t *testing.T) {
 	e := NewEngine(g)
 
 	const q = "MATCH (n) RETURN n"
-	planted := newTestEntry("planted")
+	planted := newTestEntry()
 
 	done := make(chan struct{})
 	close(done)

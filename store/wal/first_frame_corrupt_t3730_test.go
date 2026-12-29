@@ -130,7 +130,7 @@ func TestTornFirstFrameAfterCheckpointStaysRefused(t *testing.T) {
 		t.Fatal("no segment")
 	}
 	// Truncate the oldest retained segment inside its first frame.
-	cut := int64(segHeaderSize + HeaderSizeV2 + 1 + env.Rand().IntN(1024))
+	cut := int64(segHeaderSize + PagedHeaderSize + 1 + env.Rand().IntN(1024))
 	if err := os.Truncate(segs[0], cut); err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func checkpointAndReclaim(t *testing.T, w *Writer) {
 		}
 		redo = p0
 	}
-	if err := w.MarkCheckpoint(redo); err != nil {
+	if err := w.MarkCheckpoint(redo, redo); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.ReclaimSegments(); err != nil {
@@ -173,15 +173,15 @@ func flipFirstFramePayload(t *testing.T, env *testfw.Env, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) < segHeaderSize+HeaderSizeV2 {
+	if len(b) < segHeaderSize+PagedHeaderSize {
 		t.Fatalf("segment %s holds no frame (%d bytes)", path, len(b))
 	}
 	plen := int(binary.LittleEndian.Uint32(b[segHeaderSize+8:]))
-	if plen == 0 || segHeaderSize+HeaderSizeV2+plen > len(b) {
+	if plen == 0 || segHeaderSize+PagedHeaderSize+plen > len(b) {
 		t.Fatalf("segment %s: first frame payload length %d", path, plen)
 	}
 	r := env.Rand()
-	off := segHeaderSize + HeaderSizeV2 + r.IntN(plen)
+	off := segHeaderSize + PagedHeaderSize + r.IntN(plen-PagedHeaderSize) // inside the payload of either version
 	b[off] ^= 1 << r.UintN(8)
 	if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: path is a segment under the test's own temporary directory.
 		t.Fatal(err)

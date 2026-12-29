@@ -97,11 +97,8 @@ const braceWithColon = 'M'
 //
 // # Why a hand-written scanner
 //
-// The generated ANTLR lexer cannot be used for this. Its tokenisation is
-// context-dependent in exactly the places that matter: `'p42'` arrives as
-// ERRCHAR, ID, ERRCHAR rather than as a string token, a bare `40` is sometimes
-// ID and sometimes DIGIT, and DIGIT swallows a leading `-`. Memgraph reached
-// the same conclusion and hand-wrote its stripper.
+// The generated ANTLR lexer makes an object of every token of a text whose parse
+// the plan cache then saves. Memgraph hand-wrote its stripper too.
 //
 // # What it hoists
 //
@@ -112,8 +109,8 @@ const braceWithColon = 'M'
 //   - plain decimal integers — `0`, or a digit run starting 1-9 that fits int64
 //     — not adjacent to an identifier byte, `.`, `$` or a non-ASCII byte.
 //
-// A digit run is left in the text when it follows `-` (the sign belongs to the
-// literal in some lexer contexts and not in others), `*` or `..`
+// A digit run is left in the text when it follows `-` (the parser joins the sign
+// to the number), `*` or `..`
 // (variable-length bounds are <unsigned decimal integer> syntax, not value
 // expressions), `{` or a `,` inside a brace that has no `:` (quantifier
 // bounds), or `$` (a numeric parameter name). Hexadecimal, octal, exponent,
@@ -189,8 +186,8 @@ func (s *stripScanner) scan() bool {
 			s.skipBacktick()
 		case c == '\'' || c == '"':
 			if !s.stringLiteral() {
-				// An unterminated string: the query will not parse anyway, and
-				// the scanner has no idea where the literal ends. Refuse.
+				// An unterminated string, or one with a wrong escape: the query
+				// will not parse. Refuse, so that the parser reads it as written.
 				return false
 			}
 		case c >= '0' && c <= '9':
@@ -256,7 +253,8 @@ func (s *stripScanner) skipBacktick() {
 }
 
 // stringLiteral consumes the quoted string at s.i and records it when the
-// region is hoistable. It reports false for an unterminated string.
+// region is hoistable. It reports false for an unterminated string, and for one
+// to record that has a wrong escape.
 func (s *stripScanner) stringLiteral() bool {
 	q, n := s.q, len(s.q)
 	start, quote := s.i, q[s.i]
@@ -269,10 +267,14 @@ func (s *stripScanner) stringLiteral() bool {
 		if q[s.i] == quote {
 			s.i++
 			if s.hoistable {
+				text, err := unquoteString(q[start:s.i])
+				if err != nil {
+					return false // the parser reports the wrong escape, with its place
+				}
 				s.spans = append(s.spans, [2]int{start, s.i})
 				s.params = append(s.params, AutoParam{
 					Name: autoParamName(AutoString, len(s.params)),
-					Str:  unquoteString(q[start:s.i]),
+					Str:  text,
 					Kind: AutoString,
 				})
 			}
@@ -495,8 +497,7 @@ const asciiCaseBit = byte(0x20)
 //
 // Only tok is folded, and only by clearing [asciiCaseBit], because kw is known
 // upper case at every call site: that is one operation per byte, where a
-// two-sided fold such as [eqFold] costs two branches per byte. [eqFold] is kept
-// as it is — it serves shortestpath.go, whose literals are lower case.
+// two-sided fold costs two branches per byte.
 //
 // Clearing the bit is safe for every byte the scanner can put in tok, not only
 // for letters:
@@ -518,4 +519,14 @@ func eqFoldUpperASCII(tok, kw string) bool {
 		}
 	}
 	return true
+}
+
+// isIdentStart and isIdentChar report whether c may begin, or continue, an unquoted name of
+// ASCII letters.
+func isIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isIdentChar(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
 }

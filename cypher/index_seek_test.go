@@ -77,6 +77,7 @@ func drainResultIdx(r *cypher.Result) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestIndexSeek_ExplainShowsNodeByIndexSeek(t *testing.T) {
+	t.Parallel()
 	const n = 100
 	_, eng := newPersonGraph(t, n, true)
 
@@ -153,6 +154,7 @@ func BenchmarkIndexSeek_vs_LabelScan(b *testing.B) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestIndexSeek_DropIndexFallsBackToLabelScan(t *testing.T) {
+	t.Parallel()
 	_, eng := newPersonGraph(t, 10, true)
 
 	// First: verify index seek is used.
@@ -189,6 +191,7 @@ func TestIndexSeek_DropIndexFallsBackToLabelScan(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestIndexSeek_NoIndexKeepsLabelScan(t *testing.T) {
+	t.Parallel()
 	_, eng := newPersonGraph(t, 10, false)
 
 	plan, err := eng.Explain(`MATCH (n:Person {name: 'Alice'}) RETURN n`, nil)

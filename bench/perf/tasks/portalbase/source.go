@@ -273,6 +273,7 @@ func openJSONArray(path, display string, zipped bool) (*jsonArray, error) {
 			_ = zr.Close() // already failing
 			return nil, fmt.Errorf("%w: %s: %d archive members, want 1", ErrSource, display, len(zr.File))
 		}
+		bufferInflate(&zr.Reader)
 		rc, err := zr.File[0].Open()
 		if err != nil {
 			_ = zr.Close() // already failing

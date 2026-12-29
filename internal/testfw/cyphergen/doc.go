@@ -81,7 +81,9 @@
 // or max may keep any of several equivalent representations is an Alt, a
 // collect() list has unspecified element order, and the rows an ORDER BY does
 // not separate form a tie group (a group a SKIP or LIMIT cuts admits any of
-// its rows).
+// its rows). Rows whose sort keys an Approx cannot separate also tie, whatever
+// keys follow it, and the engine's rows must then be in order by the engine's
+// own values.
 //
 // # Grammar sources
 //

@@ -4,7 +4,7 @@ package cypher_test
 //
 // CREATE INDEX (hash, the default kind) over an EMPTY graph used to pin the
 // index key type permanently to String: the engine's parameter type-inference
-// (indexedPropKind → hashIndexKind) read the string-keyed hash index as an
+// read the string-keyed hash index as an
 // authoritative "this property is String" signal even though the graph held no
 // data at creation time. Seeding an INTEGER-valued property afterwards did not
 // retype the index, so a later `MATCH (n:L {p:$id})` with an INTEGER parameter

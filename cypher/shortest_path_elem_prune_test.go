@@ -65,6 +65,7 @@ func pruneRun(eng *cypher.Engine, q string) ([]map[string]expr.Value, error) {
 }
 
 func TestShortestPathElemPrune_CapRepros(t *testing.T) {
+	t.Parallel()
 	eng := pruneCapGraph(t)
 	const (
 		noneUnid    = `none(n IN nodes(p) WHERE coalesce(n.key, '') = 'unidentified')`
@@ -136,6 +137,7 @@ func TestShortestPathElemPrune_CapRepros(t *testing.T) {
 // three-valued logic, but not a per-element conjunct, so it is fused whole and
 // searched exhaustively.
 func TestShortestPathElemPrune_Differential(t *testing.T) {
+	t.Parallel()
 	preds := []string{
 		`none(n IN nodes(p) WHERE n.key = 'unidentified')`,
 		`all(n IN nodes(p) WHERE n.key <> 'unidentified')`,
@@ -224,6 +226,7 @@ func pruneSigs(t *testing.T, eng *cypher.Engine, q string) pruneResult {
 // raises an error behaves as the unpruned search does: the pruned search
 // abandons and replays the #1786 search with the full predicate.
 func TestShortestPathElemPrune_ErrorFallback(t *testing.T) {
+	t.Parallel()
 	eng := scNewEng(t, true)
 	scSeed(t, eng, `CREATE (:N {k: 1})-[:R]->(:N {k: 2})-[:R]->(:N {k: 3})`)
 	for _, fn := range []string{"shortestPath", "allShortestPaths"} {

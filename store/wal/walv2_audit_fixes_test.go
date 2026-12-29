@@ -128,7 +128,7 @@ func TestListSegments_OutOfOrderUnlinkIsNotAGap(t *testing.T) {
 	})
 	appendFrames(t, w, 40, 64<<10, 0xD4) // three segments
 	end := w.DurableOffset()
-	if err := w.MarkCheckpoint(end); err != nil {
+	if err := w.MarkCheckpoint(end, end); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {
@@ -163,11 +163,17 @@ func TestListSegments_OutOfOrderUnlinkIsNotAGap(t *testing.T) {
 			t.Errorf("wal.Close: %v", err)
 		}
 	})
+	if err := w2.MarkCheckpoint(end, end); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.ReclaimSegments(); err != nil {
+		t.Fatal(err)
+	}
 	if err := w2.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(SegmentPath(walPath, 1)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the leftover segment 1 survived a writable open: %v", err)
+		t.Fatalf("the leftover segment 1 survived the first checkpoint of a writer: %v", err)
 	}
 
 	// Control: a gap above OR is still missing data.
@@ -303,11 +309,11 @@ func TestOpenLog_ControlCorrupt(t *testing.T) {
 		b    func() []byte
 	}{
 		{"short", func() []byte { return valid[:controlSize-1] }},
-		{"long", func() []byte { return append(valid[:], 0) }},
+		{"long", func() []byte { return append(bytes.Clone(valid), 0) }},
 		{"empty", func() []byte { return nil }},
-		{"bad_magic", func() []byte { b := valid; b[0] ^= 0xFF; return recrc(b[:]) }},
-		{"bad_crc", func() []byte { b := valid; b[56] ^= 0x01; return b[:] }},
-		{"store_id_zero", func() []byte { b := encodeControl(Control{PrevFramePosAtOR: NoFramePos}); return b[:] }},
+		{"bad_magic", func() []byte { b := bytes.Clone(valid); b[0] ^= 0xFF; return recrc(b) }},
+		{"bad_crc", func() []byte { b := bytes.Clone(valid); b[56] ^= 0x01; return b }},
+		{"store_id_zero", func() []byte { b := encodeControl(Control{PrevFramePosAtOR: NoFramePos}); return b }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -328,7 +334,7 @@ func TestOpenLog_ControlCorrupt(t *testing.T) {
 	}
 	// Control: the unmodified encoding opens.
 	walPath := filepath.Join(t.TempDir(), "wal")
-	if err := os.WriteFile(ControlPath(walPath), valid[:], 0o600); err != nil {
+	if err := os.WriteFile(ControlPath(walPath), valid, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := OpenLog(walPath); err != nil {

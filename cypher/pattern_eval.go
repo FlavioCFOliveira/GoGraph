@@ -129,12 +129,10 @@ type patternEvaluator struct {
 	// leave them exactly as they were.
 	adjacencyCountsDisabled bool
 
-	// relTypeChecks counts [patternEvaluator.edgeMatchesRel] calls. Each call is
-	// a versioned pair lookup (HasEdge or EdgeLabels at this view's instant), so
-	// the count is the cost unit the bound-end guard in
-	// [patternEvaluator.matchOutgoing] and [patternEvaluator.matchIncoming] exists
-	// to bound (rmp #2894); the regression test reads it. A plain counter: the
-	// evaluator is single-goroutine by contract.
+	// relTypeChecks counts the relationship records the hops of fixed length have
+	// examined, the cost that a hop with a bound end node keeps small (rmp #2894);
+	// the regression test reads it. A plain counter: the evaluator is
+	// single-goroutine by contract.
 	relTypeChecks uint64
 
 	// Variable-length search state (rmp #2898; see pattern_eval_varlen.go).
@@ -143,7 +141,7 @@ type patternEvaluator struct {
 	// the exact variable-length search has read in the current top-level
 	// evaluation and in the whole query, against the limits MATCH's
 	// [exec.VarLengthExpand] applies; evalNesting tells a top-level evaluation,
-	// which resets the per-row count and incomingCache, from a nested one.
+	// which resets the per-row count, from a nested one.
 	// varLenBufs holds one reusable candidate buffer per live search frame, and
 	// varLenFrame is the number of live frames.
 	varLenRowTraversals   int
@@ -151,6 +149,12 @@ type patternEvaluator struct {
 	evalNesting           int
 	varLenFrame           int
 	varLenBufs            [][]candidateHop
+
+	// hopBuf is the stack of the candidates the live fixed hops still have to
+	// try ([patternEvaluator.pagedFixedCandidates], rmp #3535, #3569): one array
+	// for the statement instead of one per hop and row. It holds at most the
+	// candidates of the hops of one path, and no pointer.
+	hopBuf []candidateHop
 
 	// memoVerdicts licenses [patternEvaluator.EvalPattern] to reuse a pattern
 	// predicate's verdict across rows of the statement (rmp #3344). It is set
@@ -334,6 +338,8 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 	}
 	results := expr.ListValue{}
 	appended := 0
+	mem := newListMemory(ctx, pe.subEval)
+	defer mem.close()
 	err := pe.enumeratePatternMatches(ctx, pp, row, func(innerRow expr.RowContext) error {
 		// Honour cancellation per appended result, not only per start-node /
 		// candidate-hop: a comprehension over a supernode anchor enumerates a
@@ -360,8 +366,8 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 			if perr != nil {
 				return perr
 			}
-			if !expr.IsTruthy(pv) {
-				return nil
+			if holds, herr := expr.Holds(pv); herr != nil || !holds {
+				return herr
 			}
 		}
 		var projVal = expr.Null
@@ -377,6 +383,9 @@ func (pe *patternEvaluator) EvalPatternComp(ctx context.Context, pc *ast.Pattern
 		// list without limit, exhausting memory. A zero budget is the explicit opt-out (no cap).
 		if pe.maxCollectItems > 0 && appended >= pe.maxCollectItems {
 			return funcs.ErrCollectItemsExceeded
+		}
+		if merr := mem.add(projVal); merr != nil {
+			return merr
 		}
 		results = append(results, projVal)
 		appended++
@@ -461,6 +470,7 @@ func (pe *patternEvaluator) enumerateSteps(ctx context.Context, srcID graph.Node
 	// One traversal cursor in the hop's direction: an undirected hop reads a
 	// self-loop once, an incoming hop includes the node's self-loops — the
 	// multiplicities the two collectors below produce.
+	defer pe.releaseHops(len(pe.hopBuf))
 	cands, err := pe.pagedFixedCandidates(ctx, srcID, s, dir, false, 0)
 	if err != nil {
 		return err
@@ -532,8 +542,7 @@ func (pe *patternEvaluator) lateHopQualifies(ctx context.Context, s step, c cand
 
 // candidateHop describes one (rel, dst) traversal candidate found by
 // enumerateSteps. handle is the stable per-edge handle stamped on the specific
-// adjacency slot this candidate came from (0 when the graph carries no handles,
-// e.g. pre-handle storage). It lets [relValueFromHop] report
+// adjacency slot this candidate came from. It lets [pagedHopRelValue] report
 // the type of THIS parallel instance rather than the whole pair's deterministic
 // pick, so an untyped `[r]` over a multi-type parallel pair enumerates each
 // instance's own type(r) (rmp #2017).
@@ -544,7 +553,7 @@ func (pe *patternEvaluator) lateHopQualifies(ctx context.Context, s step, c cand
 // edge's CREATE direction — never in traversal order, and forward says which
 // way the traversal crossed it. Storage order is what the by-handle type and
 // property stores are keyed by, and what startNode/endNode must report (the
-// #2504 contract), so recording it here lets [relValueFromHop] read all three
+// #2504 contract), so recording it here lets [pagedHopRelValue] read all three
 // off the hop with no orientation guesswork. The price is that consumers which
 // need the node the traversal ADVANCES to must ask for it: use
 // [candidateHop.traversalDst], never dstID (rmp #2505).
@@ -804,7 +813,7 @@ func (pe *patternEvaluator) endNodePatternOK(s step, dstID graph.NodeID) bool {
 // constrains nothing, so s is returned unchanged for it as for no map at all.
 //
 // Each value is evaluated once per hop evaluation, not once per candidate slot,
-// so the per-slot test in [patternEvaluator.slotPropsMatch] is a plain
+// so the per-slot test in [pagedRelPropsMatch] is a plain
 // comparison. A NULL value is kept: it equals nothing, so the hop matches no
 // relationship, which is what MATCH answers for `[:R {w: null}]`.
 func (pe *patternEvaluator) resolveStep(ctx context.Context, s step, row expr.RowContext) (step, bool, error) {
@@ -1098,65 +1107,8 @@ func computeSameHopRefs(pp *ast.PathPattern) *sameHopRefs {
 // costs a per-candidate evaluation but never a wrong answer. A name shadowed by
 // a comprehension or reduce variable also counts, for the same reason.
 func exprMayRead(e ast.Expression, a, b string) bool {
-	switch n := e.(type) {
-	case nil:
-		return false
-	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral,
-		*ast.OverflowIntLit, *ast.NullLiteral, *ast.StarLiteral, *ast.Parameter:
-		return false
-	case *ast.Variable:
-		return n != nil && n.Name != "" && (n.Name == a || n.Name == b)
-	case *ast.Property:
-		return exprMayRead(n.Receiver, a, b)
-	case *ast.LabelPredicate:
-		return exprMayRead(n.Receiver, a, b)
-	case *ast.UnaryOp:
-		return exprMayRead(n.Operand, a, b)
-	case *ast.BinaryOp:
-		return exprMayRead(n.Left, a, b) || exprMayRead(n.Right, a, b)
-	case *ast.FunctionInvocation:
-		return anyMayRead(n.Args, a, b)
-	case *ast.ListLiteral:
-		return anyMayRead(n.Elements, a, b)
-	case *ast.MapLiteral:
-		return anyMayRead(n.Values, a, b)
-	case *ast.SubscriptExpr:
-		return exprMayRead(n.Expr, a, b) || exprMayRead(n.Index, a, b)
-	case *ast.SliceExpr:
-		return exprMayRead(n.Expr, a, b) || exprMayRead(n.From, a, b) || exprMayRead(n.To, a, b)
-	case *ast.CaseExpression:
-		if exprMayRead(n.Subject, a, b) || exprMayRead(n.ElseExpr, a, b) {
-			return true
-		}
-		for _, alt := range n.Alternatives {
-			if exprMayRead(alt.Condition, a, b) || exprMayRead(alt.Consequent, a, b) {
-				return true
-			}
-		}
-		return false
-	case *ast.ListComprehension:
-		return exprMayRead(n.Source, a, b) || exprMayRead(n.Predicate, a, b) || exprMayRead(n.Projection, a, b)
-	case *ast.ReduceExpr:
-		return exprMayRead(n.Init, a, b) || exprMayRead(n.Source, a, b) || exprMayRead(n.Projection, a, b)
-	case *ast.MapProjection:
-		if exprMayRead(n.Subject, a, b) {
-			return true
-		}
-		for _, it := range n.Items {
-			if exprMayRead(it.Value, a, b) {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-// anyMayRead is [exprMayRead] over a list of expressions.
-func anyMayRead(es []ast.Expression, a, b string) bool {
-	for _, e := range es {
-		if exprMayRead(e, a, b) {
+	for n := range ast.Walk(e) {
+		if v, ok := n.(*ast.Variable); ok && v.Name != "" && (v.Name == a || v.Name == b) || !ast.ReadsPartsOnly(n) {
 			return true
 		}
 	}

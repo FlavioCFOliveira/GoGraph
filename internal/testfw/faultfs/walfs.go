@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -285,16 +286,47 @@ func (wf *walFile) Truncate(size int64) error {
 	return nil
 }
 
+// Preallocate implements wal.Preallocator: the quota decides first, then the backend, when it
+// can allocate. It is no operation of its own, so no rule or rate fails it.
+func (wf *walFile) Preallocate(off, n int64) error {
+	if err := wf.c.roomFor(wf.h.path, off+n); err != nil {
+		return err
+	}
+	switch f := wf.f.(type) {
+	case wal.Preallocator:
+		return f.Preallocate(off, n)
+	case *os.File:
+		return wal.PreallocateFile(f, off, n)
+	}
+	return errors.ErrUnsupported
+}
+
 func (wf *walFile) Close() error {
 	wf.c.closeHandle(wf.h)
 	return wf.f.Close()
+}
+
+// Identity implements wal.IdentityFS over a backend that does.
+func (w *WALFS) Identity(path string) (wal.FileIdentity, uint64, error) {
+	if ids, ok := w.inner.(wal.IdentityFS); ok {
+		return ids.Identity(path)
+	}
+	return wal.FileIdentity{}, 0, errors.ErrUnsupported
+}
+
+// SetModTime implements wal.IdentityFS over a backend that does.
+func (w *WALFS) SetModTime(path string, t time.Time) error {
+	if ids, ok := w.inner.(wal.IdentityFS); ok {
+		return ids.SetModTime(path, t)
+	}
+	return errors.ErrUnsupported
 }
 
 // OSWALFS is the [WALBackend] over the operating system, with the
 // permissions of store/wal's own backend: files 0600, directories 0700.
 // It exists because store/wal's OS backend is unexported. It is stateless
 // and safe for concurrent use.
-type OSWALFS struct{}
+type OSWALFS struct{ wal.OSIdentity }
 
 var _ WALBackend = OSWALFS{}
 

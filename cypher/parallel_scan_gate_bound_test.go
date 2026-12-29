@@ -141,6 +141,7 @@ func TestParallelScanGate_BoundNeverDeclinesAboveTheThreshold(t *testing.T) {
 // the live history, the bound may not fall below the number of rows a scan of that
 // label actually yields.
 func TestLabelCountBound_IsAnUpperBound(t *testing.T) {
+	t.Parallel()
 	g := seedGateGraphWithLiveHistory(t, boundGateNodes)
 
 	eng := NewEngineWithOptions(g, EngineOptions{})

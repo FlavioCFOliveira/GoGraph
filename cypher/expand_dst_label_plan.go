@@ -97,7 +97,7 @@ package cypher
 // pre-change answer.
 
 import (
-	"context"
+	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -165,26 +165,23 @@ func makeExpandDstLabelAdmit(
 	}
 	ps := pagedOf(g)
 	// Paged engine (task 3456): each destination's labels are read through a
-	// node cursor at the statement's snapshot. A read failure is recorded on
+	// node cursor at the statement's snapshot, once when there are many. A read failure is recorded on
 	// the view, which fails the statement, and rejects the slot.
-	want := make([]string, len(labels))
-	copy(want, labels)
-	return func(dst graph.NodeID) bool {
-		ok, err := pagedNodeMatches(context.Background(), ps, uint64(dst), want, nil)
-		if err != nil {
-			ps.PagedReadFailed(err)
-			return false
-		}
-		return ok
-	}
+	m := &nodeLabelMemo{ps: ps, labels: slices.Clone(labels)}
+	return func(dst graph.NodeID) bool { return m.holds(uint64(dst)) }
 }
 
 // pushDstLabelIntoExpand applies the far-endpoint label push to the row-mode
 // plan (rmp #3333): when sel's whole predicate is a bare label test on the ToVar
-// of the [ir.Expand] directly below it, and child — that Expand, built — is a
-// plain [exec.Expand] carrying no destination gate yet, the labels become its
-// gate and it reports true; the caller then returns child in place of a Filter.
-// Otherwise it changes nothing and reports false.
+// of the [ir.Expand] directly below it, and child — that Expand, built — is an
+// [exec.PagedExpand], the labels become its gate and it reports true; the caller
+// then returns child in place of a Filter. Otherwise it changes nothing and
+// reports false.
+//
+// child carries no gate yet and is not an OPTIONAL expansion, so nothing is
+// overwritten and no NULL-extended row is lost: an [ir.Expand] is built without
+// either, and a gate is installed only for a Selection above the expansion,
+// which here is sel itself.
 func pushDstLabelIntoExpand(
 	sel *ir.Selection, child exec.Operator, walker nodeWalkerIface, bopts *buildOpts,
 ) bool {
@@ -203,8 +200,8 @@ func pushDstLabelIntoExpand(
 	if !ok || lw.g == nil {
 		return false
 	}
-	exp, ok := exec.UnwrapProfiled(child).(*exec.Expand)
-	if !ok || exp.HasDstAdmit() {
+	exp, ok := exec.UnwrapProfiled(child).(*exec.PagedExpand)
+	if !ok {
 		return false
 	}
 	admit := makeExpandDstLabelAdmit(labels, lw.g)

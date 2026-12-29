@@ -282,7 +282,7 @@ func TestT3479WriteBackWaitsForWAL(t *testing.T) {
 				var buf LogBuffer
 				var c wal.Credits
 				for it := range iters {
-					if err := e.w.AcquireCredits(ctx, &c, wal.MaxWriteRecordBytes+wal.HeaderSizeV2); err != nil {
+					if err := e.w.AcquireCredits(ctx, &c, wal.MaxWriteRecordBytes+wal.PagedHeaderSize); err != nil {
 						fail(err)
 						return
 					}

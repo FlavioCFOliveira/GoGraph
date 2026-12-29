@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
 // Reader iterates the frames of a WAL file. It is read-only and
@@ -49,7 +50,7 @@ func OpenReader(path string) (*Reader, error) {
 		}
 		return &Reader{log: l}, nil
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|walNoFollow, 0) //nolint:gosec // caller-supplied path is by-design; walNoFollow rejects a symlinked final component (CWE-59)
+	f, err := storefile.OpenFile(path, os.O_RDONLY)
 	if err != nil {
 		metrics.IncCounter("store.wal.OpenReader.errors", 1)
 		return nil, fmt.Errorf("wal: open %q: %w", path, err)

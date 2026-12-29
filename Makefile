@@ -74,8 +74,10 @@ fmt: ## Format all Go sources
 # `&& goimports -w . || echo ...` used to report "not installed" when goimports
 # was installed and FAILED, and exit 0 either way. The if/else distinguishes the
 # two: a missing tool is skipped, a failing tool fails the target.
+# Tracked files only: `goimports -w .` also rewrote every other checkout below the
+# directory (.claude/worktrees), 22 GB of them on 2026-12-29.
 	@if command -v goimports >/dev/null 2>&1; then \
-	   goimports -w .; \
+	   git ls-files -z -- '*.go' | xargs -0 goimports -w; \
 	 else \
 	   echo "goimports not installed; skipping (install: go install golang.org/x/tools/cmd/goimports@latest)"; \
 	 fi
@@ -150,7 +152,7 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 # data on the RAM drive, load 3.19 before / 9.51 after) took 1486.9 s and
 # passed; 95.7 s without -race. 30m left that 1.21x of headroom, and a
 # standalone figure is a lower bound on the in-suite one. 75m is 3.03x it, the
-# same ratio as before, and 2.4x cypher's 1860 s cost ceiling below, so the
+# same ratio as before, and 3.6x cypher's 1260 s cost ceiling below, so the
 # cost report, not the timeout, is the first signal of a package that merely grew.
 #
 # Overridable, so a slower or faster host needs no edit here.
@@ -176,7 +178,7 @@ HARD_BUDGET ?= 240
 # number fitted per package: the WORST in-suite figure ever recorded for that
 # package in docs/test-layers.md, times 1.25, rounded up to the whole minute.
 #
-#   cypher         1486.9s x 1.25 = 1858.6 -> 1860  (standalone, see below)
+#   cypher          981.3s x 1.25 = 1226.6 -> 1260  (standalone, see below)
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
 # Worst-observed, not last-measured: a ceiling fitted to the run that happened
@@ -184,10 +186,11 @@ HARD_BUDGET ?= 240
 #
 # The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
 # #3597): no in-suite figure exists for the package on the paged engine, and
-# obtaining one needs a complete `make ci` run. 1486.9 s is the load-qualified
-# standalone run of 2026-12-17 at e4535f09; a second run of the same commit,
-# 1531.4 s, recorded no load average and is cited only. A standalone figure is a
-# lower bound on the in-suite one, so the first in-suite measurement replaces it.
+# obtaining one needs a complete `make ci` run. 981.3 s is the worse of two
+# load-qualified standalone runs of 2026-12-29 with every processor of the reference
+# host, after rmp #3623 cut the tests; from 2026-12-17 the entry was 1860, from
+# 1486.9 s. A standalone figure is a lower bound on the in-suite one, so the first
+# in-suite measurement replaces it.
 # docs/test-layers.md carries the measurements.
 #
 # Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was
@@ -206,7 +209,7 @@ HARD_BUDGET ?= 240
 # with load recorded in docs/test-layers.md — gave 321.5s, 328.7s and 318.1s, a
 # 3.3% spread and 1.76x the standalone lower bound. The rule then reads the worst
 # of them, 328.7s, exactly as it reads the worst for cypher above.
-PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1860 /bench/audit352=420
+PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1260 /bench/audit352=420
 export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 
 # GOGRAPH_PARALLEL_SUITE declares to the test binaries that packages are being
@@ -449,6 +452,8 @@ test-crashinject: ## Run crash-injection battery (requires gograph_crashinject b
 		./internal/crashinject/... \
 		./internal/crashpoint/... \
 		./store/recovery/...
+	$(GO) test -tags=gograph_crashinject -count=1 -timeout=20m -run Crash \
+		./cypher ./internal/migrate ./store/bulk ./store/checkpoint
 
 # ── Test framework (internal/testfw, docs/test-framework.md) ───────
 # test-fw and its layers run the framework's own packages, batteries and algorithm
@@ -464,7 +469,7 @@ export TESTFW_RAM TESTFW_LOG_DIR TESTFW_P
 # internal/scriptgate requires this list to equal the tree.
 TESTFW_CONFORM_PKGS = \
 	./graph/adjlist ./graph/index/bsi ./graph/index/btree ./graph/index/count \
-	./graph/index/hash ./graph/index/label ./graph/index/relprop ./graph/index/stats \
+	./graph/index/hash ./graph/index/label ./graph/index/stats \
 	./graph/io/csv ./graph/io/graphml ./graph/io/jsonl ./graph/lpg ./graph/lpg/paged \
 	./internal/lpgtest ./internal/testfs ./search ./store/btree ./store/kernel \
 	./store/pagecache ./store/pagefile ./store/wal
@@ -472,14 +477,15 @@ TESTFW_CONFORM_PKGS = \
 # The packages of the two diagnostic builds. Add a package here and nowhere else.
 # internal/scriptgate requires every package with a file that needs the tag.
 # graph/lpg/paged and store/txn/pagedcommit hold regression tests of cursor misuse
-# (rmp #3764) that can fail only under the tag.
+# (rmp #3764) that can fail only under the tag. cypher/exec and the scope battery run
+# statements with the check of row widths (internal/widthseam, rmp #4023).
 TESTFW_INVARIANTS_PKGS = \
 	./store/kernel/ ./internal/testfw/conform/kernelconf/ ./graph/lpg/paged/ \
-	./store/txn/pagedcommit/
+	./store/txn/pagedcommit/ ./cypher/exec/ ./internal/testfw/battery/cypherdiff/ ./internal/widthseam/
 TESTFW_TESTPOINT_PKGS = \
 	./internal/crashpoint/ ./internal/testfw/tpoint/ ./internal/testfw/battery/crash/ \
 	./internal/testfw/battery/lifecycle/ ./internal/testfw/faultfs/ \
-	./internal/testfw/storecheck/ ./store/bulk/
+	./internal/storecheck/ ./store/bulk/ ./store/btree/ ./store/txn/pagedcommit/
 
 .PHONY: test-fw
 test-fw: ## [layer: short]   Test framework: ./internal/testfw/... and every conformance suite, one printed seed, graph data under TESTFW_RAM=<RAM volume dir>
@@ -496,7 +502,7 @@ test-fw-nightly: ## [layer: nightly] test-fw with -tags=soak,nightly (TESTFW_RAM
 # A stage of `ci`, so it does not require a RAM volume. It is the only run of the
 # gograph_invariants build.
 .PHONY: test-fw-invariants
-test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
+test-fw-invariants: shell-guard ## [layer: short]   Kernel cursor state machine and row widths: TESTFW_INVARIANTS_PKGS built with -tags=gograph_invariants (part of `ci`)
 	@source scripts/testfw-common.sh; testfw_seed; \
 	echo "gograph test seed=$$GOGRAPH_TEST_SEED"; \
 	$(GO) test $(RACE_FLAGS) -count=1 -timeout=$(SHORT_TIMEOUT) -tags=gograph_invariants $(TESTFW_INVARIANTS_PKGS)

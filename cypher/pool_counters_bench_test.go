@@ -1,14 +1,12 @@
 package cypher
 
 // pool_counters_bench_test.go — the per-site A/B for rmp #3183, which measured
-// get/put/new utilisation counters on this package's sync.Pools (walkIDPool's
-// were dropped on this benchmark's evidence). Each benchmark
+// get/put/new utilisation counters on this package's sync.Pools. Each benchmark
 // drives the real operation that acquires and releases one pool, on a graph small
 // enough that the counter cost would show in ns/op:
 //
-//   - WalkMutatorNodeIDs → walkIDPool
-//   - RefreshStatistics → statsNodeRefPool
-//   - IndexedSet → commitNodeStates (an index-maintaining commit)
+//   - WalkMutatorNodeIDs, RefreshStatistics and IndexedSet (an index-maintaining
+//     commit); the pools they were written for went with the previous engine.
 //
 // rowCtxPool and the exec node-id chunk pool are measured by the existing
 // BenchmarkRowCtxPool_* and BenchmarkCountRowsChunk_* benchmarks.

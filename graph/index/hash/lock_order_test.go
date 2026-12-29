@@ -571,7 +571,7 @@ func TestShardReap_RefusesDisplacedEntry(t *testing.T) {
 //
 // [Index.Delete] empties the set under the entry lock and drops the key under
 // the shard write lock, in that order, so a key can transiently be present with
-// an empty set. cypher.hashIndexKind reads DistinctValues() == 0 as the
+// an empty set. A caller may read DistinctValues() == 0 as the
 // authoritative "this string hash index holds no data" test; a false non-zero
 // pins a parameter compared against that property to String and rejects an
 // integer parameter with a spurious ParamTypeError, which is rmp #1983. So this
@@ -960,7 +960,7 @@ func craftHashDuplicateKey() []byte {
 // The second entry REPLACES the first in the shard map, so exactly one key is
 // indexed. A counter incremented as entries were parsed would report two, and
 // an over-reported [Index.DistinctValues] is the rmp #1983 failure direction:
-// cypher.hashIndexKind would call a string index populated when it holds less
+// such a caller would call a string index populated when it holds less
 // than it claims. The count is therefore taken from the maps that were built,
 // not from the parse.
 func TestDeserialize_DuplicateKeyCountedOnce(t *testing.T) {

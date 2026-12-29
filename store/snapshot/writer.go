@@ -325,7 +325,7 @@ func isEmptyWeight[W any]() bool {
 // return 0 and rely on the writer to skip the weights section.
 //
 // The int / uint / uintptr cases report 8 bytes, matching the read-side
-// decode in [decodeCSRWeight]. The prior writer serialised weights with
+// decode. The prior writer serialised weights with
 // binary.Write, which rejects these variable-width Go types with "some
 // values are not fixed-sized" — so a CSR with int/uint/uintptr weights was
 // never persistable (WriteCSR returned an error). Since [WriteCSR] now

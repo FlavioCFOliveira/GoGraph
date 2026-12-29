@@ -678,9 +678,9 @@ func TestV5MainDataRoundTrip(t *testing.T) {
 		v5CheckMainRefusals(t, AppendSMOMain(nil, SMOMain{Kind: SMOMerge}), func(b []byte) error { _, err := DecodeSMOMain(b); return err }, -1)
 	})
 	t.Run("SYS", func(t *testing.T) {
-		for k := SysTokenCreate; k <= SysPageRetire; k++ {
+		for k := SysTokenCreate; k <= SysMapInit; k++ {
 			body := []byte{byte(k), 1, 2}
-			if k == SysIDReturn || k == SysPageRetire {
+			if k >= SysIDReturn {
 				body = nil // the amendment kinds carry their change in the blocks
 			}
 			got, gotBody, err := DecodeSysMain(AppendSysMain(nil, k, body))
@@ -688,7 +688,7 @@ func TestV5MainDataRoundTrip(t *testing.T) {
 				t.Fatalf("kind %d: %d %v %v", k, got, gotBody, err)
 			}
 		}
-		for _, b := range [][]byte{nil, {0}, {byte(SysPageRetire) + 1}} {
+		for _, b := range [][]byte{nil, {0}, {byte(SysMapInit) + 1}} {
 			if _, _, err := DecodeSysMain(b); !errors.Is(err, ErrRecordCorrupt) {
 				t.Fatalf("main %v: %v", b, err)
 			}

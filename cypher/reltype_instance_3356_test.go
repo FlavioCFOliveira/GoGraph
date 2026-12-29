@@ -92,6 +92,7 @@ func anyRows3356(t *testing.T, e *Engine, q string) []string {
 // relationship's type, and the per-instance surfaces beside it, on a pair of
 // parallel relationships of different types.
 func TestRelType3356_ParallelGoAPIRelationships(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(parallelTypedGraph3356(t))
 	cases := []struct {
 		name, q string
@@ -170,6 +171,7 @@ func TestRelType3356_ParallelGoAPIRelationships(t *testing.T) {
 // TestRelType3356_ProfileMatchesRun pins that a PROFILEd statement reports the
 // same per-instance types as the plain run.
 func TestRelType3356_ProfileMatchesRun(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(parallelTypedGraph3356(t))
 	const q = "MATCH (x:V {k:'a'})-[r]->(y:V {k:'b'}) RETURN r.w, type(r)"
 	want := []string{`1|"C"|`, `2|"A"|`}
@@ -182,6 +184,7 @@ func TestRelType3356_ProfileMatchesRun(t *testing.T) {
 // that writes resolves its relationship values through the mutator, and MERGE
 // and DELETE ask the type of one bound instance.
 func TestRelType3356_WritePathOwnType(t *testing.T) {
+	t.Parallel()
 	t.Run("SET reads type(r)", func(t *testing.T) {
 		e := NewEngine(parallelTypedGraph3356(t))
 		got := anyRows3356(t, e,
@@ -225,6 +228,7 @@ func TestRelType3356_WritePathOwnType(t *testing.T) {
 // #3354: on typedHubGraph the pair (h0, n3) holds a C and an A relationship,
 // and type(r) of each must be the type the typed pattern finds it under.
 func TestRelType3356_TypedHubReproduction(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(typedHubGraph(t))
 	want := typedOracle3356(t, func(q string) []string { return orderedRows(t, e, q) },
 		"MATCH (h:H {k:'h0'})-[r:%s]->(n) RETURN id(r), '%s'")
@@ -239,6 +243,7 @@ func TestRelType3356_TypedHubReproduction(t *testing.T) {
 // write transaction, a Cypher-created A relationship added to (h0, n5) must not
 // change the type an existing relationship of that pair reports.
 func TestRelType3356_WriteTransactionSibling(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(typedHubGraph(t))
 	tx, err := e.BeginTx(context.Background())
 	if err != nil {

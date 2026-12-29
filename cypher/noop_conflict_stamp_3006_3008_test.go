@@ -145,8 +145,7 @@ func TestRemoveAbsentRelProperty_NoFalseConflict_3006(t *testing.T) {
 // p, because a peer's uncommitted removal heads it, while T1 still sees p; were T1
 // admitted, the peer's rollback would bring p back under T1's acknowledged
 // removal. At this level the by-handle removal also refuses that arm, so the
-// per-pair primitive's own refusal is pinned in graph/lpg
-// (TestDelEdgeProperty_AbsentKeyStillRefusedOverPeer_3006).
+// per-pair primitive's own refusal does not show here.
 func TestRemoveAbsentRelProperty_RealConflictStaysRefused_3006(t *testing.T) {
 	t.Parallel()
 	const writeKey = "MATCH (:Item {id:0})-[r:R]->() SET r.absent = 5"

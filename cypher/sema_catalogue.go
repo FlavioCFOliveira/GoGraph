@@ -2,6 +2,7 @@ package cypher
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -12,20 +13,54 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/sema"
 )
 
-// parse is [parser.ParseStatementContext] for the engine's registry: exists() is a
-// function of the host when the registry replaces it.
-func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, error) {
-	if !resolvesBuiltins(e.reg) && e.isHostFunction("exists") {
-		return parser.ParseStatementHostExists(ctx, query)
+// parse parses query under the limits of the engine and for its registry: exists() is a
+// function of the host when the registry replaces it. The caller releases the memory it
+// returns when it no longer uses the tree; with an error there is none to release.
+func (e *Engine) parse(ctx context.Context, query string) (ast.Query, parser.PlanMode, *parseMemory, error) {
+	mem := e.parseMemoryOf(query)
+	q, mode, err := parser.ParseStatementOptions(ctx, query, parser.Options{
+		Limits:     e.limits,
+		HostExists: !resolvesBuiltins(e.reg) && e.isHostFunction("exists"),
+		Reserve:    mem.hook(),
+	})
+	if err != nil {
+		mem.release()
+		return nil, mode, nil, err
 	}
-	return parser.ParseStatementContext(ctx, query)
+	return q, mode, mem, nil
 }
 
 // analyse marks the calls of the host's functions in q and returns the semantic errors
 // of q. q is private to the compilation.
 func (e *Engine) analyse(q ast.Query) []sema.ScopeError {
 	e.markHostCalls(q)
-	return sema.AnalyseWith(q, e.semaCatalogue())
+	return append(sema.AnalyseWith(q, e.semaCatalogue()), e.unknownYields(q)...)
+}
+
+// unknownYields refuses every YIELD column that its procedure does not declare,
+// read or not (rmp #4099). An unknown procedure is left to the refusal that names it.
+func (e *Engine) unknownYields(q ast.Query) []sema.ScopeError {
+	var errs []sema.ScopeError
+	for n := range ast.Walk(q) {
+		call, ok := n.(*ast.Call)
+		if !ok {
+			continue
+		}
+		if _, err := e.procReg.Lookup(call.Namespace, call.Procedure); err != nil {
+			continue
+		}
+		for _, item := range call.Yield {
+			if _, ok := e.procedureOutputKind(call.Namespace, call.Procedure, item.Name); !ok {
+				name := strings.Join(append(call.Namespace[:len(call.Namespace):len(call.Namespace)], call.Procedure), ".")
+				errs = append(errs, sema.ScopeError{
+					Kind:    sema.KindUndefinedVar,
+					Pos:     item.Pos,
+					Message: fmt.Sprintf("unknown output '%s' of procedure '%s'", item.Name, name),
+				})
+			}
+		}
+	}
+	return errs
 }
 
 // markHostCalls sets [ast.FunctionInvocation.Host] on every call of a function of the
@@ -38,26 +73,13 @@ func (e *Engine) markHostCalls(q ast.Query) {
 	pure, declares := e.reg.(expr.PureFunctionRegistry)
 	for n := range ast.Walk(q) {
 		fn, ok := n.(*ast.FunctionInvocation)
-		if !ok || fn.CountStar || isQuantifier(fn) {
+		if !ok || fn.CountStar || fn.Quantifier {
 			continue
 		}
 		name := strings.ToLower(strings.Join(append(fn.Namespace[:len(fn.Namespace):len(fn.Namespace)], fn.Name), "."))
 		fn.Host = e.isHostFunction(name)
 		fn.Volatile = fn.Host && (!declares || !pure.IsPure(name))
 	}
-}
-
-// isQuantifier reports whether fn is `all(x IN list WHERE …)`, or the same with any,
-// none or single: a form of the language, not a call.
-func isQuantifier(fn *ast.FunctionInvocation) bool {
-	switch fn.Builtin() {
-	case "all", "any", "none", "single":
-		if len(fn.Args) == 1 {
-			lc, ok := fn.Args[0].(*ast.ListComprehension)
-			return ok && lc.Projection == nil
-		}
-	}
-	return false
 }
 
 // isHostFunction reports whether the engine's registry resolves name to a function that

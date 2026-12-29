@@ -39,6 +39,7 @@ func runQuery(t *testing.T, eng *cypher.Engine, query string) error {
 // undefined variable returns a *sema.SemanticError tagged
 // SyntaxError.UndefinedVariable, BEFORE plan execution begins.
 func TestEngine_SemaUndefinedVariable(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "RETURN x")
@@ -61,6 +62,7 @@ func TestEngine_SemaUndefinedVariable(t *testing.T) {
 // RETURN n` — the undefined variable appears in a WHERE expression rather
 // than the projection list.
 func TestEngine_SemaUndefinedVariableInWhere(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (n) WHERE m.k = 1 RETURN n")
@@ -83,6 +85,7 @@ func TestEngine_SemaUndefinedVariableInWhere(t *testing.T) {
 // TestEngine_SemaVariableTypeConflict_NodeFromRel covers the TCK Match1 §7
 // pattern: a relationship variable is reused as a node in a later MATCH.
 func TestEngine_SemaVariableTypeConflict_NodeFromRel(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (a)-[r]-(b) MATCH (r) RETURN r")
@@ -101,6 +104,7 @@ func TestEngine_SemaVariableTypeConflict_NodeFromRel(t *testing.T) {
 // TestEngine_SemaVariableTypeConflict_RelFromNode covers the inverse: a
 // node variable is reused as a relationship.
 func TestEngine_SemaVariableTypeConflict_RelFromNode(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (r) MATCH (a)-[r]-(b) RETURN a")
@@ -126,6 +130,7 @@ func TestEngine_SemaVariableTypeConflict_RelFromNode(t *testing.T) {
 // pipeline always wraps its errors with "cypher: build plan:" so any
 // occurrence of that string indicates the fast-path was bypassed.
 func TestEngine_SemaFastPath_SkipsPlanBuild(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "RETURN nonexistent")
@@ -150,6 +155,7 @@ func TestEngine_SemaFastPath_SkipsPlanBuild(t *testing.T) {
 // semantically-invalid query returns an error identical in type and code
 // to the first — proving the sema verdict is cached alongside the plan.
 func TestEngine_SemaCached(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	const query = "RETURN missing"
 
@@ -179,6 +185,7 @@ func TestEngine_SemaCached(t *testing.T) {
 // interleaved updating clauses, OPTIONAL MATCH + WHERE on WITH) and
 // asserts that none of them produce a sema error.
 func TestEngine_SemaCleanValidQueries(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		query string
@@ -218,6 +225,7 @@ func TestEngine_SemaCleanValidQueries(t *testing.T) {
 // TestEngine_SemaRedeclarationPathConflict covers re-using a node
 // variable as a path-pattern path variable (TCK Match6 [21]).
 func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 
 	err := runQuery(t, eng, "MATCH (p) MATCH p = (a)-[r]-(b) RETURN p")
@@ -237,6 +245,7 @@ func TestEngine_SemaRedeclarationPathConflict(t *testing.T) {
 // the engine's sema error so external callers (Bolt server, REPL) can
 // parse the (Category, SubType) pair from the string.
 func TestEngine_SemaErrorMessagePrefix(t *testing.T) {
+	t.Parallel()
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	err := runQuery(t, eng, "RETURN ghost")
 	if err == nil {

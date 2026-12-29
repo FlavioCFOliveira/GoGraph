@@ -36,6 +36,10 @@ func (f *fakeUndo) read(_ context.Context, page uint64, img *[pagefile.PageSize 
 		return nil
 	}
 	*img = [pagefile.PageSize / 8]uint64{}
+	if page >= undo.DirFirstPage && page <= undo.DirLastPage {
+		w := pagefile.PageHeader{Type: pagefile.PageTypeUndoDirectory, Owner: page - undo.DirFirstPage}.Words()
+		copy(img[:4], w[:]) // written at creation
+	}
 	return nil
 }
 

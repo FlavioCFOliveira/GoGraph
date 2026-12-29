@@ -46,6 +46,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
+	"github.com/FlavioCFOliveira/GoGraph/internal/temporalprop"
 )
 
 // ErrPropertyValueIsNull is the sentinel returned by [parsePropValue] when
@@ -85,9 +86,10 @@ var ErrNullListElement = errors.New("exec: InvalidPropertyType: a list containin
 var ErrEntityPropertyValue = errors.New("exec: InvalidPropertyType: a node, relationship or path is not a valid property value")
 
 // ErrUnsupportedPropertyValue is returned for a value kind that has no
-// property encoding and is none of the kinds the other refusals name. No such
-// kind exists today; the sentinel keeps a future kind a refusal rather than a
-// silently dropped entry (rmp #2958).
+// property encoding and is none of the kinds the other refusals name (rmp
+// #2958), and for a date or a local date-time that no constructor builds and
+// that the store could only change, such as an expr.DateValue of February 30
+// (rmp #4000).
 var ErrUnsupportedPropertyValue = errors.New("exec: InvalidPropertyType: the value kind is not a valid property value")
 
 // isInvalidPropertyValueErr reports whether err is one of the hard
@@ -134,7 +136,11 @@ func exprScalarToProperty(v expr.Value) (lpg.PropertyValue, error) {
 		return lpg.BoolValue(bool(x)), nil
 	case expr.DateValue, expr.LocalDateTimeValue, expr.DateTimeValue,
 		expr.LocalTimeValue, expr.TimeValue, expr.DurationValue:
-		return temporalProp(x), nil
+		pv, ok := temporalprop.Property(x)
+		if !ok {
+			return lpg.PropertyValue{}, ErrUnsupportedPropertyValue
+		}
+		return pv, nil
 	case expr.PointValue:
 		return lpg.PointValue(lpg.Point{SRID: x.SRID, X: x.X, Y: x.Y, Z: x.Z}), nil
 	case expr.ListValue, expr.MapValue:

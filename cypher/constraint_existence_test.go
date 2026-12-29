@@ -55,6 +55,7 @@ func expectViolation(t *testing.T, eng *cypher.Engine, ctx context.Context, quer
 // TestExistence_CreateOmittingProp_Rejected: CREATE adding the constrained label
 // without the property is rejected atomically.
 func TestExistence_CreateOmittingProp_Rejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	expectViolation(t, eng, ctx, `CREATE (n:Acct {id:1})`, 0)
 }
@@ -62,6 +63,7 @@ func TestExistence_CreateOmittingProp_Rejected(t *testing.T) {
 // TestExistence_CreateWithProp_Accepted: CREATE that includes the property
 // succeeds.
 func TestExistence_CreateWithProp_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("valid CREATE rejected: %v", err)
@@ -75,6 +77,7 @@ func TestExistence_CreateWithProp_Accepted(t *testing.T) {
 // constrained label to a node that lacks the property is rejected atomically; the
 // node survives (the SET is undone), the label is not attached.
 func TestExistence_SetLabelOnNodeLackingProp_Rejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	// Seed an unrelated node that lacks email.
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Person {id:7})`, nil)); err != nil {
@@ -106,6 +109,7 @@ func TestExistence_SetLabelOnNodeLackingProp_Rejected(t *testing.T) {
 // TestExistence_SetLabelOnNodeWithProp_Accepted: SET n:Acct on a node that
 // already has the property succeeds.
 func TestExistence_SetLabelOnNodeWithProp_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Person {id:7, email:'p@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
@@ -118,6 +122,7 @@ func TestExistence_SetLabelOnNodeWithProp_Accepted(t *testing.T) {
 // TestExistence_RemovePropOnConstrainedNode_Rejected: REMOVE n.email on a node
 // carrying :Acct is rejected atomically; the property survives.
 func TestExistence_RemovePropOnConstrainedNode_Rejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
@@ -145,6 +150,7 @@ func TestExistence_RemovePropOnConstrainedNode_Rejected(t *testing.T) {
 // (a removal in the Cypher data model) on a :Acct node is rejected. This is the
 // existing SET-to-null enforcement, preserved.
 func TestExistence_SetPropNullOnConstrainedNode_Rejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
@@ -159,6 +165,7 @@ func TestExistence_SetPropNullOnConstrainedNode_Rejected(t *testing.T) {
 // TestExistence_DeleteConstrainedNode_Accepted: DELETE / DETACH DELETE of a node
 // needs no check — the node is absent from the final committed state.
 func TestExistence_DeleteConstrainedNode_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1, email:'a@x'})`, nil)); err != nil {
 		t.Fatalf("seed CREATE error: %v", err)
@@ -175,6 +182,7 @@ func TestExistence_DeleteConstrainedNode_Accepted(t *testing.T) {
 // the node and sets the property is valid — the invariant is final-state, not
 // per-clause. (CREATE (n:Acct) SET n.email = 'x'.)
 func TestExistence_CreateThenSetWithinTx_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Acct {id:1}) SET n.email = 'a@x'`, nil)); err != nil {
 		t.Fatalf("CREATE-then-SET within one statement wrongly rejected: %v", err)
@@ -187,6 +195,7 @@ func TestExistence_CreateThenSetWithinTx_Accepted(t *testing.T) {
 // TestExistence_MultipleConstrainedLabels: a node carrying two constrained labels
 // must satisfy BOTH; missing either property rejects.
 func TestExistence_MultipleConstrainedLabels(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -214,6 +223,7 @@ func TestExistence_MultipleConstrainedLabels(t *testing.T) {
 // TestExistence_UnrelatedCreate_Unaffected: a CREATE that touches no constrained
 // label is unaffected by the existence constraint (and pays nothing for it).
 func TestExistence_UnrelatedCreate_Unaffected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	if err := drainWrite(eng.RunInTx(ctx, `CREATE (n:Widget {id:1})`, nil)); err != nil {
 		t.Fatalf("unrelated CREATE rejected: %v", err)
@@ -227,6 +237,7 @@ func TestExistence_UnrelatedCreate_Unaffected(t *testing.T) {
 // node that lacks the property is valid — the node no longer carries the label
 // in its final state, so the property may legitimately be absent.
 func TestExistence_RemoveLabelExemptsNode(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -251,6 +262,7 @@ func TestExistence_RemoveLabelExemptsNode(t *testing.T) {
 // hold on the explicit-transaction (Bolt BEGIN/RUN/COMMIT) path, checked at
 // Commit, leaving no partial state.
 func TestExistence_ExplicitTx_CreateOmittingProp_Rejected(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	tx, err := eng.BeginTx(ctx)
 	if err != nil {
@@ -274,6 +286,7 @@ func TestExistence_ExplicitTx_CreateOmittingProp_Rejected(t *testing.T) {
 // explicit transaction, CREATE then SET the property is valid (final-state check
 // at Commit).
 func TestExistence_ExplicitTx_CreateThenSet_Accepted(t *testing.T) {
+	t.Parallel()
 	eng, ctx := newExistenceEngine(t)
 	tx, err := eng.BeginTx(ctx)
 	if err != nil {

@@ -33,10 +33,9 @@ package exec_test
 //     (Expand.reverseEdgePassesFilter). A directed `(a:A)-[:R]->(b:B)` anchored
 //     at b IS this case (EdgeType="R").
 //   - BenchmarkBuildReverse_vs_E: the reverse-CSR build itself, O(V+E). Read
-//     together with the code fact that api.go's csrPairFromGraph builds BOTH the
-//     forward and the reverse CSR unconditionally on every Expand (fwd, rev :=
-//     csrPairFromGraph(g); rev = fwd.BuildReverse()), regardless of the expand
-//     direction — so the reverse-CSR build cost is identical for an anchor-A
+//     together with the fact that the engine measured here built BOTH the
+//     forward and the reverse CSR on every Expand, regardless of the expand
+//     direction (the paged engine builds neither) — so the reverse-CSR build cost is identical for an anchor-A
 //     (OUT) plan and an anchor-B (IN) plan and cancels in the P-anchor
 //     comparison. The hazard, if any, is the per-edge scan overhead above.
 //
@@ -236,8 +235,8 @@ func BenchmarkExpandIn_TypeFiltered_vs_SourceOutdegree(b *testing.B) {
 }
 
 // BenchmarkBuildReverse_vs_E measures the reverse-CSR build (CSR.BuildReverse),
-// which the query path pays unconditionally on every Expand via
-// csrPairFromGraph — for an OUT plan just as for an IN plan. It is O(V+E); this
+// which the query path of the previous engine paid on every Expand, for an OUT
+// plan just as for an IN plan. It is O(V+E); this
 // confirms the build cost is a per-query constant independent of the anchor
 // choice, so it cancels in the P-anchor comparison. A real csr.CSR is used here
 // (this benchmark measures the production BuildReverse, not the traversal).

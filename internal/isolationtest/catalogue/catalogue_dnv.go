@@ -4,7 +4,7 @@ package catalogue
 // SE04 rows on the paged engine (task 3488, decision D591).
 //
 // The in-memory engine's rows held a commit between timestamp allocation and
-// publication (lpg.Graph.AllocateCommitTS) and observed later commits being
+// publication and observed later commits being
 // acknowledged but not visible. The paged engine makes a commit visible on
 // return (D577), so those observables no longer exist. Every row now tests the
 // property that survives: a commit held after its COMMIT record is durable and

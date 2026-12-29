@@ -229,14 +229,14 @@ func TestFilter_3VL(t *testing.T) {
 			}
 			return expr.BoolValue(int64(v) == 3), nil
 		}, 1, false},
-		// 12. Predicate returns non-bool integer (not truthy) — row suppressed.
+		// 12. Predicate returns non-bool integer: an error (rmp #4110).
 		{"non-bool-integer", 3, func(_ exec.Row) (expr.Value, error) {
 			return expr.IntegerValue(1), nil // not BoolValue(true)
-		}, 0, false},
-		// 13. Predicate returns non-bool string — suppressed.
+		}, 0, true},
+		// 13. Predicate returns non-bool string: an error.
 		{"non-bool-string", 2, func(_ exec.Row) (expr.Value, error) {
 			return expr.StringValue("yes"), nil
-		}, 0, false},
+		}, 0, true},
 		// 14. Predicate returns BoolValue(false) interleaved with true.
 		{"alternating-true-false", 4, func() exec.FilterFn {
 			vals := []bool{true, false, true, false}

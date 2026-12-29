@@ -161,6 +161,7 @@ func spillStore(t *testing.T, env *testfw.Env) (*simdisk.Disk, string) {
 		}
 	}}
 	if _, err := bulk.Build(t.Context(), dir, in, bulk.BuildOptions{
+		Codecs: pagefile.CodecNames{Key: "gograph/varint"},
 		Weight: pagefile.WeightEncoding{Kind: pagefile.WeightNone},
 		FS:     d.PageFS(), WALFS: d.WALFS(),
 	}); err != nil {

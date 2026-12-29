@@ -332,7 +332,7 @@ func TestExistenceConstraint_WALBackedEnforcedAndSurvivesRecovery(t *testing.T) 
 	}
 
 	// Cycle 2: reopen in a FRESH cycle. The recovered engine
-	// (NewEngineWithStoreAndConstraints) re-registers the constraint, so a NEW
+	// re-registers the constraint, so a NEW
 	// write omitting the property is still rejected — proving recovery-side
 	// enforcement works with no recovery change.
 	afterRecoveryErr := cdCycle(t, dir, false, `CREATE (n:Acct {id: 3})`)

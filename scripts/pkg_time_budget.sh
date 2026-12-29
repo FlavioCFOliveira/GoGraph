@@ -30,7 +30,7 @@
 #                 heavy under -race — NOT a blanket relaxation — mirroring
 #                 cover_gate.sh's COVER_PKG_FLOOR_EXEMPT. Each override must be
 #                 justified in docs/test-layers.md. Example:
-#                   PKG_HARD_BUDGET_OVERRIDES="/cypher=1860 /bench/audit352=420"
+#                   PKG_HARD_BUDGET_OVERRIDES="/cypher=1260 /bench/audit352=420"
 #
 # Exit codes:
 #   0  timings were read and reported, whether or not a package exceeds a budget

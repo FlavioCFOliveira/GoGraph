@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
@@ -99,11 +100,12 @@ func TestStatementErrorsOnTheWire_3926(t *testing.T) {
 		{"CREATE (n:N) DELETE n RETURN n.k", nil, entityCode, "cannot read property"},
 		// GoGraph's own cap; Neo4j has none.
 		{"MATCH p = (:K)-[*]->() RETURN count(p)", nil, limitCode, "variable-length expand safety cap exceeded"},
+		{"RETURN 'a' =~ '" + strings.Repeat("a{1000}", 21) + "'", nil, limitCode, "the regular expression is larger than the limit"},
 		// Neo4j runs this one; GoGraph does not support it.
 		{"EXPLAIN CALL { CREATE (:N) } IN TRANSACTIONS", nil, syntaxErrorCode, "EXPLAIN and PROFILE are not supported"},
 	}
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
-	addr := startTestServerWithEngine(t, eng, server.Options{})
+	addr := startTestServerWithEngine(t, eng, server.Options{ConnTimeout: 2 * time.Minute}) // the expansion up to the cap takes seconds under -race on a loaded host
 	c := newBoltTestClient(t, addr)
 	defer c.close(t)
 	c.negotiate(t)
@@ -195,6 +197,7 @@ var classified3926 = map[string]struct {
 	"exec.ErrEagerMemoryExceeded":        {exec.ErrEagerMemoryExceeded, limitCode},
 	"exec.ErrDistinctMemoryExceeded":     {exec.ErrDistinctMemoryExceeded, limitCode},
 	"exec.ErrVarLenCapExceeded":          {exec.ErrVarLenCapExceeded, limitCode},
+	"expr.ErrRegexTooLarge":              {expr.ErrRegexTooLarge, limitCode},
 }
 
 // internal3926 lists the exported errors of the same packages that no fault of a
@@ -208,6 +211,7 @@ var internal3926 = map[string]struct {
 	"exec.ErrSeekSetOverBudget":     {exec.ErrSeekSetOverBudget, "a wrong estimate of the planner"},
 	"exec.ErrPagedIndexUnavailable": {exec.ErrPagedIndexUnavailable, "callers answer without the index"},
 	"exec.ErrPropertyValueIsNull":   {exec.ErrPropertyValueIsNull, "a signal to skip the property"},
+	"exec.ErrScanBudget":            {exec.ErrScanBudget, "the engine gives its scans no budget of rows"},
 	"exec.ErrSchemaMismatch":        {exec.ErrSchemaMismatch, "the analysis compares the columns of UNION"},
 	"exec.ErrUnwindNilChild":        {exec.ErrUnwindNilChild, "misuse of a constructor"},
 	"exec.ErrUnwindNilListFn":       {exec.ErrUnwindNilListFn, "misuse of a constructor"},
@@ -335,7 +339,9 @@ func TestEvalErrorKinds_3926(t *testing.T) {
 			msg, ok := "", false
 			for _, e := range lit.Elts {
 				if kv, isKV := e.(*ast.KeyValueExpr); isKV {
-					msg, ok = firstText(kv.Value)
+					if key, isIdent := kv.Key.(*ast.Ident); isIdent && key.Name == "Msg" {
+						msg, ok = firstText(kv.Value)
+					}
 				}
 			}
 			if !ok {

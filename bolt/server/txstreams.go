@@ -20,12 +20,13 @@ type txStream struct {
 	peeked  *[]packstream.Value
 	columns []string
 	qid     int64
+	charge  int64 // what its parameters hold of the inbound budget
 }
 
 // parkActive moves the active stream into s.parked, leaving no active stream.
 func (s *Session) parkActive() {
-	s.parked = append(s.parked, txStream{result: s.result, peeked: s.peeked, columns: s.columns, qid: s.resultQID})
-	s.result, s.peeked, s.columns = nil, nil, nil
+	s.parked = append(s.parked, txStream{result: s.result, peeked: s.peeked, columns: s.columns, qid: s.resultQID, charge: s.resultCharge})
+	s.result, s.peeked, s.columns, s.resultCharge = nil, nil, nil, 0
 }
 
 // selectStream makes the stream qid names the active one and reports whether
@@ -60,7 +61,7 @@ func (s *Session) selectStream(qid int64) bool {
 		if s.result != nil {
 			s.parkActive()
 		}
-		s.result, s.peeked, s.columns, s.resultQID = st.result, st.peeked, st.columns, st.qid
+		s.result, s.peeked, s.columns, s.resultQID, s.resultCharge = st.result, st.peeked, st.columns, st.qid, st.charge
 		return true
 	}
 	return false
@@ -81,8 +82,13 @@ func (s *Session) afterStreamEnd(next State) State {
 // no cursor: every parked cursor is one of tx.results, which Tx.Commit and
 // Tx.Rollback close. The backing array is kept for the next transaction.
 func (s *Session) resetTxStreams() {
+	var charge int64
+	for i := range s.parked {
+		charge += s.parked[i].charge
+	}
 	clear(s.parked)
 	s.parked = s.parked[:0]
 	s.nextQID = 0
 	s.latestQID = -1
+	s.inbound.Release(charge) // last: it can panic in the metrics backend of the host
 }

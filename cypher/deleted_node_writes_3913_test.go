@@ -28,7 +28,7 @@ const deletedNodeSetup = "CREATE (:A {i: 0, k: 1, j: 1})-[:R]->(:B {i: 1, k: 2, 
 // A write to a node that the statement deleted does nothing, as one to a deleted
 // relationship (rmp #3907, #3913).
 func TestWritesToDeletedNode_3913(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	// state runs stmt and returns the nodes it leaves.
 	state := func(t *testing.T, stmt string) string {
 		t.Helper()
@@ -64,6 +64,7 @@ func TestWritesToDeletedNode_3913(t *testing.T) {
 }
 
 func TestReadsOfDeletedNode_3913(t *testing.T) {
+	t.Parallel()
 	const deleted = "DeletedEntityAccess"
 	for _, c := range []struct{ stmt, want, err string }{
 		// A copy from a deleted node is an error, as a read of its properties is.
@@ -90,7 +91,7 @@ func TestReadsOfDeletedNode_3913(t *testing.T) {
 		{stmt: "MATCH (a:A), (b:B) SET a = b DETACH DELETE b RETURN a.k", want: "2"},
 	} {
 		t.Run(c.stmt, func(t *testing.T) {
-			testfw.Begin(t)
+			t.Parallel()
 			eng := newEngine3040(t)
 			mustRun3040(t, eng, deletedNodeSetup)
 			got, err := firstCells(eng, c.stmt, nil)

@@ -19,9 +19,9 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -230,13 +230,12 @@ func TestInterruptedReAddLeavesNoStaleEntry(t *testing.T) {
 // record of the node. The rollback has to log undo records all the same.
 func TestReAddRefusedByUndoLimit(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		txBytes, space    int64
-		want              error
-		fillFrom, fillEnd int // unlabelled creates before the re-add; 226 fill a page
+		name           string
+		txBytes, space int64
+		want           error
 	}{
-		{"transaction", pagefile.PageSize, 4 * pagefile.PageSize, undo.ErrTxUndoLimit, 215, 227},
-		{"store", 2 * pagefile.PageSize, 2 * pagefile.PageSize, undo.ErrUndoSpace, 220, 460},
+		{"transaction", pagefile.PageSize, 4 * pagefile.PageSize, undo.ErrTxUndoLimit},
+		{"store", 2 * pagefile.PageSize, 2 * pagefile.PageSize, undo.ErrUndoSpace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testfw.Begin(t)
@@ -256,64 +255,122 @@ func TestReAddRefusedByUndoLimit(t *testing.T) {
 			if defs["p"], err = g.CreateIndex(ctx, paged.IndexSpec{Name: "p", Token: "L", PropKey: "p", Entity: record.SchemaNodes, Kind: 2}); err != nil {
 				t.Fatal(err)
 			}
-			refused := 0
-			// The re-add is refused between its two records only when the undo page has
-			// room for the first alone. Where a round starts on the page depends on when
-			// purge freed the page before, so one sweep can miss the case.
-			const sweeps = 20
-			span := tc.fillEnd - tc.fillFrom
-			for n := 0; n < sweeps*span && refused == 0; n++ {
-				fill := tc.fillFrom + n%span
-				if refusedReAdd3972(ctx, t, g, defs, fill, tc.want) {
-					t.Logf("refused after %d creates, in sweep %d", fill, n/span+1)
-					refused++
+			// The re-add is refused between its two records when there is room for the first
+			// alone. The first round fills the limit to its end and measures the room; each
+			// later one leaves half a record more of it.
+			w := &undoFill3972{g: g, want: tc.want, page: errors.Is(tc.want, undo.ErrUndoSpace)}
+			for less := int64(0); ; less += 32 {
+				if less > 1024 {
+					t.Fatalf("no re-add was refused with %v after its record, with up to %d bytes left of %d", tc.want, less, w.room)
 				}
-			}
-			if refused == 0 {
-				t.Fatalf("no re-add was refused with %v after its record", tc.want)
+				if refusedReAdd3972(ctx, t, w, defs, int(less), w.room-less) {
+					t.Logf("refused with %d bytes left of %d", less, w.room)
+					break
+				}
 			}
 		})
 	}
 }
 
-// refusedReAdd3972 adds a label back in a transaction that created fill nodes first,
+// undoFill3972 fills the undo of a transaction up to a given position. What fills up is the
+// transaction, or, with page set, the undo page that is the last one the store has room for:
+// where a transaction starts on its page depends on when purge freed the one before.
+type undoFill3972 struct {
+	g    *graph3972
+	want error
+	page bool
+	room int64 // the bytes that fit; 0 until a round has measured them
+
+	pages       uint64 // pages initialised when from was set
+	from, bytes int64  // undo bytes at the start of what fills up, and now
+}
+
+// look follows the undo after a write.
+func (w *undoFill3972) look() {
+	st := w.g.Components().Undo.Stats()
+	w.bytes = int64(st.Bytes)
+	if w.page && uint64(st.PagesInitialised) != w.pages {
+		w.pages, w.from = uint64(st.PagesInitialised), w.bytes
+	}
+}
+
+// fill creates nodes in tx until used bytes are in use, or, before the room is measured, until a
+// create is refused, whose error it returns.
+func (w *undoFill3972) fill(ctx context.Context, tx *tx3972, used int64) error {
+	start := w.pages
+	for {
+		// With page set, the page has to be one that tx itself began: then its first page is
+		// in use too, and no other fits.
+		if w.room > 0 && w.bytes-w.from >= used && (!w.page || w.pages != start) {
+			return nil
+		}
+		if _, err := tx.CreateNode(ctx, nil, nil); err != nil {
+			if errors.Is(err, w.want) && (!w.page || w.pages != start) {
+				w.room = max(w.room, w.bytes-w.from)
+			}
+			return err
+		}
+		w.look()
+	}
+}
+
+// refusedReAdd3972 adds a label back in a transaction that has filled its undo up to used first,
 // rolls back and checks the entries of the label. It reports whether the re-add was
 // refused with want after it had logged the record of the node.
-func refusedReAdd3972(ctx context.Context, t *testing.T, g *graph3972, defs map[string]uint32, fill int, want error) bool {
+func refusedReAdd3972(ctx context.Context, t *testing.T, w *undoFill3972, defs map[string]uint32, round int, used int64) bool {
 	t.Helper()
-	e := target3972{key: fill}
+	g, e := w.g, target3972{key: round}
 	if err := g.Update(ctx, func(tx *tx3972) (err error) {
-		e.node, err = tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: value.Int64Value(int64(fill))}})
+		e.node, err = tx.CreateNode(ctx, []string{"L"}, []paged.Property{{Key: "p", Value: value.Int64Value(int64(round))}})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// The undo space in use must not depend on how far purge has come.
-	settle3972(t, "create", fill, g)
+	settle3972(t, "create", round, g)
 	hold := g.BeginRead()
 	if err := g.Update(ctx, func(tx *tx3972) error { _, err := tx.RemoveLabel(ctx, e.node, "L"); return err }); err != nil {
 		t.Fatal(err)
 	}
+	w.look()
+	// A transaction that began at the start of a page would come to its own limit with the end
+	// of the second page: something else is on the first one, which hold keeps.
+	for w.page && w.bytes-w.from < 1024 {
+		if err := g.Update(ctx, func(tx *tx3972) error { _, err := tx.CreateNode(ctx, nil, nil); return err }); err != nil {
+			t.Fatal(err)
+		}
+		w.look()
+	}
+	// The page of an idle stream does not count against the limit, until purge has seen the
+	// stream in use again.
+	await3948(t, "the undo page in use counts", func() bool {
+		g.Components().Purger.Notify()
+		return g.Components().Undo.LiveUndoBytes() == g.Components().Undo.HeldUndoBytes()
+	})
 	removed := g.Components().Clock.ReadTS()
 	tx, err := g.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < fill && err == nil; i++ {
-		_, err = tx.CreateNode(ctx, nil, nil)
+	if !w.page {
+		w.from = w.bytes
+	}
+	err = w.fill(ctx, tx, used)
+	if err != nil && !errors.Is(err, w.want) {
+		t.Fatal(errors.Join(err, tx.Rollback(ctx)))
 	}
 	partial := false
 	if err == nil {
 		before := g.Components().Undo.Stats().Records
 		_, err = tx.AddLabel(ctx, e.node, "L")
-		partial = g.Components().Undo.Stats().Records > before && errors.Is(err, want)
+		partial = g.Components().Undo.Stats().Records > before && errors.Is(err, w.want)
 	}
 	g.EndRead(hold)
 	waitPurgedThrough(t, g.Components(), removed)
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
-	checkGone3972(t, "rollback", fill, g, defs, []string{"p", "L"}, e)
+	checkGone3972(t, "rollback", round, g, defs, []string{"p", "L"}, e)
 	return partial
 }
 

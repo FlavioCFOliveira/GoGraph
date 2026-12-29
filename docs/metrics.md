@@ -5,13 +5,12 @@ public blocking APIs. It is the companion to the `internal/metrics`
 package and the CLAUDE.md mandate on "latency histograms on every
 public blocking API".
 
-> **Scope.** This inventory is partial: it describes the metrics that have
-> been reviewed, not the whole emission surface; read that from the source.
-> Every metric name in the tables below was checked against the non-test
-> sources at `f704d660` (rmp task 3495): each appears there as a metric name.
+> **Scope.** Every metric name in the non-test sources has a row in the tables
+> below, checked in both directions at the commit in the footer (rmp task 2810).
 > The descriptions of the storage sections (`store/*`, `graph/lpg/paged`,
-> `internal/memtrack`, the MVCC write-side series) were checked against the
-> same sources; the descriptions of the other sections were not re-checked.
+> `internal/memtrack`, the MVCC write-side series) and of
+> [Further series](#further-series) were checked against the sources; those of
+> the other sections were not re-checked.
 
 The metrics are emitted through the [`metrics.Backend`][pubmetrics]
 interface, exposed by the public `github.com/FlavioCFOliveira/GoGraph/metrics`
@@ -145,9 +144,8 @@ work and is explicitly forbidden by the wire-up guidelines.
 
 ## Metric inventory
 
-The reviewed latency observations are grouped below by package; see the
-correction at the top of this document for what the grouping does **not**
-cover. Every entry has, in addition, a paired `.errors` counter that
+The latency observations are grouped below by package; those not described in
+the section of their package are under [Further series](#further-series). Every entry has, in addition, a paired `.errors` counter that
 increments once per failing path (a returned non-nil `error` or a
 cancellation-driven return). The `.errors` counter is omitted for
 functions whose only outcome is non-error (e.g. `search.BFS` with no
@@ -321,7 +319,7 @@ A writer of an older frame version still reports them at once.
 | `store.wal.segment.rollover` | counter | Switches to a new WAL segment. |
 | `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
 | `store.wal.segment.created` | counter | WAL segment files created. |
-| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
+| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
 | `store.wal.SyncGroup` | timer | Latency of one `wal.Writer.SyncGroup` call on a segmented writer (a paged writer delegates and records no timing). |
 | `store.wal.SyncGroup.leader` | counter | Group-commit rounds that issued the fsync. Leaders plus coalesced followers account for every round on either writer kind. |
 | `store.wal.SyncGroup.coalesced` | counter | Callers whose target was made durable by another round's fsync, without issuing their own. |
@@ -365,7 +363,7 @@ migrated.
 | `store.snapshot.WriteManifest`          | Write a snapshot manifest to an `io.Writer`.                   |
 | `store.snapshot.LoadManifest`           | Parse a snapshot manifest from an `io.Reader`.                 |
 | `store.snapshot.ReadManifestFile`       | Open + parse a manifest from disk.                             |
-| `store.snapshot.WriteIndexes`           | Serialise every registered index under `indexes/<name>.bin`.   |
+| `store.snapshot.WriteIndexes.errors`    | Counter: failures to write the `indexes/<name>.bin` files.     |
 | `store.snapshot.LoadIndexes`            | Read every `indexes/<name>.bin` referenced by the manifest.    |
 | `store.snapshot.indexes.written`         | Counter: number of index payloads a snapshot publish wrote.    |
 | `store.snapshot.indexes.corrupted`      | Counter: number of indexes whose file was missing or CRC-bad.  |
@@ -410,7 +408,7 @@ once per checkpoint by `Paged.RunOnce` and by the trigger loop.
 | `store.checkpoint.paged.errors`              | Counter: failed checkpoints.                                             |
 | `store.checkpoint.paged.pages_flushed`       | Counter: frames written back.                                            |
 | `store.checkpoint.paged.redo_distance_bytes` | Gauge: WAL bytes past the redo point at completion, the WAL a recovery would replay. |
-| `store.checkpoint.paged.panics`              | Counter: metrics-backend panics contained in the trigger-loop goroutine. Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
+| `store.checkpoint.paged.panics`              | Counter: panics contained in the trigger-loop goroutine. Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
 
 ### `store/undo`
 
@@ -423,21 +421,26 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | Metric | Type | Description |
 | --- | --- | --- |
 | `undo.pages.allocated` | counter | Undo pages linked into a stream. |
-| `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass. |
-| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget and purge was behind its horizon. |
+| `undo.space.live_bytes` | gauge | Live undo bytes (`Store.LiveUndoBytes`, idle streams' pages excluded, D652), once per purge pass and each time the metrics publisher runs, so it moves although purge does not (rmp #3948). |
+| `undo.purge.failing` | gauge | 1 while purge has stopped or repeats a pass that fails, else 0. Set each time the metrics publisher runs. |
+| `undo.purge.retries` | counter | Purge passes that ended in a transient error (a failed page read, a full disk, no free page frame or memory) and are repeated, 10 ms to 1 s later. |
+| `store.record.reclaim.retries` / `.failures` | counter | Passes of the page reclaimer (`store/record/reclaim.go`) that ended in a transient error and are repeated / errors that stopped it. |
+| `undo.space.pace_waits` | counter | New writers that waited because live undo exceeded the retention budget or half of `UndoSpaceLimit`, or half of the commit-status entries were in use, and purge was behind its horizon. |
 | `undo.purge.pass` | latency | One purge pass. |
 | `undo.purge.transactions` / `.records` / `.actions` / `.ids_released` / `.pages_freed` | counter | Transactions purged, undo records visited, `RecordPurger` calls, ids released, undo pages freed. |
-| `undo.purge.failures` | counter | Purge fail-stops. |
+| `undo.purge.failures` | counter | Errors that stopped purge, and with it the store. |
 | `undo.purge.history` | gauge | Streams whose head transaction has ended and is not yet purged, once per pass. |
-| `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. |
+| `undo.purge.lag_ts` | gauge | Visible frontier minus the oldest unpurged commit timestamp, 0 when none, once per pass. `PurgeStats.LagTS` is right at any time, also during a long pass. |
+| `undo.purge.held_seconds` | gauge | For how long the oldest snapshot has kept purge from history it would free, 0 when none does. Counted from the purge pass that first met it. Set each time the metrics publisher runs. |
+| `undo.purge.held_commits` | gauge | Commits after that snapshot. |
 | `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |
 | `undo.retention.held_by_plain_reader_passes` / `.suspended_passes` | counter | Retention passes held by a plain reader / suspended. |
-| `undo.purge.panics` | counter | A metrics-backend panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
+| `undo.purge.panics` | counter | A panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
 | `undo.rollback.steps` | counter | Undo records restored by a rollback, inline or on the rollback pool; counted after each restore. |
 | `undo.rollback.completed` | counter | Rollbacks that logged END, released their undo stream and recorded the transaction ABORTED. |
 | `undo.rollback.handoffs` | counter | Rollbacks that `RollbackPool.Rollback` handed to the background rollback pool after an inline step returned a non-fatal error; the transaction stays ABORTING until the pool ends it. |
 | `undo.rollback.failures` | counter | Rollback jobs that failed; each fail-stops the undo store, and the transaction stays ABORTING for the next open to roll back. |
-| `undo.rollback.panics` | counter | A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
+| `undo.rollback.panics` | counter | A panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
 
 ### `store/index`
 
@@ -445,7 +448,7 @@ Source: `store/index/undone.go`.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full (rmp #3972). Such an entry may stay in the index; every reader rejects it. |
+| `index.undone.unrecorded` | counter | Index entries that a rollback could not leave to purge because the disk was full and the pages that `undo.bin` keeps for rollbacks were used up (rmp #3972, #4091), among them those that the failed write had recorded itself. Such an entry may stay in the index; every reader rejects it, and `check.Verify` reports it as harmless. |
 
 ### `store/pagecache`
 
@@ -481,7 +484,7 @@ counters as deltas since the previous publication. See
 | `store.pagecache.prefetch.queue.size` / `.capacity` | gauge | Prefetch requests queued / queue bound. |
 | `store.pagecache.goroutines{component}` | gauge | Live goroutines; `component` = `evictor` or `prefetch`. |
 | `store.pagecache.fpi.images` / `.fpi.bytes` | counter | Full-page images written to the WAL / their bytes (16 KiB minus the elided hole each). |
-| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A metrics-backend panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
+| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
 
 ### `internal/memtrack` (store memory budget)
 
@@ -507,16 +510,21 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.admission.in_use` | gauge | Admission slots held. |
 | `paged.admission.waiting` | gauge | Writers queued for a slot. |
 | `paged.admission.blocked` | counter | Acquisitions that had to queue, counted when they queue. |
-| `paged.admission.wait` | latency | Time a queued acquisition waited, admitted or ended by its context. |
+| `paged.admission.wait` | latency | Time a queued acquisition waited, admitted, refused or ended by its context. |
+| `paged.admission.refused` | counter | Writers refused with `paged.ErrNoWriteSlot`: every slot was held and none given back for `paged.DefaultAdmissionWait`. |
+| `paged.inmemory.abandoned.removed` | counter | Source: `graph/lpg/paged/memdir.go`. Directories of killed processes that the creation of an in-memory graph removed. |
+| `paged.inmemory.abandoned.errors` | counter | Failures to lock, list or remove an in-memory directory. The creation of the graph continues. |
 | `paged.schema.resume.online` | counter | Crash-interrupted index or constraint definitions brought ONLINE after an open. |
 | `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
-| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
+| `paged.schema.leftover.drop_failures` | counter | Source: `graph/lpg/paged/indexbuild.go`. Attempts of a schema statement to drop the definitions that earlier, failed CREATEs could not drop, which failed too. The definitions stay listed for the next schema statement or open. |
+| `pagefile.leftover.remove_failures` | counter | Source: `store/pagefile/datafiles.go`. Opens that could not remove the mark `.bulk-build` of a creation or `.unfinished-copy` of a backup from a committed store. The store opens and the next open tries again; remove the directory by hand when the counter keeps rising. |
+| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
 
 ### `internal/metrics`
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A metrics-backend panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
+| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
 
 ### `store/recovery`
 
@@ -529,7 +537,14 @@ Paged recovery (`store/recovery/paged.go`), once per open:
 | `store.recovery.paged.applied`        | Counter: op blocks applied.                                      |
 | `store.recovery.paged.skipped`        | Counter: op blocks skipped because the page was already newer.   |
 | `store.recovery.paged.losers`         | Counter: transactions found in flight, queued for rollback.      |
-| `store.recovery.paged.unclean`        | Counter: recoveries whose WAL did not end cleanly.               |
+| `store.recovery.paged.unclean`        | Counter: recoveries whose WAL holds damaged durable bytes.       |
+| `store.recovery.paged.tail_discarded` | Counter: opens that cut an unsynced end off the WAL.             |
+| `store.backup`                        | Latency histogram of online backups; `store.backup.errors` counts failures. |
+| `store.backup.pages_from_cache`       | Counter: pages a backup read from the page cache because a write of them was going on. |
+| `store.open.copy_check`               | Counter: opens that took the directory for a copy.               |
+| `store.open.copy_check.pages`         | Counter: pages those opens read before redo.                     |
+| `store.open.parent_denied`            | Counter: directories above a store that an open might not read, so that it synced the whole file system (Linux) or nothing (elsewhere). |
+| `store.open.parent_fixed`             | Counter: directories above a store that an open did not sync, because their file system is read-only or cannot. |
 
 The `store.recovery.Decode`, `store.recovery.OpenTail`,
 `store.recovery.ScanTail.*` and `store.recovery.openCodec.*` series are emitted
@@ -556,6 +571,8 @@ store, emits none of them.
 | `cypher.Run`              | Full latency of `Engine.Run` (parse + plan + materialise) per query.            |
 | `cypher.RunInTx`          | Full latency of `Engine.RunInTx` (parse + plan + write-tx materialise).         |
 | `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. |
+| `cypher.result.leaked.panics` | Panics recovered while such a dropped `*Result` was closed. |
+| `cypher.parallel.worker.panics` | Panics recovered in the workers of a parallel scan. Each ends its statement with `ErrInternalPanic`, which also counts in the `.panics` series of the call, unless the result was closed first. |
 
 Query-level series (`cypher/query_metrics.go`, rmp #2201), each labelled
 `api="run" | "run_in_tx" | "explicit_tx"` by the entry point the statement
@@ -641,10 +658,8 @@ zero while the histogram fires.
 
 **Why a declined label count is counted separately.** `N`, the live-node count for
 a label, is the denominator of every selectivity and of the staleness fraction.
-`lpg.Graph.LabelCountExact` answers *exact or nothing* and declines whenever any
-MVCC history is unreclaimed — which under a concurrent writer is the normal state
-— because a count has no object to be re-checked against. The estimator used to
-read that as `n, _ :=`, so a decline arrived as the number zero and its `n <= 0`
+The cheap exact count answers *exact or nothing*, because a count has no object to
+be re-checked against. The estimator used to read that as `n, _ :=`, so a decline arrived as the number zero and its `n <= 0`
 guard demoted the estimate; a decline and an empty label were indistinguishable.
 They are now separate facts with separate counters (rmp #2771). A rising
 `cypher.stats.label_count.declined` with a flat `…fallback.no_count` is the healthy
@@ -687,13 +702,16 @@ badly by ≥ 3×; cleared by a successful `RefreshStatistics`).
 
 ### `bolt/server`
 
-Source: `bolt/server/failure_metrics.go` (rmp #2201), in addition to the
+Source: `bolt/server/failure_metrics.go` (rmp #2201),
+`bolt/server/peerconn.go` and `bolt/server/accept.go`, in addition to the
 connection and transaction counters in `bolt/server/metrics.go` and the
 per-message latencies in `bolt/server/msgmetrics.go`.
 
 | Metric | Kind | Description |
 | --- | --- | --- |
 | `bolt.server.failures{classification}` | counter | FAILURE messages written, by the Neo4j status-code classification: `ClientError`, `ClientNotification`, `TransientError`, `DatabaseError`, or `other` for a code outside the `Neo.<Classification>.<Category>.<Title>` grammar. |
+| `bolt.server.conn.closures{reason}` | counter | Connections that ended, by reason: `client` (it said `GOODBYE` or closed its side), `handshake` (the TLS or version negotiation failed), `handshaketimeout` (or took longer than 10 s), `authtimeout` (`Options.AuthTimeout`), `conntimeout` (`Options.ConnTimeout`), `readstall` and `writestall` (`Options.StallTimeout`, while receiving a message or sending a response), `protocol` (the server refused a message, its size, or the credentials), `ioerror` (any other network error, a client host that vanished included), `shutdown`, `panic`. |
+| `bolt.server.accept.errors` | counter | `Accept` errors after which the server waited and tried again, such as a process without free file descriptors. |
 | `bolt.server.conn.slots.capacity` | gauge | `Options.MaxConnections`, published when `Serve` starts. |
 | `bolt.server.conn.slots.in_use` | gauge | Occupied connection slots, published on every admission and release. Process-wide: with several servers in one process the most recent writer's value is shown. |
 
@@ -708,6 +726,7 @@ process, a gauge shows the most recent writer's instance.
 | --- | --- |
 | `cypher.plan_cache.size` / `.capacity` | Cached plans across every shard / the configured total bound. Published on install and on clear. |
 | `cypher.expr.regex_cache.size` / `.capacity` | Compiled `=~` patterns in the process-wide cache / its bound (1024). Published when a miss stores a pattern. |
+| `cypher.parser.prediction_cache.bytes` / `.capacity_bytes` | What the parser remembers of the grammar for all engines of the process, at 16 KiB for each state / its bound (128 MiB). Published after about every tenth short statement that is parsed, not on a plan-cache hit. |
 | `bolt.server.tx.quota.in_use` / `.principals` / `.limit` | Explicit-transaction slots held across all principals / principals holding at least one / the per-principal bound (`Options.MaxOpenTxPerPrincipal`). Published on every acquire and release of an enabled quota. |
 | `bolt.packstream.inbound_budget.in_use` / `.capacity` | Bytes reserved from the engine-wide inbound-decode budget / its ceiling. `in_use` is published on every reservation and release of an enabled budget; `capacity` once, when the budget is constructed (`NewServer`), so install the backend before constructing the server. |
 | `bolt.server.conn.slots.in_use` / `.capacity` | See [`bolt/server`](#boltserver). |
@@ -768,7 +787,6 @@ left the pool and were not returned.
 | `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |
 | `store.pool.edge_handles_encoders` | `store/snapshot` `edgeHandlesEncoders` | zstd encoder of an edge-handles snapshot file. |
 | `store.pool.edge_handles_decoders` | `store/snapshot` `edgeHandlesDecoders` | zstd decoder of an edge-handles snapshot file. |
-| `store.pool.encode_scratch` | `store/txn` `encodeScratchPool` | WAL frame encode scratch of a commit. |
 
 `search.JohnsonAPSP` has no pool of its own: it borrows from the Dijkstra pool
 and is counted by `search.pool.dijkstra.*`.
@@ -803,6 +821,9 @@ built once.
 | `lpg.mvcc.aborts` | gauge | Transactions refused publication. |
 | `lpg.mvcc.conflicts.total` | gauge | Cumulative conflicts, sampled with the commit count so the two can be divided without racing two scrapes. |
 | `lpg.mvcc.conflicts.total.store.<store>` | gauge | Cumulative conflicts per store. |
+| `lpg.mvcc.rings.entries` | gauge | Commit-status entries in use: write transactions in flight, and ended ones that are not purged. Source: `store/undo/purge.go`, set each time the metrics publisher runs. |
+| `lpg.mvcc.rings.capacity` | gauge | Entries of the streams that writers use: 256 for each. When none is free for a new transaction, writers are refused with `mvcc.ErrNoUndoStream`. |
+| `lpg.mvcc.snapshots.active` | gauge | Open snapshots: readers, and transactions of either kind. |
 | `lpg.mvcc.conflict_rate` | gauge | `conflicts / (commits + aborts)`. |
 | `lpg.mvcc.commit_waits` | counter | Writers that queued behind an in-flight writer of the same object. |
 | `lpg.mvcc.commit_wait_timeouts` / `.commit_wait_cancels` | counter | Those waits that ended at the wait budget (`mvcc.DefaultWaitBudget`) / by the caller's context. |
@@ -826,6 +847,107 @@ Commit latency (`graph/lpg/lpg.go`):
 
 The durable store's commit is also measured by `store.txn.Commit`; the
 client-visible one by `cypher.ExplicitTx.Commit` and `cypher.RunInTx`.
+
+### Further series
+
+The rest of the emission surface. A name without a kind is a latency histogram of the
+function it names, with the `.errors` counter described under
+[Error counters](#error-counters) where the function returns an error.
+
+`search`:
+
+| Metric | Description |
+| --- | --- |
+| `search.AStarSource` / `search.BellmanFordSource` / `search.BFSSource` / `search.BiBFSSource` / `search.BidirectionalDijkstraSource` / `search.DFSSource` / `search.DijkstraSource` / `search.KShortestPathsLooplessSource` / `search.YenKShortestSource` | The algorithm of the same name over a `storecsr.Source`. |
+| `search.CountTrianglesParallel` / `search.CountTrianglesParallelCtx` / `search.FloydWarshallParallel` / `search.FloydWarshallParallelCtx` / `search.JohnsonAPSPParallel` / `search.JohnsonAPSPParallelCtx` / `search.WCCParallel` / `search.WCCParallelCtx` | The parallel form of the algorithm, without and with context. |
+| `search.BFSDirectionOptCtx` / `search.KShortestPathsLooplessCtxWithOpts` | The form with context, and with options. |
+| `search.NewSSSP` / `search.SSSP.From` | Construction of a reusable single-source solver, and one query on it. |
+| `search.centrality.Closeness` / `search.centrality.ClosenessCtx` / `search.centrality.Eigenvector` / `search.centrality.EigenvectorCtx` / `search.centrality.Harmonic` / `search.centrality.HarmonicCtx` / `search.centrality.Katz` / `search.centrality.KatzCtx` / `search.centrality.WeightedBetweennessParallel` / `search.centrality.WeightedBetweennessParallelCtx` / `search.centrality.PersonalisedPushPageRankSource` | The centrality of that name. |
+| `search.centrality.PageRanker.Run` / `search.centrality.PageRanker.RunFrom` | One run of a reusable PageRank solver, from the uniform vector or from a given one. |
+| `search.centrality.PageRank.budget.exhausted` | Counter: PageRank calls that ran on one worker because the worker budget had fewer than two slots. |
+| `search.community.LabelPropagationLabelsCtx` | Label propagation that returns the labels alone. |
+
+`graph/io` and `graph/lpg`. The failures of a function with a context variant are counted
+under the name of that variant:
+
+| Metric | Description |
+| --- | --- |
+| `graph.io.csv.WriteStore` / `graph.io.dot.WriteStore` / `graph.io.graphml.WriteStore` / `graph.io.graphml.WriteStoreWithProps` / `graph.io.jsonl.WriteStore` / `graph.io.jsonl.WriteStoreWithProps` | Export of a store in the format. |
+| `graph.io.csv.ImportStore` / `graph.io.graphml.ImportStore` / `graph.io.jsonl.ImportStore` | Import into an open store. |
+| `graph.io.csv.BuildStore` / `graph.io.graphml.BuildStore` / `graph.io.jsonl.BuildStore` | Creation of a store from a file. |
+| `graph.io.csv.ReadIntoCtx.errors` / `graph.io.csv.WriteCtx.errors` / `graph.io.csv.WriteStoreCtx.errors` / `graph.io.dot.WriteCtx.errors` / `graph.io.dot.WriteStoreCtx.errors` / `graph.io.graphml.ReadIntoCtx.errors` / `graph.io.graphml.ReadWithPropsCtx.errors` / `graph.io.graphml.WriteCtx.errors` / `graph.io.graphml.WriteWithPropsCtx.errors` / `graph.io.graphml.WriteStoreCtx.errors` / `graph.io.graphml.WriteStoreWithPropsCtx.errors` / `graph.io.jsonl.ReadIntoCtx.errors` / `graph.io.jsonl.ReadWithPropsCtx.errors` / `graph.io.jsonl.WriteCtx.errors` / `graph.io.jsonl.WriteWithPropsCtx.errors` / `graph.io.jsonl.WriteStoreCtx.errors` / `graph.io.jsonl.WriteStoreWithPropsCtx.errors` | Counter: calls that returned an error. |
+| `graph.lpg.ApplyDurable` | One call of `Graph.ApplyDurable`. |
+
+`cypher`:
+
+| Metric | Description |
+| --- | --- |
+| `cypher.BeginTx` / `cypher.BeginReadTx` | Opening of an explicit transaction. |
+| `cypher.BeginTx.opened` / `cypher.BeginReadTx.opened` | Counter: explicit transactions opened. |
+| `cypher.ExplicitTx.Exec` / `cypher.ExplicitTx.Commit` / `cypher.ExplicitTx.Rollback` | One call on an explicit transaction. |
+| `cypher.ExplicitTx.committed` / `cypher.ExplicitTx.rolledBack` | Counter: explicit transactions that ended that way. |
+| `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
+| `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
+| `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
+| `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.ExplainTable.panics` / `cypher.Profile.panics` / `cypher.ProfileTable.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
+| `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
+| `cypher.memory.rejected.admission` / `cypher.memory.rejected.pool` / `cypher.memory.rejected.statement` | Counter: statements refused before they ran, because the pool was exhausted while they grew, or because of `MaxStatementMemory`. |
+| `cypher.parser.prediction_cache.resets` | Counter: times the parser replaced what it remembers of the grammar by new tables, because it had passed its bound. Ordinary workloads never do it. |
+| `cypher.expr.regex_cache.bytes` | Gauge: size of the patterns in the `=~` cache. |
+| `cypher.exec.columnar_filter.batch` | Counter: chunks filtered column by column. |
+| `cypher.expand_intersect.engaged` | Counter: cyclic patterns closed by an intersection (`EngineOptions.EnableCyclicIntersect`). |
+| `cypher.stats.paged.load_errors` | Counter: planner statistics that could not be read; the statement is planned without them. |
+
+`bolt/server`. Open connections are `accepted` - `closed`, open explicit transactions
+`opened` - `closed`:
+
+| Metric | Description |
+| --- | --- |
+| `bolt.server.conn.accepted` / `bolt.server.conn.closed` | Counter: connections admitted, and those of them that ended. |
+| `bolt.server.conn.rejected` | Counter: connections refused because `Options.MaxConnections` were open. |
+| `bolt.server.conn.panics` | Counter: panics contained in the goroutines of a connection, in the accept loop and at shutdown, a panic of the host's logger included. |
+| `bolt.server.tx.opened` / `bolt.server.tx.closed` | Counter: explicit transactions opened, and ended in any way. |
+| `bolt.server.tx.abandoned` | Counter: transactions still open when their connection ended. Part of `closed`, as are the next three. |
+| `bolt.server.tx.timedout` | Counter: transactions rolled back at their total time limit. |
+| `bolt.server.tx.idlereaped` | Counter: transactions rolled back because no message came for `Options.MaxTxIdleTime`. Not part of `timedout`. |
+| `bolt.server.tx.terminated` | Counter: transactions ended with `Server.TerminateTransaction`. |
+| `bolt.server.tx.quotarejected` | Counter: `BEGIN`s refused because the principal held `Options.MaxOpenTxPerPrincipal` transactions. |
+| `bolt.server.HandleMessage.message.<type>` | Latency of one message, by message type. |
+
+`store`:
+
+| Metric | Description |
+| --- | --- |
+| `store.csrfile.ExportFromStore` | One export of a snapshot to a csrfile. |
+| `store.txn.enterWriter.errors` | Counter: `Begin` calls whose context ended while they waited. |
+| `store.wal.AppendRun` / `store.wal.SyncBuffered` / `store.wal.DecodePaged` | One append of a run of records, one sync of what is buffered, and the decoding of one frame of a paged log. |
+| `store.wal.AppendRecordFPI.errors` / `store.wal.AppendRecordRun.errors` / `store.wal.MarkCheckpoint.errors` / `store.wal.MarkFormatCurrent.errors` / `store.wal.ReclaimSegments.errors` | Counter: failures of the function. |
+| `store.wal.ReclaimSegments.segments` | Counter: segments removed below a checkpoint. |
+| `store.wal.Open.tornTailDiscarded` | Counter: opens that cut an incomplete end off the last segment. |
+| `store.wal.Decode.tornMasksData` | Counter: damaged frames with a valid frame inside the bytes they claim; reported as corruption, not as a torn end. |
+| `store.wal.Decode.embedScanBudgetExceeded` | Counter: searches for such a frame that reached their work limit. |
+| `store.wal.segment.prepareErrors` | Counter: segments that could not be created in advance; the writer creates the segment itself. |
+| `store.wal.migrate.started` / `store.wal.migrate.sealed` / `store.wal.migrate.legacyStubbed` | Counter: steps of the conversion of a single-file log to segments: begun, old file sealed, old file replaced. |
+
+The legacy snapshot format is read and written by the migration of an old store, and by
+nothing else:
+
+| Metric | Description |
+| --- | --- |
+| `store.snapshot.LoadSnapshotFull` / `store.snapshot.ReadConstraints` / `store.snapshot.ReadEdgeHandles` / `store.snapshot.ReadIndexDefs` / `store.snapshot.ReadLabels` / `store.snapshot.ReadMapperBytes` / `store.snapshot.ReadMapperString` / `store.snapshot.ReadProperties` / `store.snapshot.ReadTombstones` / `store.snapshot.RestoreEdgeHandles` / `store.snapshot.RestoreProperties` | Reading of the whole snapshot, or of one component. |
+| `store.snapshot.WriteCapture` / `store.snapshot.WriteConstraints` / `store.snapshot.WriteIndexDefs` / `store.snapshot.WriteMapper` / `store.snapshot.WriteMapperString` / `store.snapshot.WriteTombstones` | Writing of the whole snapshot, or of one component. |
+| `store.snapshot.StreamComponent.errors` / `store.snapshot.WriteSnapshotFullCtx.errors` | Counter: failures of the function. |
+| `store.snapshot.LoadManifest.unverified` | Counter: manifests without a checksum trailer, accepted as they are. |
+| `store.snapshot.ReadLabels.legacyPerPair` | Counter: label files of the version that kept one type for each pair of nodes. |
+| `store.snapshot.ApplyProperties.unresolved` | Counter: property records skipped because their key or value cannot be decoded. |
+| `store.snapshot.WriteCSR.weightAllZeroElided` / `store.snapshot.WriteCSR.weightNotPersistable` | Counter: weights left out because all are zero, and writes refused because the weights have no codec. |
+| `store.snapshot.WriteLabels.skippedEmptyRegistry` / `store.snapshot.WriteProperties.skippedEmptyRegistry` | Counter: writes that visited no node because the graph has no label, or no property key. |
+| `internal.migrate.Migrate` / `internal.migrate.ScanTail` / `internal.migrate.ReplayTail` | The migration, the reading of the log after the snapshot, and its replay. |
+| `internal.migrate.ReplayTail.txns` / `internal.migrate.ReplayTail.absentHandle` | Counter: transactions replayed, and operations on a relationship that is no longer there. |
+| `store.recovery.Decode` / `store.recovery.OpenTail` / `store.recovery.ScanTail` | Decoding of a legacy operation, opening and scan of a legacy log. |
+| `store.recovery.ScanTail.commitAnnex` / `store.recovery.ScanTail.committedTxnCorruptOp` / `store.recovery.ScanTail.txnTooLarge` | Counter: scans ended by a commit record that cannot be decoded, by such an operation of a committed transaction, or by a transaction above the size limit. |
+| `store.recovery.ScanTail.missingWeightCodec` / `store.recovery.ScanTail.orphanedOps` | Counter: weighted operations read without a codec, and those of transactions that never committed. |
+| `store.recovery.openCodec.missingSnapshot` / `store.recovery.openCodec.olderSnapshotThanCheckpoint` / `store.recovery.openCodec.snapshotWALMismatch` | Counter: legacy logs whose start is gone and whose snapshot is absent, those with a snapshot older than the last checkpoint, and those the snapshot does not reach. |
 
 ## Error counters
 
@@ -874,6 +996,7 @@ implement the `Backend` interface directly and install it via
 ```go
 import (
     "time"
+
     "github.com/FlavioCFOliveira/GoGraph/metrics"
 )
 
@@ -883,8 +1006,19 @@ func (b *myBackend) IncCounter(name string, delta uint64)        { /* ... */ }
 func (b *myBackend) ObserveLatency(name string, d time.Duration) { /* ... */ }
 func (b *myBackend) SetGauge(name string, v float64)             { /* ... */ }
 
-metrics.SetBackend(&myBackend{})
+func install() { metrics.SetBackend(&myBackend{}) }
 ```
+
+A panic of the backend loses its event and changes nothing else: the statement, the commit or
+the background goroutine that emitted it goes on. It is logged with its stack through
+`slog.Default`, at most once a minute.
+
+A backend must not call `runtime.Goexit`, which nothing can stop. When it ends a background goroutine of the
+library in that way, the goroutine reports it as a panic, in the log and in its `.panics` counter, and with the same
+effect: the store stops where the table of its counter says so. The page reclaimer reports it through `Health`.
+
+**The methods of a backend must return soon and must not call the engine.** They run on the goroutines of the engine,
+some of them inside a commit: a commit that a backend makes waits for the commit that called it, and for ever.
 
 `metrics.SetBackend(nil)` restores the no-op default. Backend swaps are
 lock-free (`atomic.Pointer`), so a single global swap is safe even
@@ -898,3 +1032,7 @@ under concurrent load.
   overhead is included in every published `benchstat` run.
 * CLAUDE.md, section "Observability" — the project-wide policy
   this inventory implements.
+
+---
+
+*Last reviewed: 2026-12-29 against commit `da50eb08`: the paragraph on `runtime.Goexit`; at `b146f72d` the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

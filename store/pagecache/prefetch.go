@@ -190,12 +190,31 @@ func (pf *Prefetcher) Start(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	pf.cancel = cancel
-	pf.wg.Add(pf.workers)
 	for i := range pf.workers {
-		go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-prefetch", "worker", strconv.Itoa(i), "store", pf.label), pf.loop)
+		pf.startWorker(ctx, i)
 	}
 	pf.started.Store(true)
 	return nil
+}
+
+// startWorker starts prefetch goroutine i.
+func (pf *Prefetcher) startWorker(ctx context.Context, i int) {
+	pf.wg.Add(1)
+	go pprof.Do(ctx, pprof.Labels("gograph", "pagecache-prefetch", "worker", strconv.Itoa(i), "store", pf.label), func(ctx context.Context) {
+		defer pf.wg.Done()
+		returned := false
+		defer func() {
+			// A read of the host's file system has ended this goroutine with runtime.Goexit. The
+			// hint is lost, as after a failed read, and another goroutine serves the next ones
+			// (rmp #4150). A panic ends the process, so it is not looked for.
+			if !returned {
+				pf.stats.errors.Add(1)
+				pf.startWorker(ctx, i)
+			}
+		}()
+		pf.loop(ctx)
+		returned = true
+	})
 }
 
 // Close stops the prefetch goroutines, waits for them to exit (a read in
@@ -259,7 +278,6 @@ func (pf *Prefetcher) enqueue(req prefetchRequest) bool {
 
 // loop is one prefetch goroutine.
 func (pf *Prefetcher) loop(ctx context.Context) {
-	defer pf.wg.Done()
 	pf.stats.goroutines.Add(1)
 	defer pf.stats.goroutines.Add(-1)
 	for {
@@ -342,21 +360,27 @@ func (p *Pager) prefetch(r *Ring, k pagefile.FileKind, page uint64) prefetchResu
 		}
 		return prefetchNoFrame
 	}
+	bound, filled := false, false
+	defer func() { // also when the read panics, or ends the goroutine
+		if filled {
+			return
+		}
+		if bound {
+			p.pages.Unbind(fileIdx, page, f)
+		}
+		p.drop(f, r, slot)
+	}()
 	// FILLING before the page-table entry is visible, as in fault: a
 	// concurrent faulter that finds the entry waits for this read
 	// ([FrameTable.Holds]) instead of spinning on a FREE frame.
 	p.frames.SetFrameState(f, FrameFilling)
-	_, installed, err := p.pages.Bind(fileIdx, page, f)
-	if err != nil || !installed {
-		p.drop(f, r, slot)
-		if err != nil {
-			return prefetchFailed
-		}
+	if _, bound, err = p.pages.Bind(fileIdx, page, f); err != nil {
+		return prefetchFailed
+	}
+	if !bound {
 		return prefetchResident
 	}
 	if err := p.fillSlot(ioSlot, f, file, k, page); err != nil {
-		p.pages.Unbind(fileIdx, page, f)
-		p.drop(f, r, slot)
 		return prefetchFailed
 	}
 	p.frames.Bind(f, b)
@@ -364,5 +388,6 @@ func (p *Pager) prefetch(r *Ring, k pagefile.FileKind, page uint64) prefetchResu
 	p.frames.touchOnce(f)
 	p.frames.ExclusiveRelease(f)
 	r.put(slot, f, b)
+	filled = true
 	return prefetchRead
 }

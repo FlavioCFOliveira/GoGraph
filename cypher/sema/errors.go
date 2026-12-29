@@ -70,6 +70,10 @@ const (
 	// function calls.
 	KindUnknownFunction ErrorKind = "UNKNOWN_FUNCTION"
 
+	// KindInvalidNumberOfArguments is reported when an aggregate function is called
+	// with another number of arguments than it takes.
+	KindInvalidNumberOfArguments ErrorKind = "INVALID_NUMBER_OF_ARGUMENTS"
+
 	// KindRelationshipUniqueness is reported when a relationship
 	// variable is introduced more than once within the same path
 	// pattern (e.g. `MATCH (a)-[r]->()-[r]->(a)`). openCypher 9
@@ -211,6 +215,36 @@ func invalidBooleanOperandError(op, gotKind string, pos ast.Position) *ScopeErro
 	}
 }
 
+// variableInCountError constructs a KindInvalidArgumentType ScopeError for a SKIP or LIMIT that
+// reads a variable; clause is its name.
+func variableInCountError(clause string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: clause + " is evaluated once and not for each row, so it cannot read a variable",
+	}
+}
+
+// nonConstantAggregationError constructs a KindInvalidArgumentType ScopeError for a call of
+// rand() or randomUUID() in the argument of an aggregate.
+func nonConstantAggregationError(pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "rand() and randomUUID() cannot be used inside an aggregate function",
+	}
+}
+
+// writtenRelationshipError constructs a KindInvalidArgumentType ScopeError for a
+// relationship that CREATE or MERGE cannot write; rule says what it must be.
+func writtenRelationshipError(rule string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a relationship to write " + rule,
+	}
+}
+
 // nonListSourceError constructs a KindInvalidArgumentType ScopeError for the
 // source of a list comprehension, quantifier or reduce that is statically
 // known not to be a List; got describes it (e.g. "Integer literal",
@@ -220,6 +254,28 @@ func nonListSourceError(got string, pos ast.Position) *ScopeError {
 		Kind:    KindInvalidArgumentType,
 		Pos:     pos,
 		Message: "the iteration source of a list comprehension, quantifier or reduce must be a List, got " + got,
+	}
+}
+
+// sliceOperandError constructs a KindInvalidArgumentType ScopeError for a slice of
+// a value statically known not to be a List; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceOperandError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice needs a List, got " + got,
+	}
+}
+
+// sliceBoundError constructs a KindInvalidArgumentType ScopeError for a slice bound
+// statically known not to be an Integer; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceBoundError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice bound must be an Integer, got " + got,
 	}
 }
 
@@ -363,6 +419,36 @@ func unknownFunctionError(name string, pos ast.Position) *ScopeError {
 	}
 }
 
+// quantifierCallError constructs the ScopeError for a quantifier written as a function of
+// a list.
+func quantifierCallError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindUnknownFunction,
+		Pos:     pos,
+		Message: fmt.Sprintf("unknown function %q; the predicate is written %s(x IN list WHERE ...)", name, name),
+	}
+}
+
+// argumentCountError constructs a KindInvalidNumberOfArguments ScopeError for a call of
+// the aggregate function name.
+func argumentCountError(name string, want, got int, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidNumberOfArguments,
+		Pos:     pos,
+		Message: fmt.Sprintf("%s() takes %d argument(s), got %d", name, want, got),
+	}
+}
+
+// distinctFunctionError constructs the ScopeError for DISTINCT in the call of a
+// function that is not an aggregate.
+func distinctFunctionError(name string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidAggregation,
+		Pos:     pos,
+		Message: fmt.Sprintf("Invalid use of DISTINCT with function '%s'", name),
+	}
+}
+
 // relationshipUniquenessError constructs a KindRelationshipUniqueness
 // ScopeError for a relationship variable introduced twice within the
 // same CLAUSE — whether twice in one path pattern
@@ -494,6 +580,10 @@ const (
 	// references to functions the engine does not implement.
 	SubTypeUnknownFunction = "UnknownFunction"
 
+	// SubTypeInvalidNumberOfArguments is the canonical TCK sub-type for a call with
+	// too few or too many arguments.
+	SubTypeInvalidNumberOfArguments = "InvalidNumberOfArguments"
+
 	// SubTypeRelationshipUniqueness is the canonical TCK sub-type for
 	// a relationship variable introduced more than once in the same
 	// path pattern.
@@ -603,6 +693,7 @@ var kindMappings = []boltMapping{
 	{Kind: KindColumnNameConflict, Category: CategorySyntaxError, SubType: SubTypeColumnNameConflict},
 	{Kind: KindDifferentColumnsInUnion, Category: CategorySyntaxError, SubType: SubTypeDifferentColumnsInUnion},
 	{Kind: KindUnknownFunction, Category: CategorySyntaxError, SubType: SubTypeUnknownFunction},
+	{Kind: KindInvalidNumberOfArguments, Category: CategorySyntaxError, SubType: SubTypeInvalidNumberOfArguments},
 	{Kind: KindRelationshipUniqueness, Category: CategorySyntaxError, SubType: SubTypeRelationshipUniqueness},
 	{Kind: KindNegativeIntegerArgument, Category: CategorySyntaxError, SubType: SubTypeNegativeIntegerArgument},
 	{Kind: KindAmbiguousAggregationExpression, Category: CategorySyntaxError, SubType: SubTypeAmbiguousAggregationExpression},

@@ -1,0 +1,61 @@
+# Names in comments that the code of the module does not have and that are right all
+# the same: names of other projects, of file formats and of queries. One name and its
+# reason a line; TestCommentNamesResolve reports a line that is not needed any more.
+# A name that was removed from the module does not belong here: correct the comment.
+
+# Neo4j
+AggregatingQueryProjection Neo4j's planner
+ExistsIRExpression Neo4j's planner
+ExistsQuerySolvableByGetDegree Neo4j's planner
+PatternRelationship Neo4j's planner
+QuerySolvableByGetDegree Neo4j's planner
+RegularQueryProjection Neo4j's planner
+SetExtractor Neo4j's planner
+argumentId Neo4j's planner
+argumentIds Neo4j's planner
+checkForValidAggregations Neo4j's planner
+exitCountExpression Neo4j's parser
+exitExistsExpression Neo4j's parser
+getDegreeRewriter.isEligible Neo4j's planner
+optionalMatches Neo4j's planner
+patternHasNoDependencies Neo4j's planner
+patternList Neo4j's parser
+query.queryInput.isEmpty Neo4j's planner
+queryWithLocalDefinitions Neo4j's parser
+subqueryBuilder Neo4j's parser
+pageCacheHitRatio field of a plan in Neo4j's Bolt server
+
+# PostgreSQL, Memgraph, Go
+ComputeXidHorizons PostgreSQL, procarray.c
+InstrCountFiltered1 PostgreSQL, instrument.h
+MaxBackends PostgreSQL
+ProcArrayLock PostgreSQL
+SpeculativeInsertionWait PostgreSQL, lmgr.c
+XactLockTableWait PostgreSQL, lmgr.c
+MemoryTracker Memgraph
+saveOutput cmd/go, the test cache
+schema.OpenCypherSchema Dinkel, the source of the copied generator
+
+# Patterns of generated names, N a number
+__agg_N slot of an aggregate
+__anon_N_rel_x generated variable
+__anon_N_to_x generated variable
+__anon_N_vle_elem generated variable
+__anon_sq_N generated variable of a subquery
+__anon_to_N generated variable
+__pc_N slot of a pattern comprehension
+
+# Layouts, queries and output
+ACID_CONSISTENCY output of the former simulator
+Graph500 a benchmark
+High severity of a finding
+edgePropEntries field of properties.bin
+keyTableLen field of edgehandles.bin and properties.bin
+labelTableLen field of edgehandles.bin
+n.a list in a query
+nodePropEntries field of properties.bin
+srcNodeID element of an encoded path
+RunMVCCSessions scenario of the former simulator
+cypherQuery rule of the openCypher grammar
+cypherUnion rule of the openCypher grammar
+pkg.Name form of a link

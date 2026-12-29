@@ -30,17 +30,18 @@ package cypher
 //
 // No lock is held for the transaction's lifetime (rmp #2305, rmp #2306). What an
 // open transaction holds is its storage transaction: its snapshot, its
-// unpublished writes and, from its first write, one slot of the store's write
-// admission (docs/persistence.md §5.2), which bounds concurrent writers and makes
-// a writer past the bound wait rather than fail. Each statement takes the
-// engine's schema gate ([Engine.schemaGate]) weakly for its own duration and
-// releases it before returning, so between statements — across every client
-// round-trip — no lock is held.
+// unpublished writes and, from its first writing statement, one slot of the store's
+// write admission (docs/persistence.md §5.2), which bounds concurrent writers and makes
+// a writer past the bound wait, and fail only when no write transaction ends. Each
+// statement takes the engine's schema gate ([Engine.schemaGate]) weakly for its own
+// duration, after the admission slot, and releases it before returning, so between
+// statements — across every client round-trip — no lock is held.
 //
-// An ABANDONED transaction therefore blocks no reader and no writer of other
-// objects. It costs memory and capacity: the undo its snapshot needs cannot be
-// purged, it keeps its admission slot, and a writer that collides with one of its
-// uncommitted writes is refused. [server.Options.MaxTxIdleTime] reclaims it.
+// An ABANDONED transaction therefore blocks no reader, and at first no writer of other
+// objects; a writer that collides with one of its uncommitted writes is refused. But
+// the history its snapshot needs cannot be purged and it keeps its admission slot, so
+// one that stays open stops every write in the end (docs/persistence.md §5.5, §12).
+// [server.Options.MaxTxIdleTime] reclaims it.
 //
 // Schema changes take the same gate strongly ([Engine.lockSchemaForDDL]) for the
 // engine's catalogue change only. The store creates and validates the index or
@@ -121,8 +122,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 )
 
 // ErrTxFinished is returned by [ExplicitTx.Exec], [ExplicitTx.Commit], and
@@ -154,6 +157,18 @@ func (e *Engine) failStopped() error {
 	return nil
 }
 
+// refuseClosed returns an error matching [lpg.ErrClosed] once the store of the
+// engine's graph began to close, and nil before. One atomic load while it is open.
+// A store that stopped first is reported too ([lpg.ErrStoreUnavailable]).
+func (e *Engine) refuseClosed() error {
+	pg := pagedGraphOf(e.g)
+	if pg == nil || !pg.Components().Closing() {
+		return nil
+	}
+	err := pg.ReadData(context.Background(), nil, func(paged.BackendReader[string]) error { return nil })
+	return fmt.Errorf("cypher: %w", err)
+}
+
 // ErrSerializationConflict is the typed, RETRIABLE write-write conflict error:
 // the transaction attempted to displace a version another transaction wrote
 // after this one began (first-committer-wins; the node is the unit of
@@ -166,6 +181,20 @@ func (e *Engine) failStopped() error {
 // surface clients import (rmp #2437), the same classification Neo4j gives its
 // TransientError.
 var ErrSerializationConflict = mvcc.ErrSerializationConflict
+
+// The errors of a write tell what became of it (rmp #4147). The error of an autocommit statement
+// ([Engine.RunInTx] and what leads to it) or of [ExplicitTx.Commit] that matches neither of the two
+// stands for a transaction of which nothing is stored: it can be repeated.
+// [InTransactionsError] says for itself how many batches stay.
+var (
+	// ErrCommitted is wrapped by an error met after the commit: the writes are stored, and whoever
+	// repeats them writes them twice.
+	ErrCommitted = lpg.ErrCommitted
+	// ErrCommitUnknown is wrapped by the error of a commit that the log did not confirm: the store has
+	// stopped, and only its next open finds out whether the writes are stored. Look for them before
+	// you repeat them.
+	ErrCommitUnknown = lpg.ErrCommitUnknown
+)
 
 // ErrTxPoisoned is returned by [ExplicitTx.Commit] when a prior
 // [ExplicitTx.Exec] call returned an [ErrStatementPipeline] error. A poisoned
@@ -333,7 +362,26 @@ func (e *Engine) BeginTx(ctx context.Context) (*ExplicitTx, error) {
 // beginTxSession is [Engine.BeginTx] optionally bound to a caller session; see
 // [Session] and [ExplicitTx.sess].
 func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
-	defer cmetrics.Time("cypher.BeginTx").Stop()
+	start := cmetrics.Time("cypher.BeginTx")
+	tx, err := e.openTx(ctx, sess)
+	told := false
+	defer func() {
+		// The backend panicked or ended the goroutine: nobody gets the handle, and an open
+		// transaction would hold Close up (rmp #4147).
+		if !told && tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if tx != nil {
+		cmetrics.IncCounter("cypher.BeginTx.opened", 1)
+	}
+	start.Stop()
+	told = true
+	return tx, err
+}
+
+// openTx is [Engine.beginTxSession] without the metrics of an open transaction.
+func (e *Engine) openTx(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
 	if err := checkContext(ctx); err != nil {
 		cmetrics.IncCounter("cypher.BeginTx.errors", 1)
 		return nil, err
@@ -347,7 +395,8 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 	if pg == nil {
 		return nil, errNotPagedEngine
 	}
-	return e.beginPagedTx(ctx, pg, sess)
+	tx, err := e.beginPagedTx(ctx, pg, sess)
+	return tx, storeerr.Map(err)
 }
 
 // BeginReadTx opens a read-only explicit transaction bound to ctx. Unlike
@@ -375,7 +424,8 @@ func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, f
 //
 // The pinned snapshot registers with the version-reclamation horizon for the
 // transaction's lifetime, so finish the handle promptly: an abandoned read
-// transaction pins version memory until it is torn down.
+// transaction pins version memory until it is torn down, or until undo retention
+// revokes it: its statements then fail with [mvcc.ErrSnapshotTooOld].
 //
 // If ctx is already cancelled or its deadline has elapsed, BeginReadTx returns
 // promptly with an error wrapping the context error (matchable via [errors.Is]
@@ -388,8 +438,26 @@ func (e *Engine) BeginReadTx(ctx context.Context) (*ExplicitTx, error) {
 // The session's only role on a read handle is the WAIT before the snapshot is taken:
 // a read transaction publishes no instant, so there is nothing to record.
 func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
-	defer cmetrics.Time("cypher.BeginReadTx").Stop()
+	start := cmetrics.Time("cypher.BeginReadTx")
+	tx, err := e.openReadTx(ctx, sess)
+	told := false
+	defer func() {
+		if !told && tx != nil { // as in beginTxSession
+			tx.release()
+		}
+	}()
+	start.Stop()
+	told = true
+	return tx, err
+}
+
+// openReadTx is [Engine.beginReadTxSession] without its latency.
+func (e *Engine) openReadTx(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
 	if err := checkContext(ctx); err != nil {
+		cmetrics.IncCounter("cypher.BeginReadTx.errors", 1)
+		return nil, err
+	}
+	if err := e.refuseClosed(); err != nil {
 		cmetrics.IncCounter("cypher.BeginReadTx.errors", 1)
 		return nil, err
 	}
@@ -473,7 +541,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// build or drain. On a panic recoverExecPanic rolls
 	// back the storage transaction, marks the handle finished so it cannot be
 	// used or double-released, and sets err.
-	defer tx.recoverExecPanic(&err)
+	defer tx.recoverExecPanic(&res, &err)
 	if err := checkContext(tx.ctx); err != nil {
 		return nil, err
 	}
@@ -517,19 +585,17 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// and before the statement takes the schema gate, so an EXPLAIN inside an
 	// open write transaction still executes nothing.
 	//
-	// The plan is built — and, for PROFILE, executed — against its OWN read
-	// snapshot rather than this transaction's uncommitted state, exactly as
-	// [Engine.Explain] and [Engine.Profile] do when called on the same engine. A
-	// prefixed statement therefore does not observe writes this transaction has
-	// not committed. That is a diagnostic reading the committed graph, not a
-	// statement of the transaction.
-	// A PROFILE of a WRITING statement executes inside THIS transaction, exactly
-	// as the unprefixed statement would, with the measuring wrapper installed by
-	// the write builder (rmp #2790); every other prefixed statement is diverted.
+	// An EXPLAIN plans on a read snapshot of its own, as [Engine.Explain] does.
+	// A PROFILE returns the rows of its statement, so it runs inside THIS transaction,
+	// exactly as the statement without the prefix, with the measuring wrapper installed
+	// by the write builder (rmp #2790). A reading one ran on a snapshot of its own and
+	// did not see what the transaction had written (rmp #4047).
 	var prof *exec.Profiler
-	if entry.planMode == parser.PlanModeProfile && entry.containsWrite {
+	switch entry.planMode {
+	case parser.PlanModeNone:
+	case parser.PlanModeProfile:
 		prof = exec.NewProfiler()
-	} else if entry.planMode != parser.PlanModeNone {
+	default:
 		return tx.eng.runPlanPrefixed(tx.ctx, entry, params, nil)
 	}
 
@@ -592,7 +658,7 @@ func (tx *ExplicitTx) Commit() (err error) {
 	}
 	// The paged engine commits its storage transaction (task 3450).
 	if tx.paged != nil {
-		return tx.commitPaged()
+		return storeerr.Map(tx.commitPaged())
 	}
 	return errNotPagedEngine
 }
@@ -621,7 +687,7 @@ func (tx *ExplicitTx) Rollback() (err error) {
 	}
 	// The paged engine aborts its storage transaction (task 3450).
 	if tx.paged != nil {
-		return tx.rollbackPaged()
+		return storeerr.Map(tx.rollbackPaged())
 	}
 	return errNotPagedEngine
 }
@@ -636,16 +702,22 @@ func (tx *ExplicitTx) Rollback() (err error) {
 // choice gocritic's ptrToRefParam assumes.
 //
 //nolint:gocritic // ptrToRefParam: errp must be the caller's named-return pointer
-func (tx *ExplicitTx) recoverExecPanic(errp *error) {
-	if r := recover(); r != nil {
+func (tx *ExplicitTx) recoverExecPanic(resp **Result, errp *error) {
+	r := recover()
+	// Every return of Exec has a Result or an error. Without both, code of the host ended the
+	// goroutine (runtime.Goexit), and perhaps nobody is left to end the transaction (rmp #4147).
+	if r != nil || *resp == nil && *errp == nil {
 		// The storage transaction is aborted and the handle finished, so a
 		// later Rollback is ErrTxFinished (task 3450).
 		if tx.paged != nil && !tx.finished {
 			tx.finished = true
 			_ = tx.paged.tx.Rollback(context.WithoutCancel(tx.ctx)) // converting the panic; nothing further is actionable
 		}
+	}
+	if r != nil {
 		convertQueryPanic(r, errp, "cypher.ExplicitTx.Exec", "cypher.ExplicitTx.Exec.panics")
 	}
+	*errp = storeerr.Map(*errp) // a closed or stopped store, as in recoverQueryPanic
 }
 
 // release finishes a read-only handle exactly once: it returns the handle's

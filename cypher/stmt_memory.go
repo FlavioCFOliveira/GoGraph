@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -23,17 +24,30 @@ import (
 // result is then the memory worth bounding.
 const memBigResultRows = 1024
 
+// memLongStatementBytes is the length of text from which a statement is accounted
+// whatever its plan: a subquery of one of its expressions may hold a plan of its own
+// (plan_memory.go), which is planned only when the expression is evaluated.
+const memLongStatementBytes = 2 << 10
+
 // Heap overheads charged per retained value by the aggregators that grow per
-// value, on top of the value's estimate (estimateValueSize). Calibrated against
-// the runtime/metrics live heap with the Q073 shape (TestMemtrackCalibration).
+// value, on top of the value's estimate ([expr.HeapSize]). Calibrated against the
+// live heap for every kind of value (TestAggregationsAgainstHeap).
 const (
 	// memDistinctAggBase: a group's distinctAggregator and its empty seen-map.
 	memDistinctAggBase int64 = 128
 	// memDistinctValueBytes: a seen-map slot and bucket element, plus the slot
 	// of the collect buffer a DISTINCT collect also appends the value to.
-	memDistinctValueBytes int64 = 80
-	// memCollectItemBytes: one buffered element's slot, amortised over growth.
-	memCollectItemBytes int64 = 24
+	memDistinctValueBytes int64 = 96
+	// memListItemBytes: the spare room of a buffer that grows, for one element. The slot
+	// of the element is in the value's estimate.
+	memListItemBytes int64 = 8
+	// memCollectItemBytes: the same, and the slot in the list that is made of the buffer.
+	memCollectItemBytes int64 = 32
+	// memUnboxedCellBytes: what a cell of a typed column takes less than the value of a
+	// row: the interface, against the spare room of a column that grows.
+	memUnboxedCellBytes int64 = 8
+	// memListHeaderBytes: the box of a list.
+	memListHeaderBytes int64 = 24
 )
 
 // memMatRowBytes is the heap a row materialised into the flat backing slice
@@ -65,10 +79,47 @@ func planRetainsMemory(p ir.LogicalPlan) bool {
 	return false
 }
 
+// subqueryRetainsMemory reports whether a subquery in an expression of root can retain
+// memory that grows with its input. Its plan is made when the statement runs, so
+// [planRetainsMemory] does not see it. A body with clauses can sort, group and find
+// duplicates, and a path of variable length holds its state (rmp #4123).
+func subqueryRetainsMemory(root ast.Node) bool {
+	inBody := func(body ast.Query, pattern *ast.Pattern) bool {
+		if body != nil {
+			return true
+		}
+		if pattern == nil {
+			return false
+		}
+		for n := range ast.Walk(pattern) {
+			if rel, ok := n.(*ast.RelationshipPattern); ok && rel.Range != nil {
+				return true
+			}
+		}
+		return false
+	}
+	for n := range ast.Walk(root) {
+		switch sub := n.(type) {
+		case *ast.CollectSubquery:
+			return true
+		case *ast.CountSubquery:
+			if inBody(sub.Query, sub.Pattern) {
+				return true
+			}
+		case *ast.ExistsSubquery:
+			if inBody(sub.Query, sub.Pattern) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // memAccounted reports whether executions of the entry are accounted: its plan
-// retains memory, or an earlier execution returned a large result.
+// retains memory, for its input or for its length, or an earlier execution returned a
+// large result.
 func (entry *planCacheEntry) memAccounted() bool {
-	return entry.memRetains || entry.memBigResult.Load()
+	return entry.memRetains || entry.planBytes > 0 || entry.memBigResult.Load()
 }
 
 // beginStmtMemory opens the memory account of one execution of entry and returns
@@ -79,12 +130,19 @@ func (entry *planCacheEntry) memAccounted() bool {
 // transaction: the statement reserves the peak its plan reached on the previous
 // execution, waiting in FIFO order for at most the engine's admission wait or
 // until ctx is done. A statement whose plan has no learned peak yet, or reached
-// none, is admitted at once.
+// none, is admitted at once. A plan that holds much memory for its length alone
+// (plan_memory.go) is refused here when it is over the limit of a statement, and
+// charged otherwise.
 func (e *Engine) beginStmtMemory(ctx context.Context, entry *planCacheEntry) (context.Context, *memtrack.Stmt, error) {
+	if entry != nil && entry.planBytes > 0 {
+		if err := checkPlanMemory(entry.planBytes, planMemoryLimit(e.maxStmtMemory)); err != nil {
+			return ctx, nil, err
+		}
+	}
 	if e.memPool == nil || entry == nil || !entry.memAccounted() {
 		return ctx, nil, nil
 	}
-	sctx, st, err := e.memPool.Begin(ctx, entry.memPeak.Load(), e.memAdmissionWait, e.maxStmtMemory)
+	sctx, st, err := e.memPool.Begin(ctx, max(entry.memPeak.Load(), entry.planBytes), e.memAdmissionWait, e.maxStmtMemory)
 	if err != nil {
 		if errors.Is(err, memtrack.ErrPoolExhausted) {
 			cmetrics.IncCounter("cypher.memory.rejected.admission", 1)
@@ -93,6 +151,12 @@ func (e *Engine) beginStmtMemory(ctx context.Context, entry *planCacheEntry) (co
 	}
 	if w := st.AdmissionWait(); w > 0 {
 		cmetrics.ObserveLatency("cypher.memory.admission.wait", w)
+	}
+	if entry.planBytes > 0 {
+		if err := chargePlan(sctx, entry.planBytes); err != nil {
+			endStmtMemory(entry, st)
+			return ctx, nil, fmt.Errorf("cypher: plan of %d MiB: %w", entry.planBytes>>20, err)
+		}
 	}
 	return sctx, st, nil
 }
@@ -163,7 +227,7 @@ func (a *memAggregator) BindMemory(account *memtrack.Local) { a.mem = account }
 // forwards it.
 func (a *memAggregator) Step(v expr.Value) error {
 	if a.mem != nil && !expr.IsNull(v) {
-		if err := a.mem.Grow(estimateValueSize(v) + memCollectItemBytes); err != nil {
+		if err := a.mem.Grow(expr.HeapSize(v) + memCollectItemBytes); err != nil {
 			return err
 		}
 	}

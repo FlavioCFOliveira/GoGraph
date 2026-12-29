@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -46,6 +47,7 @@ type Tx struct {
 
 	pinned    bool
 	purgeWork bool // an UPDATE carried FlagPurgeAction
+	pastLimit bool // not refused for undo space ([Store.BeginPastLimit])
 	committed bool
 
 	pend       pending
@@ -77,6 +79,18 @@ type Tx struct {
 // allocator's errors, and the store's fail-stop error. On failure nothing was
 // appended and the stream is free again.
 func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
+	return s.beginTx(ctx, txid, false)
+}
+
+// BeginPastLimit is [Store.Begin] for a transaction that takes back what a failed one
+// left: it is not refused for undo space, neither here nor when it needs another page,
+// as a rollback is not ([CLRLogger.Tx]). The caller writes a few records at most.
+func (s *Store) BeginPastLimit(ctx context.Context, txid uint64) (*Tx, error) {
+	return s.beginTx(ctx, txid, true)
+}
+
+// beginTx is the body of [Store.Begin] and [Store.BeginPastLimit].
+func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit bool) (*Tx, error) {
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
@@ -87,8 +101,10 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 	if si >= len(s.streams) {
 		return nil, fmt.Errorf("%w: %#x names stream %d of %d", ErrInvalidTxID, txid, si, len(s.streams))
 	}
-	if err := s.admit(ctx); err != nil {
-		return nil, err
+	if !pastLimit {
+		if err := s.admit(ctx); err != nil {
+			return nil, err
+		}
 	}
 	st := &s.streams[si]
 	if !st.owner.CompareAndSwap(0, txid) {
@@ -99,6 +115,7 @@ func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 		tx = new(Tx)
 	}
 	tx.s, tx.st, tx.txid, tx.stream = s, st, txid, uint16(si) //nolint:gosec // G115: si < len(streams) <= MaxStreams.
+	tx.pastLimit = pastLimit
 	begun := false
 	defer func() {
 		if !begun {
@@ -136,6 +153,7 @@ func (tx *Tx) begin(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer s.frames.ExclusiveRelease(f)
 	off := st.lower
 	ptr := MakePtr(st.tailPage, off)
 	rec := encodeTxHdr(tx.rec[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0)
@@ -150,7 +168,6 @@ func (tx *Tx) begin(ctx context.Context) error {
 	}
 	ob, err := ops.Bytes()
 	if err != nil {
-		s.frames.ExclusiveRelease(f)
 		return err
 	}
 	tx.main = wal.AppendTxBeginMain(tx.main[:0], wal.TxBeginMain{TxHdrPtr: uint64(ptr), Stream: tx.stream})
@@ -158,13 +175,12 @@ func (tx *Tx) begin(ctx context.Context) error {
 	s.logger.BeginChange(f)
 	s.applyAppend(f, off, rec, first)
 	// The ATT shard after the undo latch, across the append (3390 C6).
-	s.att.LockTx(tx.txid)
-	_, err = tx.logRecord(&tx.credits, wal.RecTxBegin)
-	if err == nil {
-		err = s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(ptr), LastUndoPtr: uint64(ptr), State: wal.ATTActive})
-	}
-	s.att.UnlockTx(tx.txid)
-	s.frames.ExclusiveRelease(f)
+	err = s.underATT(tx.txid, func() error {
+		if _, err := tx.logRecord(&tx.credits, wal.RecTxBegin); err != nil {
+			return err
+		}
+		return s.att.SetLocked(wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(ptr), LastUndoPtr: uint64(ptr), State: wal.ATTActive})
+	})
 	if err != nil {
 		return s.fail(fmt.Errorf("log TX_BEGIN of %#x: %w", tx.txid, err))
 	}
@@ -176,6 +192,14 @@ func (tx *Tx) begin(ctx context.Context) error {
 	s.bytes.Add(TxHdrBytes)
 	s.transactions.Add(1)
 	return nil
+}
+
+// underATT runs fn while it holds txid's shard of the active-transaction table,
+// and releases the shard also when fn panics.
+func (s *Store) underATT(txid uint64, fn func() error) error {
+	s.att.LockTx(txid)
+	defer s.att.UnlockTx(txid)
+	return fn()
 }
 
 // TxID returns the transaction id.
@@ -281,13 +305,17 @@ func (tx *Tx) ensureSpace(ctx context.Context, n int) error {
 	if !tx.needsLink(n) {
 		return nil
 	}
-	if tx.s.overSpace() && tx.undoNxt.IsNull() {
+	if tx.s.overSpace() && tx.undoNxt.IsNull() && !tx.pastLimit {
 		// An in-flight writer that needs a new undo page past the limit is
 		// refused; it rolls back, which is not refused the little it needs
 		// ([CLRLogger.Tx]).
-		return fmt.Errorf("%w: %d live undo bytes, limit %d", ErrUndoSpace, tx.s.LiveUndoBytes(), tx.s.spaceLimit)
+		return tx.s.spaceErr()
 	}
-	_, err := tx.s.alloc.Alloc(ctx, uint32(tx.stream), func(al pagefile.Allocation) error {
+	keep := tx.s.reserve
+	if !tx.undoNxt.IsNull() {
+		keep = 0 // a rollback
+	}
+	_, err := tx.s.alloc.AllocKeep(ctx, uint32(tx.stream), keep, func(al pagefile.Allocation) error {
 		return tx.linkPage(ctx, al)
 	})
 	if err == nil {
@@ -340,10 +368,16 @@ func (tx *Tx) latchTail(ctx context.Context) (uint32, error) {
 	if err != nil {
 		return pagecache.UnmappedFrame, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.frames.ExclusiveRelease(f)
+		}
+	}()
 	if err := tx.checkTail(f); err != nil {
-		s.frames.ExclusiveRelease(f)
 		return pagecache.UnmappedFrame, s.fail(err)
 	}
+	ok = true
 	return f, nil
 }
 
@@ -566,16 +600,17 @@ func (tx *Tx) LogApplied(c *wal.Credits, typ wal.RecordType, main []byte, data [
 	} else {
 		tx.main = main
 	}
-	s.att.LockTx(tx.txid)
-	lsn, err := tx.logRecord(c, typ)
-	if err == nil {
+	var lsn int64
+	err := s.underATT(tx.txid, func() (err error) {
+		if lsn, err = tx.logRecord(c, typ); err != nil {
+			return err
+		}
 		e := wal.ATTEntry{TxID: tx.txid, TxHdrPtr: uint64(tx.txHdr), LastUndoPtr: uint64(p.ptr), State: wal.ATTActive}
 		if !tx.undoNxt.IsNull() {
 			e.UndoNxtPtr, e.State = uint64(tx.undoNxt), wal.ATTAborting
 		}
-		err = s.att.SetLocked(e)
-	}
-	s.att.UnlockTx(tx.txid)
+		return s.att.SetLocked(e)
+	})
 	if err != nil {
 		err = fmt.Errorf("log record type %d of %#x: %w", typ, tx.txid, err)
 	}
@@ -685,6 +720,12 @@ func (tx *Tx) Cancel() {
 // commit-status table (format §15.4). The caller holds no latch. After
 // LogCommit the transaction appends nothing more.
 //
+// A record above half of the WAL buffer is written to the log by LogCommit
+// itself, and every other commit waits for the end of that write. ctx is not
+// observed while the record is written. When the disk has no space for such a
+// record, LogCommit returns an error that wraps pagefile.ErrDiskFull; nothing is
+// logged, and the transaction can be rolled back.
+//
 // It fails with [ErrInvalidRecord] for a commit timestamp outside
 // [1, mvcc.TxIDBase) or deltas that do not fit a frame, [ErrTxState] while a
 // record is prepared or after commit, a *[CorruptError] when the TXHDR is not
@@ -707,6 +748,9 @@ func (tx *Tx) LogCommit(ctx context.Context, commitTS uint64, deltas []wal.Count
 	}
 	tx.main = main
 	lsn, err := tx.logTxHdrState(ctx, wal.RecCommit, TxCommitted, commitTS, flags)
+	if cap(tx.main) > maxRetainedMain {
+		tx.main = nil // it must not stay with the pooled transaction
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -733,7 +777,16 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	if err != nil {
 		return 0, err
 	}
-	if err := tx.takeCredits(ctx, int64(len(tx.main))); err != nil {
+	// Credits for the whole record while they can be taken in advance. A larger
+	// COMMIT (above half of the WAL buffer) takes them for its page part only and
+	// is written directly, or waits for the log to be written: both wait for
+	// nothing that needs a latch (store/wal, insert_v5.go), and the latches held
+	// here are the transaction's own undo page and its ATT shard.
+	err = tx.takeCredits(ctx, int64(len(tx.main)))
+	if errors.Is(err, wal.ErrCreditsTooLarge) {
+		err = tx.takeCredits(ctx, 0)
+	}
+	if err != nil {
 		return 0, err
 	}
 	defer tx.dropCredits()
@@ -780,11 +833,22 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	}
 	lsn, err := tx.logRecord(&tx.credits, typ)
 	logged = true
-	if err == nil {
+	noRoom := errors.Is(err, wal.ErrNoRoom)
+	switch {
+	case err == nil:
 		s.att.ClearLocked(tx.txid)
+	case noRoom:
+		// The disk has no space for a very large COMMIT record. Nothing was
+		// appended, so the change is taken back as above, and the transaction is
+		// as it was: the caller rolls it back.
+		atomic.StoreUint64(&words[base+2], oldTS)
+		atomic.StoreUint64(&words[base+4], oldState)
 	}
 	s.att.UnlockTx(tx.txid)
 	s.frames.ExclusiveRelease(f)
+	if noRoom {
+		return 0, pagefile.WrapDiskFull(err)
+	}
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
 	}
@@ -818,7 +882,10 @@ func (tx *Tx) checkActiveTxHdr(f uint32, off int) error {
 // published or its rollback ended; the caller then gives the stream up in the
 // commit-status table (mvcc.CommitStatus.Release / Abort), so the next owner
 // finds it free here. A prepared record is cancelled and the tail pin dropped.
-// The Tx must not be used afterwards. Release is idempotent.
+// The Tx must not be used afterwards, and its owner drops every reference to it: it goes to
+// a pool, and a second Release after the next [Store.Begin] would end the transaction that
+// has it then. It has one owner at a time, the write transaction (graph/lpg/paged) or the
+// [RollbackPool].
 func (tx *Tx) Release() {
 	s := tx.s
 	if s == nil {
@@ -841,7 +908,7 @@ func (tx *Tx) Release() {
 	tx.prec = pagecache.PageRecord{}
 	tx.s, tx.st = nil, nil
 	tx.txid, tx.txHdr, tx.last, tx.undoNxt, tx.bytes, tx.reserved = 0, 0, 0, 0, 0, 0
-	tx.stream, tx.purgeWork, tx.committed = 0, false, false
+	tx.stream, tx.purgeWork, tx.committed, tx.pastLimit = 0, false, false, false
 	s.txPool.Put(tx)
 }
 
@@ -854,15 +921,19 @@ func (tx *Tx) logRecord(c *wal.Credits, typ wal.RecordType) (int64, error) {
 	return lsn, err
 }
 
+// maxRetainedMain bounds the record buffer a pooled Tx keeps.
+const maxRetainedMain = 256 << 10
+
 // ownRecordCredits is the WAL space the Tx takes before latching for one of
 // its own records (TX_BEGIN, UNDO_PAGE_INIT, COMMIT): a frame of at most
 // wal.MaxWriteRecordBytes — UNDO_PAGE_INIT carries at most three page images
 // plus an INIT — and its frame header.
-const ownRecordCredits = wal.MaxWriteRecordBytes + wal.HeaderSizeV2
+const ownRecordCredits = wal.MaxWriteRecordBytes + wal.PagedHeaderSize
 
 // takeCredits fills tx.credits for one own record, holding no latch
 // (format §15.1, 3390 C8). extra is added for a record larger than
-// ownRecordCredits (a COMMIT with many count deltas).
+// ownRecordCredits (a COMMIT with many count deltas); wal.ErrCreditsTooLarge
+// refuses more than half of the WAL buffer.
 func (tx *Tx) takeCredits(ctx context.Context, extra int64) error {
 	need := ownRecordCredits + extra - tx.credits.Bytes()
 	if need <= 0 {
@@ -953,6 +1024,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	}
 	defer tx.dropCredits()
 	ls := latchSet{s: s}
+	defer ls.releaseAll()
 	nf, err := s.pager.NewPage(ctx, pagefile.FileKindUndo, al.Page)
 	if err != nil {
 		return err
@@ -961,12 +1033,10 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	var tf uint32
 	if hasTail {
 		if tf, err = s.latchX(ctx, st.tailPage); err != nil {
-			ls.releaseAll()
 			return err
 		}
 		ls.add(tf)
 		if err := tx.checkTail(tf); err != nil {
-			ls.releaseAll()
 			return s.fail(err)
 		}
 	}
@@ -976,13 +1046,11 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	}
 	f1, err := s.latchX(ctx, lo)
 	if err != nil {
-		ls.releaseAll()
 		return err
 	}
 	ls.add(f1)
 	f2, err := s.latchX(ctx, hi)
 	if err != nil {
-		ls.releaseAll()
 		return err
 	}
 	ls.add(f2)
@@ -993,44 +1061,28 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 
 	// Validate the shared pages under their latches.
 	dirHdr := s.loadWords(df, 0)
-	dirZero := dirHdr == [4]uint64{}
-	if !dirZero {
-		h := pagefile.HeaderFromWords(dirHdr)
-		if h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
-			ls.releaseAll()
-			return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
-		}
+	if h := pagefile.HeaderFromWords(dirHdr); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	entryWords := s.loadWords(df, dirOff/8)
 	e, err := DecodeDirEntry(entryWords, dirPage)
 	if err == nil && e.TailPage != st.tailPage {
 		err = corruptPage(dirPage, "directory tail disagrees with the stream state")
 	}
-	if err == nil && dirZero && entryWords != ([4]uint64{}) {
-		err = corruptPage(dirPage, "directory entry set on a page without a header")
-	}
 	if err != nil {
-		ls.releaseAll()
 		return s.fail(err)
 	}
 	mapHdr := s.loadWords(mf, 0)
-	mapZero := mapHdr == [4]uint64{}
-	if !mapZero {
-		h := pagefile.HeaderFromWords(mapHdr)
-		if h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
-			ls.releaseAll()
-			return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
-		}
+	if h := pagefile.HeaderFromWords(mapHdr); h.Type != pagefile.PageTypeSpaceMap || h.Owner != al.Group {
+		return s.fail(corruptPage(al.MapPage, "space-map page has a wrong type or owner"))
 	}
 	mword, shift, ok := pagefile.SpaceMapField(al.PageInGroup)
 	if !ok {
-		ls.releaseAll()
 		return s.fail(corruptPage(al.MapPage, "space-map field out of range"))
 	}
 	mapWords := s.arena.Words(mf)
 	cur := atomic.LoadUint64(&mapWords[mword])
 	if pagefile.SpaceCodeAt(cur, shift) != pagefile.SpaceFree {
-		ls.releaseAll()
 		return s.fail(corruptPage(al.MapPage, "allocated undo page is not FREE in the space map"))
 	}
 
@@ -1083,7 +1135,6 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		}
 		ob, err := o.Bytes()
 		if err != nil {
-			ls.releaseAll()
 			return err
 		}
 		frame := [4]uint32{nf, tf, df, mf}[i]
@@ -1103,27 +1154,14 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		atomic.StoreUint64(&s.arena.Words(tf)[offNextPage/8], al.Page)
 	}
 	dirWords := s.arena.Words(df)
-	if dirZero {
-		h := dirHeaderWords(dirPage)
-		for i := 1; i < len(h); i++ {
-			atomic.StoreUint64(&dirWords[i], h[i])
-		}
-	}
 	atomic.StoreUint64(&dirWords[dirOff/8], uint64(head))
 	atomic.StoreUint64(&dirWords[dirOff/8+1], al.Page)
 	atomic.StoreUint64(&dirWords[dirOff/8+2], headSeq)
 	if !hasTail {
 		atomic.StoreUint64(&dirWords[dirOff/8+3], al.Page)
 	}
-	if mapZero {
-		h := pagefile.SpaceMapHeader(al.Group).Words()
-		for i := 1; i < len(h); i++ {
-			atomic.StoreUint64(&mapWords[i], h[i])
-		}
-	}
 	atomic.StoreUint64(&mapWords[mword], pagefile.WithSpaceCode(cur, shift, pagefile.SpaceAllocated))
 	_, err = tx.logRecord(&tx.credits, wal.RecUndoPageInit)
-	ls.releaseAll()
 	if err != nil {
 		return s.fail(fmt.Errorf("log UNDO_PAGE_INIT of stream %d: %w", tx.stream, err))
 	}
@@ -1152,11 +1190,7 @@ func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
 	}
 	hw := [4]uint64{img[0], img[1], img[2], img[3]}
 	ew := [4]uint64{img[dirOff/8], img[dirOff/8+1], img[dirOff/8+2], img[dirOff/8+3]}
-	if hw == ([4]uint64{}) {
-		if ew != ([4]uint64{}) {
-			return s.fail(corruptPage(dirPage, "directory entry set on a page without a header"))
-		}
-	} else if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
+	if h := pagefile.HeaderFromWords(hw); h.Type != pagefile.PageTypeUndoDirectory || h.Owner != dirPage-DirFirstPage {
 		return s.fail(corruptPage(dirPage, "undo directory page has a wrong type or owner"))
 	}
 	e, err := DecodeDirEntry(ew, dirPage)
@@ -1207,24 +1241,77 @@ func (s *Store) loadStream(ctx context.Context, st *stream, si int) error {
 			st.lastTxHdr = 0
 			break
 		}
+		if f := s.loadStep.Load(); f != nil {
+			(*f)(si)
+		}
 		prev := pi.Prev
-		if err := s.checkPage(prev); err != nil {
+		pp, err := s.pageBefore(ctx, img, page, &pi, si)
+		if errors.Is(err, ErrCorrupt) {
+			// Purge goes on beside this walk. It may have freed the page since the directory
+			// entry was read, and another stream may have it now (rmp #4127).
+			purged, perr := s.purgedBelow(ctx, si, pi.Seq)
+			if perr != nil {
+				return perr
+			}
+			if purged {
+				st.lastTxHdr = 0
+				break
+			}
 			return s.fail(err)
 		}
-		if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, prev, img); err != nil {
-			return err
-		}
-		pp, err := pageOf(img, prev, si)
 		if err != nil {
-			return s.fail(err)
-		}
-		if pp.Next != page || pp.Seq+1 != pi.Seq {
-			return s.fail(corruptPage(prev, "undo page chain is inconsistent"))
+			return err
 		}
 		page, pi = prev, pp
 	}
 	st.loaded = true
 	return nil
+}
+
+// pageBefore reads into img the page before page, whose header is pi, in the chain of stream si.
+func (s *Store) pageBefore(ctx context.Context, img *[pagefile.PageSize / 8]uint64, page uint64, pi *PageInfo, si int) (PageInfo, error) {
+	prev := pi.Prev
+	if err := s.checkPage(prev); err != nil {
+		return PageInfo{}, err
+	}
+	if err := s.pager.ReadPage(ctx, pagefile.FileKindUndo, prev, img); err != nil {
+		return PageInfo{}, err
+	}
+	pp, err := pageOf(img, prev, si)
+	if err == nil && (pp.Next != page || pp.Seq+1 != pi.Seq) {
+		err = corruptPage(prev, "undo page chain is inconsistent")
+	}
+	return pp, err
+}
+
+// purgedBelow reports whether purge may have freed the pages of stream si with a sequence below seq:
+// the head, or the free-from page of a deferred advance, has passed them.
+func (s *Store) purgedBelow(ctx context.Context, si int, seq uint64) (bool, error) {
+	var hdr [8]uint64
+	for {
+		e, err := s.readDirEntry(ctx, si, &hdr)
+		if err != nil {
+			return false, err
+		}
+		if e.HeadPageSeq >= seq {
+			return true, nil
+		}
+		if e.FreeFrom == 0 {
+			return false, nil
+		}
+		var w [8]uint64
+		if err := s.copyWords(ctx, e.FreeFrom, 0, w[:], &hdr); err != nil {
+			return false, err
+		}
+		if pi, err := pageInfo(&w, e.FreeFrom); err == nil && int(pi.Stream) == si {
+			return pi.Seq >= seq, nil
+		}
+		// The free-from page is not one of the stream: purge has gone on since, or it is damaged.
+		again, err := s.readDirEntry(ctx, si, &hdr)
+		if err != nil || again == e {
+			return false, err
+		}
+	}
 }
 
 // pageOf decodes and validates the undo page image img of page, which must

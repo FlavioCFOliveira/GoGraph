@@ -255,6 +255,7 @@ func TestOrderByKeyHoistErrorsIdentical(t *testing.T) {
 // TestOrderByKeyOfNonEntityRefused_3850: a sort key that reads a property of a value
 // known to have none is refused at compile time, as Neo4j refuses it.
 func TestOrderByKeyOfNonEntityRefused_3850(t *testing.T) {
+	t.Parallel()
 	_, err := NewEngine(hoistGraph(t, 1)).RunAny(context.Background(), `UNWIND ['b', 'a', 'c'] AS s RETURN 1 AS x ORDER BY s.foo`, nil)
 	if err == nil || !strings.Contains(err.Error(), "InvalidArgumentType") {
 		t.Fatalf("error %v, want InvalidArgumentType", err)
@@ -346,6 +347,7 @@ func TestOrderByKeyHoistResultsIdentical(t *testing.T) {
 // filter would still be invisible in Columns() while showing up in a plan a user
 // reads. Both are checked.
 func TestOrderByKeyHoistColumnsAreInvisible(t *testing.T) {
+	t.Parallel()
 	g := hoistGraph(t, 40)
 	eng := NewEngine(g)
 

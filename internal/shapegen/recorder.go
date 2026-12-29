@@ -199,12 +199,20 @@ func (r *recorder[N, W]) replay(newGraph GraphConstructor[N, W], cfg adjlist.Con
 	return g, nil
 }
 
-// Bulk-build sizing: the smallest budget store/bulk accepts. Shape fixtures
-// are small; a larger build degrades to the external sorts, never fails.
-const (
-	fixtureBuildPageCache = bulk.MinBuildPageCacheBytes
-	fixtureBuildMemory    = 2 * bulk.MinBuildPageCacheBytes
-)
+// buildMemory returns the memory budget and the page cache of the bulk build of a shape. Most
+// fixtures are small and many, so they get the smallest that store/bulk accepts; a larger one gets
+// more, because the token dictionary and the page table grow with the input.
+func buildMemory(nodes, edges int) (memory, cache int64) {
+	switch size := nodes + edges; {
+	case size <= 1<<14:
+		memory = 2 * bulk.MinBuildPageCacheBytes
+	case size <= 1<<20:
+		memory = 8 * bulk.MinBuildPageCacheBytes
+	default:
+		memory = bulk.DefaultBuildMemoryBytes
+	}
+	return memory, memory / 2
+}
 
 // bulkGraph builds the recorded graph with store/bulk.Build in a private
 // temporary directory and opens it with [paged.OpenInMemoryDir], which owns
@@ -235,9 +243,10 @@ func (r *recorder[N, W]) bulkGraph(cfg adjlist.Config) (*lpg.Graph[N, W], error)
 		return nil, fmt.Errorf("shapegen: fixture directory: %w", err)
 	}
 	ctx := context.Background()
+	memory, cache := buildMemory(len(r.nodes), len(r.edges))
 	in := &bulk.Input{Nodes: r.bulkNodes(keys), Rels: r.bulkRels(weights)}
 	if _, err := bulk.Build(ctx, dir, in, bulk.BuildOptions{
-		Weight: weight, MemoryBytes: fixtureBuildMemory, PageCacheBytes: fixtureBuildPageCache,
+		Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(keys), Weight: codec.Name(weights)}, MemoryBytes: memory, PageCacheBytes: cache,
 	}); err != nil {
 		return nil, errors.Join(fmt.Errorf("shapegen: bulk build: %w", err), os.RemoveAll(dir))
 	}

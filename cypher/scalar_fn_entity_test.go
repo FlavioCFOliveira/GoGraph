@@ -76,6 +76,7 @@ func firstFieldRecord(t *testing.T, eng *cypher.Engine, q string) map[string]int
 }
 
 func TestScalarFnEntity_FieldExtractors(t *testing.T) {
+	t.Parallel()
 	eng := seedFieldExtractorGraph(t)
 
 	// Resolve the actual node/relationship ids via the whole-entity path so the
@@ -181,6 +182,7 @@ func TestScalarFnEntity_FieldExtractors(t *testing.T) {
 // so the partial materialisation never truncates an entity that a downstream
 // accessor reads.
 func TestScalarFnEntity_DownstreamAccess(t *testing.T) {
+	t.Parallel()
 	eng := seedFieldExtractorGraph(t)
 
 	t.Run("startNode(r).name", func(t *testing.T) {
@@ -219,6 +221,7 @@ func TestScalarFnEntity_DownstreamAccess(t *testing.T) {
 // correctly: the whole-entity use forces full materialisation, and the
 // field-extractor still returns the right scalar.
 func TestScalarFnEntity_MixedUse(t *testing.T) {
+	t.Parallel()
 	eng := seedFieldExtractorGraph(t)
 
 	t.Run("id(r) and whole r", func(t *testing.T) {
@@ -275,6 +278,7 @@ func TestScalarFnEntity_MixedUse(t *testing.T) {
 // TestScalarFnEntity_NullInput pins the null short-circuit of every extractor,
 // reached via OPTIONAL MATCH producing a null relationship/node.
 func TestScalarFnEntity_NullInput(t *testing.T) {
+	t.Parallel()
 	eng := seedFieldExtractorGraph(t)
 	// No :Missing node exists, so OPTIONAL MATCH binds r and m to null.
 	const q = "MATCH (a:Person {name:'A'}) OPTIONAL MATCH (a)-[r:NOPE]->(m) " +

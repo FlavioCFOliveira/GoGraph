@@ -61,6 +61,7 @@ func resultRows(t *testing.T, res *Result) []string {
 // snapshot that predates a topology commit, returns its snapshot's rows — not
 // the rows a newer reader sees.
 func TestCSRPairMemo_OldSnapshotRows(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name, query string
@@ -113,6 +114,7 @@ func TestCSRPairMemo_OldSnapshotRows(t *testing.T) {
 // TestCSRPairMemo_StatementsDoNotShare: a fresh statement after a topology
 // commit sees the commit.
 func TestCSRPairMemo_StatementsDoNotShare(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	eng := memoFixture(t)
 	const q = `MATCH (a:P) CALL { WITH a MATCH (a)-[:R]->(b) RETURN count(b) AS c } RETURN a.sid AS s, c ORDER BY s`

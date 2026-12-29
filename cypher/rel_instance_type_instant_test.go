@@ -44,6 +44,7 @@ import (
 // snapshot across statements (rmp #2307); without one each statement would open its
 // own instant and the skew this test exists for could not be constructed.
 func TestRelInstanceType_HoldsAcrossConcurrentCreateAndDelete(t *testing.T) {
+	t.Parallel()
 	for _, arm := range []struct {
 		name string
 		// after is the statement run AFTER the snapshot is taken, producing the skew.

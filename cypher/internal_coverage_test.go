@@ -475,7 +475,7 @@ func TestBuildIndexSeekOperator_NoMatchingIndex(t *testing.T) {
 	g := lpgtest.StringFloat64(t)
 	mgr := index.NewManager()
 	// Install a bool hash index; it satisfies neither hashStringLookup nor
-	// hashInt64Lookup, so tryNewHashSeek returns (nil, false) for any seek value.
+	// hashInt64Lookup, so the previous engine's planner built no hash seek for any seek value.
 	idx := hash.New[bool]()
 	if err := mgr.CreateIndex("bool_hash", idx); err != nil {
 		t.Fatalf("CreateIndex: %v", err)

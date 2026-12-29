@@ -25,7 +25,7 @@ func v5Path(t *testing.T) string { t.Helper(); return filepath.Join(t.TempDir(),
 
 // v5Open opens a paged writer at walPath with opts (FrameVersion forced to
 // PagedVersion, the minimum buffer unless set) and closes it at cleanup.
-func v5Open(t *testing.T, walPath string, opts Options) *Writer {
+func v5Open(t *testing.T, walPath string, opts Options) *Writer { //nolint:gocritic // hugeParam: once per open
 	t.Helper()
 	opts.FrameVersion = PagedVersion
 	if opts.BufferBytes == 0 {
@@ -98,7 +98,7 @@ func TestV5Writer_OptionsValidation(t *testing.T) {
 		opts Options
 	}{
 		{"frame version 3", Options{FrameVersion: 3}},
-		{"frame version 6", Options{FrameVersion: 6}},
+		{"frame version 7", Options{FrameVersion: PagedVersion + 1}},
 		{"buffer on a v4 writer", Options{BufferBytes: MinBufferBytes}},
 		{"store id on a v4 writer", Options{StoreID: 7}},
 		{"buffer below the minimum", Options{FrameVersion: PagedVersion, BufferBytes: MinBufferBytes - 1}},
@@ -163,9 +163,9 @@ func TestV5Writer_AppendRecordLSNAndReadBack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("AppendRecord %d: %v", i, err)
 		}
-		want := start + int64(HeaderSizeV2+len(rec))
+		want := start + int64(PagedHeaderSize+len(rec))
 		if len(lsns) > 0 {
-			want = lsns[len(lsns)-1] + int64(HeaderSizeV2+len(rec))
+			want = lsns[len(lsns)-1] + int64(PagedHeaderSize+len(rec))
 		}
 		if lsn != want || w.InsertPos() != lsn {
 			t.Fatalf("record %d: LSN %d insert pos %d, want %d", i, lsn, w.InsertPos(), want)
@@ -189,7 +189,7 @@ func TestV5Writer_AppendRecordLSNAndReadBack(t *testing.T) {
 		t.Fatalf("read %d frames, want %d", len(frames), len(recs))
 	}
 	for i, f := range frames {
-		if f.Version != PagedVersion || !bytes.Equal(f.Payload, recs[i]) || int64(f.Pos)+int64(HeaderSizeV2+len(recs[i])) != lsns[i] {
+		if f.Version != PagedVersion || !bytes.Equal(f.Payload, recs[i]) || int64(f.Pos)+int64(PagedHeaderSize+len(recs[i])) != lsns[i] {
 			t.Fatalf("frame %d: version %d pos %d, payload equal %v", i, f.Version, f.Pos, bytes.Equal(f.Payload, recs[i]))
 		}
 	}
@@ -298,8 +298,8 @@ func v5WriteRecords(t *testing.T, p string, n int) []int64 {
 // at open, also under RefuseUncleanTail, and appending resumes at the end of
 // the last whole frame with a valid prev-link.
 func TestV5Writer_TornTailDiscarded(t *testing.T) {
-	frameLen := HeaderSizeV2 + len(v5SysRecord(t, 0, 40))
-	for _, cut := range []int{1, HeaderSizeV2 - 1, HeaderSizeV2, frameLen - 1} {
+	frameLen := PagedHeaderSize + len(v5SysRecord(t, 0, 40))
+	for _, cut := range []int{1, PagedHeaderSize - 1, PagedHeaderSize, frameLen - 1} {
 		t.Run("", func(t *testing.T) {
 			p := v5Path(t)
 			lsns := v5WriteRecords(t, p, 3)
@@ -342,19 +342,18 @@ func TestV5Writer_RefuseUncleanTail(t *testing.T) {
 		cause  error
 	}{
 		{"CRC mismatch in a middle frame", func(_ *testing.T, seg []byte, frameLen int) []byte {
-			seg[segHeaderSize+frameLen+HeaderSizeV2+20] ^= 0x01
+			seg[segHeaderSize+frameLen+PagedHeaderSize+20] ^= 0x01
 			return seg
 		}, ErrCRCMismatch},
 		{"a v4 frame in a paged log", func(t *testing.T, seg []byte, frameLen int) []byte {
 			binary.LittleEndian.PutUint16(seg[segHeaderSize+frameLen+4:], CurrentVersion)
 			return seg
-		}, ErrUnsupportedVersion},
+		}, ErrHeaderCRC},
 		{"a middle frame's length over-declared past EOF", func(_ *testing.T, seg []byte, frameLen int) []byte {
-			// The header CRC is not re-read: the scan sees a short payload
-			// that swallows the third, CRC-valid frame.
+			// The header has a checksum: the wrong length is not believed.
 			binary.LittleEndian.PutUint32(seg[segHeaderSize+frameLen+8:], 1<<20)
 			return seg
-		}, ErrTornFrameMasksData},
+		}, ErrHeaderCRC},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,7 +364,7 @@ func TestV5Writer_RefuseUncleanTail(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			damaged := tc.damage(t, raw, HeaderSizeV2+len(v5SysRecord(t, 0, 40)))
+			damaged := tc.damage(t, raw, PagedHeaderSize+len(v5SysRecord(t, 0, 40)))
 			if err := os.WriteFile(segPath, damaged, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -377,7 +376,7 @@ func TestV5Writer_RefuseUncleanTail(t *testing.T) {
 				t.Fatal("open accepted an unclean tail")
 			}
 			var ute *UncleanTailError
-			if !errors.As(err, &ute) || !errors.Is(err, ErrUncleanTail) || !errors.Is(err, tc.cause) {
+			if !errors.As(err, &ute) || !errors.Is(err, ErrUncleanTail) || !errors.Is(err, tc.cause) || !errors.As(err, new(*LogDamageError)) {
 				t.Fatalf("open error %v, want *UncleanTailError wrapping %v", err, tc.cause)
 			}
 			after, err := os.ReadFile(segPath) //nolint:gosec // test path under t.TempDir
@@ -444,10 +443,10 @@ func TestV5Writer_FPIHorizon(t *testing.T) {
 	if err := w.SyncGroup(lsn2); err != nil {
 		t.Fatalf("SyncGroup: %v", err)
 	}
-	if err := w.MarkCheckpoint(lsn2); !errors.Is(err, ErrRedoAboveHorizon) {
+	if err := w.MarkCheckpoint(lsn2, lsn2); !errors.Is(err, ErrRedoAboveHorizon) {
 		t.Fatalf("MarkCheckpoint above the horizon: %v, want ErrRedoAboveHorizon", err)
 	}
-	if err := w.MarkCheckpoint(p0); err != nil {
+	if err := w.MarkCheckpoint(p0, p0); err != nil {
 		t.Fatalf("MarkCheckpoint(P0): %v", err)
 	}
 	if again, err := w.BeginCheckpoint(); err != nil || again != lsn2 || w.FPIHorizon() != lsn2 {
@@ -559,6 +558,7 @@ func TestV5Writer_TruncateRunsCheckpointHook(t *testing.T) {
 	if err := w.SyncGroup(last); err != nil {
 		t.Fatal(err)
 	}
+	w.prepWG.Wait() // the next segment, made ready in the background, counts too
 	segs := len(segmentPaths(t, p))
 	if _, err := w.Truncate(); !errors.Is(err, ErrNoCheckpointHook) || len(segmentPaths(t, p)) != segs {
 		t.Fatalf("Truncate without a hook: %v, segments %d→%d", err, segs, len(segmentPaths(t, p)))
@@ -582,7 +582,7 @@ func TestV5Writer_TruncateRunsCheckpointHook(t *testing.T) {
 		if err := w.SyncGroup(lsn); err != nil {
 			return err
 		}
-		if err := w.MarkCheckpoint(p0); err != nil {
+		if err := w.MarkCheckpoint(p0, p0); err != nil {
 			return err
 		}
 		_, err = w.ReclaimSegments()
@@ -645,7 +645,7 @@ func TestV5Writer_Credits(t *testing.T) {
 	if _, err := w.AppendRecordFPIWith(&c, func(int64) ([]byte, error) { return rec, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if want := int64(1<<20 - HeaderSizeV2 - len(rec)); c.Bytes() != want {
+	if want := int64(1<<20 - PagedHeaderSize - len(rec)); c.Bytes() != want {
 		t.Fatalf("credits after one append %d, want %d", c.Bytes(), want)
 	}
 	// A second holder cannot take more than the cap leaves.
@@ -825,7 +825,7 @@ func TestV5Writer_ReopenContinues(t *testing.T) {
 			if err := w.SyncGroup(p0); err != nil {
 				t.Fatal(err)
 			}
-			if err := w.MarkCheckpoint(p0); err != nil {
+			if err := w.MarkCheckpoint(p0, p0); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := w.ReclaimSegments(); err != nil {

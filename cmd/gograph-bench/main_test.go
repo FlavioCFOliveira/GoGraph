@@ -15,10 +15,21 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/report"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testbin"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
+
+// twoMounts skips a test that runs the command where the graph data and the artefacts of
+// a test are on one file system: the command refuses to measure there.
+func twoMounts(t *testing.T) {
+	t.Helper()
+	d, o := report.StatMount(t.TempDir()), report.StatMount(testbin.TempDir(t))
+	if d.FSID != "" && d.FSID == o.FSID {
+		t.Skipf("TMPDIR and the directory of the test binaries share the mount %s: point TMPDIR to another file system", d.MountPoint)
+	}
+}
 
 // buildBench builds this command with internal/testbin, outside TMPDIR.
 func buildBench(t *testing.T) string {
@@ -51,6 +62,7 @@ func exitCode(err error) int {
 // failing and an unknown-property script, 2 for -out inside -data, and 0 for
 // parse and list.
 func TestExitCodes(t *testing.T) {
+	twoMounts(t)
 	t.Parallel()
 	bin := buildBench(t)
 	scripts := testbin.TempDir(t)
@@ -120,6 +132,7 @@ func TestExitCodes(t *testing.T) {
 // TestInterruptFlushesAndExits130: SIGINT cancels the run, the records so far
 // are flushed and the stream ends with status cancelled.
 func TestInterruptFlushesAndExits130(t *testing.T) {
+	twoMounts(t)
 	t.Parallel()
 	bin := buildBench(t)
 	script := filepath.Join(testbin.TempDir(t), "long.bench")
@@ -224,6 +237,7 @@ func linesPerKey(t *testing.T, path string) map[string]int {
 // per task and round; a child failing in process 2 and a digest differing in
 // process 2 both exit 1.
 func TestSample(t *testing.T) {
+	twoMounts(t)
 	t.Parallel()
 	requireBenchstat(t)
 	bin := buildBench(t)
@@ -288,6 +302,7 @@ func TestSample(t *testing.T) {
 // or a skipped key on the candidate exits 3 naming the key; a slowdown with
 // -threshold 1 is marked and exits 0.
 func TestCompare(t *testing.T) {
+	twoMounts(t)
 	t.Parallel()
 	requireBenchstat(t)
 	bin := buildBench(t)
@@ -373,6 +388,7 @@ func writeModule(t *testing.T, dir string, benches ...string) {
 // benchmarks; the same tree as base and candidate compares with exit 0; a
 // benchmark missing from the candidate exits 3.
 func TestMicro(t *testing.T) {
+	twoMounts(t)
 	t.Parallel()
 	requireBenchstat(t)
 	bin := buildBench(t)

@@ -87,8 +87,8 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/graph/index/bsi` — bit-sliced index over one integer
   node property: range predicates and `sum`, `min`, `max` and `count` answered by bitmap
   arithmetic (backs `OPTIONS {indexType: 'bsi'}`).
-- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — relationship-property index over
-  one (relationship type, property) pair, and the relationship-type (LOOKUP) index.
+- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — catalogue entries of the
+  relationship-property and relationship-type (LOOKUP) indexes, which the store keeps.
 - `github.com/FlavioCFOliveira/GoGraph/graph/query` — fluent `MATCH`-style pattern engine.
 - `github.com/FlavioCFOliveira/GoGraph/graph/io/csv` · `graph/io/graphml` · `graph/io/dot` ·
   `graph/io/jsonl` — interchange formats for CSV, GraphML, DOT,
@@ -149,8 +149,8 @@ release does **not** establish.
   transaction (`BeginReadTx`) is **snapshot isolated across all of its
   statements**; an explicit write transaction (`BeginTx`) holds no lock, so two
   clients can hold open write transactions and both make progress.
-  `Engine.NewSession` returns a `Session` giving **read-your-own-writes** across
-  transactions.
+  Every statement sees **every commit acknowledged before it began**, to whatever
+  caller.
 - `github.com/FlavioCFOliveira/GoGraph/cypher/parser` · `cypher/ast` · `cypher/sema` ·
   `cypher/ir` · `cypher/exec` — parser-to-execution
   pipeline with plan-cache, `EXPLAIN` of the **physical** plan, `PROFILE` with
@@ -171,20 +171,25 @@ release does **not** establish.
   `neo4j-go-driver` v5 and `cypher-shell`, with TLS certificate
   hot-reload and graceful shutdown. Nodes, relationships and paths are sent as
   Bolt **structures** (so the official driver materialises them as
-  `dbtype.Node`/`Relationship`/`Path`), each connection owns a `cypher.Session`
-  for read-your-own-writes, and open transactions are **operable** — bounded by
+  `dbtype.Node`/`Relationship`/`Path`), a statement sees every commit acknowledged
+  before it over any connection, and open transactions are **operable** — bounded by
   idle time and per-principal count, and listable and terminable through an
   operator API. Engine-wide memory ceilings are bounded by default and derived
   from a container's cap where one exists.
 
+**To run GoGraph in production, start with [docs/production.md](docs/production.md)**: configuration, limits,
+monitoring, backup, upgrade and the known limits.
+
 Subsystem references: [docs/persistence.md](docs/persistence.md)
-(WAL, checkpoints, recovery) · [docs/tier2.md](docs/tier2.md) (csrfile)
+(opening a store, durability, recovery, backup and restore, stopped stores, upgrade) · [docs/tier2.md](docs/tier2.md) (csrfile)
 · [docs/io.md](docs/io.md) (interchange formats)
 · [docs/algorithms.md](docs/algorithms.md) (algorithms catalogue)
 · [docs/cypher.md](docs/cypher.md) (Cypher engine)
 · [docs/bolt.md](docs/bolt.md) (Bolt server)
 · [docs/migration-v1.md](docs/migration-v1.md) (migrating a previous-engine store)
-· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM).
+· [docs/operations-larger-than-ram.md](docs/operations-larger-than-ram.md) (operating a store larger than RAM)
+· [docs/semver.md](docs/semver.md) (versioning, format versions,
+[supported platforms](docs/semver.md#supported-platforms)).
 
 ## Examples
 
@@ -194,6 +199,10 @@ example programs. The runnable `Example` functions in the packages' test files
 remain, for example in [`cypher/example_test.go`](cypher/example_test.go).
 
 ## Getting Started
+
+The programs below hold their data in memory. For a store on disk, see
+[docs/persistence.md](docs/persistence.md#3-opening-a-store); for Cypher,
+[docs/cypher.md](docs/cypher.md#quick-start).
 
 ```go
 package main
@@ -448,7 +457,7 @@ graph/index/label         — Roaring-bitmap inverted label index
 graph/index/hash          — sharded hash exact-match property index
 graph/index/btree         — order-preserving range property index
 graph/index/bsi           — bit-sliced integer property index (ranges and aggregates)
-graph/index/relprop       — relationship-property and relationship-type (LOOKUP) indexes
+graph/index/relprop       — catalogue entries of the relationship indexes
 graph/query               — fluent MATCH-style pattern engine
 graph/io/csv              — edge-list CSV reader and writer
 graph/io/graphml          — GraphML XML reader and writer

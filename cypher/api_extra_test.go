@@ -40,6 +40,7 @@ func newLabeledGraph(tb testing.TB, n int, label string) *lpg.Graph[string, floa
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_NewEngineWithRegistry(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 3)
 	eng := cypher.NewEngineWithRegistry(g, funcs.DefaultRegistry)
 
@@ -66,6 +67,7 @@ func TestEngine_NewEngineWithRegistry(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Record(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 1)
 	eng := cypher.NewEngine(g)
 
@@ -93,6 +95,7 @@ func TestEngine_Record(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_LabelScan_Match(t *testing.T) {
+	t.Parallel()
 	g := newLabeledGraph(t, 4, "Person")
 	eng := cypher.NewEngine(g)
 
@@ -115,6 +118,7 @@ func TestEngine_LabelScan_Match(t *testing.T) {
 }
 
 func TestEngine_LabelScan_UnknownLabel(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 3) // no labels
 	eng := cypher.NewEngine(g)
 
@@ -142,6 +146,7 @@ func TestEngine_LabelScan_UnknownLabel(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Selection_PropertyFilter(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	// Three nodes: two matching, one not.
 	if err := g.SetNodeProperty("n1", "name", lpg.StringValue("match")); err != nil {
@@ -178,10 +183,11 @@ func TestEngine_Selection_PropertyFilter(t *testing.T) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Expand — MATCH (n)-[r]->(m) RETURN n  (stub: row count == node count)
+// Expand — MATCH (n)-[r]->(m) RETURN n  (one row per relationship)
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Expand_NoEdges(t *testing.T) {
+	t.Parallel()
 	// Graph with 3 nodes but no edges: MATCH (n)-[r]->(m) must return 0 rows.
 	const n = 3
 	g := newGraph(t, n)
@@ -206,6 +212,7 @@ func TestEngine_Expand_NoEdges(t *testing.T) {
 }
 
 func TestEngine_Expand_WithEdges(t *testing.T) {
+	t.Parallel()
 	// Directed graph: A→B, A→C — MATCH (n)-[r]->(m) RETURN n,m must return 2 rows.
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddEdge("A", "B", 1.0); err != nil {
@@ -246,6 +253,7 @@ func TestEngine_Expand_WithEdges(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_Projection_Alias(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 2)
 	eng := cypher.NewEngine(g)
 
@@ -274,6 +282,7 @@ func TestEngine_Projection_Alias(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_LabelScan_PlanCacheHit(t *testing.T) {
+	t.Parallel()
 	g := newLabeledGraph(t, 2, "Employee")
 	eng := cypher.NewEngine(g)
 
@@ -299,6 +308,7 @@ func TestEngine_LabelScan_PlanCacheHit(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_WithParams_NoError(t *testing.T) {
+	t.Parallel()
 	g := newGraph(t, 2)
 	eng := cypher.NewEngine(g)
 
@@ -317,6 +327,7 @@ func TestEngine_WithParams_NoError(t *testing.T) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func TestBindParams_TypeConversions(t *testing.T) {
+	t.Parallel()
 	t.Run("nil map", func(t *testing.T) {
 		out, err := cypher.BindParams(nil)
 		if err != nil {
@@ -443,6 +454,7 @@ func TestBindParams_TypeConversions(t *testing.T) {
 }
 
 func TestRunAny_Basic(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	if err := g.AddNode("A"); err != nil {
 		t.Fatalf("AddNode: %v", err)
@@ -467,6 +479,7 @@ func TestRunAny_Basic(t *testing.T) {
 }
 
 func TestRunInTxAny_Basic(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 
@@ -483,6 +496,7 @@ func TestRunInTxAny_Basic(t *testing.T) {
 }
 
 func TestRun_ParamTypeMismatch_Error(t *testing.T) {
+	t.Parallel()
 	// The engine enforces parameter types only where a property-type constraint
 	// declares the property's type (D655): IS :: STRING proves n.name is a
 	// String, so an Integer parameter is a genuine type mismatch.

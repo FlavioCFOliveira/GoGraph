@@ -63,8 +63,17 @@ func newPagedHashSeek(sub index.Subscriber, seekVal expr.Value, guard *hashSeekG
 	default:
 		return nil, false
 	}
-	lookup := exec.NewPagedNodeIndex(guard.snap.paged, guard.label, guard.key, leafExtraLabels(guard.leaf, guard.label))
-	return exec.NewNodeByIndexSeek(lookup, seekVal), true
+	leaf := new(pagedSeekLeaf)
+	leaf.idx = *exec.NewPagedNodeIndex(guard.snap.paged, guard.label, guard.key, leafExtraLabels(guard.leaf, guard.label))
+	leaf.op = *exec.NewNodeByIndexSeek(&leaf.idx, seekVal)
+	return &leaf.op, true
+}
+
+// pagedSeekLeaf holds an equality seek and the lookup it reads through in one
+// allocation (rmp #3534): the operator is the lookup's only user.
+type pagedSeekLeaf struct {
+	idx exec.PagedPropIndex
+	op  exec.NodeByIndexSeek
 }
 
 // newPagedSeekSet builds the paged key-set seek of guard's (label, key).
@@ -145,23 +154,37 @@ func pagedRelAdmit(ps exec.PagedSource, label string) func(graph.NodeID) bool {
 	}
 }
 
-// pagedRelRangeSelective is relRangeSelective on the paged engine: the type's
-// population is the durable relationship counter E(type) (relprop's Count has
-// no paged counterpart, NOTE 4706), and the in-range count is the paged index's
-// budgeted CountRange. A declined counter or a read failure declines the seek,
-// which keeps the scan — a cost decision, never a correctness one.
+// pagedRelRangeSelective applies the node range seek's gate to a relationship
+// index: the in-range count must lie within [rangeSeekMaxSelectivity] of the
+// type's population, which is the durable relationship counter E(type) (NOTE
+// 4706) and at least [rangeSeekMinLabelPopulation]. The in-range count is the
+// index's budgeted CountRange. A declined counter declines the seek, which keeps the scan
+// — a cost decision, never a correctness one. A read failure ends the statement
+// ([planReadFailed]).
 func pagedRelRangeSelective(ctx context.Context, ps exec.PagedSource, relType, prop string, lo, hi *sindex.Bound) bool {
 	tok, ok, err := ps.PagedTokens().Lookup(ctx, record.TokenRelType, relType)
-	if err != nil || !ok {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !ok {
 		return false
 	}
 	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
-	if err != nil || !exact || n < int64(rangeSeekMinLabelPopulation) {
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	if !exact || n < int64(rangeSeekMinLabelPopulation) {
 		return false
 	}
 	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
 	_, within, err := exec.NewPagedRelIndex(ps, relType, prop).CountRange(ctx, lo, hi, budget)
-	return err == nil && within
+	if err != nil {
+		planReadFailed(ps, err)
+		return false
+	}
+	return within
 }
 
 // pagedMergeProber is the [exec.MergeIndexProber] of the paged engine (task

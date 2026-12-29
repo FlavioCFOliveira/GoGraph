@@ -63,6 +63,11 @@ type BuiltinSources struct {
 	LabelsCtx            func(context.Context) ([]string, error)
 	RelationshipTypesCtx func(context.Context) ([]string, error)
 	PropertyKeysCtx      func(context.Context) ([]string, error)
+	// SchemaGraph is invoked by db.schema.visualization(). It returns the labels in
+	// use and each distinct (start label, type, end label) of the relationships, read
+	// at one snapshot. Both labels of every triple are among the labels returned. Its
+	// error fails the call.
+	SchemaGraph func(context.Context) (labels []string, rels [][3]string, err error)
 	// RefreshStatistics rebuilds the planner statistics and publishes a fresh
 	// snapshot, backing db.stats.refresh(). It is the engine's own
 	// Engine.RefreshStatistics, threaded here so the maintenance entry point is
@@ -88,7 +93,7 @@ func RegisterBuiltins(reg *Registry, mgr *index.Manager, src BuiltinSources) {
 	mustRegister(reg, dbLabels(nameLister(src.LabelsCtx, src.Labels)))
 	mustRegister(reg, dbRelationshipTypes(nameLister(src.RelationshipTypesCtx, src.RelationshipTypes)))
 	mustRegister(reg, dbPropertyKeys(nameLister(src.PropertyKeysCtx, src.PropertyKeys)))
-	mustRegister(reg, dbSchemaVisualization())
+	mustRegister(reg, dbSchemaVisualization(src.SchemaGraph))
 	mustRegister(reg, dbStatsRefresh(src.RefreshStatistics, &statsRefreshLimiter{}))
 }
 
@@ -433,7 +438,20 @@ func dbPropertyKeys(listKeys func(context.Context) ([]string, error)) ProcEntry 
 // db.schema.visualization()
 // ─────────────────────────────────────────────────────────────────────────────
 
-func dbSchemaVisualization() ProcEntry {
+// dbSchemaVisualization builds the db.schema.visualization() procedure entry. It yields
+// one row: nodes holds a virtual node for each label in use, with that label and the
+// property name, and relationships a virtual relationship for each distinct (start label,
+// type, end label), between the virtual nodes of its labels. Their ids are negative, as in
+// Neo4j, so none is the id of an entity of the graph; those of the nodes and those of the
+// relationships are separate sequences, and hold for one call.
+//
+// Divergence from Neo4j. Neo4j pairs every label that starts a relationship of a type with
+// every label that ends one, which reports pairs no relationship has; GoGraph reports the
+// pairs that exist. Neo4j also lists the indexes and constraints of a label as properties of
+// its node; db.indexes() and db.constraints() do that here.
+//
+// A nil graph closure yields an empty result set, as for the other db.* procedures.
+func dbSchemaVisualization(graph func(context.Context) ([]string, [][3]string, error)) ProcEntry {
 	return ProcEntry{
 		Sig: Signature{
 			Namespace: []string{"db", "schema"},
@@ -444,8 +462,29 @@ func dbSchemaVisualization() ProcEntry {
 				{Name: "relationships", Kind: expr.KindList},
 			},
 		},
-		Impl: func(_ context.Context, _ []expr.Value) ([][]expr.Value, error) {
-			return nil, nil
+		Impl: func(ctx context.Context, _ []expr.Value) ([][]expr.Value, error) {
+			if graph == nil {
+				return nil, nil
+			}
+			labels, triples, err := graph(ctx)
+			if err != nil {
+				return nil, err
+			}
+			nodes := make(expr.ListValue, len(labels))
+			ids := make(map[string]uint64, len(labels))
+			for i, l := range labels {
+				ids[l] = virtualID(i)
+				nodes[i] = expr.NodeValue{ID: ids[l], Labels: []string{l}, Properties: expr.MapValue{"name": expr.StringValue(l)}}
+			}
+			rels := make(expr.ListValue, len(triples))
+			for i, t := range triples {
+				rels[i] = expr.RelationshipValue{ID: virtualID(i), StartID: ids[t[0]], EndID: ids[t[2]], Type: t[1], Properties: expr.MapValue{}}
+			}
+			return [][]expr.Value{{nodes, rels}}, nil
 		},
 	}
 }
+
+// virtualID returns the id of the virtual entity i: -1, -2, and so on, as the bits of a
+// signed integer, which is how id() reads it.
+func virtualID(i int) uint64 { return uint64(-int64(i) - 1) }

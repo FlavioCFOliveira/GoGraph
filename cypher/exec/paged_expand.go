@@ -179,6 +179,9 @@ func (op *PagedExpand) PlanDetail() string {
 // startCursor initialises the cursor on src, seeking dst or walking the whole
 // adjacency to filter it when an expand-into node is bound (hasDst).
 func (op *PagedExpand) startCursor(src, dst uint64, hasDst bool) {
+	if op.tc == nil {
+		op.tc = op.src.PagedKernel().RelTraversalCursor()
+	}
 	op.intoOn, op.intoDst = hasDst && op.intoFilter, dst
 	if hasDst && !op.intoFilter {
 		op.tc.InitInto(op.ctx, op.snap, src, op.dir, op.types, dst)
@@ -212,9 +215,6 @@ func (op *PagedExpand) Init(ctx context.Context) error {
 		return err
 	}
 	op.snap = op.src.PagedSnapshot()
-	if op.tc == nil {
-		op.tc = op.src.PagedKernel().RelTraversalCursor()
-	}
 	op.types = op.types[:0]
 	if len(op.cfg.Types) > 0 {
 		ts := op.src.PagedTokens()
@@ -254,6 +254,7 @@ func (op *PagedExpand) Next(out *Row) (bool, error) {
 			return false, err
 		}
 		if !ok {
+			op.release()
 			return false, nil
 		}
 		if op.begin(row) {
@@ -266,6 +267,15 @@ func (op *PagedExpand) Next(out *Row) (bool, error) {
 			op.nullRow(out)
 			return true, nil
 		}
+	}
+}
+
+// release gives the cursor back, with its page buffers. The end of the input does it too,
+// as [PagedNodeScan.release] says.
+func (op *PagedExpand) release() {
+	if op.tc != nil {
+		op.tc.Close()
+		op.tc = nil
 	}
 }
 
@@ -427,9 +437,6 @@ func (op *PagedExpand) Close() error {
 		expandIntoSeekRevCount.Add(op.intoSeeksRev)
 		op.intoSeeksRev = 0
 	}
-	if op.tc != nil {
-		op.tc.Close()
-		op.tc = nil
-	}
+	op.release()
 	return op.input.Close()
 }

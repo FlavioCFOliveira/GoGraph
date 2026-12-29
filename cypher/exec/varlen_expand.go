@@ -243,12 +243,12 @@ type VarLengthExpand struct {
 	//
 	// For PARALLEL edges (a multigraph dst->src pair), the mapping is keyed
 	// on the stable per-edge handle when both CSRs carry handles
-	// ([csr.BuildReverse] keeps one handle per logical edge across both
+	// ([csr.CSR.BuildReverse] keeps one handle per logical edge across both
 	// directions), so the k-th reverse slot pairs with the forward slot of
 	// the SAME physical edge — delete-stable and instance-exact. Without
 	// handles it falls back to a positional-ordinal pairing (the n-th
 	// reverse dst->src slot pairs with the n-th forward src->dst... actually
-	// dst->src slot). The handle path mirrors [Expand.lookupFwdEdgePosByHandle]
+	// dst->src slot). The handle path mirrors [Expand.lookupFwdEdgePos]
 	// (the single-hop #1634 fix); the ordinal fallback mirrors its pre-#1634
 	// behaviour for handle-less snapshots.
 	revToFwd []uint64
@@ -710,9 +710,9 @@ func (op *VarLengthExpand) seedQueue(srcID uint64) error {
 // or to invoke runBFS again to consume the next level.
 //
 // Read/write separation. The current frontier (`op.queue`) is iterated in this
-// call while new extensions are appended to `op.nextQueue`. At the end of the
+// call while new extensions are appended to a second slice. At the end of the
 // call the two slices are swapped, so on the next call `op.queue` carries the
-// new frontier and `op.nextQueue` is reset to length 0 for the level that
+// new frontier and the second slice is reset to length 0 for the level that
 // follows. This split is mandatory: writing into the same backing array that
 // drives the loop would cause already-staged items to be silently overwritten
 // by appends from later iterations (slice-aliasing hazard).

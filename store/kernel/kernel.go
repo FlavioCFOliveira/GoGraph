@@ -20,6 +20,8 @@ var (
 	// ErrInvalidArgument reports a cursor argument outside its domain: an
 	// unknown traversal direction or a nil index.
 	ErrInvalidArgument = errors.New("kernel: invalid argument")
+	// errCursorClosed is the error of a closed cursor.
+	errCursorClosed = fmt.Errorf("%w: cursor is closed", ErrInvalidArgument)
 )
 
 // maxRetainedBytes bounds the scratch memory a pooled cursor keeps: a buffer
@@ -77,7 +79,7 @@ type Config struct {
 // package over the store's record, index and count components.
 //
 // Kernel is immutable after [New] and safe for concurrent use by any number
-// of goroutines; its cursor pools are sync.Pools. Each cursor it hands out is
+// of goroutines; the pools of its cursors' state are sync.Pools. Each cursor it hands out is
 // owned by one goroutine until closed. A Kernel must not be copied.
 type Kernel struct {
 	vis     *record.Visibility
@@ -98,12 +100,12 @@ type Kernel struct {
 	entryBytes int
 	weightCopy bool
 
-	nodePool sync.Pool // *NodeCursor
-	relPool  sync.Pool // *RelCursor
-	travPool sync.Pool // *RelTraversalCursor
-	propPool sync.Pool // *PropertyCursor
-	scanPool sync.Pool // *LabelScanCursor
-	seekPool sync.Pool // *IndexSeekCursor
+	nodePool sync.Pool // *nodeCursor
+	relPool  sync.Pool // *relCursor
+	travPool sync.Pool // *relTraversal
+	propPool sync.Pool // *propertyCursor
+	scanPool sync.Pool // *labelScan
+	seekPool sync.Pool // *indexSeek
 }
 
 // New returns the kernel over cfg. It fails with an error wrapping
@@ -144,12 +146,12 @@ func New(cfg *Config) (*Kernel, error) {
 		entryBytes: cfg.Nodes.EntryBytes(),
 		weightCopy: cfg.Dense.WeightCopy(),
 	}
-	k.nodePool.New = func() any { return &NodeCursor{k: k} }
-	k.relPool.New = func() any { return &RelCursor{k: k} }
-	k.travPool.New = func() any { return newRelTraversalCursor(k) }
-	k.propPool.New = func() any { return &PropertyCursor{k: k} }
-	k.scanPool.New = func() any { return &LabelScanCursor{k: k} }
-	k.seekPool.New = func() any { return &IndexSeekCursor{k: k} }
+	k.nodePool.New = func() any { return &nodeCursor{k: k} }
+	k.relPool.New = func() any { return &relCursor{k: k} }
+	k.travPool.New = func() any { return newRelTraversal(k) }
+	k.propPool.New = func() any { return &propertyCursor{k: k} }
+	k.scanPool.New = func() any { return &labelScan{k: k} }
+	k.seekPool.New = func() any { return &indexSeek{k: k} }
 	return k, nil
 }
 
@@ -172,69 +174,101 @@ func (k *Kernel) WeightCopy() bool { return k.weightCopy }
 // It is a single atomic load: safe for concurrent use, allocation-free.
 func (k *Kernel) NodeIDHighWater() uint64 { return k.nodeIDs.HighWater() }
 
+// RelIDHighWater is [Kernel.NodeIDHighWater] of the relationship ids: the store never held as
+// many relationships at one time.
+func (k *Kernel) RelIDHighWater() uint64 { return k.relIDs.HighWater() }
+
+// The functions that return a cursor are small enough to be inlined, so that a cursor that
+// stays local is not allocated. For that, the functions that take the state from a pool must
+// not be inlined into them.
+
 // NodeCursor returns an unpositioned node cursor from the kernel's pool.
 // The caller owns it until [NodeCursor.Close].
 func (k *Kernel) NodeCursor() *NodeCursor {
-	c, ok := k.nodePool.Get().(*NodeCursor)
+	return &NodeCursor{k.nodeCursor()}
+}
+
+//go:noinline
+func (k *Kernel) nodeCursor() *nodeCursor {
+	c, ok := k.nodePool.Get().(*nodeCursor)
 	if !ok {
-		c = &NodeCursor{k: k}
+		c = &nodeCursor{k: k}
 	}
-	c.live = true
 	return c
 }
 
 // RelCursor returns an unpositioned relationship cursor from the kernel's
 // pool. The caller owns it until [RelCursor.Close].
 func (k *Kernel) RelCursor() *RelCursor {
-	c, ok := k.relPool.Get().(*RelCursor)
+	return &RelCursor{k.relCursor()}
+}
+
+//go:noinline
+func (k *Kernel) relCursor() *relCursor {
+	c, ok := k.relPool.Get().(*relCursor)
 	if !ok {
-		c = &RelCursor{k: k}
+		c = &relCursor{k: k}
 	}
-	c.live = true
 	return c
 }
 
 // RelTraversalCursor returns an unpositioned traversal cursor from the
 // kernel's pool. The caller owns it until [RelTraversalCursor.Close].
 func (k *Kernel) RelTraversalCursor() *RelTraversalCursor {
-	c, ok := k.travPool.Get().(*RelTraversalCursor)
+	return &RelTraversalCursor{k.relTraversal()}
+}
+
+//go:noinline
+func (k *Kernel) relTraversal() *relTraversal {
+	c, ok := k.travPool.Get().(*relTraversal)
 	if !ok {
-		c = newRelTraversalCursor(k)
+		c = newRelTraversal(k)
 	}
-	c.live = true
 	return c
 }
 
 // PropertyCursor returns an unpositioned property cursor from the kernel's
 // pool. The caller owns it until [PropertyCursor.Close].
 func (k *Kernel) PropertyCursor() *PropertyCursor {
-	c, ok := k.propPool.Get().(*PropertyCursor)
+	return &PropertyCursor{k.propertyCursor()}
+}
+
+//go:noinline
+func (k *Kernel) propertyCursor() *propertyCursor {
+	c, ok := k.propPool.Get().(*propertyCursor)
 	if !ok {
-		c = &PropertyCursor{k: k}
+		c = &propertyCursor{k: k}
 	}
-	c.live = true
 	return c
 }
 
 // LabelScanCursor returns an unpositioned token-index scan cursor from the
 // kernel's pool. The caller owns it until [LabelScanCursor.Close].
 func (k *Kernel) LabelScanCursor() *LabelScanCursor {
-	c, ok := k.scanPool.Get().(*LabelScanCursor)
+	return &LabelScanCursor{k.labelScan()}
+}
+
+//go:noinline
+func (k *Kernel) labelScan() *labelScan {
+	c, ok := k.scanPool.Get().(*labelScan)
 	if !ok {
-		c = &LabelScanCursor{k: k}
+		c = &labelScan{k: k}
 	}
-	c.live = true
 	return c
 }
 
 // IndexSeekCursor returns an unpositioned property-index seek cursor from the
 // kernel's pool. The caller owns it until [IndexSeekCursor.Close].
 func (k *Kernel) IndexSeekCursor() *IndexSeekCursor {
-	c, ok := k.seekPool.Get().(*IndexSeekCursor)
+	return &IndexSeekCursor{k.indexSeek()}
+}
+
+//go:noinline
+func (k *Kernel) indexSeek() *indexSeek {
+	c, ok := k.seekPool.Get().(*indexSeek)
 	if !ok {
-		c = &IndexSeekCursor{k: k}
+		c = &indexSeek{k: k}
 	}
-	c.live = true
 	return c
 }
 

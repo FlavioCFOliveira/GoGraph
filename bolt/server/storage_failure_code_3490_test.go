@@ -62,6 +62,7 @@ func TestFailureCode_PagedStorageErrors_3490(t *testing.T) {
 	}{
 		// Fail-stop: tested first (DECISION 4789).
 		{name: "ErrStoreUnavailable", err: store.ErrStoreUnavailable, code: codeDatabaseUnavailable, transient: true},
+		{name: "lpg.ErrClosed", err: lpg.ErrClosed, code: codeDatabaseUnavailable, transient: true},
 		{name: "pager fail-stop over a checksum mismatch", err: fmt.Errorf("%w: %w", pagecache.ErrFailed, corruptPage), code: codeDatabaseUnavailable, transient: true},
 		{name: "undo fail-stop over an I/O failure", err: fmt.Errorf("%w: %w", undo.ErrFailed, store.ErrIOFailure), code: codeDatabaseUnavailable, transient: true},
 		{name: "fail-stop over a WAL durability failure", err: fmt.Errorf("%w: %w", pagecache.ErrFailed, wal.ErrDurabilityFailed), code: codeDatabaseUnavailable, transient: true},
@@ -79,6 +80,7 @@ func TestFailureCode_PagedStorageErrors_3490(t *testing.T) {
 		{name: "ENOSPC classified as disk full", err: pagefile.WrapDiskFull(enospc), code: codeResourceExhaustion, transient: true},
 		{name: "ErrUndoSpace", err: undo.ErrUndoSpace, code: codeResourceExhaustion, transient: true},
 		{name: "mvcc.ErrNoUndoStream", err: mvcc.ErrNoUndoStream, code: codeResourceExhaustion, transient: true},
+		{name: "ErrNoWriteSlot", err: store.ErrNoWriteSlot, code: txQuotaRefusalCode, transient: true},
 		// Transaction undo above its own bound: a client error, not retried
 		// (sprint 382 DECISION 560).
 		{name: "undo.ErrTxUndoLimit", err: undo.ErrTxUndoLimit, code: codeTxOutOfMemory, forwarded: true},

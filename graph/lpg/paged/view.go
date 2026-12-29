@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -19,6 +20,9 @@ import (
 // scanCheckEvery is how many records a counting scan reads between two checks
 // of its ctx and of the view's revocation.
 const scanCheckEvery = 1024
+
+// errTxViewEnded is the error of a read through the view of an ended transaction.
+var errTxViewEnded = fmt.Errorf("%w: %w", ErrTxDone, graph.ErrViewClosed)
 
 // ReadView is a read view of the store-backed graph at one snapshot: a reader
 // pinned in the horizon ([Graph.BeginRead], [Graph.View]) or a write
@@ -59,9 +63,13 @@ func (v *ReadView[N, W]) PagedKernel() *kernel.Kernel { return v.g.c.Kernel }
 // view its start, its txid and its CURRENT statement cid, so a later call in
 // the same statement sees the writes of earlier statements only; for a
 // reader's view its start. A revoked revocable reader records
-// mvcc.ErrSnapshotTooOld as its read failure.
+// mvcc.ErrSnapshotTooOld as its read failure, and the view of an ended transaction
+// [ErrTxDone].
 func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
 	if v.tx != nil {
+		if v.tx.done.Load() {
+			v.PagedReadFailed(errTxViewEnded)
+		}
 		return v.tx.statementSnapshot()
 	}
 	if v.slot >= 0 && !v.closed.Load() && v.g.c.Horizon.Revoked(v.slot) {
@@ -74,7 +82,7 @@ func (v *ReadView[N, W]) PagedSnapshot() mvcc.Snapshot {
 func (v *ReadView[N, W]) PagedTokens() *record.TokenStore { return v.g.c.Tokens }
 
 // PagedCountDeltas returns the transaction's uncommitted count deltas, or nil
-// for a reader's view and a transaction that changed no counter.
+// for a reader's view and a transaction that changed no counter or has ended.
 func (v *ReadView[N, W]) PagedCountDeltas() *count.TxDeltas {
 	if v.tx == nil {
 		return nil
@@ -150,20 +158,29 @@ func (v *ReadView[N, W]) checkRevoked() error {
 // record.Visibility.Resolve applies to the version walk, applied where every
 // read of the view ends. The end of a context, a failed undo store and a closed
 // view, whose slot may have another reader, are reported as they are.
+//
+// A read that ends without an error is checked too: a revoked reader does not find what was
+// deleted since, and the store reports no error for it (rmp #4078).
 func (v *ReadView[N, W]) readErr(err error) error {
-	if err == nil || v.tx != nil || v.closed.Load() ||
+	if err == nil {
+		return v.checkRevoked()
+	}
+	if v.tx != nil || v.closed.Load() ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, undo.ErrFailed) ||
 		!v.g.c.Horizon.SnapshotRevoked(v.snap) {
-		return err
+		return storeerr.Map(err)
 	}
 	return mvcc.ErrSnapshotTooOld
 }
 
 // check returns the error a read through the view starts with: ctx's, the
-// view closed, or a revoked snapshot.
+// view closed, its transaction ended, or a revoked snapshot.
 func (v *ReadView[N, W]) check(ctx context.Context) error {
 	if v.closed.Load() {
 		return graph.ErrViewClosed
+	}
+	if v.tx != nil && v.tx.done.Load() {
+		return errTxViewEnded
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -252,8 +269,8 @@ func nonNegative(n int64) uint64 {
 
 // resolve returns the node id of key at the view's snapshot.
 func (v *ReadView[N, W]) resolve(ctx context.Context, key N) (uint64, bool, error) {
-	var vb record.VisBuffer
-	return v.g.keys.Resolve(ctx, key, v.Snapshot(), &vb)
+	id, ok, err := v.g.nodeIDAt(ctx, v.Snapshot(), key)
+	return uint64(id), ok, err
 }
 
 // HasEdge implements graph.View: whether a relationship from src to dst exists
@@ -280,8 +297,9 @@ func (v *ReadView[N, W]) HasEdge(ctx context.Context, src, dst N) (bool, error) 
 // Neighbours implements graph.View: the out-neighbours of n at the view's
 // snapshot and each connecting relationship's weight, in traversal order
 // (type, then neighbour, then relationship id). Neighbours without a user key
-// are skipped: graph.View addresses nodes by key. A failed read stops the
-// iteration and is reported by [ReadView.Err].
+// are skipped: graph.View addresses nodes by key. A failed read or a revoked
+// snapshot stops the iteration and is reported by [ReadView.Err]; every value
+// is checked before it is handed out, so the caller may stop at any of them.
 func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 	return func(yield func(N, W) bool) {
 		if err := v.check(ctx); err != nil {
@@ -294,6 +312,7 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 			return
 		}
 		if !ok {
+			_ = v.checkRevoked() // recorded for Err: a revoked reader may miss the key (rmp #4078)
 			return
 		}
 		s := v.Snapshot()
@@ -326,11 +345,12 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 				v.PagedReadFailed(err)
 				return
 			}
-			if !yield(key, w) {
+			if v.checkRevoked() != nil || !yield(key, w) {
 				return
 			}
 		}
-		if err := cur.Err(); err != nil {
+		// The end is reported only when the reader is not revoked, as in [ReadView.Nodes].
+		if err := v.readErr(cur.Err()); err != nil {
 			v.PagedReadFailed(err)
 		}
 	}
@@ -340,7 +360,8 @@ func (v *ReadView[N, W]) Neighbours(ctx context.Context, n N) iter.Seq2[N, W] {
 // user key, with its node id, in ascending id order (one node scan). Nodes
 // without a user key are skipped, as [ReadView.Neighbours] skips them. A
 // failed read, the cancellation of ctx or a revoked snapshot stops the
-// iteration and is reported by [ReadView.Err].
+// iteration and is reported by [ReadView.Err]; every value is checked before it
+// is handed out, so the caller may stop at any of them.
 func (v *ReadView[N, W]) Nodes(ctx context.Context) iter.Seq2[graph.NodeID, N] {
 	return func(yield func(graph.NodeID, N) bool) {
 		if err := v.check(ctx); err != nil {
@@ -366,7 +387,7 @@ func (v *ReadView[N, W]) Nodes(ctx context.Context) iter.Seq2[graph.NodeID, N] {
 			if !keyed {
 				continue
 			}
-			if !yield(graph.NodeID(id), key) {
+			if v.checkRevoked() != nil || !yield(graph.NodeID(id), key) {
 				return
 			}
 		}

@@ -289,88 +289,23 @@ func astPathPatternVars(pp *ast.PathPattern) []string {
 }
 
 // referencedVars returns the distinct variables from known (the set of pattern
-// variables) that appear anywhere in expr. Only pattern variables matter for
-// the connectedness check, so the walk filters by membership in known. The walk
-// covers every AST expression node so a predicate buried inside a function call,
-// CASE, comprehension, or subscript still connects its components.
+// variables) that e reads. Only pattern variables matter for the connectedness
+// check, so the walk filters by membership in known. A pattern and the body of a
+// subquery do not connect the components they name, which can only yield an extra
+// advisory. It must not decide on a plan for that reason; [classifySide] does.
 func referencedVars(e ast.Expression, known map[string]struct{}) []string {
 	seen := make(map[string]struct{}, 4)
 	var out []string
-	var walk func(ast.Expression)
-	add := func(name string) {
-		if _, ok := known[name]; !ok {
-			return
+	for n := range ast.WalkRow(e) {
+		v, ok := n.(*ast.Variable)
+		if !ok {
+			continue
 		}
-		if _, dup := seen[name]; dup {
-			return
-		}
-		seen[name] = struct{}{}
-		out = append(out, name)
-	}
-	walk = func(e ast.Expression) {
-		switch n := e.(type) {
-		case nil:
-			return
-		case *ast.Variable:
-			add(n.Name)
-		case *ast.Property:
-			walk(n.Receiver)
-		case *ast.FunctionInvocation:
-			for _, a := range n.Args {
-				walk(a)
-			}
-		case *ast.BinaryOp:
-			walk(n.Left)
-			walk(n.Right)
-		case *ast.UnaryOp:
-			walk(n.Operand)
-		case *ast.LabelPredicate:
-			walk(n.Receiver)
-		case *ast.CaseExpression:
-			walk(n.Subject)
-			for _, alt := range n.Alternatives {
-				if alt != nil {
-					walk(alt.Condition)
-					walk(alt.Consequent)
-				}
-			}
-			walk(n.ElseExpr)
-		case *ast.ListComprehension:
-			walk(n.Source)
-			walk(n.Predicate)
-			walk(n.Projection)
-		case *ast.PatternComprehension:
-			walk(n.Predicate)
-			walk(n.Projection)
-		case *ast.MapProjection:
-			walk(n.Subject)
-			for _, it := range n.Items {
-				if it != nil {
-					walk(it.Value)
-				}
-			}
-		case *ast.SubscriptExpr:
-			walk(n.Expr)
-			walk(n.Index)
-		case *ast.SliceExpr:
-			walk(n.Expr)
-			walk(n.From)
-			walk(n.To)
-		case *ast.ReduceExpr:
-			walk(n.Init)
-			walk(n.Source)
-			walk(n.Projection)
-		case *ast.ExistsSubquery, *ast.CountSubquery, *ast.CollectSubquery:
-			// A subquery introduces its own pattern scope; it does not connect
-			// outer pattern components for the purpose of the cross-product
-			// warning. Leaving it unwalked can only yield an extra advisory, not
-			// a wrong result.
-		default:
-			// Unknown/extending node types contribute no connection; a missed
-			// connection only yields an extra advisory notification, never a
-			// wrong result.
+		_, isKnown := known[v.Name]
+		if _, dup := seen[v.Name]; isKnown && !dup {
+			seen[v.Name] = struct{}{}
+			out = append(out, v.Name)
 		}
 	}
-	walk(e)
 	return out
 }

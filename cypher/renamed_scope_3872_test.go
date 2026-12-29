@@ -1,10 +1,15 @@
 package cypher_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+)
 
 // `WITH p AS c` ends the scope of p, so a subquery of a later clause that names p
 // matches afresh (rmp #3872).
 func TestRenamedNameIsUnboundInSubquery_3872(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH p = () WITH p AS c WITH COUNT { MATCH (p) } AS p RETURN sum(p)", want: "4"},
 		{query: "MATCH p = () WITH p AS c RETURN DISTINCT COUNT { MATCH (p) } AS p", want: "2"},

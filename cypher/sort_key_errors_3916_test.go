@@ -45,7 +45,7 @@ func evalErrorOf(t *testing.T, eng *cypher.Engine, stmt string) (msg string, row
 // TestSortKeyErrors_3916 crosses keys that fail for one of the rows, or for all, with the
 // clauses that sort.
 func TestSortKeyErrors_3916(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	keys := []struct{ source, key string }{ // the source gives rows of x
 		{"UNWIND [2, 1, 3] AS x", "1 / (x - 1)"},
 		{"UNWIND [1] AS x", "x % 0"},
@@ -138,7 +138,7 @@ func TestSortKeyErrors_3916(t *testing.T) {
 // TestSortKeyErrorsOfManyRows_3916 places the failing row before and after the point where
 // a bounded sort starts to drop rows.
 func TestSortKeyErrorsOfManyRows_3916(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	for _, failing := range []string{"0", "7", "299"} {
 		for _, tail := range []string{"", " LIMIT 0", " LIMIT 1", " LIMIT 3", " SKIP 2 LIMIT 3", " LIMIT 200", " LIMIT 1000"} {
@@ -155,7 +155,7 @@ func TestSortKeyErrorsOfManyRows_3916(t *testing.T) {
 // TestSortKeysThatAreNull_3916 pins the keys that are null without an error: they sort
 // last, and first in a descending order.
 func TestSortKeysThatAreNull_3916(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, sortErrorSetup)
 	for _, c := range [][2]string{
 		{"UNWIND [{i: 1}, {i: 2, k: 1}] AS x RETURN x.i AS i ORDER BY x.k", "[2 1]"},
@@ -177,7 +177,7 @@ func TestSortKeysThatAreNull_3916(t *testing.T) {
 // TestPercentileArgumentError_3916: the constant argument of a percentile fails as any
 // expression, and a value that is no number is an error; each was taken for 0.5.
 func TestPercentileArgumentError_3916(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := deletedRelEngine(t, "")
 	for _, fn := range []string{"percentileCont", "percentileDisc"} {
 		for _, c := range [][2]string{
@@ -185,7 +185,7 @@ func TestPercentileArgumentError_3916(t *testing.T) {
 			{"(x, null)", "InvalidArgumentType"},
 			{"(x, 'a')", "InvalidArgumentType"},
 			{"(x, true)", "InvalidArgumentType"},
-			{"(x)", "InvalidArgumentType"},
+			{"(x)", "InvalidNumberOfArguments"},
 			{"(x, 2)", "NumberOutOfRange"},
 		} {
 			stmt := "UNWIND [1, 2] AS x RETURN " + fn + c[0] + " AS p"

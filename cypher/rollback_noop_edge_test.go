@@ -37,6 +37,7 @@ func edgeCount(t *testing.T, eng *cypher.Engine) int64 {
 // deduplicates), so the re-CREATE succeeds and its undo inverse names the new
 // instance only.
 func TestRollback_ParallelEdgeCreate_PreservesExistingEdge(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()
@@ -97,6 +98,7 @@ func TestRollback_ParallelEdgeCreate_Committed(t *testing.T) {
 // edge on the same pair. Both are genuine additions, and rollback unwinds both,
 // so the graph returns to exactly its pre-transaction state.
 func TestRollback_SameTxParallelEdges_RollBackToEmpty(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	ctx := context.Background()

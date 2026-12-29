@@ -12,7 +12,7 @@ import (
 // This file proves, over the in-memory [Disk], that a segmented WAL writer
 // built via wal.OpenFS reclaims log space by unlinking whole segments: the
 // control-file write, the segment rollover and the unlink all route through
-// [simWALFS], so the reclaimed state is durable in the in-memory image and
+// the disk, so the reclaimed state is durable in the in-memory image and
 // survives a crash (docs/design-wal-v2.md §2.4, rmp #2195).
 
 // TestWAL_OpenFS_ReclaimSegmentsOverSimDisk appends three frames, durably syncs
@@ -114,7 +114,7 @@ func TestWAL_OpenWith_ReclaimUnsupported(t *testing.T) {
 		t.Fatalf("wal.OpenWith: %v", err)
 	}
 	defer func() { _ = w.Close() }()
-	if err := w.MarkCheckpoint(0); !errors.Is(err, wal.ErrSegmentsUnsupported) {
+	if err := w.MarkCheckpoint(0, 0); !errors.Is(err, wal.ErrSegmentsUnsupported) {
 		t.Fatalf("OpenWith MarkCheckpoint err = %v, want ErrSegmentsUnsupported", err)
 	}
 	if _, err := w.ReclaimSegments(); !errors.Is(err, wal.ErrSegmentsUnsupported) {

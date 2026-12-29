@@ -29,6 +29,10 @@ func (g *Graph[N, W]) SetEdgeProperty(src, dst N, key string, value PropertyValu
 // relationship in traversal order winning a key. A transaction reads its own
 // writes through [Graph.WriterViewOf].
 //
+// Which of them is the later one is fixed within a snapshot, and is not the order of their
+// creation: v0.19.0 gave the value of the newest one. Where the values can differ, read one
+// relationship with [Graph.EdgePropertyByHandle].
+//
 // It is lossy: a storage failure reads as not set (see the package
 // documentation). [Graph.EdgePropertyCtx] returns the failure.
 func (g *Graph[N, W]) GetEdgeProperty(src, dst N, key string) (PropertyValue, bool) {
@@ -90,7 +94,8 @@ func (g *Graph[N, W]) DelEdgeProperty(src, dst N, key string) error {
 // EdgeProperties returns the properties of the directed edge (src, dst) at the
 // newest committed state; nil when it has none or does not exist. When several
 // relationships connect the pair, the result is the union of their properties,
-// a later relationship in traversal order winning a key. A transaction reads
+// a later relationship in traversal order winning a key: see
+// [Graph.GetEdgeProperty] for that order. A transaction reads
 // its own writes through [Graph.WriterViewOf].
 //
 // It is lossy: a storage failure reads as nil (see the package documentation).
@@ -115,6 +120,8 @@ func (g *Graph[N, W]) EdgePropertiesAsOf(src, dst N, snap *Snapshot) map[string]
 // callers that already hold both ids.
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) EdgePropertiesByID(srcID, dstID graph.NodeID) map[string]PropertyValue {
 
 	return g.bEdgePropsByID(nil, nil, srcID, dstID)
@@ -125,6 +132,8 @@ func (g *Graph[N, W]) EdgePropertiesByID(srcID, dstID graph.NodeID) map[string]P
 // reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure reads as nil.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) EdgePropertiesByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot) map[string]PropertyValue {
 
 	return g.bEdgePropsByID(snap, nil, srcID, dstID)
@@ -158,6 +167,8 @@ func (g *Graph[N, W]) ForEachEdgePropertyAsOf(src, dst N, snap *Snapshot, visit 
 // id: visit is called once per property of [Graph.EdgePropertiesByID]'s result.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachEdgePropertyByID(srcID, dstID graph.NodeID, visit func(name string, pv PropertyValue)) {
 
 	bVisitProps(g.bEdgePropsByID(nil, nil, srcID, dstID), visit)
@@ -168,6 +179,8 @@ func (g *Graph[N, W]) ForEachEdgePropertyByID(srcID, dstID graph.NodeID, visit f
 // snap reads the newest committed state.
 //
 // Safe for concurrent use. It is lossy: a storage failure visits nothing.
+//
+// The ids are valid only while their nodes exist: see [Graph.NodeLabelsByID].
 func (g *Graph[N, W]) ForEachEdgePropertyByIDAsOf(srcID, dstID graph.NodeID, snap *Snapshot, visit func(name string, pv PropertyValue)) {
 
 	bVisitProps(g.bEdgePropsByID(snap, nil, srcID, dstID), visit)

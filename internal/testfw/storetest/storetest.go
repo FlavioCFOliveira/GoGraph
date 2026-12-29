@@ -1,7 +1,6 @@
 package storetest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,12 +11,12 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/model"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
-	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -62,9 +61,9 @@ const (
 	// CrashHost is a power loss: unsynced data and directory entries are lost
 	// (simdisk.Disk.CrashHost). simdisk only.
 	CrashHost
-	// CrashHostTorn is a power loss during which chosen 512-byte sectors of
-	// unsynced in-place page overwrites reached the disk
-	// (simdisk.Disk.CrashHostTorn). simdisk only.
+	// CrashHostTorn is a power loss during which any part of the unsynced
+	// 512-byte sectors reached the disk, those of growing files included
+	// (simdisk.Disk.CrashHostSectors). simdisk only.
 	CrashHostTorn
 )
 
@@ -268,6 +267,14 @@ func (s *Store[N, W]) draw() {
 		fc.DisableFsync = true
 	}
 	parent := env.TempDir()
+	if s.backend == BackendSim {
+		// The engine syncs the directory that a path really leads to (claimdir.RealDir). The
+		// simulated disk knows no symbolic link and would take the two for different
+		// directories: below /var of macOS a host crash then lost the name of the whole store.
+		if path, err := filepath.EvalSymlinks(parent); err == nil {
+			parent = path
+		}
+	}
 	s.dir = filepath.Join(parent, "store")
 	if s.backend == BackendSim {
 		s.disk = simdisk.NewDisk(r.Uint64(), 0)
@@ -517,38 +524,18 @@ func (s *Store[N, W]) Crash(kind CrashKind) {
 	s.violReported = len(s.ctl.Violations())
 }
 
-// crashTorn crashes the host keeping, for a random half of the data pages
-// whose live image differs from their durable image, a random proper prefix of
-// their sectors.
+// crashTorn crashes the host while the write-back of everything unsynced was in flight:
+// any of the changed sectors may be on the disk, in any file, and a file that grew may have
+// its old size or the new one, a log segment also one between. It is the worst that the device assumptions of the storage
+// format (§14.8, A1 to A4) allow.
 func (s *Store[N, W]) crashTorn() {
-	const sector = 512
 	r := s.env.Rand()
-	snap := s.disk.Snapshot()
-	pages := filepath.Join(s.dir, pagefile.PagesDir) + string(filepath.Separator)
-	var runs []simdisk.SectorRun
-	for _, p := range sortedKeys(snap) {
-		if !strings.HasPrefix(p, pages) {
-			continue
-		}
-		durable, err := s.disk.DurableImage(p)
-		if err != nil {
-			continue // a file with no durable image has no in-place overwrite
-		}
-		live := snap[p]
-		n := min(len(live), len(durable)) / pagefile.PageSize
-		for pg := range n {
-			off := pg * pagefile.PageSize
-			if bytes.Equal(live[off:off+pagefile.PageSize], durable[off:off+pagefile.PageSize]) || r.IntN(2) == 0 {
-				continue
-			}
-			runs = append(runs, simdisk.SectorRun{Path: p, Off: int64(off), Sectors: 1 + r.IntN(pagefile.PageSize/sector-1)})
-		}
-	}
-	s.env.AddNote(fmt.Sprintf("storetest.tornruns=%d", len(runs)))
-	if err := s.disk.CrashHostTorn(runs...); err != nil {
-		s.t.Logf("storetest: torn crash refused (%v): crashing the host whole", err)
-		s.disk.CrashHost()
-	}
+	share := r.IntN(5) // of the sectors that are kept, in quarters
+	s.disk.CrashHostSectors(
+		func(string, int64) bool { return r.IntN(4) < share },
+		func(string) bool { return r.IntN(2) == 0 },
+	)
+	s.env.AddNote(fmt.Sprintf("storetest.tornsectors=%d", s.disk.LastCrashTornSectors()))
 }
 
 // closeCrashed closes an incarnation whose I/O a crash killed: an error is

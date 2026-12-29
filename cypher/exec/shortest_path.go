@@ -88,13 +88,16 @@ package exec
 
 import (
 	"context"
+	"math"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 )
 
-// shortestNoMaxHops is the sentinel MaxHops value meaning "no upper bound".
-const shortestNoMaxHops = 0
+// shortestNoMaxHops is the maxHops of a pattern without an upper bound, the one the plan
+// has too (ir.ShortestPath.MaxDepth). It is no 0, which is a bound: `[*0..0]` and `[*..0]`
+// (rmp #4113).
+const shortestNoMaxHops = math.MaxInt
 
 // spPredEntry records one predecessor edge during BFS. rawPos is the position
 // within the expansion's own CSR (forward CSR for a forward expansion, reverse
@@ -284,7 +287,7 @@ func (op *ShortestPath) WithTypeFilter(edgeType string) *ShortestPath {
 
 // WithHopBounds sets the accepted path-length window. minHops is the minimum
 // length (a zero-length src==dst path is reported only when minHops == 0);
-// maxHops caps the BFS depth ([shortestNoMaxHops] == 0 means unbounded). It
+// maxHops caps the BFS depth (math.MaxInt means unbounded, 0 no relationship at all). It
 // returns op for chaining.
 func (op *ShortestPath) WithHopBounds(minHops, maxHops int) *ShortestPath {
 	op.minHops = minHops
@@ -364,7 +367,7 @@ func (op *ShortestPath) Init(ctx context.Context) error {
 	// slots to resolve each one's forward position first, which is either slow
 	// (O(deg) per slot) or, where the mapping is unknown, permissive — and
 	// permissive is how a typed shortestPath came to route over an excluded edge
-	// (#2236, obstacle 2). [revTypeAdmitSet] answered that by building a
+	// (#2236, obstacle 2). An earlier version answered that by building a
 	// reverse-position bitset per query, O(V+E) each time and once per type set.
 	//
 	// The type COLUMN carries the reverse answer already, built once per CSR pair
@@ -680,6 +683,9 @@ func testPathCandidate(pred func(Row) (bool, error), inputRow Row, cand expr.Lis
 //     1978 branch-collision algorithm is used instead (see
 //     [ShortestPath.bfsShortestCycleBranch]).
 func (op *ShortestPath) bfsShortestCycle(src uint64) (expr.Value, bool, error) {
+	if op.maxHops < 1 {
+		return expr.Null, false, nil // a cycle has a relationship
+	}
 	if op.dir == DirBoth {
 		return op.bfsShortestCycleBranch(src)
 	}
@@ -727,6 +733,9 @@ func (op *ShortestPath) bfsShortestCycleForward(src uint64) (expr.Value, bool, e
 					continue
 				}
 				neighbour := uint64(edges[pos])
+				if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
+					continue // outside the subgraph the element predicates admit
+				}
 				if neighbour == src {
 					// Closing edge back to src. The first edge-simple closing
 					// edge found at this (minimum) BFS level wins.
@@ -902,6 +911,9 @@ func (op *ShortestPath) branchArcs(node uint64, seen map[uint64]struct{}) []scan
 				continue
 			}
 			seen[h] = struct{}{}
+			if op.elem != nil && !op.admitArc(node, uint64(edges[pos]), pos, isFwd) {
+				continue // outside the subgraph the element predicates admit
+			}
 			fwdPos, reversed := op.resolveFwdPos(spPredEntry{rawPos: pos, fwd: isFwd})
 			out = append(out, scanArc{
 				neighbour: uint64(edges[pos]),
@@ -1507,8 +1519,8 @@ func (op *AllShortestPaths) WithTypeFilter(edgeType string) *AllShortestPaths {
 	return op
 }
 
-// WithHopBounds sets the accepted path-length window. It returns op for
-// chaining.
+// WithHopBounds sets the accepted path-length window; see
+// [ShortestPath.WithHopBounds]. It returns op for chaining.
 func (op *AllShortestPaths) WithHopBounds(minHops, maxHops int) *AllShortestPaths {
 	op.minHops = minHops
 	op.maxHops = maxHops
@@ -1961,6 +1973,9 @@ func (op *AllShortestPaths) reconstructAll(preds map[uint64][]aspPredEntry, src,
 // reuses the same physical edge, but is coded generally so the edge-simplicity
 // invariant is explicit.
 func (op *AllShortestPaths) bfsAllShortestCycle(src uint64) ([]expr.ListValue, error) {
+	if op.maxHops < 1 {
+		return nil, nil // a cycle has a relationship
+	}
 	// preds[node] = all predecessor entries reaching node at its shortest BFS
 	// distance from src (src excluded). dist[node] = that shortest distance.
 	preds := make(map[uint64][]aspPredEntry)
@@ -1984,6 +1999,9 @@ func (op *AllShortestPaths) bfsAllShortestCycle(src uint64) ([]expr.ListValue, e
 					continue
 				}
 				neighbour := uint64(edges[pos])
+				if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
+					continue // outside the subgraph the element predicates admit
+				}
 				if neighbour == src {
 					// Closing edge back to src. Record every such edge found at
 					// the minimum closing level (later levels are longer cycles
@@ -2133,6 +2151,9 @@ func (op *AllShortestPaths) branchArcs(node uint64, seen map[uint64]struct{}) []
 				continue
 			}
 			seen[h] = struct{}{}
+			if op.elem != nil && !op.admitArc(node, uint64(edges[pos]), pos, isFwd) {
+				continue // outside the subgraph the element predicates admit
+			}
 			fwdPos, reversed := op.resolveFwdPos(aspPredEntry{rawPos: pos, fwd: isFwd})
 			out = append(out, scanArc{neighbour: uint64(edges[pos]), handle: h, fwdPos: fwdPos, reversed: reversed})
 		}

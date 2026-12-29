@@ -14,6 +14,7 @@ import (
 )
 
 func TestAggregationInWhereMessage_1806(t *testing.T) {
+	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	eng := cypher.NewEngine(g)
 	_, err := eng.Run(context.Background(), `MATCH (n) WHERE count(n) > 1 RETURN n`, nil)

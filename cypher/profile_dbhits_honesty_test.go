@@ -774,7 +774,8 @@ func profiledShortest(t *testing.T, eng *cypher.Engine, operator, q string) (row
 //
 // The two-sided search on this fixture expands the forward frontier once — node
 // A's whole out-run, `fan` slots — and then the backward frontier once — B's
-// incoming run, 1 slot — and meets. So the figure is fan + 1, for exactly ONE
+// incoming run, 1 slot — and meets at a mid, whose out-run, 1 slot, it reads for the
+// second half of the path (rmp #4019). So the figure is fan + 2, for exactly ONE
 // emitted row whatever fan is.
 //
 // The control arm is the second fan. Between the arms the graph gains a known
@@ -795,12 +796,12 @@ func TestProfileDbHits_ShortestPathCountsItsBFSFrontier(t *testing.T) {
 		t.Fatalf("the operator emitted %d and %d rows; the gate needs exactly one in "+
 			"both arms for the row-derived figure to be refutable", rowsS, rowsL)
 	}
-	if want := int64(small + 1); hitsS != want {
+	if want := int64(small + 2); hitsS != want {
 		t.Errorf("fan=%d: dbhits=%d, want %d — node A's out-run of %d slots plus B's "+
-			"in-run of 1, which is every slot the two-sided BFS enumerated",
+			"in-run of 1 and the mid's out-run of 1, which is every slot the two-sided BFS enumerated",
 			small, hitsS, want, small)
 	}
-	if want := int64(large + 1); hitsL != want {
+	if want := int64(large + 2); hitsL != want {
 		t.Errorf("fan=%d: dbhits=%d, want %d", large, hitsL, want)
 	}
 	if got, want := hitsL-hitsS, int64(large-small); got != want {
@@ -840,13 +841,13 @@ func TestProfileDbHits_ShortestPathTypedSearchChargesOnlyItsTypeGroup(t *testing
 	if untypedRows != 1 || typedRows != 1 {
 		t.Fatalf("rows were %d and %d, want 1 in both arms", untypedRows, typedRows)
 	}
-	if want := int64(fan + decoys + 1); untypedHits != want {
+	if want := int64(fan + decoys + 2); untypedHits != want {
 		t.Errorf("untyped=%d, want %d: A's whole run of %d :E plus %d :O slots, and the "+
-			"one slot into B", untypedHits, want, fan, decoys)
+			"one slot into B, and the mid's one slot read again for the path", untypedHits, want, fan, decoys)
 	}
-	if want := int64(fan + 1); typedHits != want {
+	if want := int64(fan + 2); typedHits != want {
 		t.Errorf("typed=%d, want %d: the paged adjacency is grouped by relationship "+
-			"type, so the :E search reads A's %d-slot :E group and B's one slot and "+
+			"type, so the :E search reads A's %d-slot :E group, B's one slot and the mid's, and "+
 			"never opens the %d-slot :O group. Charging the :O slots would report "+
 			"reads that did not happen (rmp #3564).", typedHits, want, fan, decoys)
 	}
@@ -917,9 +918,14 @@ func TestProfileDbHits_ShortestPathReportsItsWholeLifetimeUnderApply(t *testing.
 	t.Parallel()
 
 	const fan = 10
-	for _, op := range []struct{ name, fn string }{
-		{"PagedShortestPath", "shortestPath"},
-		{"PagedAllShortestPaths", "allShortestPaths"},
+	for _, op := range []struct {
+		name, fn string
+		want     int64
+	}{
+		// A's fan slots, then B's one incoming slot, which meets the fan, then the slot
+		// of the mid read again for the path (rmp #4019).
+		{"PagedShortestPath", "shortestPath", fan + 2},
+		{"PagedAllShortestPaths", "allShortestPaths", fan + 1},
 	} {
 		t.Run(op.name, func(t *testing.T) {
 			t.Parallel()
@@ -936,8 +942,8 @@ func TestProfileDbHits_ShortestPathReportsItsWholeLifetimeUnderApply(t *testing.
 				}
 				if k == 1 {
 					base = hits
-					if want := int64(fan + 1); base != want {
-						t.Fatalf("k=1: dbhits=%d, want %d", base, want)
+					if base != op.want {
+						t.Fatalf("k=1: dbhits=%d, want %d", base, op.want)
 					}
 					continue
 				}

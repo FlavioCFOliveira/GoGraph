@@ -41,6 +41,7 @@ func f2Stat(t *testing.T, e *Engine, label, prop string) *stats.Stats[expr.Value
 }
 
 func TestF2PagedPropertyWritesFeedStatisticsStaleness(t *testing.T) {
+	t.Parallel()
 	e := NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() { _ = e.Close() })
 	f2Write(t, e, `UNWIND range(1, 40) AS i CREATE (:F2P {k: i, age: i})`)

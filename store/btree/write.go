@@ -316,13 +316,28 @@ func (t *Tree) commitLeaf(pe *pageEdit, lg Logger) error {
 		abandonFill(lg)
 		return err
 	}
+	return e.logLeaf(pe, ch, lg)
+}
+
+// logLeaf publishes the change ch of the latched leaf pe and logs it through
+// lg. When the record was not logged — lg failed, or panicked before it — the
+// leaf gets its old content back, so the frame holds what the log describes. The
+// page LSN tells after a panic: the record's append is what changes it.
+func (e *env) logLeaf(pe *pageEdit, ch pagecache.PageChange, lg Logger) error {
 	e.logger.BeginChange(pe.r.f)
 	pe.publish()
-	if err := lg.LogLeaf(ch); err != nil {
+	returned := false
+	defer func() {
+		if !returned && pe.r.load(wLSN) == le.Uint64(pe.orig[8*wLSN:]) {
+			pe.restore()
+		}
+	}()
+	err := lg.LogLeaf(ch)
+	returned = true
+	if err != nil {
 		pe.restore()
-		return err
 	}
-	return nil
+	return err
 }
 
 // abandon releases a leaf without logging.
@@ -385,43 +400,49 @@ func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
 	buf := t.env.getBuf()
 	defer t.env.putBuf(buf)
 	ent := t.encodeLeaf(buf[:0], e)
+	// The leaf held between two steps: released on every return, and when a
+	// method of ctx or a hook of lg panics.
+	var pe *pageEdit
+	defer func() {
+		if pe != nil {
+			t.abandon(pe)
+		}
+	}()
 	for {
-		pe, err := t.lockLeaf(ctx, e.Key)
+		leaf, err := t.lockLeaf(ctx, e.Key)
 		if err != nil {
 			return err
 		}
+		pe = leaf
 		n := pe.node()
 		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
 		if !ok {
-			t.abandon(pe)
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
 		if found {
-			t.abandon(pe)
 			return ErrKeyExists
 		}
 		fits, err := fitsInsert(pe, &n, len(ent))
 		if err != nil {
-			t.abandon(pe)
 			return corrupt(t.env.kind, pe.r.page, err.Error())
 		}
 		if !fits {
 			t.abandon(pe)
+			pe = nil
 			if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
 				return err
 			}
 			continue
 		}
 		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
-			t.abandon(pe)
 			return err
 		}
 		if err := insertAt(pe, &n, idx, ent); err != nil {
 			abandonFill(lg)
-			t.abandon(pe)
 			return err
 		}
-		return t.commitLeaf(pe, lg)
+		pe = nil // commitLeaf releases it
+		return t.commitLeaf(leaf, lg)
 	}
 }
 
@@ -435,36 +456,41 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 	buf := t.env.getBuf()
 	defer t.env.putBuf(buf)
 	ent := t.encodeLeaf(buf[:0], e)
+	// The leaf held between two steps: released on every return, and when a
+	// method of ctx or a hook of lg panics.
+	var pe *pageEdit
+	defer func() {
+		if pe != nil {
+			t.abandon(pe)
+		}
+	}()
 	for {
-		pe, err := t.lockLeaf(ctx, e.Key)
+		leaf, err := t.lockLeaf(ctx, e.Key)
 		if err != nil {
 			return err
 		}
+		pe = leaf
 		n := pe.node()
 		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
 		if !ok {
-			t.abandon(pe)
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
 		if !found {
-			t.abandon(pe)
 			return ErrKeyNotFound
 		}
 		if n.layout == LayoutFixed {
 			if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
-				t.abandon(pe)
 				return err
 			}
 			if err := pe.fixedPut(idx, int(t.desc.KeyWidth), ent[t.desc.KeyWidth:]); err != nil {
 				abandonFill(lg)
-				t.abandon(pe)
 				return err
 			}
-			return t.commitLeaf(pe, lg)
+			pe = nil // commitLeaf releases it
+			return t.commitLeaf(leaf, lg)
 		}
 		off, klen, vlen, _, ok := imgSlotted(&pe.img, &n, idx)
 		if !ok {
-			t.abandon(pe)
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
 		_ = off
@@ -472,11 +498,11 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 		if len(ent) != old {
 			live, err := slottedLive(&pe.img, int(n.count), int(n.upper))
 			if err != nil {
-				t.abandon(pe)
 				return corrupt(t.env.kind, pe.r.page, err.Error())
 			}
 			if pad8(HeaderBytes+2*int(n.count)) > PageSize-(live-old)-len(ent) {
 				t.abandon(pe)
+				pe = nil
 				if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
 					return err
 				}
@@ -484,15 +510,14 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 			}
 		}
 		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
-			t.abandon(pe)
 			return err
 		}
 		if err := pe.slotReplace(idx, ent); err != nil {
 			abandonFill(lg)
-			t.abandon(pe)
 			return err
 		}
-		return t.commitLeaf(pe, lg)
+		pe = nil // commitLeaf releases it
+		return t.commitLeaf(leaf, lg)
 	}
 }
 
@@ -533,18 +558,22 @@ func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, u
 	if gate != nil {
 		defer gate.leave()
 	}
-	pe, err := t.lockLeaf(ctx, key)
+	leaf, err := t.lockLeaf(ctx, key)
 	if err != nil {
 		return false, false, err
 	}
+	pe := leaf
+	defer func() {
+		if pe != nil {
+			t.abandon(pe)
+		}
+	}()
 	n := pe.node()
 	idx, found, ok := t.imgSearch(&pe.img, &n, key, false)
 	if !ok {
-		t.abandon(pe)
 		return false, false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 	}
 	if !found {
-		t.abandon(pe)
 		return false, false, nil
 	}
 	if n.layout == LayoutFixed {
@@ -553,13 +582,13 @@ func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, u
 		err = pe.slotDelete(idx)
 	}
 	if err != nil {
-		t.abandon(pe)
 		return false, false, err
 	}
 	after := pe.node()
 	u, uerr := used(pe, &after)
 	root := after.isRoot()
-	if err := t.commitLeaf(pe, lg); err != nil {
+	pe = nil // commitLeaf releases it
+	if err := t.commitLeaf(leaf, lg); err != nil {
 		return false, false, err
 	}
 	return true, uerr == nil && !root && underfull(u), nil
@@ -703,13 +732,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 		abandonFill(lg)
 		return 0, err
 	}
-	env.logger.BeginChange(target.r.f)
-	target.publish()
-	if err := lg.LogLeaf(ch); err != nil {
-		target.restore()
-		return 0, err
-	}
-	return 0, nil
+	return 0, env.logLeaf(target, ch, lg)
 }
 
 // abandonIfHeld releases pe if it still holds its latch.

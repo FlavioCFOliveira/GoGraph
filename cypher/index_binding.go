@@ -338,13 +338,6 @@ func (r *indexDefRegistry) names() []string {
 	return out
 }
 
-// recordIndexDef records a user node index definition in the engine registry.
-// Callers hold the engine's schema serialisation. The numeric companion and
-// UNIQUE backing index are NOT recorded through this method.
-func (e *Engine) recordIndexDef(name string, hash bool, label, property string) {
-	e.indexDefReg.record(name, indexDefEntry{hash: hash, label: label, property: property})
-}
-
 // forgetIndexDef drops a user index definition from the engine registry.
 // Callers hold the engine's schema serialisation.
 func (e *Engine) forgetIndexDef(name string) {

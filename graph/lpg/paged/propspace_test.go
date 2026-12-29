@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,7 +19,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
-	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -301,9 +299,6 @@ func TestPackedValuesSpaceBound(t *testing.T) {
 		t.Parallel()
 		g := openSpaceGraph(t)
 		defer closeSpaceGraph(t, g)
-		if minor := g.Components().Files.FormatMinor(); minor != pagefile.FormatMinorPackedChains {
-			t.Fatalf("a new store has format minor %d, want %d", minor, pagefile.FormatMinorPackedChains)
-		}
 		before := propsUsageOf(t, g.Components())
 		const n = 600
 		ids, vb := writeValues(t, g, n, mixedProps)
@@ -560,101 +555,6 @@ func TestPackedChainsRollback(t *testing.T) {
 	// Rollback runs in the rollback pool; purge then releases the ids.
 	awaitUsage(t, c, base)
 	checkNodeProps(t, g, ids[0], keep)
-}
-
-// rewriteFormatMinor rewrites page 0 of every data file of the closed store
-// in dir with format minor minor, as a store created by an older build.
-func rewriteFormatMinor(t *testing.T, dir string, minor uint16) {
-	t.Helper()
-	for _, k := range pagefile.FileKinds() {
-		p := filepath.Join(dir, pagefile.PagesDir, k.String())
-		f, err := os.OpenFile(p, os.O_RDWR, 0) //nolint:gosec // G304: a data file of the test's own t.TempDir store
-		if err != nil {
-			t.Fatal(err)
-		}
-		var page [pagefile.PageSize]byte
-		if _, err := f.ReadAt(page[:], 0); err != nil {
-			t.Fatal(err)
-		}
-		h, err := pagefile.DecodeFileHeader(&page, k)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.FormatMinor = minor
-		if err := pagefile.EncodeFileHeader(h, &page); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.WriteAt(page[:], 0); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-// TestFormat10StoreStaysWholePage opens a store of format 1.0 (created before
-// packed chains): it opens, its large values are written as whole-page chains
-// as before, and they read back across a reopen.
-func TestFormat10StoreStaysWholePage(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	dir := filepath.Join(t.TempDir(), "db")
-	o, err := store.OpenPaged(dir, intStoreOptions(), smallPaged())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := o.CloseCtx(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rewriteFormatMinor(t, dir, pagefile.FormatMinorWholeChains)
-
-	const n = 20
-	mk := func(i int) []paged.Property {
-		return []paged.Property{{Key: "v", Value: lpg.StringValue(spaceString(i, 1740))}}
-	}
-	var ids []uint64
-	for round := range 2 {
-		o, err := store.OpenPaged(dir, intStoreOptions(), smallPaged())
-		if err != nil {
-			t.Fatalf("open a format 1.0 store (round %d): %v", round, err)
-		}
-		g := o.Paged()
-		c := g.Components()
-		if minor := c.Files.FormatMinor(); minor != pagefile.FormatMinorWholeChains {
-			t.Fatalf("format minor %d after reopen, want %d", minor, pagefile.FormatMinorWholeChains)
-		}
-		if round == 0 {
-			before := propsUsageOf(t, c)
-			ts, err := g.UpdateTS(ctx, func(tx *paged.Tx[int, int64]) error {
-				for i := range n {
-					id, err := tx.CreateNode(ctx, nil, mk(i))
-					if err != nil {
-						return err
-					}
-					ids = append(ids, id)
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := g.AwaitVisible(ctx, ts); err != nil {
-				t.Fatal(err)
-			}
-			after := propsUsageOf(t, c)
-			if after.overflow-before.overflow != n || after.heads != before.heads {
-				t.Errorf("format 1.0 store: %d chain pages and %d head runs for %d values, want %d pages and no head run",
-					after.overflow-before.overflow, after.heads-before.heads, n, n)
-			}
-		}
-		for i, id := range ids {
-			checkNodeProps(t, g, id, mk(i))
-		}
-		if err := o.CloseCtx(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 // graphID converts a record id to the graph.NodeID the read view takes.

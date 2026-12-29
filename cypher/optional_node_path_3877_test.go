@@ -1,10 +1,15 @@
 package cypher_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+)
 
 // "Either the whole pattern is matched, or nothing is matched" (openCypher 9, OPTIONAL
 // MATCH): a path over a bound node is null when another part finds nothing (rmp #3877).
 func TestOptionalPathOfBoundNode_3877(t *testing.T) {
+	testfw.Begin(t).Parallel()
 	checkScopeCases(t, []scopeCase{
 		{query: "MATCH (a) OPTIONAL MATCH (:Z)--(), q = (a) RETURN DISTINCT length(q)", want: "null"},
 		{query: "MATCH (a) OPTIONAL MATCH q = (a), (:Z)--() RETURN DISTINCT length(q)", want: "null"},
