@@ -30,18 +30,20 @@ func run4083(t *testing.T, e *cypher.Engine, q string) (string, error) {
 // TestAcceptedConstraintProtects_4083: a constraint that a statement creates protects the nodes
 // and the property that the same text names in a query; a statement that is refused creates nothing.
 func TestAcceptedConstraintProtects_4083(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	accepted := 0
 	for _, label := range []string{"Q", "`Q`", "`N|M`", "`a``b`", "`!Q`", "É", "1a", "MATCH", "N|M", "Q&R", "!Q", "%", "Q:R", "Q-R", "Q.R", "$Q", "'Q'", "Q {a: 1}", "\u00a0Q", "Q\xff", "`Q\xff`", "Q /* c */"} {
 		for _, key := range []string{"i", "`i`", "`i.j`", "`5`", "i.j", "5", "i + 1", "null"} {
 			for _, form := range []string{"CREATE CONSTRAINT c FOR (n:%s) REQUIRE n.%s IS UNIQUE", "CREATE CONSTRAINT c FOR (n:%s) REQUIRE n.%s IS :: STRING", "CREATE CONSTRAINT c ON (n:%s) ASSERT n.%s IS NOT NULL"} {
-				e := cypher.NewEngine(lpgtest.StringFloat64(t))
+				part := cypher.NewScope(t) // 528 open graphs hold some 3 GiB
+				e := cypher.NewEngine(lpgtest.StringFloat64(part))
 				q := fmt.Sprintf(form, label, key)
 				_, err := run4083(t, e, q)
 				if shown, serr := run4083(t, e, "SHOW CONSTRAINTS"); serr != nil || (shown == "") != (err != nil) {
 					t.Fatalf("%q: %v; SHOW CONSTRAINTS: %q, %v", q, err, shown, serr)
 				}
 				if err != nil {
+					part.End()
 					continue
 				}
 				accepted++
@@ -52,6 +54,7 @@ func TestAcceptedConstraintProtects_4083(t *testing.T) {
 				if _, err := run4083(t, e, wrong); err == nil || !strings.Contains(strings.ToLower(err.Error()), "constraint") {
 					t.Errorf("%q is accepted and protects nothing: %q gives %v", q, wrong, err)
 				}
+				part.End()
 			}
 		}
 	}

@@ -101,7 +101,7 @@ func TestDeleteKeepsTheRowsOfItsPattern_4139(t *testing.T) {
 // TestDeletedNodeWithPropertyMap_4139: a property map, a label or a type over what was deleted
 // makes no error: the pattern finds nothing.
 func TestDeletedNodeWithPropertyMap_4139(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	eng := newEngine3040(t)
 	for _, c := range []struct {
 		del      string

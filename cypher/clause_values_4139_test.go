@@ -162,6 +162,7 @@ func after4139(t *testing.T, e engine4139, statements ...string) string {
 // order and in the other.
 func TestClauseValuesReadBeforeTheClause_4139(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	engines := engines4139(t)
 	others := []string{"parallel", "persistent", "explicit"}

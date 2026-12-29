@@ -36,6 +36,7 @@ var batches4072 = []string{
 // all of it when the statement reports success, a part of it when it reports the failure.
 func TestBatchesAfterFailedPageRead_4072(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
 	tries := 10
 	if testfw.Layer() != testfw.Short {

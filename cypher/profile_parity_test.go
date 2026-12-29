@@ -184,6 +184,7 @@ func profilePagedArm(t *testing.T) (*Engine, *lpg.Graph[string, float64]) {
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close paged store: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	eng := NewEngineWithOpened(o)
 	n := profileCorpusNodes

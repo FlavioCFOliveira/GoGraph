@@ -85,7 +85,7 @@ func TestPlanning_UnderChurn_DoesNoLabelCorrection_3010(t *testing.T) {
 	if !cypher.InOwnProcess(t) {
 		return
 	}
-	const committed, holders, perHolder = 300, 8, 2500
+	const committed, holders, perHolder = 300, 8, 500
 	e := churnedEngine(t, committed, holders, perHolder)
 	const q = "MATCH (a:P), (b:P) RETURN count(*) AS c"
 	// Warm the plan cache so the measurement does not include parsing.

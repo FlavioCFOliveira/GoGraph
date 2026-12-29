@@ -97,7 +97,10 @@ func TestPlanMemoryOfOrdinaryStatements(t *testing.T) {
 // TestHopsShareTheirRelationshipColumns pins that the memory of building a chain of hops
 // grows with the hops: each held a list of its own of the relationships before it.
 func TestHopsShareTheirRelationshipColumns(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !cypher.InOwnProcess(t) { // it reads the allocations of the process
+		return
+	}
 	measure := func(n int) uint64 {
 		e := cypher.NewEngine(lpgtest.StringFloat64(t))
 		text := "EXPLAIN MATCH ()" + strings.Repeat("--()", n) + " RETURN 1 AS x"

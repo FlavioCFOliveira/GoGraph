@@ -36,7 +36,10 @@ var writeConstructs = []listConstruct{
 // TestNoWriteListMakesAProduct is [TestNoListMakesAProduct] for the writes: a list of n
 // items writes the labels and the properties of an entity once, not n times.
 func TestNoWriteListMakesAProduct(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !InOwnProcess(t) { // it reads the allocations of the process
+		return
+	}
 	for i := range writeConstructs {
 		c := &writeConstructs[i]
 		text := func(n int) string {
@@ -52,7 +55,8 @@ func TestNoWriteListMakesAProduct(t *testing.T) {
 			// parser learns the shape on the first.
 			bytes, err := uint64(0), error(nil)
 			for i := range 3 {
-				e := mem3378Engine(t, &EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
+				part := NewScope(t)
+				e := mem3378Engine(part, &EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 				var before, after runtime.MemStats
 				runtime.ReadMemStats(&before)
 				_, err = mem3378Drain(e.RunInTx(t.Context(), text(size/per), nil))
@@ -60,6 +64,7 @@ func TestNoWriteListMakesAProduct(t *testing.T) {
 				if n := after.TotalAlloc - before.TotalAlloc; i == 0 || n < bytes {
 					bytes = n
 				}
+				part.End()
 			}
 			if err != nil {
 				t.Errorf("%s: %v", c.name(), err)
@@ -205,7 +210,8 @@ func TestWriteListsEqualTheirItems(t *testing.T) {
 	}
 	failed, done := 0, 0
 	for range testfw.AtLeast(r, 120) {
-		one, each := mem3378Engine(t, &EngineOptions{}, setup...), mem3378Engine(t, &EngineOptions{}, setup...)
+		part := NewScope(t)
+		one, each := mem3378Engine(part, &EngineOptions{}, setup...), mem3378Engine(part, &EngineOptions{}, setup...)
 		form := forms[r.IntN(len(forms))]
 		items := make([]string, 2+r.IntN(8))
 		for i := range items {
@@ -244,6 +250,7 @@ func TestWriteListsEqualTheirItems(t *testing.T) {
 			if after := state(one); after != before {
 				t.Fatalf("%s\nfails with %s and leaves\n%s\nof\n%s", list, gotErr, after, before)
 			}
+			part.End()
 			continue
 		}
 		done++
@@ -253,6 +260,7 @@ func TestWriteListsEqualTheirItems(t *testing.T) {
 		if g, w := state(one), state(each); g != w {
 			t.Fatalf("%s\nleaves\n%s\nwant\n%s", list, g, w)
 		}
+		part.End()
 	}
 	t.Logf("%d lists done, %d failed", done, failed)
 	if done < 20 {

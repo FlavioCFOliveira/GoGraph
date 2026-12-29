@@ -17,6 +17,10 @@ import (
 
 func TestFarLabelsOfManyRelationships_4019(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	if !InOwnProcess(t) { // it reads a counter of the process
+		return
+	}
 	r := env.Rand()
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)

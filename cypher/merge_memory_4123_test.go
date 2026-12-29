@@ -12,7 +12,7 @@ import (
 // TestMergeCountsItsMatches_4123: the matches a MERGE keeps for one input row count for the
 // statement. They were outside every limit.
 func TestMergeCountsItsMatches_4123(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const matches = 12_000
 	seed := mem3378Engine(t, &EngineOptions{},
 		"CREATE (:H), (:P), (:Q), (:S), (:Z)",

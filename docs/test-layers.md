@@ -124,7 +124,7 @@ dated measurements: that tree was removed from the module in `678ffd0e`.
 
 | Package | `-race` | no `-race` | Amplification |
 |---|---|---|---|
-| `cypher` § | 321.7 s → **1,486.9 s** | 54.4 s → **95.7 s** | 5.9× → **15.5×** |
+| `cypher` § | 1,486.9 s → **981.3 s** | 95.7 s (2026-12-17, not re-measured) | — |
 | `cypher/exec` ‡‡ | 177.8 s → **18.1 s** | 3.0 s → **1.3 s** | 58.4× → **13.6×** |
 | `bench/audit352` † | 180.6 s | 50.1 s | 3.6× |
 | `examples/26_social_scale_bench` | 167.8 s | 20.5 s | 8.2× |
@@ -177,7 +177,20 @@ before and 4,068 s after, and 4,586 s and 1,900 s of wall time.
 `GOMAXPROCS=3 make test-short PACKAGES=./cypher` reported 2,801.4 s
 at a load average between 14 and 26, with one test failed on a time limit that has
 been raised since. These figures are for three processors and follow the load of the
-host, so they do not replace the row above; see "The override rule".
+host.
+
+**Re-measured on 2026-12-29 with every processor (rmp #3623).** Tests added after the cut
+above were serial again: at `16485365` the serial tests took 1,580 s, five of them 647 s.
+The long ones are parallel now, those that read a counter, the allocations or the
+descriptors of the process in a child process. A test that crosses several lists takes
+a random part of the product in the short layer and all of it in the soak layer.
+Fixtures of thousands of nodes are written in one transaction, not in three for each
+node, and stores that a test opened are closed before it opens the next. Same procedure as on
+2026-12-17, beside other work on the host: **963.0 s**, PASS, load average 4.38 8.25 9.36
+before and 8.31 11.41 10.63 after; then, with the last changes, **981.3 s**, 4.11 5.50 7.55 before and
+10.65 12.58 10.50 after, with one test failed after 0.03 s on contradictory options of
+its store, corrected since. Max RSS 20.5 GB and 20.1 GB: the race detector keeps shadow
+memory for every address the heap has used.
 
 † `bench/audit352` did not exist on 2026-08-25 and its two figures were measured
 **standalone**, not in-suite, on 2026-08-29 on the rmp #2645 tree (the commit this
@@ -493,7 +506,7 @@ what the run before it left.
 
 `bench/cypher_ldbc` is therefore listed above the 240 s ceiling in every run. It has
 no override: the report fails nothing. Neither do these figures change the ceiling
-of `cypher`, which stays derived as stated below.
+of `cypher`, which is derived as stated below.
 
 #### The override rule
 
@@ -503,7 +516,7 @@ this document × 1.25, rounded up to the whole minute.
 
 | Package | Worst in-suite | × 1.25 | Ceiling |
 |---|---|---|---|
-| `cypher` § | 1,486.9 s | 1,858.6 s | **1,860 s** |
+| `cypher` § | 981.3 s | 1,226.6 s | **1,260 s** |
 | `bench/audit352` | 328.7 s | 410.9 s | **420 s** |
 
 There is deliberately **no `cypher/exec` entry**, though it breached the ceiling
@@ -522,19 +535,16 @@ regression.
 § **The `cypher` entry is derived from a STANDALONE figure, explicitly (rmp
 #3597).** The rule reads in-suite figures, and none exists for the package on the
 paged engine: obtaining one requires a complete `make ci` run. The entry
-therefore applies the rule to the load-qualified standalone measurement of
-2026-12-17 at `e4535f09`, 1,486.9 s × 1.25 = 1,858.6 s → **1,860 s**, and a
-standalone figure is a lower bound on the in-suite one. The second standalone run
-of the same commit (1,531.4 s) recorded no load average, so by the paragraph
-above it is cited, not used; it sits 18 % under the ceiling. The first in-suite
+therefore applies the rule to the worse of the two load-qualified standalone
+measurements of 2026-12-29, 981.3 s × 1.25 = 1,226.6 s → **1,260 s**, and a
+standalone figure is a lower bound on the in-suite one. The figures before that
+day describe a package whose tests cost twice as much (rmp #3623), and do not count:
+from 2026-12-17 the entry was 1,860 s, from 1,486.9 s. The first in-suite
 `make ci` measurement replaces this figure under the rule, exactly as the
 `bench/audit352` entry was corrected when its in-suite figures arrived.
 
-The ceiling stays at 1,860 s after rmp #3623 halved the CPU time of the package. The
-rule reads a figure taken with every processor of the reference host, and none has been
-taken since: three processors on a loaded host give up to 2,801.4 s, from which the rule
-would raise the ceiling of a package that became cheaper. The next `make ci` gives the
-figure that lowers it.
+The rule reads a figure taken with every processor of the reference host. The runs on
+three processors, up to 2,801.4 s, and one on eight, 1,085.8 s, are cited only.
 
 Before 2026-12-17 the `cypher` entry was 420 s, from 321.7 s. That figure was
 **re-derived when its second observation arrived**, which is what the
@@ -559,7 +569,7 @@ drift over.
 
 Two things about this entry are worth keeping in view. First, it coincided with
 `cypher`'s former 420 s by arithmetic, not by kinship; neither ceiling ever
-constrained the other, and `cypher`'s is 1,860 s since 2026-12-17. Second, the package is a *purpose-built audit
+constrained the other, and `cypher`'s was 1,860 s from 2026-12-17 and is 1,260 s since 2026-12-29. Second, the package is a *purpose-built audit
 harness*, so a cost regression in it is a regression in an instrument rather than
 in the module; the right response to it drifting again is to gate more sweeps to
 the soak layer, as #2652 and #2667 already did, not to raise this number.
@@ -888,10 +898,10 @@ same exposure.
 **Why 75m (rmp #3597, 2026-12-17).** The value was 30m: **3.05×** the slowest
 package measured that actually completed (`cypher`, 589.5 s) and **1.5×** the
 `-timeout=20m` that `scripts/cover_gate.sh` applies to its own instrumented run.
-On the paged engine `cypher` takes **1,486.9 s** under `-race`, standalone (§ under
+On the paged engine `cypher` took **1,486.9 s** under `-race`, standalone (§ under
 "The known exceptions"), so 30m left it 1.21× of headroom and a lower bound at
-that. 75m restores the same ratio — **3.03×** that figure — and is **2.4×**
-`cypher`'s 1,860 s cost ceiling, so the per-package budget, not the timeout,
+that. 75m restored the same ratio — **3.03×** that figure — and is **3.6×**
+`cypher`'s present cost ceiling of 1,260 s, so the per-package budget, not the timeout,
 fires first on a package that merely grew. That margin is what makes a machine
 under sustained competing load reach the same verdict as an idle one, while
 still failing a genuinely hung package in bounded time. Check growth against
@@ -1448,4 +1458,4 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `67091c9b`: the text on the CPU time of `./cypher` was read again; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-29 against commit `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

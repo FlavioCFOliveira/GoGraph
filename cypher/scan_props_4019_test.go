@@ -45,6 +45,7 @@ func value4019(r *rand.Rand) any {
 
 func TestScanHandsOnProperties_4019(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	r := env.Rand()
 	g := lpgtest.StringFloat64(t)
 	eng := NewEngine(g)

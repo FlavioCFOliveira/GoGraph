@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -18,7 +19,16 @@ import (
 // one: each statement gives what the same statement gives over the unique property i of the
 // entity. A parallel scan below a hop of length zero or one split a node into two groups.
 func TestOneEntityInEveryForm_4149(t *testing.T) {
-	testfw.Begin(t)
+	env := testfw.Begin(t)
+	env.Parallel()
+	// Every engine runs every statement in every way in the soak layer. In the short one a
+	// statement in one way meets one of the five engines, and in the three ways three of them;
+	// another seed gives it others.
+	every := 5
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	graph := []string{
 		"UNWIND range(1, 12) AS i CREATE (:N {i: i})",
 		"MATCH (a:N), (b:N) WHERE b.i = a.i + 1 OR b.i = 2 * a.i OR a.i = 12 AND b.i = 3 CREATE (a)-[:R {i: a.i * 100 + b.i}]->(b)",
@@ -103,21 +113,25 @@ func TestOneEntityInEveryForm_4149(t *testing.T) {
 			t.Errorf("%s, %s, %s: %v, by the property %v", name, how, query, got, want)
 		}
 	}
-	for name := range engines {
-		for _, how := range []string{"run", "streamed", "written"} {
+	for a, name := range slices.Sorted(maps.Keys(engines)) {
+		for b, how := range []string{"run", "streamed", "written"} {
+			taken := func(source, use int) bool { return (a+b+source+use+shift)%every == 0 }
 			for i, source := range slices.Concat(nodes, rels) {
-				for _, use := range uses {
-					if i >= len(nodes) && strings.Contains(use, "ORDER BY k") {
+				for j, use := range uses {
+					if !taken(i, j) || i >= len(nodes) && strings.Contains(use, "ORDER BY k") {
 						continue // the relationships are not made in the order of i
 					}
 					check(name, how, source+strings.ReplaceAll(use, "@", "n"), source+strings.ReplaceAll(use, "@", "n.i"))
 				}
 			}
-			for _, source := range nodes {
-				for _, use := range []string{
+			for i, source := range nodes {
+				for j, use := range []string{
 					"MATCH (m) WHERE m # n RETURN count(*) AS x", "MATCH (m)-->(o) WHERE m # n AND o # a RETURN count(*) AS x", "MATCH (m) WITH a, n, m WHERE n # m OR a # m RETURN count(*) AS x",
 					"RETURN count(CASE WHEN a # n THEN 1 END) AS x", "RETURN size(collect(CASE WHEN EXISTS { MATCH (m) WHERE m # n AND NOT m # a } THEN 1 END)) AS x", "RETURN sum(COUNT { MATCH (n)-->(m) WHERE m # a }) AS x",
 				} {
+					if !taken(i, j) {
+						continue
+					}
 					byProperty := use
 					for _, pair := range []string{"m # n", "o # a", "n # m", "a # m", "a # n", "m # a"} {
 						byProperty = strings.ReplaceAll(byProperty, pair, pair[:1]+".i = "+pair[4:]+".i")

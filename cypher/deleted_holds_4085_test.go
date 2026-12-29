@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -66,7 +67,15 @@ var holds4085 = map[string]string{
 // TestReadsOfDeletedHoldNoDifference_4085: a read of a deleted entity gives one answer, however
 // the row holds the entity, and in every row.
 func TestReadsOfDeletedHoldNoDifference_4085(t *testing.T) {
-	testfw.Begin(t)
+	env := testfw.Begin(t)
+	env.Parallel()
+	// Every read meets every way to hold the entity in the soak layer. The short one takes a
+	// random third, in which every read and every way still meets every delete.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	const seed = "CREATE (:U:V {i: 1, c: 2}), (:U:V {i: 2, c: 2}), (:A)-[:R {c: 7}]->(:B), (:A)-[:R {c: 7}]->(:B)"
 	props := map[string]string{
 		"x IS NULL": "false", "x = x": "true", "x.c": gone4073, "x['c']": gone4073, "x {.c}": gone4073, "x {.*}": gone4073,
@@ -106,9 +115,14 @@ func TestReadsOfDeletedHoldNoDifference_4085(t *testing.T) {
 			}
 		}
 		for _, reads := range []map[string]string{props, c.reads} {
-			for read, want := range reads {
-				for hold, form := range forms {
-					for _, del := range c.dels {
+			for i, read := range slices.Sorted(maps.Keys(reads)) {
+				want := reads[read]
+				for j, hold := range slices.Sorted(maps.Keys(forms)) {
+					form := forms[hold]
+					for k, del := range c.dels {
+						if (i+j+k+shift)%every != 0 {
+							continue
+						}
 						q := strings.NewReplacer("#", del, "$", read).Replace(form)
 						if got := answers4085(t, e, seed, q); got != want {
 							t.Errorf("%s, %s: %s, want %s\n%s", read, hold, got, want, q)

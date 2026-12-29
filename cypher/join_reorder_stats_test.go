@@ -31,22 +31,22 @@ import (
 func buildSkewGraph(t testing.TB, nA, nB, hits int) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	for i := 0; i < nA; i++ {
-		k := fmt.Sprintf("a%d", i)
-		mustNode(t, g, k, "A", "x", int64(i+2))
-		if i < hits {
-			if err := g.SetNodeProperty(k, "x", lpg.Int64Value(1)); err != nil {
-				t.Fatal(err)
+	fillGraph(t, g, func(w nodeWriter) {
+		for i := range nA {
+			x := int64(i + 2)
+			if i < hits {
+				x = 1
 			}
+			mustNode(t, w, fmt.Sprintf("a%d", i), "A", "x", x)
 		}
-	}
-	for i := 0; i < nB; i++ {
-		mustNode(t, g, fmt.Sprintf("b%d", i), "B", "y", int64(i))
-	}
+		for i := range nB {
+			mustNode(t, w, fmt.Sprintf("b%d", i), "B", "y", int64(i))
+		}
+	})
 	return g
 }
 
-func mustNode(t testing.TB, g *lpg.Graph[string, float64], key, label, prop string, v int64) {
+func mustNode(t testing.TB, g nodeWriter, key, label, prop string, v int64) {
 	t.Helper()
 	if err := g.AddNode(key); err != nil {
 		t.Fatal(err)
@@ -681,12 +681,14 @@ const rangeSkewA, rangeSkewB = 1000, 400
 func buildRangeSkewGraph(t testing.TB, nA, nB int) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	for i := 0; i < nA; i++ {
-		mustNode(t, g, fmt.Sprintf("a%d", i), "A", "x", int64(i))
-	}
-	for i := 0; i < nB; i++ {
-		mustNode(t, g, fmt.Sprintf("b%d", i), "B", "y", int64(i))
-	}
+	fillGraph(t, g, func(w nodeWriter) {
+		for i := range nA {
+			mustNode(t, w, fmt.Sprintf("a%d", i), "A", "x", int64(i))
+		}
+		for i := range nB {
+			mustNode(t, w, fmt.Sprintf("b%d", i), "B", "y", int64(i))
+		}
+	})
 	return g
 }
 

@@ -25,7 +25,7 @@ import (
 
 // newWALStoreEngine returns an engine over a fresh durable paged store, its
 // graph, and the store; both are closed when the test ends.
-func newWALStoreEngine(t *testing.T) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
+func newWALStoreEngine(t testing.TB) (*cypher.Engine, *lpg.Graph[string, float64], *store.Opened[string, float64]) {
 	t.Helper()
 	o, eng := portIOpenTemp(t, nil)
 	g := o.Graph()

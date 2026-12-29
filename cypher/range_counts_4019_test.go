@@ -81,6 +81,10 @@ func engines4019(t *testing.T, r *rand.Rand) (indexed, scans *Engine) {
 
 func TestRangesOfOneProperty_4019(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	if !InOwnProcess(t) { // it reads a counter of the process
+		return
+	}
 	r := env.Rand()
 	indexed, scans := engines4019(t, r)
 	term := func() string {

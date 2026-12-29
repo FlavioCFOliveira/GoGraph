@@ -159,6 +159,10 @@ func writesStars(a, b *listConstruct, turns bool) bool {
 // a list, and for pairs of them, at one length and at twice of it.
 func TestNoListMakesAProduct(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	if !InOwnProcess(t) { // it reads the allocations of the process
+		return
+	}
 	r := env.Rand()
 	e := mem3378Engine(t, &EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 	for i := range listConstructs {

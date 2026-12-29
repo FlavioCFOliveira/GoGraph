@@ -20,6 +20,7 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -628,19 +629,15 @@ func TestPrefixSeekRapid(t *testing.T) {
 		defer part.End()
 		g := lpgtest.StringFloat64(part)
 		truth := make(map[string]string, pop)
-		for i, v := range vals {
-			key := fmt.Sprintf("r%05d", i)
-			if err := g.AddNode(key); err != nil {
-				rt.Fatalf("AddNode: %v", err)
+		fillGraph(t, g, func(w nodeWriter) {
+			for i, v := range vals {
+				key := fmt.Sprintf("r%05d", i)
+				if err := errors.Join(w.AddNode(key), w.SetNodeLabel(key, pfxDiffLabel), w.SetNodeProperty(key, "name", lpg.StringValue(v))); err != nil {
+					t.Fatal(err)
+				}
+				truth[key] = v
 			}
-			if err := g.SetNodeLabel(key, pfxDiffLabel); err != nil {
-				rt.Fatalf("SetNodeLabel: %v", err)
-			}
-			if err := g.SetNodeProperty(key, "name", lpg.StringValue(v)); err != nil {
-				rt.Fatalf("SetNodeProperty: %v", err)
-			}
-			truth[key] = v
-		}
+		})
 		eng := NewEngineWithOptions(g, EngineOptions{MaxResultRows: MaxResultRowsUnlimited})
 		if _, err := eng.Run(context.Background(),
 			`CREATE INDEX FOR (n:`+pfxDiffLabel+`) ON (n.name) OPTIONS {indexType:'btree'}`, nil); err != nil {

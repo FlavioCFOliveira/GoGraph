@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 	"testing"
 
@@ -18,19 +19,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// peakHeap4123 runs work and returns the highest live heap above that of the start.
+// peakHeap4123 runs work and returns the most it held on the heap above what was live at the
+// start.
 func peakHeap4123(work func()) int64 {
 	var peak int64
-	base := liveHeap3378()
+	base := heldHeap4123()
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
-		for last := int64(0); ; {
-			// What is allocated while a collection marks counts as live: not in two of them in
-			// a row, unlike what the statement holds.
-			live := liveHeap3378() - base
-			peak = max(peak, min(last, live))
-			last = live
+		for {
+			peak = max(peak, heldHeap4123()-base)
 			select {
 			case <-stop:
 				return
@@ -42,6 +40,20 @@ func peakHeap4123(work func()) int64 {
 	close(stop)
 	<-stopped
 	return peak
+}
+
+// heldHeap4123 collects, and returns the live heap less all that was allocated meanwhile. A
+// collection counts as live whatever is allocated while it marks, rows long dropped included:
+// up to 45 MiB of them were seen with four workers under a limit of 16 MiB, of which they held 6.
+// So this is what the statement held at the least.
+func heldHeap4123() int64 {
+	runtime.GC() // ends a collection under way, whose marking began before the first reading
+	s := []metrics.Sample{{Name: "/gc/heap/live:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
+	metrics.Read(s)
+	before := s[1].Value.Uint64()
+	runtime.GC()
+	metrics.Read(s)
+	return int64(s[0].Value.Uint64()) - int64(s[1].Value.Uint64()-before)
 }
 
 // TestBulkBuildsStayWithinTheLimit_4123 runs statements over a node of 128 KiB that stand for

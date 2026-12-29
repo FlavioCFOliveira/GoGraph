@@ -226,6 +226,7 @@ func kept4105(t *testing.T, e *cypher.Engine, q string) map[[2]int64]bool {
 // or without an order, and two durations compared by their components.
 func TestOrderOfEveryPairOfKinds(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	vs := values4105(env.Rand())
 	e := cypher.NewEngine(lpgtest.StringFloat64(t))
 	none := func(*cypher.Result) {}

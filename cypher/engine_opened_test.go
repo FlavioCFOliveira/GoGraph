@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -19,8 +20,10 @@ import (
 // openedOptions is the codec pair the test opens with.
 func openedOptions() store.Options[string, float64] {
 	return store.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
+		Codec:          txn.NewStringCodec(),
+		WeightCodec:    txn.NewFloat64WeightCodec(),
+		PageCacheBytes: lpgtest.PageCacheBytes,
+		WALBufferBytes: wal.MinBufferBytes,
 	}
 }
 

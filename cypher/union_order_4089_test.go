@@ -98,11 +98,14 @@ var forms4089 = []struct {
 // CALL, gives the rows and the graph of its branches run one after the other as statements.
 func TestUnionRunsItsBranchesInOrder_4089(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	rnd := env.Rand()
 	const seed = "CREATE (a:N {i: 1, x: 8}), (b:N {i: 2, x: 8}), (:N {i: 3, x: 7}), (a)-[:R]->(b)"
 	check := func(form, distinct int, branches []int) {
 		f, kw := forms4089[form], []string{" UNION ALL ", " UNION "}[distinct]
-		union, e := "", NewEngine(lpgtest.StringFloat64(t))
+		part := NewScope(t)
+		defer part.End()
+		union, e := "", NewEngine(lpgtest.StringFloat64(part))
 		run4089(t, e, seed, nil)
 		var want []expr.Value
 		for range f.runs {
@@ -134,7 +137,7 @@ func TestUnionRunsItsBranchesInOrder_4089(t *testing.T) {
 			union += branches4089[b]
 		}
 		q := strings.Replace(f.query, "#", union, 1)
-		e = NewEngine(lpgtest.StringFloat64(t))
+		e = NewEngine(lpgtest.StringFloat64(part))
 		run4089(t, e, seed, nil)
 		got := run4089(t, e, q, nil)
 		if !sameRows4089(got, want, f.limit) {

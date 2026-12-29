@@ -74,13 +74,22 @@ func planning(callers []string) string {
 // TestFailedPlanReadEndsStatement_4096: each page read of the planner fails, one at a time.
 func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	// The short layer takes a random third of the pairs of a statement and a way to plan it, in
+	// which every statement still meets four or five of the seven ways, those with one worker being
+	// others than those with several; the soak layer takes all.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	ctx := t.Context()
 	// Reads of a run statement after the failed one; the label :N alone has over 100 pages. A
 	// rendering runs no statement, and has no limit.
 	const most = 12
 	var after atomic.Int64 // without the reads of the store itself
 	decisions := map[string]int{}
-	for _, parallel := range []bool{false, true} {
+	for mode, parallel := range []bool{false, true} {
 		dir := filepath.Join(env.TempDir(), map[bool]string{false: "serial", true: "parallel"}[parallel])
 		s := openPlanReads4096(t, dir, parallel)
 		s.fs.watch.Store(new(func([]string) {
@@ -88,7 +97,7 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 				after.Add(1)
 			}
 		}))
-		for name, run := range map[string]func(q string) error{
+		ways := map[string]func(q string) error{
 			"Run":            func(q string) error { _, _, err := drainFault(s.eng.Run(ctx, q, nil)); return err },
 			"RunInTx":        func(q string) error { _, _, err := drainFault(s.eng.RunInTx(ctx, q, nil)); return err },
 			"Explain":        func(q string) error { _, err := s.eng.ExplainCtx(ctx, q, nil); return err },
@@ -104,8 +113,13 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 				_, _, err := drainFault(s.eng.RunInTx(ctx, "EXPLAIN "+match+" CREATE (:Z)", nil))
 				return err
 			},
-		} {
-			for _, q := range planReads4096 {
+		}
+		for i, name := range slices.Sorted(maps.Keys(ways)) {
+			run := ways[name]
+			for j, q := range planReads4096 {
+				if (mode+i+j+shift)%every != 0 {
+					continue
+				}
 				for k, planned := int64(0), false; ; k++ {
 					s.chill(t)
 					_, _ = s.failedReads()
@@ -150,12 +164,18 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 // statistics of the store, and each page read of that fails, one at a time.
 func TestFailedStatisticsReadEndsStatement_4096(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	s := openPlanReads4096(t, filepath.Join(env.TempDir(), "db"), false)
 	if err := s.eng.RefreshStatistics(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	failed := 0
-	for k := int64(0); ; k++ {
+	// Each read in the soak layer, and in the short one a random one of every four.
+	every := int64(4)
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	for k := env.Rand().Int64N(every); ; k += every {
 		s.chill(t)
 		_, _ = s.failedReads()
 		e := cypher.NewEngineWithOptions(s.g, cypher.EngineOptions{DisableParallelScan: true})

@@ -23,6 +23,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/synclatency"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -47,6 +48,7 @@ func openPagedRaceEngine(t *testing.T, unique bool) *cypher.Engine {
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close paged store: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	eng := cypher.NewEngineWithOpened(o)
 	if unique {

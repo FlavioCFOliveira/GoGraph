@@ -47,6 +47,7 @@ func TestStatementsOnManyLongValues(t *testing.T) {
 				continue
 			}
 			t.Run(fmt.Sprintf("%d/%s", n, tc.then), func(t *testing.T) {
+				t.Parallel()
 				dir := filepath.Join(t.TempDir(), "s")
 				open := func() (*store.Opened[string, float64], *cypher.Engine) {
 					o, err := store.OpenPagedCtx(t.Context(), dir, store.Options[string, float64]{Codec: codec.String(), WeightCodec: codec.Float64Weight()}, &paged.Options{NoSync: true})

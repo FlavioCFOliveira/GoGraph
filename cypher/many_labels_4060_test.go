@@ -118,7 +118,7 @@ func TestManyLabels_AnswersAndPlans(t *testing.T) {
 // TestManyTypes_RefusedDeleteSaysWhatToDo: a delete that needs more memory for its counters
 // than the statement has is refused, changes nothing, and its error names a way that works.
 func TestManyTypes_RefusedDeleteSaysWhatToDo(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
 	types := 3000
 	limit := int64(1 << 20)

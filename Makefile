@@ -150,7 +150,7 @@ race: ## Run unit tests with the race detector (SHORT_TIMEOUT overridable)
 # data on the RAM drive, load 3.19 before / 9.51 after) took 1486.9 s and
 # passed; 95.7 s without -race. 30m left that 1.21x of headroom, and a
 # standalone figure is a lower bound on the in-suite one. 75m is 3.03x it, the
-# same ratio as before, and 2.4x cypher's 1860 s cost ceiling below, so the
+# same ratio as before, and 3.6x cypher's 1260 s cost ceiling below, so the
 # cost report, not the timeout, is the first signal of a package that merely grew.
 #
 # Overridable, so a slower or faster host needs no edit here.
@@ -176,7 +176,7 @@ HARD_BUDGET ?= 240
 # number fitted per package: the WORST in-suite figure ever recorded for that
 # package in docs/test-layers.md, times 1.25, rounded up to the whole minute.
 #
-#   cypher         1486.9s x 1.25 = 1858.6 -> 1860  (standalone, see below)
+#   cypher          981.3s x 1.25 = 1226.6 -> 1260  (standalone, see below)
 #   bench/audit352  328.7s x 1.25 = 410.9 -> 420
 #
 # Worst-observed, not last-measured: a ceiling fitted to the run that happened
@@ -184,12 +184,11 @@ HARD_BUDGET ?= 240
 #
 # The cypher entry applies the rule to a STANDALONE figure, explicitly (rmp
 # #3597): no in-suite figure exists for the package on the paged engine, and
-# obtaining one needs a complete `make ci` run. 1486.9 s is the load-qualified
-# standalone run of 2026-12-17 at e4535f09; a second run of the same commit,
-# 1531.4 s, recorded no load average and is cited only. A standalone figure is a
-# lower bound on the in-suite one, so the first in-suite measurement replaces it.
-# rmp #3623 halved the CPU time of the package on 2026-12-25; no run since has had
-# every processor of the reference host, so the entry waits for the next `make ci`.
+# obtaining one needs a complete `make ci` run. 981.3 s is the worse of two
+# load-qualified standalone runs of 2026-12-29 with every processor of the reference
+# host, after rmp #3623 cut the tests; from 2026-12-17 the entry was 1860, from
+# 1486.9 s. A standalone figure is a lower bound on the in-suite one, so the first
+# in-suite measurement replaces it.
 # docs/test-layers.md carries the measurements.
 #
 # Until 2026-12-17 the cypher entry was 420, from 321.7 s. That figure was
@@ -208,7 +207,7 @@ HARD_BUDGET ?= 240
 # with load recorded in docs/test-layers.md — gave 321.5s, 328.7s and 318.1s, a
 # 3.3% spread and 1.76x the standalone lower bound. The rule then reads the worst
 # of them, 328.7s, exactly as it reads the worst for cypher above.
-PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1860 /bench/audit352=420
+PKG_HARD_BUDGET_OVERRIDES ?= /cypher=1260 /bench/audit352=420
 export SOFT_BUDGET HARD_BUDGET PKG_HARD_BUDGET_OVERRIDES
 
 # GOGRAPH_PARALLEL_SUITE declares to the test binaries that packages are being

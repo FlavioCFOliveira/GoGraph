@@ -74,6 +74,7 @@ func portCOpenedEngine(t *testing.T) *Engine {
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close paged store: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	return NewEngineWithOpened(o)
 }

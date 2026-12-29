@@ -20,14 +20,18 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // portDOptions is the codec pair of every [string, float64] paged store these
-// tests open.
+// tests open, and the small page cache and log buffer of [lpgtest.New]: the
+// default ones are 64 MiB and 16 MiB a store.
 func portDOptions() store.Options[string, float64] {
 	return store.Options[string, float64]{
-		Codec:       txn.NewStringCodec(),
-		WeightCodec: txn.NewFloat64WeightCodec(),
+		Codec:          txn.NewStringCodec(),
+		WeightCodec:    txn.NewFloat64WeightCodec(),
+		PageCacheBytes: lpgtest.PageCacheBytes,
+		WALBufferBytes: wal.MinBufferBytes,
 	}
 }
 

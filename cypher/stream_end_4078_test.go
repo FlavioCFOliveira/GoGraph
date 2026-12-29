@@ -15,7 +15,7 @@ import (
 // read is deleted and purged. The iteration ends with ErrSnapshotTooOld, and never as if the rows
 // had all been there. After the last row too: a revoked snapshot cannot tell that no row is left.
 func TestStreamEndsWithItsSnapshot_4078(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const rows = 300
 	for _, q := range []string{
 		"MATCH (n:N) RETURN n.i",
@@ -29,9 +29,10 @@ func TestStreamEndsWithItsSnapshot_4078(t *testing.T) {
 		"MATCH (n:N) OPTIONAL MATCH (n)-[r]->() RETURN n.i, r.k",
 		"MATCH (n:N) RETURN n.i, count(*)",
 	} {
-		for _, first := range []int{1, 1, rows / 2, rows} {
+		for _, first := range []int{1, rows / 2, rows} {
 			direct := first > 1 // the entities are read when the row is read
-			e := NewEngine(lpgtest.StringFloat64(t))
+			part := NewScope(t) // 30 open graphs hold some 200 MiB
+			e := NewEngine(lpgtest.StringFloat64(part))
 			run := func(q string) { t.Helper(); rows4072(t, q)(e.RunInTx(context.Background(), q, nil)) }
 			run("UNWIND range(1, 300) AS i CREATE (:N {i: i, c: i})-[:R {k: i}]->(:M {i: -i})")
 			run("CREATE (:Z {c: 0})")
@@ -72,6 +73,7 @@ func TestStreamEndsWithItsSnapshot_4078(t *testing.T) {
 			if r.Next() || !errors.Is(r.Close(), nil) || !errors.Is(r.Err(), mvcc.ErrSnapshotTooOld) {
 				t.Errorf("%s: after the end: %v", q, r.Err())
 			}
+			part.End()
 		}
 	}
 	// A result that is read to its end before the revocation is complete, and stays so.

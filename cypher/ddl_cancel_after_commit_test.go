@@ -30,6 +30,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 )
 
 // TestDDL_CreateIndex_CommittedNeverReportsCanceled runs enough trials, with
@@ -59,7 +61,8 @@ func TestDDL_CreateIndex_CommittedNeverReportsCanceled(t *testing.T) {
 	}
 
 	for i := 0; i < trials; i++ {
-		eng, _, _ := newWALStoreEngine(t)
+		part := cypher.NewScope(t) // the trials do not hold 60 open stores
+		eng, _, _ := newWALStoreEngine(part)
 		drainOK(t, eng, `CREATE (:P {v: 1})`)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -93,6 +96,7 @@ func TestDDL_CreateIndex_CommittedNeverReportsCanceled(t *testing.T) {
 				t.Errorf("trial %d: index committed (found in the catalogue) but reported context.Canceled: %v", i, drainErr)
 			}
 		}
+		part.End()
 	}
 
 	if committedCount == 0 {

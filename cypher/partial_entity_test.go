@@ -148,6 +148,13 @@ func TestPartialEntity_ObservedProperties(t *testing.T) {
 	env := testfw.Begin(t)
 	env.Parallel()
 	const n = 12
+	// Every reader stands next to every form in every place in the soak layer. The short one
+	// takes a random third of them, in which every form still meets every reader.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	eng := cypher.NewEngine(lpgtest.StringFloat64(t))
 	t.Cleanup(func() {
 		if err := eng.Close(); err != nil {
@@ -187,10 +194,13 @@ func TestPartialEntity_ObservedProperties(t *testing.T) {
 		readers := observedReaders(env.Rand(), es, target, kind.tags, kind.node)
 		pair := kind.alone + fmt.Sprintf(kind.match, target)
 		selected := 0
-		for _, form := range observingForms {
+		for a, form := range observingForms {
 			t.Run(kind.name+"/"+form.where, func(t *testing.T) {
-				for _, reader := range readers {
-					for _, place := range observedPlaces {
+				for b, reader := range readers {
+					for c, place := range observedPlaces {
+						if (a+b+c+shift)%every != 0 {
+							continue
+						}
 						match := pair
 						if place.alone {
 							match = kind.alone

@@ -158,7 +158,7 @@ func sameAnswer(t *testing.T, e, plain *Engine, stmt, staged string) (rows int) 
 }
 
 func TestAnalysesSeeThroughEveryExpression(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
 	plain := NewEngineWithOptions(g, EngineOptions{DisableParallelScan: true, DisableHashJoin: true})
 	e := NewEngineWithOptions(g, EngineOptions{ParallelScanThreshold: 1})

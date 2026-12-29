@@ -62,11 +62,16 @@ var faultReads = []string{
 // row of the same statement without a failure, and a result that reports no error is complete.
 func TestRowsAfterFailedPageRead_4065(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
-	tries := 2
+	// The short layer takes a random third of the pairs of a statement and a way to read, in
+	// which every statement still meets two ways, and every way a third of the statements, with
+	// one worker and with several.
+	tries, every := 2, 3
 	if testfw.Layer() != testfw.Short {
-		tries = 60
+		tries, every = 60, 1
 	}
+	shift := env.Rand().IntN(every)
 	for _, mode := range []struct {
 		name string
 		opts cypher.EngineOptions
@@ -104,8 +109,11 @@ func TestRowsAfterFailedPageRead_4065(t *testing.T) {
 		}
 		slices.Sort(names)
 		struck, refused, partial := 0, 0, 0
-		for _, q := range faultReads {
-			for _, n := range names {
+		for i, q := range faultReads {
+			for j, n := range names {
+				if (i+j+shift)%every != 0 {
+					continue
+				}
 				want, _, err := ways[n](q)
 				if err != nil {
 					t.Fatalf("%s: %s: %v", n, q, err)
@@ -213,6 +221,7 @@ var faultWrites = []string{
 // reports success.
 func TestGraphAfterFailedPageRead_4065(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
 	tries := 3
 	if testfw.Layer() != testfw.Short {
@@ -359,9 +368,18 @@ func TestGraphAfterFailedPageRead_4065(t *testing.T) {
 // page frame; a scan went on like that for minutes and kept its snapshot.
 func TestStatementEndsAtFailedPageRead_4065(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	ctx := t.Context()
 	// A worker of a parallel scan may be in a read when another one's fails.
 	const most = 12
+	// The short layer fails the reads of a statement from one of the three places on, another
+	// one for the next statement and for each seed.
+	from := []int64{0, 6, 12}
+	every := len(from)
+	if testfw.Layer() != testfw.Short {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	for _, mode := range []struct {
 		name string
 		opts cypher.EngineOptions
@@ -386,7 +404,7 @@ func TestStatementEndsAtFailedPageRead_4065(t *testing.T) {
 			{"RunInTx", s.eng.RunInTx, append(slices.Clone(faultWrites), batches4072...)},
 		}
 		for _, w := range ways {
-			for _, q := range w.queries {
+			for i, q := range w.queries {
 				var want []string
 				if w.name != "RunInTx" {
 					rows, _, err := drainFault(w.run(ctx, q, nil))
@@ -395,7 +413,10 @@ func TestStatementEndsAtFailedPageRead_4065(t *testing.T) {
 					}
 					want = slices.Sorted(slices.Values(rows)) // another plan gives another order
 				}
-				for _, k := range []int64{0, 6, 12} {
+				for j, k := range from {
+					if (i+j+shift)%every != 0 {
+						continue
+					}
 					s.chill(t)
 					_, _ = s.failedReads() // of an earlier statement
 					s.fs.hits.Store(0)

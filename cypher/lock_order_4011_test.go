@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
@@ -49,6 +50,7 @@ func lockOrderStore(t *testing.T, streams int) (*Engine, *store.Opened[string, f
 		if err := o.CloseCtx(context.Background()); err != nil {
 			t.Errorf("close: %v", err)
 		}
+		lpgtest.ForgetCleanups(t)
 	})
 	e := NewEngineWithOpened(o)
 	lockOrderRun(t, e, "CREATE INDEX ix FOR (n:N) ON (n.v)")

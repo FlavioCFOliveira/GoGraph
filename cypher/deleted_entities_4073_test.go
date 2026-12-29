@@ -45,9 +45,9 @@ var ways4073 = map[string]string{
 		"FOREACH (z IN CASE i WHEN 1 THEN [x] ELSE [] END | DETACH DELETE z) RETURN v } IN TRANSACTIONS OF 1 ROWS WITH i, v WHERE i = 2 RETURN v",
 }
 
-func seed4073(t *testing.T) *Engine {
+func seed4073(t *testing.T, of testing.TB) *Engine {
 	t.Helper()
-	e := NewEngine(lpgtest.StringFloat64(t))
+	e := NewEngine(lpgtest.StringFloat64(of))
 	for _, q := range []string{
 		"CREATE (:N:N2 {i: 0}), (:N:N2 {i: 1}), (:N:N2 {i: 2, c: 2}), (:N {i: 3})",
 		"MATCH (a:N {i: 2}), (b:N {i: 3}) CREATE (a)-[:R {c: 7}]->(b), (b)-[:S {c: 8}]->(a)",
@@ -57,11 +57,19 @@ func seed4073(t *testing.T) *Engine {
 	return e
 }
 
+// answerOnce4073 is [answer4073] on a graph of its own, which is closed before it returns.
+func answerOnce4073(t *testing.T, q string) string {
+	t.Helper()
+	part := NewScope(t)
+	defer part.End()
+	return answer4073(t, seed4073(t, part), q)
+}
+
 // TestReadsOfDeletedNode_4073: identity and label tests of a deleted node answer, a label test
 // with false as in Neo4j; its labels and properties are an error (TCK Return2 [15], [16]); a
 // pattern finds it nowhere. The answer does not depend on when or how it was deleted.
 func TestReadsOfDeletedNode_4073(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	for read, want := range map[string]string{
 		"x:N":                                    "false",
 		"NOT x:N":                                "true",
@@ -99,7 +107,7 @@ func TestReadsOfDeletedNode_4073(t *testing.T) {
 	} {
 		for way, form := range ways4073 {
 			q := strings.NewReplacer("@", "MATCH (x:N {i: 2})", "$", read).Replace(form)
-			if got := answer4073(t, seed4073(t), q); got != want {
+			if got := answerOnce4073(t, q); got != want {
 				t.Errorf("%s, %s: %s, want %s\n%s", read, way, got, want, q)
 			}
 		}
@@ -109,7 +117,7 @@ func TestReadsOfDeletedNode_4073(t *testing.T) {
 // TestReadsOfDeletedRelationship_4074: type and identity of a deleted relationship answer (TCK
 // Return2 [14]) whatever the pattern says of its type; its properties are an error ([17]).
 func TestReadsOfDeletedRelationship_4074(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	const from = "MATCH (:N {i: 3})-"
 	reads := map[string]string{
 		"type(x)": `"S"`, "x:S": "true", "x:R": "false", "NOT x:S": "false", "x = x": "true", "x IS NULL": "false",
@@ -126,7 +134,7 @@ func TestReadsOfDeletedRelationship_4074(t *testing.T) {
 			for way, form := range ways4073 {
 				form = strings.ReplaceAll(form, "DETACH DELETE", "DELETE")
 				q := strings.NewReplacer("@", bind, "$", read).Replace(form)
-				if got := answer4073(t, seed4073(t), q); got != want {
+				if got := answerOnce4073(t, q); got != want {
 					t.Errorf("%s, %s: %s, want %s\n%s", read, way, got, want, q)
 				}
 			}
@@ -144,7 +152,7 @@ func TestReadsOfDeletedRelationship_4074(t *testing.T) {
 		"MATCH (:N {i: 3})-[x]->() CALL { WITH x DELETE x } IN TRANSACTIONS RETURN {a: [x]}.a[0].c":                                                          gone4073,
 		"MATCH (:N {i: 3})-[x]->() CALL { WITH x DELETE x } IN TRANSACTIONS RETURN type({a: [x]}.a[0])":                                                      `"S"`,
 	} {
-		if got := answer4073(t, seed4073(t), q); got != want {
+		if got := answerOnce4073(t, q); got != want {
 			t.Errorf("%s: %s, want %s", q, got, want)
 		}
 	}
@@ -168,7 +176,8 @@ func TestDeletedByAnotherTransaction_4074(t *testing.T) {
 				"later batch":   "@ UNWIND [1, 2] AS i CALL { WITH x, i RETURN CASE i WHEN 2 THEN $ END AS v } IN TRANSACTIONS OF 1 ROWS WITH i, v WHERE i = 2 RETURN v",
 				"after batches": "@ CALL { WITH x RETURN 1 AS one } IN TRANSACTIONS RETURN $",
 			} {
-				e := seed4073(t)
+				part := NewScope(t)
+				e := seed4073(t, part)
 				e.inTxBatchCommittedHookForTest = func(k int64) {
 					if k == 1 {
 						e2 := NewEngine(e.g)
@@ -180,6 +189,7 @@ func TestDeletedByAnotherTransaction_4074(t *testing.T) {
 				if got := answer4073(t, e, q); got != want {
 					t.Errorf("%s, %s: %s, want %s\n%s", read, where, got, want, q)
 				}
+				part.End()
 			}
 		}
 	}
@@ -197,7 +207,8 @@ func TestWritesToGoneEntity_4074(t *testing.T) {
 		{rel, "SET x.c = i", "done"}, {rel, "SET x = {k: 1}", "done"}, {rel, "DELETE x", "done"}, {rel, "CREATE (:C {of: x.c})", gone4073},
 	} {
 		for _, own := range []bool{false, true} {
-			e := seed4073(t)
+			part := NewScope(t)
+			e := seed4073(t, part)
 			const other = "MATCH (n:N {i: 2}) DETACH DELETE n"
 			before := ""
 			if own {
@@ -217,6 +228,7 @@ func TestWritesToGoneEntity_4074(t *testing.T) {
 			if got := answer4073(t, e, left); got != "0" {
 				t.Errorf("%s, deleted by the statement %v: %s nodes written", c[1], own, got)
 			}
+			part.End()
 		}
 	}
 }
@@ -234,7 +246,7 @@ func TestNumberIsNoDeletedNode_4073(t *testing.T) {
 		"MATCH (x:N {i: 2}) WITH id(x) + 70 AS x CALL { WITH x RETURN x AS k } IN TRANSACTIONS RETURN k + x":            "146",
 		"UNWIND [70] AS x CALL { WITH x WITH x AS y MATCH (x:N) RETURN y, count(x) AS c } IN TRANSACTIONS RETURN x + y": "140",
 	} {
-		if got := answer4073(t, seed4073(t), q); got != want {
+		if got := answerOnce4073(t, q); got != want {
 			t.Errorf("%s: %s, want %s", q, got, want)
 		}
 	}

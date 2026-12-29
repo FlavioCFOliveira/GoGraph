@@ -110,7 +110,7 @@ func TestCommitWithoutConfirmation_4147(t *testing.T) {
 			t.Fatal(err)
 		}
 		open := func() (*store.Opened[string, float64], *cypher.Engine) {
-			o, err := store.OpenPagedCtx(t.Context(), dir, portDOptions(), &paged.Options{FS: d.PageFS(), WALFS: d.WALFS(), PageCacheBytes: 16 << 20})
+			o, err := store.OpenPagedCtx(t.Context(), dir, portDOptions(), &paged.Options{FS: d.PageFS(), WALFS: d.WALFS()})
 			if err != nil {
 				t.Fatal(err)
 			}

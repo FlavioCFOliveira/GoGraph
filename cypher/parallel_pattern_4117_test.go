@@ -16,6 +16,7 @@ import (
 // argument of a parallel aggregate.
 func TestPatternsStayOffWorkers_4117(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
 	g := lpgtest.StringFloat64(t)
 	serial := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableParallelScan: true})
 	parallel := cypher.NewEngineWithOptions(g, cypher.EngineOptions{ParallelScanThreshold: 1})

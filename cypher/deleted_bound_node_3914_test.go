@@ -10,7 +10,15 @@ import (
 // A node that the statement deletes on an earlier row, or through another variable, stays
 // a node in every form of read, whatever operator bound its variable k (rmp #3910, #3914).
 func TestDeletedNodeStaysNode_3914(t *testing.T) {
-	testfw.Begin(t).Parallel()
+	env := testfw.Begin(t)
+	env.Parallel()
+	// The short layer takes a random third of the statements, in which every binder still meets
+	// every delete and every read, and the soak layer all.
+	every := 3
+	if testfw.Layer() >= testfw.Soak {
+		every = 1
+	}
+	shift := env.Rand().IntN(every)
 	binders := []string{ // k is the node {i: 11}, on two rows or more
 		"MATCH (z) MATCH (k {i: 11})",
 		"MATCH (z) MATCH (k:B {i: 11})",
@@ -52,9 +60,13 @@ func TestDeletedNodeStaysNode_3914(t *testing.T) {
 		mustRun3040(t, eng, "MATCH (n) DETACH DELETE n")
 		mustRun3040(t, eng, "CREATE (:A {i: 10})-[:R]->(:B:I {i: 11})")
 	}
-	for _, bind := range binders {
-		for _, del := range deletes {
-			for _, r := range reads {
+	for i, bind := range binders {
+		for j, del := range deletes {
+			taken := func(k int) bool { return (i+j+k+shift)%every == 0 }
+			for k, r := range reads {
+				if !taken(k) {
+					continue
+				}
 				reset()
 				q := bind + " " + del + " RETURN " + r.expr + " AS y"
 				_, rows, err := run3040(t, eng, q)
@@ -70,7 +82,10 @@ func TestDeletedNodeStaysNode_3914(t *testing.T) {
 				}
 			}
 			// As it is, and through the clauses that carry it.
-			for _, tail := range []string{"RETURN k AS y", "WITH k AS y RETURN y", "WITH DISTINCT k AS y RETURN y", "WITH collect(k) AS l UNWIND l AS y RETURN y"} {
+			for k, tail := range []string{"RETURN k AS y", "WITH k AS y RETURN y", "WITH DISTINCT k AS y RETURN y", "WITH collect(k) AS l UNWIND l AS y RETURN y"} {
+				if !taken(k) {
+					continue
+				}
 				reset()
 				q := bind + " " + del + " " + tail
 				_, rows, err := run3040(t, eng, q)
@@ -86,7 +101,10 @@ func TestDeletedNodeStaysNode_3914(t *testing.T) {
 				}
 			}
 			// Its properties and labels are gone, which is an error and not null.
-			for _, read := range []string{"k.i", "labels(k)", "properties(k)"} {
+			for k, read := range []string{"k.i", "labels(k)", "properties(k)"} {
+				if !taken(k) {
+					continue
+				}
 				reset()
 				q := bind + " " + del + " RETURN " + read + " AS y"
 				if _, rows, err := run3040(t, eng, q); err == nil && del != "DETACH DELETE z" || err != nil && !strings.Contains(err.Error(), "DeletedEntityAccess") {

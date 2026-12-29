@@ -15,7 +15,9 @@ import (
 // identity gives the same answer when the statement has deleted one of them, or all: each
 // statement is compared with itself without the deletion.
 func TestDeletedEntityKeepsItsIdentity_4139(t *testing.T) {
-	r := testfw.Begin(t).Rand()
+	env := testfw.Begin(t)
+	env.Parallel()
+	r := env.Rand()
 	usesKept := regexp.MustCompile(`\b[lm]\b`)
 	const graph = "CREATE (x:A {i: 1}), (y:A {i: 2}), (x)-[:R]->(x), (x)-[:R]->(y), (y)-[:S]->(x)"
 	// l and m hold b from before the deletion.

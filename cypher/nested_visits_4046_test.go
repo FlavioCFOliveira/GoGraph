@@ -74,6 +74,10 @@ func checkNestedWork(t *testing.T, e *Engine, name string, text func(depth int) 
 // another one, through the whole compilation, valid and with an error inside.
 func TestNestedConstructsAreCompiledOnce(t *testing.T) {
 	env := testfw.Begin(t)
+	env.Parallel()
+	if !InOwnProcess(t) {
+		return
+	}
 	r := env.Rand()
 	e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{MemoryBudget: -1, PlanCacheCapacity: 1})
 	nest := func(a, b [2]string, inner string) func(int) string {

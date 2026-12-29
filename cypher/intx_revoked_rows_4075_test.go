@@ -83,7 +83,7 @@ func TestRowsAfterRevocation_4075(t *testing.T) {
 		{rel + " CALL { WITH x DELETE x } IN TRANSACTIONS", true},
 		{node + " CALL { WITH x RETURN x.i AS i } IN TRANSACTIONS RETURN i", true},
 	} {
-		e := seed4073(t)
+		e := seed4073(t, t)
 		revoke := func() {
 			e.inTxBatchCommittedHookForTest, e.inTxBatchOpensHookForTest = nil, nil
 			deleteNode4075(t, e)
@@ -128,7 +128,7 @@ func TestIdsReusedInsideBatch_4075(t *testing.T) {
 			giveIDsAway4075(t, e)
 			return expr.IntegerValue(1), nil
 		})
-		e = NewEngineWithOptions(seed4073(t).g, EngineOptions{Registry: reg})
+		e = NewEngineWithOptions(seed4073(t, t).g, EngineOptions{Registry: reg})
 		e.inTxBatchOpensHookForTest = func() { deleteNode4075(t, e) }
 		q := c[0] + " CALL { WITH x WITH x, test.reuse() AS k " + c[1] + " } IN TRANSACTIONS"
 		_, err := e.RunInTx(t.Context(), q, nil)
@@ -153,7 +153,7 @@ func TestRowsOfBatchesAfterDeletion_4075(t *testing.T) {
 	testfw.Begin(t)
 	for _, first := range []string{"UNWIND [1, 2] AS u ", "MATCH (u:N) ", ""} {
 		for _, revoked := range []bool{false, true} {
-			e := seed4073(t)
+			e := seed4073(t, t)
 			q := first + "CALL { CREATE (x:New {i: 5}) RETURN x } IN TRANSACTIONS RETURN x.i"
 			e.inTxBatchCommittedHookForTest = func(int64) {
 				e.inTxBatchCommittedHookForTest = nil

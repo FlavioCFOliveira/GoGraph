@@ -115,7 +115,10 @@ var longLists = []statementShape{
 // much. The square of the length allocates sixteen times as much, which the types of a pattern
 // predicate did: 21 GB for 384 KB of them.
 func TestCostGrowth_4131(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !cypher.InOwnProcess(t) {
+		return
+	}
 	e, err := growthEngine(t)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +133,10 @@ func TestCostGrowth_4131(t *testing.T) {
 // TestCarriedLabels_4131: a test of many labels that the node carries reads the node once, wherever
 // the test stands, and sees the last label. A read of 80 KB for each of 20,000 labels took 1.6 GB.
 func TestCarriedLabels_4131(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
+	if !cypher.InOwnProcess(t) { // it reads the allocations of the process
+		return
+	}
 	e, err := growthEngine(t)
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +238,7 @@ func statementCost(e *cypher.Engine, q string) (alloc uint64, err error) {
 
 // TestLongKeyLists_4131: every key of a long map counts, the last one too.
 func TestLongKeyLists_4131(t *testing.T) {
-	testfw.Begin(t)
+	testfw.Begin(t).Parallel()
 	e, err := growthEngine(t)
 	if err != nil {
 		t.Fatal(err)

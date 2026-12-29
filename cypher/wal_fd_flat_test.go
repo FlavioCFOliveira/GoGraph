@@ -34,6 +34,10 @@ func openFDs() int {
 }
 
 func TestWALEngine_OpenWriteCloseIsFDFlat(t *testing.T) {
+	t.Parallel()
+	if !InOwnProcess(t) { // it counts the descriptors of the process and turns its collector off
+		return
+	}
 	const iterations = 60
 	if openFDs() < 0 {
 		t.Skip("no per-process file-descriptor directory on this platform")

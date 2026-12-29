@@ -180,30 +180,32 @@ func TestProfileEstimate_EstimateSitsBesideTheMeasurementAndAgreesWhenExact(t *t
 func seedSkewedGroupGraph(t *testing.T) (e *Engine, warmCount int) {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)
-	add := func(key, grp string) {
-		t.Helper()
-		if err := g.AddNode(key); err != nil {
-			t.Fatalf("AddNode(%s): %v", key, err)
-		}
-		if err := g.SetNodeLabel(key, "Person"); err != nil {
-			t.Fatalf("SetNodeLabel(%s): %v", key, err)
-		}
-		if err := g.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
-			t.Fatalf("SetNodeProperty(%s): %v", key, err)
-		}
-	}
-	for h := 0; h < 32; h++ {
-		for i := 0; i < 100; i++ {
-			add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
-		}
-	}
 	warmCount = 90
-	for i := 0; i < warmCount; i++ {
-		add(fmt.Sprintf("warm-%d", i), "warm")
-	}
-	for i := 0; i < 400; i++ {
-		add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
-	}
+	fillGraph(t, g, func(w nodeWriter) {
+		add := func(key, grp string) {
+			t.Helper()
+			if err := w.AddNode(key); err != nil {
+				t.Fatalf("AddNode(%s): %v", key, err)
+			}
+			if err := w.SetNodeLabel(key, "Person"); err != nil {
+				t.Fatalf("SetNodeLabel(%s): %v", key, err)
+			}
+			if err := w.SetNodeProperty(key, "grp", lpg.StringValue(grp)); err != nil {
+				t.Fatalf("SetNodeProperty(%s): %v", key, err)
+			}
+		}
+		for h := 0; h < 32; h++ {
+			for i := 0; i < 100; i++ {
+				add(fmt.Sprintf("hot%d-%d", h, i), fmt.Sprintf("hot%d", h))
+			}
+		}
+		for i := 0; i < warmCount; i++ {
+			add(fmt.Sprintf("warm-%d", i), "warm")
+		}
+		for i := 0; i < 400; i++ {
+			add(fmt.Sprintf("cold-%d", i), fmt.Sprintf("cold%d", i))
+		}
+	})
 	e = NewEngine(g)
 	t.Cleanup(func() { _ = e.Close() })
 	if err := e.RefreshStatistics(context.Background()); err != nil {
