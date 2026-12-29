@@ -804,7 +804,7 @@ func DecodeNodeImage(prev Header, img []byte) (NodeImage, error) {
 		if len(img) != nodeDescBytes+pad8(n) || n > NodeInlineBodyBytes {
 			return NodeImage{}, corrupt("inline node image length does not match its descriptor")
 		}
-		out.Body, out.HasBody = img[nodeDescBytes:nodeDescBytes+n:nodeDescBytes+n], true
+		out.Body, out.HasBody = img[nodeDescBytes:nodeDescBytes+n:nodeDescBytes+n], true //nolint:gosec // G602: len(img) is checked above, and n >= 0
 		bytesToWords(w[nodeBodyWord:], out.Body)
 	} else {
 		if len(img) < nodeImageRunBytes {
@@ -814,7 +814,7 @@ func DecodeNodeImage(prev Header, img []byte) (NodeImage, error) {
 		switch len(img) {
 		case nodeImageRunBytes:
 		case nodeImageRunBytes + pad8(n):
-			out.Body, out.HasBody = img[nodeImageRunBytes:nodeImageRunBytes+n:nodeImageRunBytes+n], true
+			out.Body, out.HasBody = img[nodeImageRunBytes:nodeImageRunBytes+n:nodeImageRunBytes+n], true //nolint:gosec // G602: the case is the length of img
 		default:
 			return NodeImage{}, corrupt("run node image length does not match its descriptor")
 		}
