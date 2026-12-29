@@ -369,4 +369,4 @@ Before you go live, read the checklist in [SECURITY.md](../SECURITY.md#checklist
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `b146f72d`: the whole text was read again; the program, the backup, the check of a backup and of a killed store, and the restore, also through a symbolic link, were run again; the errors of §4 were compared with `bolt/server`. The migration and the table of §9 were last checked at `b581f3d6`. The thresholds of §5 are proposals and were not measured.*
+*Last reviewed: 2026-12-29 against commit `da50eb08`: the row on `MaxInboundDecodeBytes`; at `b146f72d` the whole text was read again; the program, the backup, the check of a backup and of a killed store, and the restore, also through a symbolic link, were run again; the errors of §4 were compared with `bolt/server`. The migration and the table of §9 were last checked at `b581f3d6`. The thresholds of §5 are proposals and were not measured.*

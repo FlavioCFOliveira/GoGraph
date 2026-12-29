@@ -1183,4 +1183,4 @@ cause:
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `b146f72d`: the text was read again, and what changed since `67091c9b` (visibility, bookmarks, the answers to a write, the inbound memory, the log, the codes) was compared with `bolt/server`; the driver suite was run again. The programs were compiled, and last run at `67091c9b`. The other statements were last compared at `e11ab547`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `da50eb08`: the refusal of messages that never fit was compared with the code; at `b146f72d` the text was read again, and what changed since `67091c9b` (visibility, bookmarks, the answers to a write, the inbound memory, the log, the codes) was compared with `bolt/server`; the driver suite was run again. The programs were compiled, and last run at `67091c9b`. The other statements were last compared at `e11ab547`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
