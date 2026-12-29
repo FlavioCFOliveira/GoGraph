@@ -33,6 +33,7 @@ modelled on PostgreSQL's `src/test/isolation` — see
    - [Algorithm oracles and goldens](#algorithm-oracles-and-goldens)
    - [Isolation harness (`internal/isolationtest`)](#isolation-harness-internalisolationtest)
    - [Anomaly classifier (`internal/anomaly`)](#anomaly-classifier-internalanomaly)
+   - [Second evaluator (`internal/testfw/battery/cypherduel`)](#second-evaluator-internaltestfwbatterycypherduel)
 8. [Test layers quick-reference](#test-layers-quick-reference)
 9. [Add-new-shape recipe](#add-new-shape-recipe)
 
@@ -516,6 +517,32 @@ and the rmp #2336 classification attempt:
 
 ---
 
+### Second evaluator (`internal/testfw/battery/cypherduel`)
+
+The battery draws a graph and a Cypher statement together with the meaning of the statement, evaluates it with that
+meaning, and compares the answer with the engine's: the rows, their order where the statement defines one, and the graph
+that is left. It shares no code with the engine. Its package documentation lists what is drawn, what is not, and what is
+dropped because the language defines no single answer.
+
+| Test | What it compares |
+|---|---|
+| `TestDuel` | reads and writes over small graphs, at eight combinations of store, options and call; the persistent store commits, and loses its power now and then |
+| `TestDuel_Wide` | reads over a graph of several thousand nodes, where a scan has several workers and small limits |
+| `TestDuel_Bulk` | reads and writes of long strings over some thousand nodes, under small limits of the memory |
+| `TestDuel_Concurrent` | many statements at once, beside transactions that write and are rolled back |
+| `TestDuel_Detects`, `TestShrink` | the comparison itself, and the reduction of a failure |
+
+A failure is reported once for each form, as the smallest statement and graph found. The statements run in rounds, each a
+subtest with stores and a seed of its own, so the line `REPRODUCE` repeats one round. The last line of each test, `DUEL …`,
+counts the statements, those with rows, and those dropped by reason; at least 40 % must return a row. The short layer
+takes about 25 seconds on four slow cores.
+
+```bash
+go test -v -run TestDuel ./internal/testfw/battery/cypherduel                 # short layer
+GOGRAPH_DUEL_TIME=20m go test -v -timeout 30m -run 'TestDuel$' \
+  ./internal/testfw/battery/cypherduel                                       # a campaign with a new seed
+```
+
 ## Test layers quick-reference
 
 | Layer | Build tag | Env var | Make target | Budget |
@@ -676,4 +703,4 @@ and update the "Last reviewed" footer at the bottom of this file.
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `b146f72d`: the text was read again; the names of tests, files and make targets, the breakpoints, and the counts of examples, isolation specs and soak files were compared with the tree. The 710 goldens were not counted again, and no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-29 against commit `66afa003`, and the section on the second evaluator with its package: the text was read again; the names of tests, files and make targets, the breakpoints, and the counts of examples, isolation specs and soak files were compared with the tree. The 710 goldens were not counted again, and no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

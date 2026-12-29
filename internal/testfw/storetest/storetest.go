@@ -267,6 +267,14 @@ func (s *Store[N, W]) draw() {
 		fc.DisableFsync = true
 	}
 	parent := env.TempDir()
+	if s.backend == BackendSim {
+		// The engine syncs the directory that a path really leads to (claimdir.RealDir). The
+		// simulated disk knows no symbolic link and would take the two for different
+		// directories: below /var of macOS a host crash then lost the name of the whole store.
+		if path, err := filepath.EvalSymlinks(parent); err == nil {
+			parent = path
+		}
+	}
 	s.dir = filepath.Join(parent, "store")
 	if s.backend == BackendSim {
 		s.disk = simdisk.NewDisk(r.Uint64(), 0)

@@ -362,6 +362,7 @@ their transaction and requires a report.
 |---|---|
 | `internal/testfw/battery/cypherdiff` | random statements against the reference evaluator, rows and stored state |
 | `internal/testfw/battery/cyphereq` | the same statement under different planner options gives the same result |
+| `internal/testfw/battery/cypherduel` | statements that nest freely against a second evaluator without a parser, at eight combinations of store, options and call, and many at once ([test-battery.md](test-battery.md#second-evaluator-internaltestfwbatterycypherduel)) |
 | `internal/testfw/battery/cyphertck` | the scenarios of the openCypher TCK that expect rows, under rewrites that keep their result: every rewrite in the soak layer, a sample in the short one |
 | `internal/testfw/battery/onerule` | every place that decides equality or order of two values gives one answer |
 | `internal/testfw/battery/cypherfuncs` | every function and aggregator, value order, `db.*` procedures, EXPLAIN |
