@@ -86,8 +86,8 @@ import (
 // fails with an error wrapping [ErrBuildBudget] (D11a/D14a): the page cache's
 // bookkeeping and the fixed reservations of the sorts, the count aggregation
 // and the node adjacency buffer are checked together before step 1 reads any
-// input; only the input-driven token dictionary can exhaust the budget
-// later. Scratch files
+// input; only the token dictionary and the page table, which grow with the
+// input, can exhaust the budget later. Scratch files
 // (sort runs, the node spool) live under the target directory and are removed
 // on success and on failure. ctx is honoured between records, rounds and
 // steps.

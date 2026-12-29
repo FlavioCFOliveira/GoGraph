@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestGraphalytics_DotaLeague_Soak exercises AC#1 / AC#2 / AC#3 on
@@ -47,6 +49,7 @@ func testGraphalyticsDataset(t *testing.T, name string) {
 
 	// AC#1 / AC#3 — load and verify Order/Size against LDBC metadata.
 	g, err := LoadGraphalytics(name, cacheDir)
+	lpgtest.Own(t, g)
 	if errors.Is(err, ErrGraphalyticsStaging) {
 		t.Skipf("Graphalytics %q is offline at SURF mirror (HTTP 409 staging) — skipped: %v", name, err)
 	}
@@ -89,7 +92,9 @@ func testGraphalyticsDataset(t *testing.T, name string) {
 	}
 
 	// Cache-replay: a second call must succeed without touching the network.
-	if _, err := LoadGraphalytics(name, cacheDir); err != nil {
+	replay, err := LoadGraphalytics(name, cacheDir)
+	lpgtest.Own(t, replay)
+	if err != nil {
 		t.Fatalf("LoadGraphalytics(%q) replay returned %v, want nil — cache must be re-used", name, err)
 	}
 }

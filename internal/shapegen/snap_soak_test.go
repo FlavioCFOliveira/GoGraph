@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
 // TestSNAP_CitHepPh_Soak exercises AC#1 / AC#2 / AC#3 on the small
@@ -17,6 +19,7 @@ import (
 func TestSNAP_CitHepPh_Soak(t *testing.T) {
 	cacheDir := snapTestCacheDir(t)
 	g, err := CitHepPh(cacheDir)
+	lpgtest.Own(t, g)
 	if errors.Is(err, ErrSNAPOffline) {
 		t.Skipf("SNAP offline (no network, %v) — cit-HepPh soak skipped", err)
 	}
@@ -36,7 +39,9 @@ func TestSNAP_CitHepPh_Soak(t *testing.T) {
 	if _, err := os.Stat(cachePath); err != nil {
 		t.Fatalf("cache file missing after first load: %v", err)
 	}
-	if _, err := CitHepPh(cacheDir); err != nil {
+	replay, err := CitHepPh(cacheDir)
+	lpgtest.Own(t, replay)
+	if err != nil {
 		t.Fatalf("CitHepPh (replay) returned %v, want nil — cache must be re-used", err)
 	}
 }
@@ -47,6 +52,7 @@ func TestSNAP_CitHepPh_Soak(t *testing.T) {
 func TestSNAP_WebGoogle_Soak(t *testing.T) {
 	cacheDir := snapTestCacheDir(t)
 	g, err := WebGoogle(cacheDir)
+	lpgtest.Own(t, g)
 	if errors.Is(err, ErrSNAPOffline) {
 		t.Skipf("SNAP offline (no network, %v) — web-Google soak skipped", err)
 	}
