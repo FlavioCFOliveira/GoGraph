@@ -730,6 +730,7 @@ deprecated before.
   `Neo.DatabaseError.Transaction.TransactionCommitFailed`; it was `Neo.DatabaseError.General.UnknownError`, which does not
   say that the write may be stored. In the Go API such errors wrap the new `cypher.ErrCommitted` or
   `cypher.ErrCommitUnknown` (also in `graph/lpg`); after every other error of a write nothing is stored.
+  A failed `CREATE CONSTRAINT` or `CREATE INDEX` never wraps `ErrCommitted`: its definition is dropped (rmp #4156).
   [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
   through its scan than `MaxResultRows` or `MaxResultBytes` admit. The parallel scan stopped at the limit, and an

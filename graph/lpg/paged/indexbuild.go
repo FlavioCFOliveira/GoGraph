@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -229,12 +230,17 @@ func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32
 		return 0, err
 	}
 	var id uint32
-	if err := g.Update(ctx, func(tx *Tx[N, W]) error {
+	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 		var cerr error
 		id, cerr = tx.CreateSchema(ctx, def)
 		return cerr
-	}); err != nil {
-		return 0, err
+	})
+	if err != nil {
+		if ts == 0 {
+			return 0, err
+		}
+		// Committed, but not put in force: drop it.
+		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	if def.State == record.SchemaOnline {
 		return id, nil
@@ -1003,13 +1009,50 @@ func (g *Graph[N, W]) checkExisting(ctx context.Context, k *index.Constraint) er
 
 // endFailedBuild drops definition id, named name, whose build or validation failed with
 // err, and returns err, joined with the drop's error when that fails too.
+//
+// A CREATE takes several transactions, and err may be of one that committed. What that error says of
+// its own transaction is not true of the statement once the definition is dropped, so it matches
+// neither [ErrCommitted] nor [ErrCommitUnknown] any more. When it is not certain that the definition
+// is gone, the error matches [ErrCommitUnknown].
 func (g *Graph[N, W]) endFailedBuild(ctx context.Context, id uint32, name string, err error) error {
 	ctx = context.WithoutCancel(ctx) // a failed CREATE leaves nothing, whatever ctx's state
-	if derr := g.dropFailed(ctx, id); derr != nil {
-		return errors.Join(err, fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, derr))
+	derr := g.dropFailed(ctx, id)
+	if derr == nil {
+		return withoutFate(err)
+	}
+	dropped := errors.Is(derr, ErrCommitted) // but not taken out of force: the store has failed
+	uncertain := !dropped && (hasFate(err) || hasFate(derr))
+	err = errors.Join(withoutFate(err), fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, withoutFate(derr)))
+	if uncertain {
+		return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
 	}
 	return err
 }
+
+// hasFate reports whether err tells what became of a transaction.
+func hasFate(err error) bool { return errors.Is(err, ErrCommitted) || errors.Is(err, ErrCommitUnknown) }
+
+// withoutFate returns err without what it tells of its transaction.
+func withoutFate(err error) error {
+	if !hasFate(err) {
+		return err
+	}
+	return &fatelessError{err}
+}
+
+// fatelessError is an error that matches all that err does, except [ErrCommitted] and
+// [ErrCommitUnknown]. It has no Unwrap, which would show them.
+type fatelessError struct{ err error }
+
+func (e *fatelessError) Error() string {
+	return strings.NewReplacer(ErrCommitted.Error()+": ", "", ErrCommitUnknown.Error()+": ", "").Replace(e.err.Error())
+}
+
+func (e *fatelessError) Is(target error) bool {
+	return target != ErrCommitted && target != ErrCommitUnknown && errors.Is(e.err, target)
+}
+
+func (e *fatelessError) As(target any) bool { return errors.As(e.err, target) }
 
 // dropFailed drops definition id after a failed build or validation, unless another
 // transaction has dropped it. The drop is not refused for undo space
