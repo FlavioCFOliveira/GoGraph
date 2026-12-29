@@ -49,7 +49,7 @@ type Error struct {
 func (e *Error) Error() string {
 	s := fmt.Sprintf("store: %s is %s, not %s", e.Path, e.Found, e.Want)
 	if errors.Is(e.errno, syscall.ELOOP) {
-		s += "; no link may stand in a store: to keep one on another disk, link or mount its whole directory"
+		s += "; no link may stand in a store: to keep one on another disk, link its whole directory to one there"
 	}
 	return s
 }

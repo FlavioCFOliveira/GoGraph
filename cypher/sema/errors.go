@@ -215,6 +215,16 @@ func invalidBooleanOperandError(op, gotKind string, pos ast.Position) *ScopeErro
 	}
 }
 
+// variableInCountError constructs a KindInvalidArgumentType ScopeError for a SKIP or LIMIT that
+// reads a variable; clause is its name.
+func variableInCountError(clause string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: clause + " is evaluated once and not for each row, so it cannot read a variable",
+	}
+}
+
 // nonConstantAggregationError constructs a KindInvalidArgumentType ScopeError for a call of
 // rand() or randomUUID() in the argument of an aggregate.
 func nonConstantAggregationError(pos ast.Position) *ScopeError {

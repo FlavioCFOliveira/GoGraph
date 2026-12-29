@@ -1906,7 +1906,7 @@ func (a *analyser) checkProjectionSkipLimit(clause string, e ast.Expression) {
 	errsBefore := len(a.errs)
 	a.checkExpr(e)
 	if len(a.errs) == errsBefore && a.readsVariable(e) {
-		a.error(invalidBooleanOperandError(clause, "non-constant", positionOf(e)))
+		a.error(variableInCountError(clause, positionOf(e)))
 	}
 	switch v := e.(type) {
 	case *ast.IntLiteral:
