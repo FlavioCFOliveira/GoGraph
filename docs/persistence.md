@@ -94,7 +94,8 @@ func run(ctx context.Context, dir string) (err error) {
 	eng := cypher.NewEngineWithOpened(opened)
 	res, err := eng.RunInTx(ctx, "CREATE (:Person {name: 'Alice'})", nil)
 	if err != nil {
-		return err // nothing was written
+		// Nothing is stored, unless the error wraps cypher.ErrCommitted or cypher.ErrCommitUnknown (§5.4).
+		return err
 	}
 	if err := errors.Join(res.Err(), res.Close()); err != nil {
 		return err
@@ -177,7 +178,7 @@ When a store reports a `DiscardedTail` and the machine did not lose power or cra
 | `WeightCopy` | copy a fixed weight of ≤ 8 bytes into adjacency entries (D18) | fixed at creation |
 | `SyncLatency` | nil; a test instrument that delays every WAL fsync | — |
 
-`paged.Options` adds `Streams` (undo streams, default 256, 1 to 4 096), which bounds the write transactions alive at once (§4.1).
+`paged.Options` adds `Streams` (undo streams, default 256, 1 to 4 096), which bounds the write transactions alive at once (§5.2).
 
 ### 3.2 Default page-cache size
 
@@ -193,7 +194,7 @@ size = min(max(1.2 × data-file bytes, 64 MiB), ceiling), rounded down to whole 
 * **fallback**: when neither physical RAM nor a cgroup limit can be read (platforms other than Linux and macOS without a cgroup file), the ceiling is 64 MiB, the former fixed default.
 * a ceiling below 64 MiB wins over the 64 MiB floor. The options are validated again with the computed size, so a budget too small for 64 pages plus the WAL buffer is still refused.
 
-The size is fixed for the life of the open: a store that grows keeps its cache until it is reopened. The arena is an anonymous mapping whose frames become resident only as pages are read into them, so an unused part of the cache costs no resident memory. `lpg.New` (§4) keeps the fixed 64 MiB default: its store always starts empty, where the policy also yields 64 MiB.
+The size is fixed for the life of the open: a store that grows keeps its cache until it is reopened. The arena is an anonymous mapping whose frames become resident only as pages are read into them, so an unused part of the cache costs no resident memory. `lpg.New` has a rule of its own (§4), because its store always starts empty.
 
 Measured on the 2025 Portal BASE store (2.31 GB of data pages, RAM drive, task 3585): the sum of 95 questions was 466.2 s with 64 MiB, 158.3 s with 512 MiB and 111.2 s with 2 GiB, with identical result digests. Sizing advice in Neo4j is the same shape: store plus native indexes plus about 20 % (`MemoryRecommendationsCommand`).
 
@@ -201,7 +202,7 @@ Measured on the 2025 Portal BASE store (2.31 GB of data pages, RAM drive, task 3
 
 `lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. `lpg.Config` sets `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
 
-With `PageCacheBytes` 0 the page cache of each graph is a quarter of the host's memory or of the container's limit, at least 64 MiB and at most 4 GiB. It is 64 MiB with a `MemoryBudgetBytes`, in a race build, and where the host's memory cannot be read. The system gives the memory as the graph uses it. A graph that is larger than its cache writes pages to its temporary directory and reads them back.
+With `PageCacheBytes` 0 the page cache of each graph is a quarter of the host's memory or of the container's limit, at least 64 MiB and at most 4 GiB. It is 64 MiB with a `MemoryBudgetBytes`, in a race build, where the host's memory cannot be read, and where the system refuses a larger mapping. The system gives the memory as the graph uses it. A graph that is larger than its cache writes pages to its temporary directory and reads them back.
 
 **A process that is killed leaves its directory, `gograph-mem-*` in the temporary directory (`$TMPDIR`).** The next `lpg.New` of the same user on the same host removes it. The owner of a directory holds a lock (`flock(2)`) on the file `memory.lock` in it, which the operating system releases when the process ends; a directory is removed only by a process that got this lock. One call looks into at most 16 directories. The metrics `paged.inmemory.abandoned.removed` and `.errors` count the result.
 
@@ -222,7 +223,7 @@ To remove them by hand, stop every program that uses GoGraph with this temporary
 | API | Transaction |
 |---|---|
 | `paged.Graph.Update(ctx, fn)` / `UpdateTS` | one bounded transaction; re-runs `fn` after a conflict it may wait out (§5.3); returns once the commit is visible to new snapshots |
-| `paged.Graph.Begin` + `Tx.Commit` / `Tx.CommitTS` / `Tx.Rollback` | explicit transaction |
+| `paged.Graph.Begin` + `Tx.Commit` / `Tx.CommitTS` / `Tx.Rollback` | explicit transaction; a commit returns once it is visible to new snapshots |
 | `txn.Store.Begin` + `Tx.Commit` | buffered ops, applied and committed as one paged transaction at `Commit` (`store/txn/pagedcommit`); no page is touched before `Commit`; returns once the COMMIT record is durable and the transaction visible |
 | `lpg.Graph` mutators | one implicit transaction per call |
 | `cypher.Engine` | one transaction per statement, or `Engine.BeginTx` for an explicit one |
@@ -245,16 +246,24 @@ A UNIQUE insert refused by a transaction that is committing waits for it, then c
 
 ### 5.4 Commit
 
-The protocol is format §15.4: commit timestamp allocated, COMMIT record (with count-store deltas) appended, group-commit fsync (`wal.Writer.SyncGroup`), commit status published, then visibility. A commit is acknowledged only after its COMMIT record is durable.
+The protocol is format §15.4: commit timestamp allocated, COMMIT record (with count-store deltas) appended, group-commit fsync (`wal.Writer.SyncGroup`), commit status published, then visibility. A commit is acknowledged only after its COMMIT record is durable and every new snapshot sees it (rmp #4148). For the second it waits until the commits with a lower timestamp have reached the disk or failed; its context does not end that wait. A reader never waits.
+
+**What an error says about the writes** (rmp #4147), in `graph/lpg/paged`, `graph/lpg` and `cypher`:
+
+| The error of a commit wraps | The writes |
+|---|---|
+| `ErrCommitted` | are stored; the error was met after the commit. Do not repeat them |
+| `ErrCommitUnknown` | are stored or not: the log did not confirm the record, and the store has stopped. The next open finds out; look for them before you repeat them |
+| neither | are not stored |
 
 | Case | Outcome |
 |---|---|
 | transaction that changes more than 524 288 distinct counters (`count.MaxTxDeltas`) | the write that crosses the limit fails with `paged.ErrTxTooLarge` before it takes memory; the transaction can only roll back; the store stays usable |
 | COMMIT record larger than half the WAL buffer and no disk space for it | `store.ErrDiskFull`, nothing logged, rolled back; the store stays usable. Where the file system cannot allocate space ahead of the write, the store fail-stops instead |
 | `txn.Store` transaction with more ops than `MaxTxnOps` | `txn.ErrTransactionTooLarge`; nothing written |
-| WAL fsync fails | the store fail-stops: the commit and every later write return an error wrapping `store.ErrStoreUnavailable`; for reads see §12 |
+| WAL fsync fails | the store fail-stops: the commit and every later write return an error wrapping `store.ErrStoreUnavailable`, that of the commit `ErrCommitUnknown` too; for reads see §12 |
 | page write-back fails (eviction or checkpoint) | the page cache fail-stops; every later operation, the commit of an open transaction included, returns an error wrapping `store.ErrStoreUnavailable` |
-| panic inside the commit path | before the timestamp: rolled back; after the COMMIT record is durable: published as on success; while durability is unknown: fail-stop. The panic is then re-raised (D653) |
+| panic inside the commit path | before the timestamp: rolled back; after the COMMIT record is durable: published as on success; while durability is unknown: fail-stop. The panic is then re-raised (D653). A panic of the metrics backend does not get here: `metrics.SetBackend` contains it |
 
 ### 5.5 Undo space and retention
 
@@ -322,6 +331,7 @@ On Windows, and in a build with `-race`, the memory goes with the address space.
 | `store.ErrNoWriteSlot` | every write slot is held by a transaction that stays open (§5.2); transient |
 | `mvcc.ErrSerializationConflict`, `mvcc.ErrWaitBudgetExceeded` | write-write conflict (§5.3) |
 | `mvcc.ErrSnapshotTooOld` | a reader revoked by undo retention (§5.5) |
+| `lpg.ErrCommitted`, `lpg.ErrCommitUnknown` (the same values in `cypher` and `paged`) | the writes are stored, or may be (§5.4) |
 
 Bolt status codes: `bolt/server/errors.go` and format §17.
 
@@ -449,7 +459,7 @@ Compare the figures with those of the store at the time of the backup.
    mv /var/lib/gograph/store.restoring /var/lib/gograph/store && sync
    ```
 
-   Leave the second line out when there is no store any more. The copy needs the name of the store with `.restoring`: while it stands there and the store does not, an open fails with `store.ErrDataBeside` instead of creating an empty store (§3). When the copy was interrupted, delete `store.restoring` and begin again; when only a rename is missing, do the rename.
+   When the store directory is a symbolic link, use the path of the directory that it leads to, in all three lines; the link stays (§3). Leave the second line out when there is no store any more. The copy needs the name of the store with `.restoring`: while it stands there and the store does not, an open fails with `store.ErrDataBeside` instead of creating an empty store (§3). When the copy was interrupted, delete `store.restoring` and begin again; when only a rename is missing, do the rename.
 
    Until the last `sync` or the first open has returned, a power failure can take the copy or a part of it: then restore again. The first open reads every page and then makes the files durable itself, which can take as long as writing them. A process that is killed meanwhile, by a limit on its start for example, loses nothing: the next open goes on after the files that are done, and writes the one that was in progress again. An open refuses the copy, with an error that matches `store.ErrIOFailure`, when parts of it may be lost: an fsync of the names of the files failed, or the process was killed in these fsyncs, which take milliseconds; or the file that was in progress, or the log, is not what it was. The last also happens when another copy was written over an interrupted one, with `rsync` for example. Then copy the store again from its source into an empty directory. When the refused directory is the only copy left, copy it without the directories `.unsynced-copy` and `.unfinished-copy` in it, and check the new copy with `gograph-check verify -cross` before it is used: what is lost may be missing there too. The process needs permission to read the directory that holds the store.
 
@@ -543,4 +553,4 @@ To recover, close the store and open it again. `Close` returns the cause; that i
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `b581f3d6`: the sections that changed since `e11ab547` were read again and compared with the code, the others were compared at `e11ab547`; the backup, verify and restore steps and the programs were run again; the repair of a damaged log was last run at `e11ab547`. The measurement in §3.2 was not repeated. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the whole text was read again; of what changed since `b581f3d6`, the rules for links and for data beside a store (§3), the default page cache of a graph in memory (§4), the commit and its errors (§5.4), the revocation of readers (§5.5) and the move of a store (§6) were compared with the code or run, and of the rest only the names. The first program, the verify program, and the backup and restore steps, also through a symbolic link, were run again. The repair of a damaged log was last run at `e11ab547`, and the measurement in §3.2 was not repeated. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

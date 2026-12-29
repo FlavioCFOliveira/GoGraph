@@ -280,7 +280,7 @@ breakpoints by importing it directly:
 
 ```go
 // In production library code (store/checkpoint, store/wal, …):
-crashpoint.Breakpoint("checkpoint.p2-snapshot-published-pre-truncate")
+crashpoint.Breakpoint("checkpoint.unlink-partial")
 ```
 
 **`Breakpoint` is gated by two build tags, `gograph_crashinject` (crash) and
@@ -332,7 +332,7 @@ The breakpoints compiled into production packages:
 | `store/bulk` | `bulk.build.nodes`, `.relationships`, `.adjacency`, `.indexes`, `.published` |
 | `store/snapshot` | `snapshot.publish.archived-pre-rename`, `snapshot.publish.renamed-pre-dirfsync` |
 | `cypher` | `cypher.intx.batch-committed` |
-| `internal/migrate` | `migrate.gate`, `.stream`, `.sort`, `.identity`, `.build`, `.replay`, `.publish` |
+| `internal/migrate` | `migrate.gate`, `.stream`, `.sort`, `.identity`, `.build`, `.replay`, `.publish`, `.renamed` |
 
 #### `internal/crashinject`
 
@@ -676,4 +676,4 @@ and update the "Last reviewed" footer at the bottom of this file.
 
 ---
 
-*Last reviewed: 2026-12-24 against commit `e11ab547`: the packages, files, targets, breakpoints and counts it names; no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the text was read again; the names of tests, files and make targets, the breakpoints, and the counts of examples, isolation specs and soak files were compared with the tree. The 710 goldens were not counted again, and no battery was run for this review. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

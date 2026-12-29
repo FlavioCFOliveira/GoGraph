@@ -181,8 +181,8 @@ record that a client can cause, such as a malformed message, a failed statement 
 refused password, the server writes up to 64 at once and then one each second; the
 next one it writes says in `suppressed_since_last_line` how many it left out. Errors
 that a client can cause at will (a statement at fault, also inside
-`CALL { … } IN TRANSACTIONS`, a refused password, a write conflict, an exhausted
-memory pool) and faults of the server (its storage, the backend of an `AuthHandler`)
+`CALL { … } IN TRANSACTIONS`, a refused password, a write conflict, write slots that
+open transactions hold, an exhausted memory pool) and faults of the server (its storage, the backend of an `AuthHandler`)
 have separate limits, so a flood of the first does not hide the second. The text of an error is cut at 1 KiB. The
 [metrics](#metrics) count every `FAILURE` by its class and every connection by the reason
 of its end, without a limit. `DEBUG` records have no limit either.
@@ -287,6 +287,10 @@ untouched.
 writing ones alike. It counts open transactions, not `BEGIN`s that wait; those are
 bounded by `MaxConnections`.
 
+The metrics tell the cases apart: `bolt.server.tx.idlereaped` counts
+transactions reaped for silence, `bolt.server.tx.timedout` those that exceeded
+their total lifetime, and `bolt.server.tx.quotarejected` the refused `BEGIN`s.
+
 A read transaction holds one snapshot from its `BEGIN` to its end, so all its statements
 see the same state, whatever others commit meanwhile.
 
@@ -311,10 +315,6 @@ waits for that.
 * one of another store, a backup that was put back and a graph in memory of an earlier process
   included, or of another form, says nothing about this store and is passed over, as Neo4j
   does with the bookmark of another database. The log has a `WARN`.
-
-Both events are separately observable: `bolt.server.tx.idlereaped` counts
-transactions reaped for silence, `bolt.server.tx.timedout` those that exceeded
-their total lifetime, and `bolt.server.tx.quotarejected` the refused `BEGIN`s.
 
 ### Inspecting and terminating transactions
 
@@ -1097,7 +1097,7 @@ when nothing of the write is stored.
 | any `TransientError` or `ClientError` for a `RUN`, `BEGIN` or `COMMIT` | is not stored; a `TransientError` may be repeated |
 | any failure for a `PULL` or `DISCARD` of an autocommit write | is stored; the message says so |
 | any failure for a `PULL` or `DISCARD` within a transaction | is not stored: the transaction is rolled back |
-| `Neo.DatabaseError.Statement.ExecutionFailed` | is stored, or for `CALL { … } IN TRANSACTIONS` a part of it; the message says so. Do not repeat it |
+| `Neo.DatabaseError.Statement.ExecutionFailed` | is stored. For `CALL { … } IN TRANSACTIONS` the batches that the message counts are, which can be none. Do not repeat it |
 | `Neo.DatabaseError.Transaction.TransactionCommitFailed` | is stored or not: the disk did not confirm the commit, and the store has stopped. Look for the data once the store is open again |
 | any other `DatabaseError` for a `RUN` or `COMMIT` | is not stored |
 | the end of the connection before the `SUCCESS` | is stored or not, as with every database: look for the data, or write with `MERGE` on a unique key |
@@ -1157,7 +1157,7 @@ behind a build tag:
 go test -tags=drivercompat -run TestDriverCompatibility -v ./bolt/server/
 ```
 
-The position at the time of this review (2026-12-25, commit `67091c9b`) is **PASS=32,
+The position at the time of this review (2026-12-29, commit `b146f72d`) is **PASS=32,
 FAIL=4, DEGRADED=1** against a floor of 32. Temporal (rmp #2200) and `Point2D`
 (rmp #2048) parameters round-trip. Each remaining failure is a known gap with a
 cause:
@@ -1183,4 +1183,4 @@ cause:
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `67091c9b`: the sections that changed since `e11ab547` were read again and compared with `bolt/server`, the others were compared at `e11ab547`; the driver suite and the programs were run again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the text was read again, and what changed since `67091c9b` (visibility, bookmarks, the answers to a write, the inbound memory, the log, the codes) was compared with `bolt/server`; the driver suite was run again. The programs were compiled, and last run at `67091c9b`. The other statements were last compared at `e11ab547`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

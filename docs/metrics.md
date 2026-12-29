@@ -1013,6 +1013,9 @@ A panic of the backend loses its event and changes nothing else: the statement, 
 the background goroutine that emitted it goes on. It is logged with its stack through
 `slog.Default`, at most once a minute.
 
+**The methods of a backend must return soon and must not call the engine.** They run on the goroutines of the engine,
+some of them inside a commit: a commit that a backend makes waits for the commit that called it, and for ever.
+
 `metrics.SetBackend(nil)` restores the no-op default. Backend swaps are
 lock-free (`atomic.Pointer`), so a single global swap is safe even
 under concurrent load.
@@ -1028,4 +1031,4 @@ under concurrent load.
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `b581f3d6`: every metric name, in both directions, and the metrics of undo and purge that changed; the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

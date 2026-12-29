@@ -2,11 +2,7 @@
 All notable changes to GoGraph are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project follows [Semantic Versioning](https://semver.org/).
-- Exports and imports of a paged store that do not hold it in memory: `WriteStore` in `graph/io/csv`, `dot`, `graphml` and
-  `jsonl`, `WriteStoreWithProps` in the last two, and `ImportStore` and `BuildStore` in all but `dot`. `WriteStore` fails
-  with `ErrLossy`, which names what the format cannot carry; `Options.AllowLoss` of CSV and DOT allows it. New errors:
-  `ErrGeneratedKey`, `graphml.ErrElementTooLarge` and `ErrLateEdgeData`, and `jsonl.ErrStrayEdgeProperty`
-  (rmp #4062, #4069, #4070).
+
 ## [Unreleased]
 
 ### Breaking changes since v0.19.0
@@ -26,6 +22,10 @@ because no release had it.
   An empty store hid the data of an interrupted migration, rollback or restore (rmp #4081).
 - An open refuses a store whose migration has not reported success with `store.ErrMigrationUnfinished`; another run of
   `cmd/gograph-migrate` finishes it (rmp #4093).
+- `store.Open` makes a new store only in an absent or empty directory; v0.19.0 made one beside other files. So the root
+  of a file system that holds `lost+found` is refused: name a directory in it. The directory may be a symbolic link to
+  one, as in v0.19.0, also for `bulk.Build`, `BackupDir`, `check.Repair`, `gograph-import` and `gograph-migrate`; the
+  names beside the store then stand beside the directory that the link leads to (rmp #4140).
 - v0.19.0 cannot open a paged store. The way back is the backup, without the later commits.
 - The conversion assigns new ids: `id(n)` and `id(r)` change. A relationship has exactly one type; one that v0.19.0
   reported with several types becomes one relationship per type.
@@ -412,7 +412,7 @@ deprecated before.
   store from an untrusted source with it.** The same held for `pages`, and for `store/check`. Every file of a store is now
   opened without waiting and refused when it is no regular file or when it, `pages/`, `wal.d/` or `snapshot/` is a
   symbolic link: `*store.UnsafeFileError`, which wraps `store.ErrUnsafeFile` and names the path. The store directory
-  itself may still be a link; to keep a store on another disk, link or mount the whole directory. The scan of the log, and
+  itself may still be a link; to keep a store on another disk, link the whole directory to one on that disk. The scan of the log, and
   the reads of a migration, end with their context; a log segment of more than 8 GiB is corrupt
   (`wal.ErrSegmentLength`) (rmp #4125).
 - A pattern of `=~` is bounded in size, and a long match ends with the context of its
@@ -487,8 +487,8 @@ deprecated before.
   while they are built for the result, and not after: 20,000 times a node of 128 KiB took 2.7 GiB. A batch of a result or
   of an aggregate ends at 1 MiB of strings, not only at 4,096 rows. What a parallel scan makes ahead of its consumer has
   a quarter of the limit, and the scan goes on without workers when that does not suffice. `trim()`, `ltrim()`, `rtrim()` and `split()` copy the part they return: one letter of a string of 512 KiB kept
-  all of it in memory, and counted as a letter. Each took gigabytes under a limit of 128 MiB. **A statement near its
-  limit can now be refused** (rmp #4123).
+  all of it in memory, and counted as a letter. Each took gigabytes under a limit of 128 MiB. v0.19.0 is affected. **A
+  statement near its limit can now be refused** (rmp #4123).
 - `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
   `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
   limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
@@ -525,21 +525,27 @@ deprecated before.
   of the client: 14 MB sent wrote 254 MB. Of each kind the server now writes up to 64 records at once and then one each
   second, which says in `suppressed_since_last_line` how many it left out; an error is cut at 1 KiB. **A tool that counts
   lines of the log must read the metrics instead.** A malformed message before the login now closes the connection after
-  its `FAILURE`, as the Bolt specification asks for a message that is not `HELLO` or `LOGON` (rmp #4129). Errors that a
+  its `FAILURE`, as the Bolt specification asks for a message that is not `HELLO` or `LOGON`. v0.19.0 has the fault (rmp
+  #4129). Errors that a
   client can cause at will and faults of the server have separate limits, so a flood of the first does not hide the
   second (rmp #4141).
 - `bolt/server`: connections that hold large messages they do not finish no longer refuse the ordinary requests of all
   others. The more a connection holds of `Options.MaxInboundDecodeBytes`, the more it leaves to the rest: one eighth,
   and beside it 16 times what it holds, up to one quarter. **One connection holds at most five eighths**, 640 MiB with
-  the default of 1 GiB. `packstream.InboundBudget.ForConnection` is new (rmp #4130).
+  the default of 1 GiB. v0.19.0 has the fault. `packstream.InboundBudget.ForConnection` is new (rmp #4130).
 - A node pattern with a long list of labels no longer takes memory with the square of its length when it is planned:
   5,000 labels, a text of 30 KB, took 400 MB outside every limit, and twice as many four times that. The filter over
   such a list looks at the context of the statement every 16 rows, not once in 4,096. The time to create a node with
   many labels, and to compare the labels and types a statement reads with those it writes, no longer grows with the
-  square either (rmp #4131).
+  square either. v0.19.0 has the fault (rmp #4131).
 
 ### Added
 
+- Exports and imports of a paged store that do not hold it in memory: `WriteStore` in `graph/io/csv`, `dot`, `graphml` and
+  `jsonl`, `WriteStoreWithProps` in the last two, and `ImportStore` and `BuildStore` in all but `dot`. `WriteStore` fails
+  with `ErrLossy`, which names what the format cannot carry; `Options.AllowLoss` of CSV and DOT allows it. New errors:
+  `ErrGeneratedKey`, `graphml.ErrElementTooLarge` and `ErrLateEdgeData`, and `jsonl.ErrStrayEdgeProperty`
+  (rmp #4062, #4069, #4070).
 - The paged storage engine: a store can be larger than memory. New packages: `graph/lpg/paged`, `graph/lpg/value`,
   `graph/codec`, `graph/csr/storecsr`, `store/pagefile`, `store/pagecache`, `store/record`, `store/btree`,
   `store/index`, `store/undo`, `store/kernel`, `store/check` and `store/txn/pagedcommit`; `store.OpenPagedCtx`,
@@ -703,26 +709,24 @@ deprecated before.
 - **A statement sees every commit that was acknowledged before it began**, to anybody and over any API, session or Bolt
   connection. v0.19.0 promised that only within one `cypher.Session` or one Bolt connection. A driver session whose
   statements took two connections of its pool could commit a node, be told so, and have the next `DELETE` or `SET` match
-  nothing and succeed, when an earlier commit of somebody else was on its way to the disk. The `Commit` of an
-  explicit transaction, and Bolt's `COMMIT`, now return once the commit is visible, as automatic writes did already. Bolt
+  nothing and succeed, when an earlier commit of somebody else was on its way to the disk. An automatic write, the
+  `Commit` of an explicit transaction and Bolt's `COMMIT` now return once the commit is visible. Bolt
   bookmarks name the store and the instant: one of a commit that the store has lost fails with
   `Neo.TransientError.Transaction.BookmarkTimeout`, and one of another store is passed over with a `WARN`. New:
   `Engine.StoreLineage`, `Engine.LastAcknowledged` and `lpg.Graph.LastAcknowledged` (rmp #4148).
 - **A panic of the host's metrics backend no longer reaches the engine.** Behind a commit it ended the Bolt connection
   without an answer to the `COMMIT`, which the Java and JavaScript drivers take for a transaction to repeat, and in the
-  Go API it reached the caller of a commit that is stored. In `BeginTx` it left a transaction open that nobody held, so
-  the store did not close (`paged: close while transactions remain`); in a goroutine of the store it stopped the store.
-  `metrics.SetBackend` contains it now: one event is lost, and the panic is logged with its stack. A backend that ends
-  its goroutine with `runtime.Goexit` during a commit, a rollback or a `BeginTx` no longer makes later commits and
-  `Close` wait for ever (rmp #4147).
+  Go API it reached the caller of a commit that is stored. v0.19.0 has the fault. `metrics.SetBackend` contains it now:
+  one event is lost, and the panic is logged with its stack. A backend must not call the engine: a commit it makes waits
+  for the one that called it ([docs/metrics.md](docs/metrics.md#backend-integration)) (rmp #4147).
 - **A write that is stored is no longer answered with an error that invites to repeat it.** An autocommit write over Bolt
   is committed when its `RUN` succeeds; one that fails, for a UNIQUE value or an error in a row for example, now fails
   its `RUN`, where v0.19.0 answered `SUCCESS` and failed the `PULL`. When the server was shut down before the `PULL`, that was answered with
   `Neo.TransientError.General.RequestInterrupted`; whoever repeats such a request, as the drivers do in their managed
-  transactions, writes the data twice. v0.19.0 has the fault. The `PULL` is served now. The same held
-  for a `PULL` refused for want of inbound memory, for a `RESET` during `CALL { … } IN TRANSACTIONS`, and for a commit
-  that the disk did not confirm, which is `Neo.DatabaseError.Transaction.TransactionCommitFailed` now and was
-  `Neo.TransientError.General.DatabaseUnavailable`. In the Go API such errors wrap the new `cypher.ErrCommitted` or
+  transactions, writes the data twice. v0.19.0 has the fault. The `PULL` is served now, also when there
+  is no inbound memory left, for which v0.19.0 refused it with a transient error. A commit that the disk did not confirm is
+  `Neo.DatabaseError.Transaction.TransactionCommitFailed`; it was `Neo.DatabaseError.General.UnknownError`, which does not
+  say that the write may be stored. In the Go API such errors wrap the new `cypher.ErrCommitted` or
   `cypher.ErrCommitUnknown` (also in `graph/lpg`); after every other error of a write nothing is stored.
   [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
@@ -730,7 +734,7 @@ deprecated before.
   aggregate, a sort, `DISTINCT`, `SKIP` or a join above it took the first rows for all of them:
   `MATCH (n:M) WITH n.s + $p AS k RETURN count(k)` gave 35,875 for 60,000 nodes and a `$p` of 30 KB, with the default
   options. The rows a scan reads no longer count for the limits. `RunStreamed` was right unless `MaxDeferredResults`
-  streams were open (rmp #4136).
+  streams were open. v0.19.0 has the fault (rmp #4136).
 - `shortestPath()` and `allShortestPaths()` from a node to itself with a condition on each node or relationship, as in
   `MATCH p = shortestPath((a)-[*1..]->(a)) WHERE all(x IN nodes(p) WHERE x.k > 0)`, search the cycles over the elements
   that satisfy it. They listed every path before, and failed with "variable-length expand safety cap exceeded" on a graph
@@ -753,15 +757,10 @@ deprecated before.
   relationship. v0.19.0 has the fault (rmp #4139).
 - `count(p)` no longer counts the rows in which the path `p` of an `OPTIONAL MATCH` is null. For a path of fixed length from
   a node that was bound already it counted every row, so `WITH a, count(p) AS c WHERE c > 0 DETACH DELETE a` deleted
-  the nodes without a path too (rmp #4135).
-- A store directory may be a symbolic link wherever a store is made or replaced, not only where one is opened:
-  `store.Open` of a new store, `bulk.Build`, `BackupDir`, `check.Repair`, `gograph-import` and `gograph-migrate`, which
-  refused a link. The names beside the store stand beside the directory that the link leads to. A link that leads
-  nowhere, and the root of a file system (`lost+found`), are refused with an error that says so. Two calls of
-  `store.CheckFormat` at once on an old store no longer answer `wal.ErrWALLocked` (rmp #4140).
+  the nodes without a path too. v0.19.0 has the fault (rmp #4135).
 - `duration.inDays(a, b)` counts whole days towards zero when `b` is before `a`. It gave one day too many when the
   difference was less than a second short of a whole number of days: -1 for `2020-01-01T23:59:59.5` and
-  `2020-01-01T00:00`, not 0 (rmp #4134).
+  `2020-01-01T00:00`, not 0. v0.19.0 has the fault (rmp #4134).
 - A string literal may hold a line break. v0.19.0 refused it as unterminated (rmp #4120).
 - `CREATE (a)<-[:R]->(b)` is refused with "a relationship to write must have one direction", and the other relationships
   that cannot be written with what they lack. v0.19.0 spoke of Boolean operands (rmp #4120).

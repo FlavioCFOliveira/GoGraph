@@ -1652,7 +1652,8 @@ if _, err := tx.Exec(
     // handle
 }
 if err := tx.Commit(); err != nil {
-    // both CREATEs were rolled back; handle the durability error
+    // Both CREATEs were rolled back, unless the error wraps cypher.ErrCommitted (they are
+    // stored) or cypher.ErrCommitUnknown (look for them once the store is open again).
 }
 ```
 
@@ -1878,7 +1879,8 @@ Eager or hash join buffers, the groups and DISTINCT/collect state of an
 aggregation, the matches of a `MERGE`, the rows of a procedure, the lists a pattern comprehension builds, the rows a result
 materialises while its statement runs, and what one evaluation of an expression
 builds. The size of a value is what the Go runtime allocates for it (`expr.HeapSize`):
-16 bytes for the slot of any value, and behind it 8 for a number, 24 to 32 for a temporal value or a point,
+16 bytes for the slot of any value, and behind it 8 for a number (none for an Integer from 0 to 255), 8 to 32 for a
+temporal value, 176 more when it has an offset of its own, 32 for a point,
 16 and its length for a string, 24 and its slots for a list, and 336 for a map of one to eight entries. A node is
 48 bytes, its labels and its map of properties. The memory that is charged is 0.8 to 1.5 times the live heap (rmp #4123).
 A string, a map, a node or a relationship that several rows or values share counts in each of them, so a statement that
@@ -3015,4 +3017,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `b581f3d6`: the sections that changed since `e11ab547` were read again and compared with the code, the others were compared at `e11ab547`; the program was run again, and the gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the text that changed since `b581f3d6` was read again, and most of its examples were run; what the text says about commits and their errors, the size of values, the limit of streamed results and the memory of parallel scans was compared with the code. The other sections were not read again since `b581f3d6`. The gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

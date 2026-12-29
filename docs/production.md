@@ -7,7 +7,9 @@ says how to change them. The reference pages are linked where they hold more.
 ## 1. Before you start
 
 * **Platform:** Linux or macOS, amd64 or arm64 ([semver.md](semver.md#supported-platforms)).
-* **Directory:** a local disk that keeps what `fsync` wrote. One process opens a store at a time.
+* **Directory:** a local disk that keeps what `fsync` wrote. One process opens a store at a time. Use a directory on the
+  disk, not its mount point; a symbolic link to the store directory is allowed, one inside it is not
+  ([persistence.md §3](persistence.md#3-opening-a-store)).
 * **Space:** the data, up to `UndoSpaceLimit` (8 GiB by default) of undo records, and the write-ahead log. A checkpoint
   starts when the log has grown by 256 MiB, and the log is longer while one runs. A backup needs its own space, on another
   disk.
@@ -226,6 +228,11 @@ The server does not limit connections per client address. Do that in front of it
 | `store.ErrNoWriteSlot`, `undo.ErrUndoSpace`, `mvcc.ErrNoUndoStream`, `store.ErrDiskFull` | `Neo.TransientError.…` | run it again later; find the cause (§5, §7) |
 | `cypher.ErrStatementMemoryExceeded`, `cypher.ErrStatementTooComplex` | see the table in [bolt.md](bolt.md#common-error-codes) | change the statement |
 | `store.ErrStoreUnavailable` | `Neo.TransientError.General.DatabaseUnavailable` | the store has stopped; restart the program (§5) |
+| `cypher.ErrCommitted` | `Neo.DatabaseError.Statement.ExecutionFailed` | the writes are stored: do not repeat them |
+| `cypher.ErrCommitUnknown` | `Neo.DatabaseError.Transaction.TransactionCommitFailed` | the disk did not confirm the commit, and the store has stopped. Restart the program, then look for the writes before you repeat them |
+
+A `TransientError` is sent only when nothing of the write is stored. What each answer says about a write is in
+[bolt.md](bolt.md#what-a-client-may-conclude-about-a-write). A connection that ends before the answer leaves it open.
 
 `CREATE INDEX` and `CREATE CONSTRAINT` wait until every transaction that was open before them has ended. Run them with a
 deadline, at a quiet moment.
@@ -267,7 +274,8 @@ and go on by themselves once there is space; a read can fail with it too, when i
 **The log of the Bolt server holds data.** It logs a failed statement at ERROR with the text of its error. That text can
 carry values of parameters and literals: the value of a UNIQUE violation, the text given to `date()`, `duration()` or
 `datetime()`, the pattern of `=~`. It can also quote parts of the statement, literals included. Protect the log as you
-protect the data: the same access and the same retention, also in every system it is sent to.
+protect the data: the same access and the same retention, also in every system it is sent to. Of many failures of one
+kind it writes only a part ([bolt.md](bolt.md#limits-and-backpressure)): count them with the metrics, not with the lines of the log.
 
 ## 6. Backup, check and restore
 
@@ -303,7 +311,8 @@ mv /var/lib/gograph/store /var/lib/gograph/store.damaged &&
 mv /var/lib/gograph/store.restoring /var/lib/gograph/store && sync
 ```
 
-Leave the second line out when there is no store any more. Use the name `store.restoring`, the name of the store with
+When the store directory is a symbolic link, use the path of the directory that it leads to. Leave the second line out
+when there is no store any more. Use the name `store.restoring`, the name of the store with
 `.restoring`: while it stands there, no open creates an empty store in the place of a missing one. When the copy was
 interrupted, delete `store.restoring` and begin again; when only a rename is missing, do the rename. Commits after the backup are not in it. Practise this before you need it.
 
@@ -359,4 +368,4 @@ Before you go live, read the checklist in [SECURITY.md](../SECURITY.md#checklist
 
 ---
 
-*Last reviewed: 2026-12-25 against commit `b581f3d6`: the program, the backup, the check of a backup and of a killed store, the restore and the migration were run again, and the table of §9 was compared with the code; the thresholds of §5 are proposals and were not measured.*
+*Last reviewed: 2026-12-29 against commit `b146f72d`: the whole text was read again; the program, the backup, the check of a backup and of a killed store, and the restore, also through a symbolic link, were run again; the errors of §4 were compared with `bolt/server`. The migration and the table of §9 were last checked at `b581f3d6`. The thresholds of §5 are proposals and were not measured.*
