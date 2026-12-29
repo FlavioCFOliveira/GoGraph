@@ -6,6 +6,7 @@ package cypher_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -83,14 +84,31 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 		every = 1
 	}
 	shift := env.Rand().IntN(every)
+	decisions := map[string]int{}
+	missing := []string{"pagedRangeCountFn.func1", "pagedPostingCountWithinBudget", "readNodeCount",
+		"pagedNumericIndexCoversScan", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"}
+	seen := func(by string) bool { return decisions[by] > 0 }
+	// A third can miss one of them: seen once, in a make ci, for a cause not found, and not in 97 runs
+	// after it. Then the next third is taken too.
+	for part := 0; part < every && len(missing) > 0; part++ {
+		takePlanReads4096(t, env, part, every, shift+part, decisions)
+		missing = slices.DeleteFunc(missing, seen)
+	}
+	env.Logf("failed reads by decision: %v", decisions)
+	if len(missing) > 0 {
+		t.Errorf("no failed read of %v; there are %v", missing, slices.Sorted(maps.Keys(decisions)))
+	}
+}
+
+// takePlanReads4096 runs one of every parts of the pairs, and counts the failed reads of each decision.
+func takePlanReads4096(t *testing.T, env *testfw.Env, part, every, shift int, decisions map[string]int) {
 	ctx := t.Context()
 	// Reads of a run statement after the failed one; the label :N alone has over 100 pages. A
 	// rendering runs no statement, and has no limit.
 	const most = 12
 	var after atomic.Int64 // without the reads of the store itself
-	decisions := map[string]int{}
 	for mode, parallel := range []bool{false, true} {
-		dir := filepath.Join(env.TempDir(), map[bool]string{false: "serial", true: "parallel"}[parallel])
+		dir := filepath.Join(env.TempDir(), fmt.Sprintf("part%d-parallel-%v", part, parallel))
 		s := openPlanReads4096(t, dir, parallel)
 		s.fs.watch.Store(new(func([]string) {
 			if s.fs.hits.Load() > 0 {
@@ -149,13 +167,6 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 					}
 				}
 			}
-		}
-	}
-	env.Logf("failed reads by decision: %v", decisions)
-	for _, by := range []string{"pagedRangeCountFn.func1", "pagedPostingCountWithinBudget", "readNodeCount",
-		"pagedNumericIndexCoversScan", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"} {
-		if decisions[by] == 0 {
-			t.Errorf("no failed read of %s; there are %v", by, slices.Sorted(maps.Keys(decisions)))
 		}
 	}
 }
