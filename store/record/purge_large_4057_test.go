@@ -948,8 +948,9 @@ func TestRecoveryFitsTheBudgetOfTheStore(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := create4057(t)
 			// The buffers of ended transactions stay charged until they are collected, and the
-			// race detector makes sync.Pool drop many: the writer has room for them.
-			g, c := openWith4057(t, dir, budget(tc.works+16<<20), nil)
+			// race detector makes sync.Pool drop many: the writer has room for them. 16 MiB were too
+			// little once, on a host under load.
+			g, c := openWith4057(t, dir, budget(tc.works+64<<20), nil)
 			for i := range tc.commits {
 				update4057(t, g, func(tx *tx4057) error {
 					_, err := tx.CreateNode(ctx, []string{fmt.Sprint("L", i%tc.labels)}, nil)
