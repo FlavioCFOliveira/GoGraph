@@ -82,7 +82,8 @@ func hasAggregate(proj *ast.Projection) bool {
 func (t *translator) aggregate(proj *ast.Projection, child LogicalPlan) (*EagerAggregation, []ProjectionItem) {
 	below := t.namesBelow(proj, child)
 	agg := &EagerAggregation{Child: child}
-	keys := columnSubst{}
+	keys := newColumnSubst(len(proj.Items))
+	var patterns patternKeys
 	columns := make([]string, len(proj.Items))
 	addKey := func(name string, e ast.Expression) {
 		agg.GroupBy = append(agg.GroupBy, name)
@@ -118,7 +119,7 @@ func (t *translator) aggregate(proj *ast.Projection, child LogicalPlan) (*EagerA
 			continue
 		}
 		rest := extractAggregatesFromExpr(it.Expr, &agg.Aggregates)
-		t.addPatternColumns(agg, rest)
+		t.addPatternColumns(agg, &patterns, rest)
 		items[i].Expr = keys.subst(rest)
 		items[i].Expression = items[i].Expr.String()
 	}
@@ -185,7 +186,7 @@ func mentionedName(n ast.Node) *string {
 // the column holds it again. Of the other only properties are grouping keys, and only
 // those are read: the column holds a map of them. The grouping keys determine both, so
 // the groups stay the same.
-func (t *translator) addPatternColumns(agg *EagerAggregation, e ast.Expression) {
+func (t *translator) addPatternColumns(agg *EagerAggregation, keys *patternKeys, e ast.Expression) {
 	live := t.facts(agg.Child).live
 	for n := range ast.Walk(e) {
 		switch n.(type) {
@@ -194,10 +195,10 @@ func (t *translator) addPatternColumns(agg *EagerAggregation, e ast.Expression) 
 			continue
 		}
 		for name := range mentionedNames(n) {
-			if !live.has(name) || slices.Contains(agg.GroupBy, name) {
+			if !live.has(name) || !keys.first(agg, name) {
 				continue
 			}
-			if value := groupedValue(name, agg.GroupByExprs); value != nil {
+			if value := groupedValue(name, keys.of[name]); value != nil {
 				agg.GroupBy = append(agg.GroupBy, name)
 				agg.GroupByExprs = append(agg.GroupByExprs, value)
 			}
@@ -205,10 +206,40 @@ func (t *translator) addPatternColumns(agg *EagerAggregation, e ast.Expression) 
 	}
 }
 
+// patternKeys is what [translator.addPatternColumns] knows of the grouping keys of one
+// aggregation, so that no name goes through all of them (rmp #4131).
+type patternKeys struct {
+	of   map[string][]ast.Expression // the keys that are a variable or its properties, by the variable
+	seen map[string]struct{}         // the names that have a column, or were asked for
+}
+
+// first reports whether name has no column in agg and is asked for the first time.
+func (k *patternKeys) first(agg *EagerAggregation, name string) bool {
+	if k.seen == nil {
+		k.of, k.seen = map[string][]ast.Expression{}, map[string]struct{}{}
+		for i, key := range agg.GroupByExprs {
+			k.seen[agg.GroupBy[i]] = struct{}{}
+			e := key
+			for p, ok := e.(*ast.Property); ok; p, ok = e.(*ast.Property) {
+				e = p.Receiver
+			}
+			if v, ok := e.(*ast.Variable); ok {
+				k.of[v.Name] = append(k.of[v.Name], key)
+			}
+		}
+	}
+	if _, ok := k.seen[name]; ok {
+		return false
+	}
+	k.seen[name] = struct{}{}
+	return true
+}
+
 // groupedValue returns the variable name when it is one of keys, else a map of the
 // properties of it that are, nested as they are, or nil when there is none.
 func groupedValue(name string, keys []ast.Expression) ast.Expression {
 	var props *ast.MapLiteral
+	places := map[*ast.MapLiteral]map[string]int{}
 	for _, key := range keys {
 		if v, ok := key.(*ast.Variable); ok && v.Name == name {
 			return key
@@ -230,7 +261,7 @@ func groupedValue(name string, keys []ast.Expression) ast.Expression {
 			props = &ast.MapLiteral{}
 		}
 		slices.Reverse(path)
-		addProperty(props, path, key)
+		addProperty(places, props, path, key)
 	}
 	if props == nil {
 		return nil
@@ -238,13 +269,18 @@ func groupedValue(name string, keys []ast.Expression) ast.Expression {
 	return props
 }
 
-// addProperty puts value at path in m. A value already on the way holds it.
-func addProperty(m *ast.MapLiteral, path []string, value ast.Expression) {
+// addProperty puts value at path in m. A value already on the way holds it. places holds the
+// place of each key in the maps put together so far.
+func addProperty(places map[*ast.MapLiteral]map[string]int, m *ast.MapLiteral, path []string, value ast.Expression) {
 	last := len(path) == 1
-	i := slices.Index(m.Keys, path[0])
-	if i < 0 {
+	if places[m] == nil {
+		places[m] = map[string]int{}
+	}
+	i, ok := places[m][path[0]]
+	if !ok {
 		m.Keys, m.Values = append(m.Keys, path[0]), append(m.Values, nil)
 		i = len(m.Keys) - 1
+		places[m][path[0]] = i
 		if !last {
 			m.Values[i] = &ast.MapLiteral{}
 		}
@@ -252,7 +288,7 @@ func addProperty(m *ast.MapLiteral, path []string, value ast.Expression) {
 	if last {
 		m.Values[i] = value
 	} else if inner, ok := m.Values[i].(*ast.MapLiteral); ok {
-		addProperty(inner, path[1:], value)
+		addProperty(places, inner, path[1:], value)
 	}
 }
 

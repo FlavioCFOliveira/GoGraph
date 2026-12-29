@@ -204,7 +204,7 @@ func (op *CountRows) drainChunk(cp ChunkProducer) error {
 		if err != nil {
 			return err
 		}
-		if n < DefaultChunkCapacity {
+		if partial := dst.TakePartial(); n < DefaultChunkCapacity && !partial {
 			return nil // child exhausted (short fill)
 		}
 	}

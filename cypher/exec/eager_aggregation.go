@@ -469,7 +469,7 @@ func (op *EagerAggregation) consumeChunk() error {
 		if ferr != nil {
 			return ferr
 		}
-		if n < DefaultChunkCapacity {
+		if partial := op.scratch.TakePartial(); n < DefaultChunkCapacity && !partial {
 			break // child exhausted (short fill), mirroring materializeColumnar
 		}
 	}

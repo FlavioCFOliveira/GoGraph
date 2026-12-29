@@ -161,6 +161,15 @@ func TestValuesCountForTheStatement(t *testing.T) {
 		"sort key":              "UNWIND range(1, 100000) AS x WITH x ORDER BY {a: {a: {a: -x}}} RETURN count(x) AS a",
 		"sorted nodes":          "MATCH (a:N), (b:N) RETURN a, b ORDER BY a.v + b.v",
 		"rows":                  rows + "RETURN {a: x} AS a",
+		"UNION":                 rows + "RETURN {a: x, b: y} AS a UNION RETURN {a: 1} AS a",
+		"UNION in CALL":         "CALL { " + rows + "RETURN {a: x, b: y} AS v UNION RETURN {a: 1} AS v } RETURN count(v) AS a",
+		"UNION of integers":     "CALL { " + rows + "RETURN x * 3000 + y AS v UNION RETURN 1 AS v } RETURN count(v) AS a",
+		"UNION in COUNT":        "RETURN COUNT { " + rows + "RETURN x * 3000 + y AS v UNION RETURN 1 AS v } AS a",
+		"UNION in COLLECT":      "RETURN size(COLLECT { " + rows + "RETURN x * 3000 + y AS v UNION RETURN 1 AS v }) AS a",
+		"DISTINCT in COUNT":     "RETURN COUNT { " + rows + "WITH DISTINCT x * 3000 + y AS v RETURN v } AS a",
+		"ORDER BY in COUNT":     "RETURN COUNT { " + rows + "WITH x * 3000 + y AS v ORDER BY -v RETURN v } AS a",
+		"groups in a predicate": "MATCH (n:S) WHERE COUNT { " + rows + "WITH x * 3000 + y AS v, count(*) AS c RETURN v } > 0 RETURN 1 AS a",
+		"start nodes":           "MATCH (:S)-[r]->() WITH collect(r) AS s RETURN size([x IN range(1, 200000) | [r IN s | startNode(r)]]) AS a",
 	} {
 		var peak atomic.Int64
 		base := liveHeap3378()

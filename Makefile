@@ -468,7 +468,7 @@ export TESTFW_RAM TESTFW_LOG_DIR TESTFW_P
 # internal/scriptgate requires this list to equal the tree.
 TESTFW_CONFORM_PKGS = \
 	./graph/adjlist ./graph/index/bsi ./graph/index/btree ./graph/index/count \
-	./graph/index/hash ./graph/index/label ./graph/index/relprop ./graph/index/stats \
+	./graph/index/hash ./graph/index/label ./graph/index/stats \
 	./graph/io/csv ./graph/io/graphml ./graph/io/jsonl ./graph/lpg ./graph/lpg/paged \
 	./internal/lpgtest ./internal/testfs ./search ./store/btree ./store/kernel \
 	./store/pagecache ./store/pagefile ./store/wal

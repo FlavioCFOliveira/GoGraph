@@ -898,7 +898,7 @@ func fnTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "trim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimSpace(string(sv))), nil
+	return partOf(sv, strings.TrimSpace(string(sv))), nil
 }
 
 func fnLTrim(args []expr.Value) (expr.Value, error) {
@@ -912,7 +912,7 @@ func fnLTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "ltrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
+	return partOf(sv, strings.TrimLeftFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnRTrim(args []expr.Value) (expr.Value, error) {
@@ -926,7 +926,7 @@ func fnRTrim(args []expr.Value) (expr.Value, error) {
 	if !ok {
 		return nil, &TypeError{Function: "rtrim", ArgIndex: 0, Got: args[0].Kind(), Want: "String"}
 	}
-	return expr.StringValue(strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
+	return partOf(sv, strings.TrimRightFunc(string(sv), unicode.IsSpace)), nil
 }
 
 func fnToUpper(args []expr.Value) (expr.Value, error) {
@@ -1038,6 +1038,17 @@ func fnReplace(args []expr.Value) (expr.Value, error) {
 	return expr.StringValue(strings.ReplaceAll(original, search, replace)), nil
 }
 
+// partOf returns part, a substring of whole, as a value. It copies a part that is much
+// shorter: a substring keeps the memory of the whole string, and the accounts of memory
+// count a value with its own length (rmp #4123).
+func partOf(whole expr.StringValue, part string) expr.StringValue {
+	const slack = 32 // bytes that a part may keep without being counted
+	if len(whole)-len(part) > slack {
+		part = strings.Clone(part)
+	}
+	return expr.StringValue(part)
+}
+
 // checkReplaceBudget bounds the worst-case output of strings.ReplaceAll BEFORE
 // it allocates, returning a typed [expr.EvalError] (NumberOutOfRange) when the
 // output would exceed maxReplaceOutputBytes. All arithmetic is overflow-safe
@@ -1098,7 +1109,7 @@ func fnSplit(args []expr.Value) (expr.Value, error) {
 	parts := strings.Split(original, delim)
 	result := make(expr.ListValue, len(parts))
 	for i, p := range parts {
-		result[i] = expr.StringValue(p)
+		result[i] = partOf(expr.StringValue(original), p)
 	}
 	return result, nil
 }

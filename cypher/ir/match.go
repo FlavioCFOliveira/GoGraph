@@ -19,7 +19,10 @@ import (
 //
 //	{name: 'Alice'}  →  NewSelectionExpr("(n.name = 'Alice')", BinaryOp{…}, child)
 //
-// Multiple keys produce a chain of SelectionExpr nodes, innermost first.
+// Multiple keys produce a chain of SelectionExpr nodes, innermost first. Those beyond the first
+// [manyKeys] share one SelectionExpr on top of the chain: the physical builder looks at every
+// Selection of a chain from each of them, which took time and memory with the square of the
+// number of keys (rmp #4131).
 //
 // # The non-MapLiteral fallback, and why it is safe
 //
@@ -51,18 +54,46 @@ func buildPropertySelection(nodeVar string, props ast.Expression, child LogicalP
 	plan := child
 	// Apply innermost first (first key closest to the scan leaf), so that when
 	// the physical builder walks Selection→child it sees the scan directly.
-	for i := 0; i < len(ml.Keys); i++ {
-		binOp := &ast.BinaryOp{
-			Operator: "=",
-			Left: &ast.Property{
-				Receiver: &ast.Variable{Name: nodeVar},
-				Key:      ml.Keys[i],
-			},
-			Right: ml.Values[i],
+	few := min(manyKeys, len(ml.Keys))
+	for i := range few {
+		eq := keyEquals(nodeVar, ml.Keys[i], ml.Values[i])
+		plan = NewSelectionExpr(eq.String(), eq, plan)
+	}
+	if few < len(ml.Keys) {
+		rest := make([]ast.Expression, 0, len(ml.Keys)-few)
+		for i := few; i < len(ml.Keys); i++ {
+			rest = append(rest, keyEquals(nodeVar, ml.Keys[i], ml.Values[i]))
 		}
-		plan = NewSelectionExpr(binOp.String(), binOp, plan)
+		all := conjunction(rest)
+		plan = NewSelectionExpr(all.String(), all, plan)
 	}
 	return plan
+}
+
+// manyKeys is the number of keys of an inline property map that get a predicate of their own.
+const manyKeys = 32
+
+// keyEquals returns `v.key = value`.
+func keyEquals(v, key string, value ast.Expression) *ast.BinaryOp {
+	return &ast.BinaryOp{
+		Operator: "=",
+		Left:     &ast.Property{Receiver: &ast.Variable{Name: v}, Key: key},
+		Right:    value,
+	}
+}
+
+// conjunction returns the AND of es, at least one: a chain to the left up to [manyKeys], as the
+// parser builds it, and beyond a balanced tree, whose depth no list makes a danger.
+func conjunction(es []ast.Expression) ast.Expression {
+	if len(es) > manyKeys {
+		half := len(es) / 2
+		return &ast.BinaryOp{Operator: "AND", Left: conjunction(es[:half]), Right: conjunction(es[half:])}
+	}
+	out := es[0]
+	for _, e := range es[1:] {
+		out = &ast.BinaryOp{Operator: "AND", Left: out, Right: e}
+	}
+	return out
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -698,10 +729,12 @@ func (t *translator) matchPattern(pat *ast.Pattern, where ast.Expression, child 
 // variable bound by an earlier clause takes part only when the pattern names it
 // again; one the pattern does not name may bind the same relationship as any hop
 // here (openCypher 9, MATCH; rmp #2921).
+//
+// It also notes whether a variable of child can hold a deleted entity ([planFacts.gone]).
 func (t *translator) enterClause(pat *ast.Pattern, child LogicalPlan) (leave func()) {
-	prevOuter, prevClause := t.outerBoundRels, t.clauseRels
-	t.outerBoundRels, t.clauseRels = reusedOuterRels(t.facts(child).rels, pat), nameView{}
-	return func() { t.outerBoundRels, t.clauseRels = prevOuter, prevClause }
+	prevOuter, prevClause, prevGone := t.outerBoundRels, t.clauseRels, t.gone
+	t.outerBoundRels, t.clauseRels, t.gone = reusedOuterRels(t.facts(child).rels, pat), nameView{}, t.facts(child).gone
+	return func() { t.outerBoundRels, t.clauseRels, t.gone = prevOuter, prevClause, prevGone }
 }
 
 // joinPath joins body, the plan of the path pp, to plan with a plain [Apply]:
@@ -957,10 +990,34 @@ func (t *translator) pureBoundRelPath(pat *ast.Pattern, child LogicalPlan) int {
 	vars := t.facts(child).vars
 	for i, pp := range pat.Paths {
 		if isPureBoundRelPath(pp, vars) {
+			if t.gone {
+				return -1 // the statement may have deleted it, and only a hop finds that
+			}
 			return i
 		}
 	}
 	return -1
+}
+
+// deletes reports whether the statement holds a clause that deletes.
+func (t *translator) deletes() bool {
+	if t.root == nil {
+		return false
+	}
+	if t.deleting == nil {
+		found := false
+		for n := range ast.Walk(t.root) {
+			switch n.(type) {
+			case *ast.Delete, *ast.DetachDelete:
+				found = true
+			}
+			if found {
+				break
+			}
+		}
+		t.deleting = &found
+	}
+	return *t.deleting
 }
 
 // isPureBoundRelPath reports whether pp is a single relationship already in
@@ -1315,7 +1372,11 @@ func (t *translator) matchPathPatternWithArg(pp *ast.PathPattern, optional bool,
 	boundVars = boundVars.with(sharedLeadVar)
 	prevNodeVar := sharedLeadVar
 
-	if !free && el.Next == nil && len(el.Node.Labels) == 0 {
+	switch {
+	case free:
+	case t.gone && startReadsNode(el):
+		plan = boundNode(plan, sharedLeadVar)
+	case el.Next == nil && len(el.Node.Labels) == 0:
 		// Nothing else of the path reads the node, and null matches no node
 		// (Match3 [27]; rmp #3834).
 		plan = notNull(plan, sharedLeadVar)
@@ -1420,9 +1481,41 @@ func leadArgument(lead string, tag uint32) *Argument {
 }
 
 // notNull returns plan without the rows on which the variable v is null.
-func notNull(plan LogicalPlan, v string) LogicalPlan {
+func notNull(plan LogicalPlan, v string) *Selection {
 	e := &ast.UnaryOp{Operator: "IS NOT NULL", Operand: &ast.Variable{Name: v}}
 	return NewSelectionExpr(e.String(), e, plan)
+}
+
+// boundNode returns plan without the rows on which v, a variable bound before the clause,
+// is null or a node that an earlier clause deleted ([Selection.BoundNode]). No pattern finds
+// such a node (rmp #4139). [translator.enterClause] says whether there can be one.
+//
+// The test asks the graph as it is when the row passes, which gives the answer as of the
+// start of the clause:
+//
+//   - every deletion of the earlier clauses is done by then: the clause reads, so
+//     [translator.isolateReads] has put an [Eager] below it;
+//   - no deletion of a later clause has begun: the test is a read that is not stable
+//     ([translator.unstableReads]), so [translator.isolateWrites] puts an Eager between it
+//     and any clause that deletes.
+//
+// A node that the clause itself finds needs no test, and gets none: it was there when the
+// clause read it, and what a later clause deletes is not to be seen here.
+func boundNode(plan LogicalPlan, v string) LogicalPlan {
+	sel := notNull(plan, v)
+	sel.BoundNode = v
+	return sel
+}
+
+// startReadsNode reports whether the path from the bound node head needs [boundNode]: a label
+// and a relationship see by themselves that the node is gone, but the pattern of the node
+// alone and a path of length zero read nothing of it, and a property map raises an error.
+func startReadsNode(head *ast.PathElement) bool {
+	if head.Next == nil || head.Node.Properties != nil {
+		return true
+	}
+	rp := head.Next.Relationship
+	return rp != nil && rp.Range != nil && minHops(rp) == 0
 }
 
 // matchShortestPath translates a named shortestPath()/allShortestPaths()
@@ -1468,6 +1561,14 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	// [correlationVar], rmp #3322); the search direction is unaffected, since
 	// the ShortestPath node still reads FromVar and ToVar by name.
 	first, firstVar, second, secondVar := from, fromVar, to, toVar
+	// alive tests an endpoint that was bound before the path.
+	before := boundVars
+	alive := func(plan LogicalPlan, v string) LogicalPlan {
+		if t.gone && before.has(v) {
+			return boundNode(plan, v)
+		}
+		return plan
+	}
 	if sharedLeadVar != "" && sharedLeadVar == toVar && sharedLeadVar != fromVar {
 		first, firstVar, second, secondVar = to, toVar, from, fromVar
 	}
@@ -1476,7 +1577,7 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 	var child LogicalPlan
 	if sharedLeadVar != "" {
 		// Endpoint shared with outer scope: re-emit the outer row.
-		child = leaf
+		child = alive(leaf, firstVar)
 		boundVars = boundVars.with(sharedLeadVar)
 		if len(first.Labels) > 0 {
 			child = t.matchApplyNodeLabels(first, firstVar, child)
@@ -1488,7 +1589,7 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 		// Already bound by the cumulative plan but not the shared lead (e.g. a
 		// second path in the same MATCH). An Argument leaf with no tag re-emits
 		// it; the matchPattern driver wraps us in Apply/CorrelatedApply.
-		child = NewArgument([]string{firstVar})
+		child = alive(NewArgument([]string{firstVar}), firstVar)
 	} else {
 		child = t.matchNodeScan(first)
 		boundVars = boundVars.with(firstVar)
@@ -1506,6 +1607,9 @@ func (t *translator) matchShortestPath(pp *ast.PathPattern, optional bool, share
 		child = NewApply(child, secondScan)
 	} else {
 		// Re-enforce inline label/property predicates on the bound endpoint.
+		if secondVar != firstVar {
+			child = alive(child, secondVar)
+		}
 		if len(second.Labels) > 0 {
 			child = t.matchApplyNodeLabels(second, secondVar, child)
 		}
@@ -1814,29 +1918,14 @@ func (t *translator) matchApplyVarLengthRelFilter(rp *ast.RelationshipPattern, r
 		return plan
 	}
 	elem := t.freshAnonVar() + "_vle_elem"
-	var conj ast.Expression
+	conj := make([]ast.Expression, len(ml.Keys))
 	for i, key := range ml.Keys {
-		if i >= len(ml.Values) {
-			break
-		}
-		eq := &ast.BinaryOp{
-			Operator: "=",
-			Left: &ast.Property{
-				Receiver: &ast.Variable{Name: elem},
-				Key:      key,
-			},
-			Right: ml.Values[i],
-		}
-		if conj == nil {
-			conj = eq
-		} else {
-			conj = &ast.BinaryOp{Operator: "AND", Left: conj, Right: eq}
-		}
+		conj[i] = keyEquals(elem, key, ml.Values[i])
 	}
 	listComp := &ast.ListComprehension{
 		Variable:  elem,
 		Source:    rels,
-		Predicate: conj,
+		Predicate: conjunction(conj),
 	}
 	allCall := &ast.FunctionInvocation{
 		Name:       "all",

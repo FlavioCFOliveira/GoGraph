@@ -40,8 +40,6 @@ package cypher
 // id as an integer instead of upgrading it.
 
 import (
-	"slices"
-
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -418,6 +416,24 @@ func countCaseRefUse(e ast.Expression) map[string]*nodeScalarUse {
 	return out
 }
 
+// caseResultVar returns the first bare variable among the results of the CASE expression e, the
+// only one when [countCaseRefUse] admits e, or "" when there is none.
+func caseResultVar(e ast.Expression) string {
+	ce, ok := e.(*ast.CaseExpression)
+	if !ok {
+		return ""
+	}
+	for _, alt := range ce.Alternatives {
+		if v, isVar := alt.Consequent.(*ast.Variable); isVar {
+			return v.Name
+		}
+	}
+	if v, isVar := ce.ElseExpr.(*ast.Variable); isVar {
+		return v.Name
+	}
+	return ""
+}
+
 // newOwnedExprPlan is the binding plan of a closure whose result can be retained
 // or escape into a row — a sort key, an UNWIND list (rmp #3326). Evaluated with
 // [evalRowPooledOwned], it loads only the variables e names: whole when e can
@@ -449,7 +465,7 @@ func newOwnedExprPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, fl
 //
 // Its value is one of those nodes or null. A result variable the conditions do
 // not read is bound as its raw cell (nodeRefOnly); one they read is bound as a
-// freshly allocated lazy node, which [carryCaseResult] turns back into the id
+// freshly allocated lazy node, which [nodeAsID] turns back into the id
 // before the value leaves the item. Every other variable keeps the analysis of
 // the conditions. The value the item emits is therefore the raw cell of the
 // chosen variable, exactly what a carrier emits for a bare node item, and the
@@ -461,12 +477,14 @@ func caseCarryUses(e ast.Expression, bopts *buildOpts) (map[string]*nodeScalarUs
 		return nil, false
 	}
 	var results []string
+	seen := map[string]struct{}{}
 	result := func(x ast.Expression) bool {
 		switch v := x.(type) {
 		case nil, *ast.NullLiteral:
 			return true
 		case *ast.Variable:
-			if !slices.Contains(results, v.Name) {
+			if _, dup := seen[v.Name]; !dup {
+				seen[v.Name] = struct{}{}
 				results = append(results, v.Name)
 			}
 			return true
@@ -512,13 +530,15 @@ func caseCarryUses(e ast.Expression, bopts *buildOpts) (map[string]*nodeScalarUs
 	return uses, true
 }
 
-// carryCaseResult returns the value a CASE item evaluated under [caseCarryUses]
-// emits: a node, in the lazy form its raw cell was read into or as the value an
-// upstream operator materialised, becomes its id; every other value — a raw cell,
-// null — is emitted unchanged. The item's results come from several columns, so
-// without the conversion one node could reach DISTINCT or a grouping key in both
-// forms, which are not equivalent (rmp #3783).
-func carryCaseResult(v expr.Value) expr.Value {
+// nodeAsID returns the id of v when v is a node, in whatever form a cell holds one, and v
+// itself otherwise. It makes the one form that a node has where only its identity is read: in a
+// column of a carrier, in the key of a group, under count(DISTINCT). There a column can bring
+// the same node in two forms, which are not equivalent (rmp #3783): the zero-length path of
+// `(a)-[*0..1]->(b)` hands on the cell of a, a whole node when a projection or a parallel scan
+// built it, and a real hop the id of b (rmp #4149); a CASE item takes its results from several
+// columns. The caller has established that the column holds nodes, so an id cannot meet a
+// number.
+func nodeAsID(v expr.Value) expr.Value {
 	if id, ok := expr.LazyNodeID(v); ok {
 		return expr.IntegerValue(id)
 	}

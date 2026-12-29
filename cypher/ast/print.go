@@ -226,11 +226,7 @@ func (p printer) setClause(s *Set) string {
 
 func (p printer) setItem(s *SetItem) string {
 	if len(s.Labels) > 0 {
-		out := p.expr(s.Target)
-		for _, l := range s.Labels {
-			out += ":" + quoteName(l)
-		}
-		return out
+		return withLabels(p.expr(s.Target), s.Labels, quoteName)
 	}
 	return p.expr(s.Target) + " " + s.Operator + " " + p.expr(s.Value)
 }
@@ -245,11 +241,7 @@ func (p printer) removeClause(r *Remove) string {
 
 func (p printer) removeItem(r *RemoveItem) string {
 	if len(r.Labels) > 0 {
-		out := p.expr(r.Target)
-		for _, l := range r.Labels {
-			out += ":" + quoteName(l)
-		}
-		return out
+		return withLabels(p.expr(r.Target), r.Labels, quoteName)
 	}
 	return p.expr(r.Target)
 }
@@ -323,35 +315,7 @@ func (p printer) qualifiedName(namespace []string, name string) string {
 // ─────────────────────────────────────────────────────────────────────────────
 
 func (p printer) projection(proj *Projection) string {
-	out := ""
-	if proj.Distinct {
-		out += "DISTINCT "
-	}
-	if proj.All {
-		out += "*"
-	}
-	for i, item := range proj.Items {
-		if i > 0 || proj.All {
-			out += ", "
-		}
-		out += p.projectionItem(item)
-	}
-	if len(proj.OrderBy) > 0 {
-		out += " ORDER BY "
-		for i, s := range proj.OrderBy {
-			if i > 0 {
-				out += ", "
-			}
-			out += p.sortItem(s)
-		}
-	}
-	if proj.Skip != nil {
-		out += " SKIP " + p.expr(proj.Skip)
-	}
-	if proj.Limit != nil {
-		out += " LIMIT " + p.expr(proj.Limit)
-	}
-	return out
+	return proj.text(p.projectionItem, p.sortItem, p.expr)
 }
 
 func (p printer) projectionItem(item *ProjectionItem) string {
@@ -381,28 +345,29 @@ func (p printer) pattern(pat *Pattern) string {
 }
 
 func (p printer) pathPattern(pp *PathPattern) string {
-	out := ""
+	var b strings.Builder
 	if pp.Variable != nil {
-		out += quoteName(*pp.Variable) + " = "
+		b.WriteString(quoteName(*pp.Variable) + " = ")
 	}
 	end := ""
 	switch pp.Shortest {
 	case ShortestSingle:
-		out, end = out+"shortestPath(", ")"
+		b.WriteString("shortestPath(")
+		end = ")"
 	case ShortestAll:
-		out, end = out+"allShortestPaths(", ")"
+		b.WriteString("allShortestPaths(")
+		end = ")"
 	}
-	el := pp.Head
-	for el != nil {
+	for el := pp.Head; el != nil; el = el.Next {
 		if el.Relationship != nil {
-			out += p.relationshipPattern(el.Relationship)
+			b.WriteString(p.relationshipPattern(el.Relationship))
 		}
 		if el.Node != nil {
-			out += p.nodePattern(el.Node)
+			b.WriteString(p.nodePattern(el.Node))
 		}
-		el = el.Next
 	}
-	return out + end
+	b.WriteString(end)
+	return b.String()
 }
 
 func (p printer) nodePattern(n *NodePattern) string {
@@ -413,47 +378,17 @@ func (p printer) nodePattern(n *NodePattern) string {
 	if userWritten(n.Variable) {
 		out += quoteName(*n.Variable)
 	}
-	for _, l := range n.Labels {
-		out += ":" + quoteName(l)
-	}
+	out = withLabels(out, n.Labels, quoteName)
 	if n.Properties != nil {
 		out += " " + p.expr(n.Properties)
 	}
-	out += ")"
-	return out
+	return out + ")"
 }
 
-// relationshipPattern mirrors [RelationshipPattern.String], quoting the variable
+// relationshipPattern is [RelationshipPattern.String], quoting the variable
 // and the types, and printing the property map through [printer.expr].
 func (p printer) relationshipPattern(r *RelationshipPattern) string {
-	inner := "["
-	if userWritten(r.Variable) {
-		inner += quoteName(*r.Variable)
-	}
-	for i, t := range r.Types {
-		if i == 0 {
-			inner += ":"
-		} else {
-			inner += "|"
-		}
-		inner += quoteName(t)
-	}
-	if r.Range != nil {
-		inner += r.Range.String()
-	}
-	if r.Properties != nil {
-		inner += " " + p.expr(r.Properties)
-	}
-	inner += "]"
-
-	switch r.Direction {
-	case RelDirectionOutgoing:
-		return "-" + inner + "->"
-	case RelDirectionIncoming:
-		return "<-" + inner + "-"
-	default:
-		return "-" + inner + "-"
-	}
+	return r.text(quoteName, p.expr(r.Properties))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -552,11 +487,7 @@ func (p printer) property(prop *Property) string {
 }
 
 func (p printer) labelPredicate(l *LabelPredicate) string {
-	out := "(" + p.receiver(l.Receiver)
-	for _, lbl := range l.Labels {
-		out += ":" + quoteName(lbl)
-	}
-	return out + ")"
+	return withLabels("("+p.receiver(l.Receiver), l.Labels, quoteName) + ")"
 }
 
 func (p printer) reduceExpr(r *ReduceExpr) string {
@@ -624,18 +555,19 @@ func negativeNumber(e Expression) (negative, number bool) {
 }
 
 func (p printer) caseExpression(c *CaseExpression) string {
-	out := "CASE"
+	var b strings.Builder
+	b.WriteString("CASE")
 	if c.Subject != nil {
-		out += " " + p.expr(c.Subject)
+		b.WriteString(" " + p.expr(c.Subject))
 	}
 	for _, alt := range c.Alternatives {
-		out += " WHEN " + p.expr(alt.Condition) + " THEN " + p.expr(alt.Consequent)
+		b.WriteString(" WHEN " + p.expr(alt.Condition) + " THEN " + p.expr(alt.Consequent))
 	}
 	if c.ElseExpr != nil {
-		out += " ELSE " + p.expr(c.ElseExpr)
+		b.WriteString(" ELSE " + p.expr(c.ElseExpr))
 	}
-	out += " END"
-	return out
+	b.WriteString(" END")
+	return b.String()
 }
 
 func (p printer) listComprehension(lc *ListComprehension) string {

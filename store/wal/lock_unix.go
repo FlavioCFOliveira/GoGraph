@@ -26,16 +26,23 @@ import (
 // The lock file is not the WAL data file: creating a dedicated LOCK
 // sentinel avoids any interaction between the flock held here and the
 // O_APPEND writes the [Writer] makes to the WAL data file.
-func acquireLock(path string) (*os.File, error) { return lockFile(path, os.O_CREATE|os.O_RDWR) }
+func acquireLock(path string) (*os.File, error) {
+	return lockFile(path, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
+}
 
-// lockFile is acquireLock on the file at path opened with flag: flock(2) needs no permission
-// to write.
-func lockFile(path string, flag int) (*os.File, error) {
+// lockForReading takes the lock at path, which must exist, shared with others that only read:
+// flock(2) needs no permission to write.
+func lockForReading(path string) (*os.File, error) {
+	return lockFile(path, os.O_RDONLY, syscall.LOCK_SH)
+}
+
+// lockFile takes the lock how on the file at path opened with flag.
+func lockFile(path string, flag, how int) (*os.File, error) {
 	f, err := storefile.OpenFile(path, flag)
 	if err != nil {
 		return nil, fmt.Errorf("wal: open lock file %q: %w", path, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, ErrWALLocked
@@ -58,7 +65,7 @@ func lockFile(path string, flag int) (*os.File, error) {
 	return nil, ErrWALLocked
 }
 
-// releaseLock releases the exclusive flock held by f and closes the
+// releaseLock releases the flock held by f and closes the
 // file. Both operations are best-effort: a failure here means the OS
 // will release the lock when the process exits anyway.
 func releaseLock(f *os.File) {

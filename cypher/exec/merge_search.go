@@ -109,6 +109,9 @@ func NewMergeSearchFnWithProbe(
 		}
 		var matches []Row
 		var walkErr error
+		var mem rowMemory // for the search; the caller charges what it keeps
+		mem.begin(ctx)
+		defer mem.end()
 		walkMergeCandidates(mutator, labelSrc, wantLabels, props, probe, func(id graph.NodeID) bool {
 			if cerr := ctx.Err(); cerr != nil {
 				walkErr = cerr
@@ -124,7 +127,11 @@ func NewMergeSearchFnWithProbe(
 			if !nodeMatchesAllPropertiesInTx(mutator, nodeKey, props) {
 				return true
 			}
-			matches = append(matches, Row{expr.IntegerValue(int64(id))})
+			row := Row{expr.IntegerValue(int64(id))}
+			if walkErr = mem.keep(row); walkErr != nil {
+				return false
+			}
+			matches = append(matches, row)
 			return true
 		})
 		if walkErr != nil {
@@ -340,6 +347,9 @@ func searchMergeNodes(ctx context.Context, mutator GraphMutator, labelSrc MergeL
 	}
 	var matches []Row
 	var walkErr error
+	var mem rowMemory // for the search; the caller charges what it keeps
+	mem.begin(ctx)
+	defer mem.end()
 	walkMergeCandidates(mutator, labelSrc, labels, props, probe, func(id graph.NodeID) bool {
 		if cerr := ctx.Err(); cerr != nil {
 			walkErr = cerr
@@ -355,7 +365,11 @@ func searchMergeNodes(ctx context.Context, mutator GraphMutator, labelSrc MergeL
 		if !nodeMatchesAllPropertiesInTx(mutator, nodeKey, props) {
 			return true
 		}
-		matches = append(matches, Row{expr.IntegerValue(int64(id))})
+		row := Row{expr.IntegerValue(int64(id))}
+		if walkErr = mem.keep(row); walkErr != nil {
+			return false
+		}
+		matches = append(matches, row)
 		return true
 	})
 	if walkErr != nil {

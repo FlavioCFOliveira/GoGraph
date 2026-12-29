@@ -68,6 +68,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -285,7 +286,7 @@ func (e *Engine) registerPagedIndexCatalogue(p *ir.CreateIndex, invalidate bool)
 	view := e.g.ReadAt(nil)
 	if p.Entity == ir.EntityRelationship {
 		kind := relKindOfIR(p.Type)
-		if err := idxMgr.CreateIndex(p.Name, newRelIndex(kind, p.Label, p.Property)); err != nil {
+		if err := idxMgr.CreateIndex(p.Name, relprop.New(kind, p.Label, p.Property)); err != nil {
 			return fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 		}
 		e.recordPagedIndexDef(p)

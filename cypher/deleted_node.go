@@ -15,11 +15,16 @@ package cypher
 // DELETE operator stamps does (TCK Return2 [15], [16]).
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
+	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 )
 
 // nodeVarsOfDelete returns the variables of plan that can bind a node when plan deletes,
@@ -181,4 +186,42 @@ func deletedNodeValue(v expr.Value) expr.Value {
 		return expr.NodeValue{ID: uint64(iv), Deleted: true}
 	}
 	return v
+}
+
+// tryBuildBoundNode builds the Selection p when it tests a node bound before the clause that an
+// earlier clause may have deleted ([ir.Selection.BoundNode]): it drops the rows on which the
+// node is null or gone. The plan has the test only where it cannot see what a later clause
+// deletes, so nothing else in this package may ask it for another operator (rmp #4139).
+func tryBuildBoundNode(
+	p *ir.Selection,
+	walker nodeWalkerIface,
+	labelSrc labelResolverIface,
+	reg expr.FunctionRegistry,
+	params map[string]expr.Value,
+	schema map[string]int,
+	idxMgr *index.Manager,
+	procReg *procs.Registry,
+	argByTag map[uint32]*exec.Argument,
+	bopts *buildOpts,
+) (exec.Operator, bool, error) {
+	lw, ok := walker.(*lpgNodeWalker)
+	if p.BoundNode == "" || !ok || lw.g == nil {
+		return nil, false, nil
+	}
+	ps := pagedOf(lw.g)
+	child, err := buildOperator(p.Child, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts)
+	if err != nil {
+		return nil, false, err
+	}
+	col, ok := schema[p.BoundNode]
+	if !ok {
+		return nil, false, fmt.Errorf("cypher: no column holds the node %q", p.BoundNode)
+	}
+	return exec.NewFilter(child, func(row exec.Row) (expr.Value, error) {
+		if col >= len(row) || expr.IsNull(row[col]) {
+			return expr.BoolValue(false), nil
+		}
+		id, ok := nodeIDOrNodeValue(row[col])
+		return expr.BoolValue(!ok || pagedNodeExists(ps, graph.NodeID(id))), nil
+	}), true, nil
 }

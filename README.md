@@ -87,8 +87,8 @@ release does **not** establish.
 - `github.com/FlavioCFOliveira/GoGraph/graph/index/bsi` — bit-sliced index over one integer
   node property: range predicates and `sum`, `min`, `max` and `count` answered by bitmap
   arithmetic (backs `OPTIONS {indexType: 'bsi'}`).
-- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — relationship-property index over
-  one (relationship type, property) pair, and the relationship-type (LOOKUP) index.
+- `github.com/FlavioCFOliveira/GoGraph/graph/index/relprop` — catalogue entries of the
+  relationship-property and relationship-type (LOOKUP) indexes, which the store keeps.
 - `github.com/FlavioCFOliveira/GoGraph/graph/query` — fluent `MATCH`-style pattern engine.
 - `github.com/FlavioCFOliveira/GoGraph/graph/io/csv` · `graph/io/graphml` · `graph/io/dot` ·
   `graph/io/jsonl` — interchange formats for CSV, GraphML, DOT,
@@ -149,8 +149,8 @@ release does **not** establish.
   transaction (`BeginReadTx`) is **snapshot isolated across all of its
   statements**; an explicit write transaction (`BeginTx`) holds no lock, so two
   clients can hold open write transactions and both make progress.
-  `Engine.NewSession` returns a `Session` giving **read-your-own-writes** across
-  transactions.
+  Every statement sees **every commit acknowledged before it began**, to whatever
+  caller.
 - `github.com/FlavioCFOliveira/GoGraph/cypher/parser` · `cypher/ast` · `cypher/sema` ·
   `cypher/ir` · `cypher/exec` — parser-to-execution
   pipeline with plan-cache, `EXPLAIN` of the **physical** plan, `PROFILE` with
@@ -171,8 +171,8 @@ release does **not** establish.
   `neo4j-go-driver` v5 and `cypher-shell`, with TLS certificate
   hot-reload and graceful shutdown. Nodes, relationships and paths are sent as
   Bolt **structures** (so the official driver materialises them as
-  `dbtype.Node`/`Relationship`/`Path`), each connection owns a `cypher.Session`
-  for read-your-own-writes, and open transactions are **operable** — bounded by
+  `dbtype.Node`/`Relationship`/`Path`), a statement sees every commit acknowledged
+  before it over any connection, and open transactions are **operable** — bounded by
   idle time and per-principal count, and listable and terminable through an
   operator API. Engine-wide memory ceilings are bounded by default and derived
   from a container's cap where one exists.
@@ -457,7 +457,7 @@ graph/index/label         — Roaring-bitmap inverted label index
 graph/index/hash          — sharded hash exact-match property index
 graph/index/btree         — order-preserving range property index
 graph/index/bsi           — bit-sliced integer property index (ranges and aggregates)
-graph/index/relprop       — relationship-property and relationship-type (LOOKUP) indexes
+graph/index/relprop       — catalogue entries of the relationship indexes
 graph/query               — fluent MATCH-style pattern engine
 graph/io/csv              — edge-list CSV reader and writer
 graph/io/graphml          — GraphML XML reader and writer

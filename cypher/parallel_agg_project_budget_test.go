@@ -87,7 +87,7 @@ func parAggBudgetGraph(t *testing.T) *lpg.Graph[string, float64] {
 
 // parAggEngaged reports whether q's physical plan on eng really is the
 // morsel-parallel aggregate scan, by name, from the plan the engine built for THIS
-// query. exec.RenderPlan labels each node with its concrete operator type, so the
+// query. exec.RenderPlanNode labels each node with its concrete operator type, so the
 // operator's own type name is the label to look for.
 func parAggEngaged(t *testing.T, eng *Engine, q string) (bool, string) {
 	t.Helper()

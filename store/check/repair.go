@@ -96,7 +96,8 @@ func (r *RepairReport) String() string {
 }
 
 // Repair writes a repaired copy of the store in src into dst, which must be absent or
-// empty and outside src, and whose parent must exist, and verifies the copy. The copy
+// empty and outside src, and whose parent must exist, and verifies the copy. Both may be
+// symbolic links to the directory. The copy
 // always lacks something that had been written, and so perhaps acknowledged: the report
 // says what is known about it. Repair never changes src, and never runs by itself: an open only
 // refuses a damaged store. No process may have src open.
@@ -123,6 +124,7 @@ func Repair(ctx context.Context, src, dst string, o RepairOptions) (*RepairRepor
 		return nil, fmt.Errorf("check: repair %q into %q: %w", src, dst, err)
 	}
 	defer target.Release()
+	dst = target.Path()
 	rep := &RepairReport{End: d.End, DurableTo: d.DurableTo, Reason: d.Error(), DamagedAt: -1, DroppedFrames: len(d.Dropped), Truncated: d.Truncated}
 	for _, f := range d.Dropped {
 		if !f.Readable {

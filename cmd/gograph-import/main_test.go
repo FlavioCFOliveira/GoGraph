@@ -366,6 +366,21 @@ func TestRun_RefusesNonEmptyStore(t *testing.T) {
 	assertNoLeftovers(t, work, "nodes.csv", "store")
 }
 
+// TestRun_StoreThroughALink_4140: -store may be a symbolic link to an empty directory.
+func TestRun_StoreThroughALink_4140(t *testing.T) {
+	t.Parallel()
+	work := t.TempDir()
+	nodes := writeFile(t, work, "nodes.csv", "id,zip\nn1,01234\n")
+	disk, dir := filepath.Join(work, "disk"), filepath.Join(work, "store")
+	if err := errors.Join(os.Mkdir(disk, 0o700), os.Symlink(disk, dir)); err != nil {
+		t.Skipf("no symbolic links here: %v", err)
+	}
+	if err := run([]string{"-store", dir, "-nodes", nodes}, &bytes.Buffer{}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	openStore(t, disk).node(t, "n1")
+}
+
 // TestRun_StringPropsDisablesInference pins the escape hatch. An identifier
 // column of digits becomes an integer under inference, which changes how it
 // compares and which index serves it; -string-props is how a caller says the

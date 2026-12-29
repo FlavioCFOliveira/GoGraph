@@ -134,34 +134,45 @@ func (*RelationshipPattern) astNode() {}
 
 // String returns the Cypher relationship pattern (including direction arrows).
 func (r *RelationshipPattern) String() string {
-	inner := "["
+	props := ""
+	if r.Properties != nil {
+		props = r.Properties.String()
+	}
+	return r.text(asWritten, props)
+}
+
+// text writes r with name for each of its names and props for its property map. It writes into
+// one buffer: joined one by one, a list of types took time with the square of its length
+// (rmp #4131).
+func (r *RelationshipPattern) text(name func(string) string, props string) string {
+	var b strings.Builder
+	if r.Direction == RelDirectionIncoming {
+		b.WriteByte('<')
+	}
+	b.WriteString("-[")
 	if userWritten(r.Variable) {
-		inner += *r.Variable
+		b.WriteString(name(*r.Variable))
 	}
 	for i, t := range r.Types {
 		if i == 0 {
-			inner += ":"
+			b.WriteByte(':')
 		} else {
-			inner += "|"
+			b.WriteByte('|')
 		}
-		inner += t
+		b.WriteString(name(t))
 	}
 	if r.Range != nil {
-		inner += r.Range.String()
+		b.WriteString(r.Range.String())
 	}
 	if r.Properties != nil {
-		inner += " " + r.Properties.String()
+		b.WriteByte(' ')
+		b.WriteString(props)
 	}
-	inner += "]"
-
-	switch r.Direction {
-	case RelDirectionOutgoing:
-		return "-" + inner + "->"
-	case RelDirectionIncoming:
-		return "<-" + inner + "-"
-	default:
-		return "-" + inner + "-"
+	b.WriteString("]-")
+	if r.Direction == RelDirectionOutgoing {
+		b.WriteByte('>')
 	}
+	return b.String()
 }
 
 // PathElement is one alternating step in a path: node (rel node)*.

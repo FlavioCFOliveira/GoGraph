@@ -84,8 +84,9 @@ type InTransactionsError struct {
 	// ([mvcc.ErrSnapshotTooOld]), a cancelled context, or a result cap.
 	Err error
 	// Batch is the 1-based number of the batch that failed, or 0 when the
-	// failure lies after the last batch, in the read of the clauses that follow
-	// the CALL.
+	// failure lies after the last batch: in the read of the clauses that follow
+	// the CALL, or behind the commit of a batch, which then counts as committed.
+	// A batch whose Err matches [ErrCommitUnknown] may be committed too.
 	Batch int64
 	// CommittedBatches is the number of batches committed before the failure.
 	CommittedBatches int64
@@ -99,6 +100,9 @@ func (e *InTransactionsError) Prefix() string {
 	where := "after the last batch"
 	if e.Batch > 0 {
 		where = "in batch " + strconv.FormatInt(e.Batch, 10) + ", which was rolled back"
+		if errors.Is(e.Err, ErrCommitUnknown) {
+			where = "in batch " + strconv.FormatInt(e.Batch, 10) + ", of which it is not known whether it is committed"
+		}
 	}
 	return "cypher: CALL { … } IN TRANSACTIONS failed " + where + "; " +
 		strconv.FormatInt(e.CommittedBatches, 10) + " earlier batch(es) remain committed"
@@ -312,6 +316,10 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 			}
 		}
 		rows, bc, berr := e.runInTxBatch(ctx, lsess, cs, st, params, stmtNow)
+		if errors.Is(berr, ErrCommitted) {
+			committed++
+			return nil, fail(0, berr)
+		}
 		if berr != nil {
 			return nil, fail(k, berr)
 		}
@@ -349,7 +357,9 @@ func (e *Engine) runInTransactions(ctx context.Context, sess *lpg.Session[string
 		if herr != nil {
 			return nil, fail(0, herr)
 		}
-		r := newResultWithLimit(exec.Run(ctx, exec.NewStaticRows(nil), nil), nil, 0, 0)
+		// Every batch is committed and there is no row: the end of ctx must not turn that into a
+		// failure (rmp #4147).
+		r := newResultWithLimit(exec.Run(context.WithoutCancel(ctx), exec.NewStaticRows(nil), nil), nil, 0, 0)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		r.counters = &counters
 		return r, nil

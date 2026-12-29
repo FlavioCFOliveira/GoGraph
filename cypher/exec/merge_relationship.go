@@ -98,6 +98,7 @@ type MergeRelationship struct {
 	matchArr  [2]mergeRelMatch
 	handleArr [4]uint64
 	pendArr   [2]Row
+	mem       rowMemory // of matches and pending
 
 	srcCol     int // input-row column index holding src NodeID / NodeValue
 	dstCol     int // input-row column index holding dst NodeID / NodeValue
@@ -326,6 +327,7 @@ func MergeRelActionReplaceFromKV(key, value string, replace bool, retainKeys []s
 // Init initialises the operator and its child.
 func (op *MergeRelationship) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.mem.begin(ctx)
 	return op.child.Init(ctx)
 }
 
@@ -420,11 +422,16 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 		op.matches, op.handleBuf, op.pending = op.matchArr[:0], op.handleArr[:0], op.pendArr[:0]
 	}
 	op.matches = op.matches[:0]
+	op.mem.drop()
 	op.appendMatches(srcKey, dstKey, srcID, dstID, effectiveProps)
 	if op.undirected && srcKey != dstKey {
 		op.appendMatches(dstKey, srcKey, dstID, srcID, effectiveProps)
 	}
 	if len(op.matches) > 0 {
+		const matchBytes = 72 + 8 // a mergeRelMatch and its handle
+		if err := op.mem.keepBytes(matchBytes * int64(len(op.matches))); err != nil {
+			return false, err
+		}
 		op.pending = op.pending[:0]
 		op.pendingIdx = 0
 		labelled := [2]bool{}
@@ -445,7 +452,11 @@ func (op *MergeRelationship) Next(out *Row) (bool, error) {
 			if err := op.applyRelActions(row, m.srcKey, m.dstKey, m.handle, op.onMatchActions, op.onMatchEvals); err != nil {
 				return false, err
 			}
-			op.pending = append(op.pending, op.emitRow(row, m.srcID, m.dstID, m.srcKey, m.dstKey, m.handle))
+			matched := op.emitRow(row, m.srcID, m.dstID, m.srcKey, m.dstKey, m.handle)
+			if err := op.mem.keep(matched); err != nil {
+				return false, err
+			}
+			op.pending = append(op.pending, matched)
 		}
 		*out = op.pending[0]
 		op.pending[0] = nil
@@ -760,7 +771,10 @@ func (op *MergeRelationship) clearRelPropsAbsent(srcKey, dstKey string, handle u
 }
 
 // Close closes the child operator.
-func (op *MergeRelationship) Close() error { return op.child.Close() }
+func (op *MergeRelationship) Close() error {
+	op.mem.end()
+	return op.child.Close()
+}
 
 // endpointError is the error of a row whose column col holds no node.
 func (op *MergeRelationship) endpointError(col int, row Row) error {

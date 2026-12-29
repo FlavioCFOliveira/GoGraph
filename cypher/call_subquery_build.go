@@ -143,7 +143,7 @@ func buildCallSubqueryBody(p *ir.CallSubquery, outer exec.Operator, schema map[s
 	inner := ops[0]
 	for _, op := range ops[1:] {
 		if distinct {
-			inner = exec.NewUnion(inner, op, 0)
+			inner = exec.NewUnion(inner, op, 0).WithByteBudget(resultByteBudget(bopts))
 		} else {
 			inner = exec.NewUnionAll(inner, op)
 		}

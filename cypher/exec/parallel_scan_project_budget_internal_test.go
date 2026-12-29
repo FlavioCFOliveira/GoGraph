@@ -29,6 +29,7 @@ package exec
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 
@@ -74,6 +75,22 @@ func budgetEvenFactory(morsel []graph.NodeID) (Operator, error) {
 	}})
 }
 
+// rowsUntilError returns the rows op emits before its error, and the error.
+func rowsUntilError(op Operator) (rows []Row, err error) {
+	defer func() { err = errors.Join(err, op.Close()) }()
+	if err := op.Init(context.Background()); err != nil {
+		return nil, err
+	}
+	for {
+		var row Row
+		ok, err := op.Next(&row)
+		if !ok || err != nil {
+			return rows, err
+		}
+		rows = append(rows, row)
+	}
+}
+
 // TestParallelScanProject_BatchedRowOvershootStructural pins the row half of the
 // contract in WithResultBudget's godoc — rows <= maxRows + W*Fr — at a cap large
 // enough for the batch to exceed a single row, so the batching path is genuinely
@@ -89,9 +106,9 @@ func TestParallelScanProject_BatchedRowOvershootStructural(t *testing.T) {
 
 	op := NewParallelScanProject(newBudgetIDWalker(n), budgetEvenFactory, morselSz, nil).
 		WithResultBudget(maxRows, 0, nil)
-	rows, err := Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
+	rows, err := rowsUntilError(op)
+	if !errors.Is(err, ErrScanBudget) {
+		t.Fatalf("the scan ends with %v, want ErrScanBudget", err)
 	}
 
 	w := max(1, int64(len(op.results))) // the workers of Init; with one processor the operator is its own
@@ -142,9 +159,9 @@ func TestParallelScanProject_BatchedByteOvershootStructural(t *testing.T) {
 
 	op := NewParallelScanProject(newBudgetIDWalker(n), budgetEvenFactory, morselSz, nil).
 		WithResultBudget(0, maxBytes, func(Row) int64 { return bytesPerRow })
-	rows, err := Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
+	rows, err := rowsUntilError(op)
+	if !errors.Is(err, ErrScanBudget) {
+		t.Fatalf("the scan ends with %v, want ErrScanBudget", err)
 	}
 
 	w := max(1, int64(len(op.results)))

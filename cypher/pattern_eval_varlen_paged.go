@@ -84,7 +84,10 @@ func pagedHopTypes(ctx context.Context, ps exec.PagedSource, rel *ast.Relationsh
 	}
 	ts := ps.PagedTokens()
 	types = buf
-	for _, name := range rel.Types {
+	for i, name := range rel.Types {
+		if err := pollNames(ctx, i); err != nil {
+			return nil, false, err
+		}
 		id, ok, err := ts.Lookup(ctx, record.TokenRelType, name)
 		if err != nil {
 			return nil, false, fmt.Errorf("cypher: resolve relationship type %q: %w", name, err)

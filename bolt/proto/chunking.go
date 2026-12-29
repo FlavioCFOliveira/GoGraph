@@ -53,8 +53,8 @@ var ErrMessageTooLarge = errors.New("bolt chunk: cumulative message size exceeds
 // buffer, but the sum across all connections is only implicitly bounded
 // by MaxConnections × maxMessageBytes. A ChunkedReader with an
 // [packstream.InboundBudget] attached via [ChunkedReader.SetInboundBudget]
-// charges every buffer it allocates for a message against that shared,
-// engine-wide ceiling before it allocates it, and releases them once the
+// charges every buffer it allocates for a message, but one of 32 bytes or
+// less, against that shared, engine-wide ceiling before it allocates it, and releases them once the
 // message is assembled — so the total reassembly memory in flight
 // across every connection is centrally bounded, sharing one pool with the
 // decoder's inbound-decode accounting. A message of several chunks is joined at
@@ -266,7 +266,9 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 			// nearly always the whole message. Later ones double what was read, up
 			// to maxSegmentSize.
 			n := max(tail, min(size, maxSegmentSize, cr.maxMessageBytes-size-head))
-			if !cr.reserve(n, &charged) {
+			// A message this small, a PULL or COMMIT, is less than what the connection holds anyway.
+			// Refusing it for want of memory would keep the answer of work that is done.
+			if (size > 0 || n > uncharged) && !cr.reserve(n, &charged) {
 				refused := fmt.Errorf("%w: reassembly buffer (cap=%d, in-flight=%d, chunk=%d)", packstream.ErrInboundBudgetExceeded, cr.maxMessageBytes, size, chunkLen)
 				// What was read is of no use, and the client decides how long
 				// the rest takes: give it back first.
@@ -300,6 +302,9 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 		size += chunkLen
 	}
 }
+
+// uncharged is the size up to which the first chunk of a message is not charged to the budget.
+const uncharged = 32
 
 // maxSegmentSize bounds a segment of a message being reassembled, and with it
 // the memory a message reserves ahead of what the client has sent.

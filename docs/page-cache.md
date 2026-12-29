@@ -61,7 +61,7 @@ The write-admission limit is derived from the shared remainder ([`persistence.md
 | No frame, and no progress of eviction or write-back (every frame pinned, latched or dirty) | `pagecache.ErrCacheExhausted` (`store.ErrCacheExhausted`); transient. On a full device the error also wraps `store.ErrDiskFull` and the error of the operating system |
 | Page fails its checksum or structural checks on read; data-file write or fsync fails; WAL reports its sticky failure | the Pager fail-stops (`pagecache.ErrFailed`, wraps `pagefile.ErrStoreUnavailable`) |
 | Panic in the page logger | the Pager fail-stops, so no unlogged change reaches disk (D658) |
-| Panic in a write-back goroutine (metrics backend) | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |
+| Panic in a write-back goroutine | contained, counted (`pagecache.writeback.panics`), the Pager fail-stops |
 
 ## 6. Concurrency
 

@@ -515,6 +515,15 @@ func (l *Local) draw() error {
 // until [Local.Close].
 func (l *Local) Shrink(n int64) { l.used -= n }
 
+// Trim returns to the statement what the Local was granted and does not use.
+func (l *Local) Trim() {
+	if n := l.granted - max(l.used, 0); l.s != nil && n > 0 {
+		l.s.giveBack(n)
+		l.granted -= n
+		l.limit = max(l.granted, LocalSlack)
+	}
+}
+
 // Close returns the Local's grant to its statement and zeroes its count. The
 // Local stays bound and may grow again.
 func (l *Local) Close() {

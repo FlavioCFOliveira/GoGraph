@@ -35,6 +35,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -323,11 +324,7 @@ func (op *PagedExpandIntersect) PlanDetail() string {
 		if len(names) == 0 {
 			return "*"
 		}
-		s := names[0]
-		for _, n := range names[1:] {
-			s += "|" + n
-		}
-		return s
+		return strings.Join(names, "|")
 	}
 	return "mid=" + leg(op.cfg.MidTypes) + " close=" + leg(op.cfg.EndTypes)
 }

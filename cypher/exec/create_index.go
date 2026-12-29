@@ -26,8 +26,8 @@ package exec
 // engine (rmp #2703); on the paged engine the store creates every index inside
 // its storage transaction, and only this package's tests call it.
 //
-// The registered subscribers are included in the next snapshot via
-// store/snapshot.WriteIndexes.
+// A registered subscriber that implements index.Serializer is included in a
+// snapshot written by package store/snapshot.
 //
 // History: the former in-memory engine routed hash CREATE INDEX through its own
 // path (task #1340), which built a BOUND hash index — backfilled from

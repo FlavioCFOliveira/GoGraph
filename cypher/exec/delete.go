@@ -142,6 +142,7 @@ type DeleteNode struct {
 	// clause may still remove (rmp #2952). [DeleteNode.flushDeferredNodes]
 	// decides each one once every row has been processed.
 	deferredNodes []graph.NodeID
+	mem           rowMemory // of deferredNodes
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -178,13 +179,24 @@ func (op *DeleteNode) deletePath(p expr.PathValue) error {
 			continue
 		}
 		if hasRelationshipsInTx(op.mutator, nodeKey) {
-			op.deferredNodes = append(op.deferredNodes, id)
+			if err := op.deferNode(id); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := op.removeDetachedNode(nodeKey); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// deferNode adds id to deferredNodes.
+func (op *DeleteNode) deferNode(id graph.NodeID) error {
+	if err := op.mem.keepBytes(16); err != nil { // the id, and the spare room of the list
+		return err
+	}
+	op.deferredNodes = append(op.deferredNodes, id)
 	return nil
 }
 
@@ -283,6 +295,7 @@ func (op *DeleteNode) WithRelEndpoints(fn RelEndpointFn) *DeleteNode {
 // Init initialises the operator and its child.
 func (op *DeleteNode) Init(ctx context.Context) error {
 	op.ctx = ctx
+	op.mem.begin(ctx)
 	return op.child.Init(ctx)
 }
 
@@ -456,7 +469,9 @@ func (op *DeleteNode) Next(out *Row) (bool, error) {
 	// once every row has been processed. The row carries the deleted node
 	// now, exactly as an immediate delete would.
 	if hasRelationshipsInTx(op.mutator, nodeKey) {
-		op.deferredNodes = append(op.deferredNodes, nodeID)
+		if err := op.deferNode(nodeID); err != nil {
+			return false, err
+		}
 		*out = markDeletedNode(childRow, op.schema, op.nodeVar, nodeID)
 		return true, nil
 	}
@@ -524,6 +539,7 @@ func withCell(row Row, schema map[string]int, name string, v expr.Value) Row {
 
 // Close closes the child operator.
 func (op *DeleteNode) Close() error {
+	op.mem.end()
 	return op.child.Close()
 }
 

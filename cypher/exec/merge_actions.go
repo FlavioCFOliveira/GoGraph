@@ -44,6 +44,7 @@ type MergeActions struct {
 	onMatch  MergeBranch
 	ctx      context.Context //nolint:containedctx // stored for per-Next ctx check
 	rows     []Row           // written, and not given yet
+	mem      rowMemory       // of rows, but for those that the MERGE keeps and charges
 	next     int
 	pull     Row
 }
@@ -62,6 +63,7 @@ func NewMergeActions(merge Operator, onCreate, onMatch MergeBranch, mutator Grap
 func (op *MergeActions) Init(ctx context.Context) error {
 	op.ctx = ctx
 	op.rows, op.next = op.rows[:0], 0
+	op.mem.begin(ctx)
 	return op.child.Init(ctx)
 }
 
@@ -70,6 +72,7 @@ func (op *MergeActions) Next(out *Row) (bool, error) {
 	if op.next == len(op.rows) {
 		clear(op.rows)
 		op.rows, op.next = op.rows[:0], 0
+		op.mem.drop()
 		if err := op.fill(); err != nil || len(op.rows) == 0 {
 			return false, err
 		}
@@ -99,9 +102,18 @@ func (op *MergeActions) fill() error {
 			if len(op.rows) > 0 {
 				refreshEntities(row, op.mutator) // the rows before it may hold the same entities
 			}
+			given := row
 			if row, err = b.run(op.ctx, row, &op.pull); err != nil {
 				return err
 			}
+			if len(row) > 0 && &row[0] != &given[0] { // a row of the items, not that of the MERGE
+				if err := op.mem.keep(row); err != nil {
+					return err
+				}
+			}
+		}
+		if err := op.mem.keepBytes(memEagerEntry); err != nil {
+			return err
 		}
 		op.rows = append(op.rows, row)
 	}
@@ -131,6 +143,8 @@ func (b *MergeBranch) run(ctx context.Context, row Row, pull *Row) (Row, error) 
 
 // Close closes the MERGE and both branches.
 func (op *MergeActions) Close() error {
+	op.rows = nil
+	op.mem.end()
 	err := op.child.Close()
 	for _, b := range []*MergeBranch{&op.onCreate, &op.onMatch} {
 		if b.Plan != nil {

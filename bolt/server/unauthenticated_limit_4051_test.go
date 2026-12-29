@@ -208,8 +208,9 @@ func TestInboundBudget_ParametersOfOpenResults(t *testing.T) {
 	testfw.Begin(t)
 	const (
 		// A message of 300 KiB in chunks needs 512 KiB of segments and 300 KiB to
-		// join them: it fits beside one open result, and not beside two.
-		limit = 1300 << 10
+		// join them. That fits beside one open result, and not beside two: large
+		// messages have five eighths of the limit together.
+		limit = 1800 << 10
 		q     = "UNWIND range(1, 100) AS i RETURN i, size($s) AS n"
 		small = "UNWIND [1, 2] AS i RETURN i, size($s) AS n"
 	)

@@ -73,7 +73,7 @@ func (e *Engine) acquireDeferred() bool {
 //     a finalizer at an unpredictable time and counted in cypher.result.leaked.
 //   - Err may report an error after rows were returned: the statement's errors
 //     surface as they are met, a row or byte cap ends the iteration after the
-//     rows below it, and a snapshot revoked by the engine's undo retention
+//     rows below it (the byte cap over the size of the values given so far, as data), and a snapshot revoked by the engine's undo retention
 //     budget ([lpg.Graph.BeginReadRevocable]) ends it with an error matching
 //     mvcc.ErrSnapshotTooOld. Every row returned before the error is exact.
 //   - RowAt accepts only the current row's index.
@@ -122,6 +122,9 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, pla
 	// The statement's memory account (rmp #3378) belongs to the lifecycle, which
 	// returns it after the operator tree closes.
 	life := &stmtLife{g: e.g, quota: &e.deferred, mem: memSt, memEntry: entry}
+	if e.memPool != nil {
+		life.open = (*poolMemory)(e)
+	}
 	life.own(e.g.BeginReadRevocable())
 	handedOff := false
 	defer func() {
@@ -162,9 +165,15 @@ func (r *Result) nextStreamed() bool {
 	}
 	// No value leaves the statement lazy (rmp #3339): resolve before the
 	// validation below, which then covers the reads behind them too.
-	resolveLazyCells(r.rs.Row())
+	if err := r.resolveRowNodes(); err != nil {
+		r.rowsErr = err
+		r.endStream()
+		return false
+	}
 	if r.maxBytes > 0 {
-		r.streamBytes += estimateRowSize(r.rs.Row())
+		for _, v := range r.rs.Row() {
+			r.streamBytes += streamedValueSize(v)
+		}
 		if r.streamBytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
@@ -180,6 +189,61 @@ func (r *Result) nextStreamed() bool {
 	}
 	r.streamRows++
 	return true
+}
+
+// streamedValueSize returns what v counts for the byte cap of a streamed Result: its size
+// as data, [perValueOverhead] for each value and the bytes of its strings, keys, labels and
+// types. The cap bounds what the consumer is given over the whole stream. The rows are gone
+// by then, so what they took in memory ([expr.HeapSize], which counts for the results that
+// are kept) says nothing here, and would end a stream of maps or nodes several times too
+// early (rmp #4123). It allocates nothing.
+func streamedValueSize(v expr.Value) int64 {
+	switch x := v.(type) {
+	case expr.StringValue:
+		return perValueOverhead + int64(len(x))
+	case expr.ListValue:
+		n := perValueOverhead
+		for _, e := range x {
+			n += streamedValueSize(e)
+		}
+		return n
+	case expr.MapValue:
+		return streamedMapSize(x)
+	case expr.NodeValue:
+		return streamedNodeSize(&x)
+	case expr.RelationshipValue:
+		return streamedRelSize(&x)
+	case expr.PathValue:
+		n := perValueOverhead
+		for i := range x.Nodes {
+			n += streamedNodeSize(&x.Nodes[i])
+		}
+		for i := range x.Relationships {
+			n += streamedRelSize(&x.Relationships[i])
+		}
+		return n
+	}
+	return perValueOverhead
+}
+
+func streamedMapSize(m expr.MapValue) int64 {
+	n := perValueOverhead
+	for k, e := range m {
+		n += int64(len(k)) + streamedValueSize(e)
+	}
+	return n
+}
+
+func streamedNodeSize(v *expr.NodeValue) int64 {
+	n := perValueOverhead + streamedMapSize(v.Properties)
+	for _, l := range v.Labels {
+		n += int64(len(l))
+	}
+	return n
+}
+
+func streamedRelSize(v *expr.RelationshipValue) int64 {
+	return perValueOverhead + int64(len(v.Type)) + streamedMapSize(v.Properties)
 }
 
 // checkEnd validates the end of a streamed Result that its operator tree reports without an
@@ -281,14 +345,13 @@ func (r *Result) CheckRow() error {
 		return r.rowsErr
 	}
 	if r.maxBytes > 0 {
-		// estimateRowSize counted the slot of each cell, and the reads the labels and
-		// the properties; the boxed form has a node or a relationship behind the slot.
+		// Next counted each cell as one value; the boxed form also counts its property
+		// map and, for a relationship, its type.
 		for _, v := range r.rs.Row() {
 			if c, ok := v.(*entityCell); ok {
+				r.streamBytes += perValueOverhead
 				if c.rel {
-					r.streamBytes += expr.HeapSize(expr.RelationshipValue{}) - perValueOverhead
-				} else {
-					r.streamBytes += expr.HeapSize(expr.NodeValue{}) - perValueOverhead
+					r.streamBytes += int64(len(c.typ))
 				}
 			}
 		}

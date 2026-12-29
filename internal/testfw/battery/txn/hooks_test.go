@@ -3,6 +3,7 @@ package txn_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -81,8 +82,8 @@ func (h *hookProbe) take() []hookCall {
 // the commit returns; inside it the transaction is still ACTIVE in the
 // commit-status table and no snapshot sees its write (durable, not yet
 // published); after the commit returns a new snapshot sees it. A hook that
-// blocks holds the commit, and by in-order publication the visibility of
-// every later commit, until it returns.
+// blocks holds the commit, and by in-order publication the visibility and the
+// acknowledgement of every later commit, until it returns.
 func TestCommitHooks(t *testing.T) {
 	env := testfw.Begin(t)
 	ctx := ctxFor(t)
@@ -181,29 +182,27 @@ func TestCommitHooks(t *testing.T) {
 	if err := later.SetNodeProperty(ctx, ids[1], "w", value.Int64Value(-2)); err != nil {
 		t.Fatal(errors.Join(err, later.Rollback(ctx)))
 	}
-	commitCtx, cancelCommit := context.WithTimeout(ctx, 30*time.Second)
-	laterTS, err := later.CommitTS(commitCtx)
+	// Its context ends while it waits, which is no failure of a commit.
+	commitCtx, cancelCommit := context.WithCancel(ctx)
+	defer cancelCommit()
+	clock := g.Components().Clock
+	acked := make(chan error, 1)
+	go func() {
+		_, err := later.CommitTS(commitCtx)
+		acked <- err
+	}()
+	for clock.AwaitingVisible() == 0 && len(acked) == 0 {
+		runtime.Gosched()
+	}
 	cancelCommit()
-	if err != nil {
-		close(release)
-		t.Fatalf("the later commit: %v", err)
-	}
-	stillHidden := !readW(ctx, t, g, ids[1], -2)
-	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	awaitErr := g.AwaitVisible(waitCtx, laterTS)
-	cancel()
+	seen := readW(ctx, t, g, ids[1], -2)
+	early := len(acked) != 0
 	close(release)
-	if err := <-held; err != nil {
-		t.Fatalf("the held commit: %v", err)
+	if err := errors.Join(<-held, <-acked); err != nil {
+		t.Fatalf("the held commit and the later one: %v", err)
 	}
-	if !stillHidden {
-		t.Fatal("a commit after a held one became visible before the held one was published")
-	}
-	if !errors.Is(awaitErr, context.DeadlineExceeded) {
-		t.Fatalf("AwaitVisible of the later commit while an earlier one is held = %v, want context.DeadlineExceeded", awaitErr)
-	}
-	if err := g.AwaitVisible(ctx, laterTS); err != nil {
-		t.Fatal(err)
+	if early || seen {
+		t.Fatalf("while an earlier commit is held, a later one was acknowledged: %t, was visible: %t", early, seen)
 	}
 	if !readW(ctx, t, g, ids[0], -1) || !readW(ctx, t, g, ids[1], -2) {
 		t.Fatal("after the hold was released, a new snapshot does not see both commits")

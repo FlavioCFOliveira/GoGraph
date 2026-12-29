@@ -182,9 +182,15 @@ func (st *evalCallState) holdNew(v Value, err error) (Value, error) {
 }
 
 // holdLazy is [evalCallState.hold] for [resolveLazyNodes], which has no error to return: a
-// refusal ends the work of the evaluation.
-func (st *evalCallState) holdLazy(bytes int64) {
-	if err := st.hold(bytes, 0); err != nil && st.work.err == nil {
+// refusal ends the work of the evaluation. A [NodeBuilder] accounts for itself.
+func (st *evalCallState) holdLazy(node Value, bytes int64) {
+	var err error
+	if st != nil && st.nodes != nil {
+		err = st.nodes.Hold(node, bytes)
+	} else {
+		err = st.hold(bytes, 0)
+	}
+	if err != nil && st.work.err == nil {
 		st.work.err = err
 	}
 }
@@ -209,7 +215,7 @@ func (st *evalCallState) holdResult(v Value, element bool) error {
 	case ListValue:
 		return st.hold(listHeaderBytes, 0)
 	case NodeValue:
-		return st.hold(nodeBytes, 0) // startNode() and endNode()
+		return st.hold(nodeBehind(&x, math.MaxInt64), 0) // startNode() and endNode() build it
 	}
 	if element {
 		return nil

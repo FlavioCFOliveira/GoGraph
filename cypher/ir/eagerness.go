@@ -41,7 +41,9 @@ package ir
 //     writes on another row ([translator.updatesMeet], rmp #3893). CIP2015-10-27: a
 //     clause sees the graph as the one before it left it, so of two clauses that set
 //     one property the later one wins, whatever the rows. The body of a FOREACH is
-//     run for one element after the other, and its clauses are not separated so.
+//     run for one element after the other, and its clauses are not separated so;
+//   - between a value of an updating clause that holds a subquery or a pattern and the
+//     writes of the same clause, when they conflict ([translator.takeValues], rmp #4139).
 //
 // Stable means "initialised once, and snapshotting at Init": the operators on
 // the plan's leftmost spine — the leaf scan or seek, Expand and VarLengthExpand
@@ -80,7 +82,7 @@ type readSet struct {
 	all      bool       // unknown read: conflicts with every write
 	anyProp  bool
 	anyLabel bool
-	// entity is set when an expression names a variable: whatever it reads of a
+	// entity is set when an expression or a pattern names a variable: whatever it reads of a
 	// node or relationship — its id, its type, its identity — is gone once the
 	// entity is deleted, so it conflicts with a delete and with nothing else
 	// (rmp #3782).
@@ -429,10 +431,50 @@ func (t *translator) isolateWrites(uc ast.UpdatingClause, child LogicalPlan) Log
 		}
 	}
 	w := clauseWrites(uc, bound)
+	if deletesVariables(uc) {
+		// DELETE clauses that follow one another take each row through all of them before
+		// the first looks for relationships that are left, so what separates any of them
+		// from the reads below stands below them all (rmp #4139).
+		for _, same := range t.sameDelete {
+			addClauseWrites(same, bound.has, &w)
+		}
+	}
 	if t.writeAfterReads(&w, child) || t.updatesMeet(uc, &w, child) {
 		return NewEager(child)
 	}
 	return child
+}
+
+// deletesVariables reports whether uc is a DELETE or a DETACH DELETE of plain variables.
+func deletesVariables(uc ast.UpdatingClause) bool {
+	var targets []ast.Expression
+	switch x := uc.(type) {
+	case *ast.Delete:
+		targets = x.Expressions
+	case *ast.DetachDelete:
+		targets = x.Expressions
+	default:
+		return false
+	}
+	return !slices.ContainsFunc(targets, func(e ast.Expression) bool { return targetName(e) == "" })
+}
+
+// deletesFrom returns the clauses that [deletesVariables] accepts from clauses[i] up to the
+// first that it does not. It returns nil when it accepts the one before clauses[i]: the first
+// of them has answered for all.
+func deletesFrom[C any](clauses []C, i int, updating func(C) ast.UpdatingClause) []ast.UpdatingClause {
+	if i > 0 && deletesVariables(updating(clauses[i-1])) {
+		return nil
+	}
+	var out []ast.UpdatingClause
+	for _, c := range clauses[i:] {
+		uc := updating(c)
+		if !deletesVariables(uc) {
+			break
+		}
+		out = append(out, uc)
+	}
+	return out
 }
 
 // updatesMeet reports whether the updating clause uc, which writes w, can read or write
@@ -1249,6 +1291,9 @@ func (t *translator) unstableReads(p LogicalPlan, spine bool, acc *readAcc) bool
 		}
 		return false
 	}
+	if sel, ok := p.(*Selection); ok && sel.BoundNode != "" {
+		acc.reads.entity = true // asks whether the node exists now ([boundNode])
+	}
 	inSeg := false
 	for _, c := range p.Children() {
 		if t.unstableReads(c, spine, acc) {
@@ -1416,7 +1461,7 @@ func readReceiver(n ast.Node) ast.Expression {
 
 // nodeReads accumulates into r the reads of the single node n (not of its
 // children, which ast.Walk visits separately). A node pattern whose variable is
-// in bound (nil for none) reads no node set, only its labels and keys.
+// in bound (nil for none) reads no node set, only its labels and keys, and whether it exists.
 func nodeReads(n ast.Node, bound func(string) bool, r *readSet) {
 	switch x := n.(type) {
 	case *ast.Property:
@@ -1451,6 +1496,7 @@ func nodeReads(n ast.Node, bound func(string) bool, r *readSet) {
 		if x.Variable != nil && bound != nil && bound(*x.Variable) {
 			r.addLabels(x.Labels)
 			mapKeyReads(x.Properties, r)
+			r.entity = true // a deleted node is not found
 			return
 		}
 		r.nodes.add(x.Labels)
@@ -1560,29 +1606,38 @@ func patternReads(e ast.Expression, bound func(string) bool, r *readSet) {
 func boundIn(n ast.Node, bound func(string) bool) func(string) bool {
 	var (
 		other  map[string]struct{}
-		bodies map[ast.Node][]string // the names that pass through each body not left yet
-		open   [][]string            // of the bodies around the node visited, those that pass through all
+		bodies map[ast.Node]map[string]struct{} // the names that pass through each body not left yet
+		open   []map[string]struct{}            // of the bodies around the node visited, those that pass through all
 	)
 	ast.WalkScopes(n, func(x ast.Node) bool {
 		if cs, ok := x.(*ast.CallSubquery); ok {
 			for _, b := range ast.QueryBranches(cs.Query) {
 				if bodies == nil {
-					bodies = make(map[ast.Node][]string)
+					bodies = make(map[ast.Node]map[string]struct{})
 				}
-				bodies[b] = namesThrough(b)
+				through := namesThrough(b)
+				set := make(map[string]struct{}, len(through))
+				for _, name := range through {
+					set[name] = struct{}{}
+				}
+				bodies[b] = set
 			}
 			return true
 		}
 		if kept, ok := bodies[x]; ok {
 			if len(open) > 0 {
 				around := open[len(open)-1]
-				kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool { return !slices.Contains(around, name) })
+				for name := range kept {
+					if !has(around, name) {
+						delete(kept, name)
+					}
+				}
 			}
 			open = append(open, kept)
 			return true
 		}
 		if len(open) > 0 {
-			if name := mentionedName(x); name != nil && !slices.Contains(open[len(open)-1], *name) {
+			if name := mentionedName(x); name != nil && !has(open[len(open)-1], *name) {
 				other = withName(other, *name)
 			}
 		}
@@ -1610,11 +1665,13 @@ func namesThrough(b *ast.SingleQuery) []string {
 		if w == importing || w.Projection == nil || w.Projection.All {
 			return
 		}
-		kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool {
-			return !slices.ContainsFunc(w.Projection.Items, func(it *ast.ProjectionItem) bool {
-				return projectionColumnName(it) == name && targetName(it.Expr) == name
-			})
-		})
+		same := make(map[string]struct{}, len(w.Projection.Items))
+		for _, it := range w.Projection.Items {
+			if name := projectionColumnName(it); targetName(it.Expr) == name {
+				same[name] = struct{}{}
+			}
+		}
+		kept = slices.DeleteFunc(slices.Clone(kept), func(name string) bool { return !has(same, name) })
 	}
 	for _, rc := range b.ReadingClauses {
 		if w, isWith := rc.(*ast.With); isWith {

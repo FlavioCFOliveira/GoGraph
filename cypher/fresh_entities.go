@@ -118,7 +118,8 @@ type freshReader struct {
 	handover *rowHandover
 }
 
-// rowHandover is what [freshRows] keeps while it reads the entities of the rows again.
+// rowHandover is what [freshRows], and a kept result for the lists and maps of one row, keep
+// while they read the entities again.
 type rowHandover struct {
 	ctx context.Context //nolint:containedctx // of the one call
 	// lists maps a list to what it became. Rows share the list a collect() made before an
@@ -127,6 +128,10 @@ type rowHandover struct {
 	// mem is charged with what is read, and left is what the byte cap leaves of it.
 	mem  *memtrack.Local
 	left int64
+	// result is the kept result, nil for [freshRows]. It is charged in the place of mem, with
+	// charged bytes for this row.
+	result  *Result
+	charged int64
 	// err ends the call: the first failed read, the end of ctx, or a refusal of memory.
 	err error
 }
@@ -137,16 +142,37 @@ type sharedList struct {
 	n     int
 }
 
+// start begins the next row of the kept result r, whose rows take before bytes so far. It does
+// nothing on nil.
+func (h *rowHandover) start(r *Result, before int64) {
+	if h == nil {
+		return
+	}
+	clear(h.lists)
+	h.result, h.charged, h.left = r, 0, math.MaxInt64
+	if r.maxBytes > 0 {
+		h.left = r.maxBytes - before
+	}
+}
+
 // took accounts for an entity of size bytes that was read, or failed with err.
 func (h *rowHandover) took(size int64, err error) {
 	if h == nil || h.err != nil {
 		return
 	}
+	if err != nil && h.result != nil {
+		return // recorded on the view, which fails the statement
+	}
 	if err == nil {
 		err = h.ctx.Err()
 	}
-	if err == nil {
+	switch {
+	case err != nil:
+	case h.result == nil:
 		err = h.mem.Grow(size)
+	case h.result.charged():
+		h.charged += size
+		err = h.result.charge(size)
 	}
 	if h.left -= size; err == nil && h.left < 0 {
 		err = ErrResultBytesExceeded

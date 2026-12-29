@@ -6,10 +6,8 @@ package cypher
 // Layer: short.
 //
 // The contract is docs/isolation-design.md, "Commit visibility and the session
-// contract": every entry point gives snapshot isolation, and only a Session also
-// guarantees that its next operation observes the commits it has made. The
-// visible frontier is contiguous, so a commit whose instant lies above a commit
-// still in flight is acknowledged before it is visible. Without a UNIQUE
+// contract": every entry point gives snapshot isolation, and a snapshot holds every
+// commit acknowledged before it was taken (rmp #4148). Without a UNIQUE
 // constraint, two MERGEs of one key whose snapshots both precede both commits
 // each create a node, and that is permitted (docs/mvcc-scenario-catalogue.md
 // §0.1, F10 and F11).

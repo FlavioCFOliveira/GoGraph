@@ -505,7 +505,11 @@ func (e *subqueryEvaluator) compileSubASTVars(innerAST ast.Query, outerVars []st
 	// register under argByTag below so the physical builder routes the seed
 	// instance to the IR leaf.
 	tag := ir.NextArgTag()
-	innerPlan, err := ir.TranslateSubquery(innerAST, outerVars, tag)
+	translate := ir.TranslateSubquery
+	if e.outer != nil && e.outer.deleteNodeVars != nil {
+		translate = ir.TranslateSubqueryAfterDelete
+	}
+	innerPlan, err := translate(innerAST, outerVars, tag)
 	if err != nil {
 		return nil, fmt.Errorf("translate inner: %w", err)
 	}
@@ -686,7 +690,7 @@ func (e *subqueryEvaluator) compileUnion(plan ir.LogicalPlan, outerVars []string
 	if combine && distinct {
 		op := out.branches[0].op
 		for _, b := range out.branches[1:] {
-			op = exec.NewUnion(op, b.op, 0)
+			op = exec.NewUnion(op, b.op, 0).WithByteBudget(resultByteBudget(e.outer.forSubquery()))
 		}
 		out.op = op
 	}

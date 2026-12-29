@@ -107,6 +107,7 @@ func (f *buildFS) list(dir string) ([]string, error) {
 
 // target is the locked directory of a build.
 type target struct {
+	dir  string       // no symbolic link, on the operating system
 	lock *wal.DirLock // nil through a WAL filesystem, which has no lock
 	// created and madeLock report whether the build made the directory and the lock
 	// file in it.
@@ -118,13 +119,20 @@ type target struct {
 // the build keeps until it ends. A creation that is running, or a store that is open,
 // in dir fails with wal.ErrWALLocked. The directory is empty while the lock is held:
 // whatever the build removes when it fails is its own (rmp #3993). A target that is a
-// file or a symbolic link is refused with ErrTargetNotEmpty, and one beside which the data of
-// a store stands with [ErrDataBeside].
-func (f *buildFS) prepareTarget(dir string) (t target, err error) {
+// file is refused with ErrTargetNotEmpty, and one beside which the data of a store stands with
+// [ErrDataBeside]. named may be a symbolic link to the directory (rmp #4140).
+func (f *buildFS) prepareTarget(named string) (t target, err error) {
+	dir := named
+	if f.wal == nil {
+		if dir, err = claimdir.Follow(named); err != nil {
+			return t, fmt.Errorf("%w: %w", ErrTargetNotEmpty, err)
+		}
+	}
+	t.dir = dir
 	lockPath := wal.LockPath(filepath.Join(dir, walBaseName))
 	names, err := f.list(dir)
 	if errors.Is(err, fs.ErrNotExist) || err == nil && (len(names) == 0 || len(names) == 1 && names[0] == filepath.Base(lockPath)) {
-		if err := claimdir.CheckBeside(f.exists, dir); err != nil {
+		if err := claimdir.CheckBeside(f.exists, named); err != nil {
 			return t, fmt.Errorf("bulk: build target: %w", err)
 		}
 	}
@@ -145,13 +153,13 @@ func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 	}
 	if f.wal != nil {
 		if len(names) != 0 {
-			return t, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+			return t, errNotEmpty(dir, names)
 		}
 		return t, nil
 	}
 	t.madeLock = !slices.Contains(names, filepath.Base(lockPath))
 	if t.madeLock && len(names) != 0 {
-		return t, fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir) // not a store: leave no lock file in it
+		return t, errNotEmpty(dir, names) // not a store: leave no lock file in it
 	}
 	if t.lock, err = wal.LockDir(filepath.Join(dir, walBaseName)); err != nil {
 		return t, fmt.Errorf("bulk: build target %s: %w", dir, err)
@@ -161,13 +169,18 @@ func (f *buildFS) prepareTarget(dir string) (t target, err error) {
 	if err != nil {
 		err = fmt.Errorf("bulk: build target: %w", err)
 	} else if len(names) > 1 || len(names) == 1 && names[0] != filepath.Base(lockPath) {
-		err = fmt.Errorf("%w: %s", ErrTargetNotEmpty, dir)
+		err = errNotEmpty(dir, names)
 	}
 	if err != nil {
 		t.lock.Unlock()
 		return t, err
 	}
 	return t, nil
+}
+
+// errNotEmpty refuses the directory dir, which holds names.
+func errNotEmpty(dir string, names []string) error {
+	return fmt.Errorf("%w: %s%s", ErrTargetNotEmpty, dir, claimdir.RootHint(names))
 }
 
 // scratchSpace is the build's private scratch directory on its filesystem.

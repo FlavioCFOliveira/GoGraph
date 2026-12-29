@@ -42,9 +42,9 @@ func releaseLock(f *os.File) {
 	_ = os.Remove(name)
 }
 
-// lockFile is the lock for a caller that only reads the store. Here the lock file is the lock:
-// it exists as long as somebody has the store open.
-func lockFile(path string, _ int) (*os.File, error) {
+// lockForReading is the lock for a caller that only reads the store. Here the lock file is the
+// lock: it exists as long as somebody has the store open.
+func lockForReading(path string) (*os.File, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}

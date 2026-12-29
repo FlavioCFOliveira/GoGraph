@@ -211,11 +211,12 @@ func TestEndedTx_EveryMethod(t *testing.T) {
 		doomed    *mvcc.Conflict
 		deltas    int
 		failure   error
+		fate      error
 	}
 	ask := func(tx tx4079) answers {
-		return answers{tx.StartTS(), tx.TxID(), tx.CID(), tx.Snapshot(), len(tx.CreatedNodes(nil)), tx.Doomed(), changed4079(tx), tx.ReadFailure()}
+		return answers{tx.StartTS(), tx.TxID(), tx.CID(), tx.Snapshot(), len(tx.CreatedNodes(nil)), tx.Doomed(), changed4079(tx), tx.ReadFailure(), tx.CommitState()}
 	}
-	silent := []string{"StartTS", "TxID", "CID", "Snapshot", "CreatedNodes", "Doomed", "CountDeltas", "ReadFailure", "NextStatement", "AddDegree", "View"}
+	silent := []string{"StartTS", "TxID", "CID", "Snapshot", "CreatedNodes", "Doomed", "CountDeltas", "ReadFailure", "CommitState", "NextStatement", "AddDegree", "View"}
 	typ := reflect.TypeFor[tx4079]()
 	for i := range typ.NumMethod() {
 		name := typ.Method(i).Name

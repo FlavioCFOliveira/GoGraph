@@ -531,7 +531,7 @@ func (p *profiledChunkOp) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	n, err := p.chunk.FillChunk(dst, maxRows)
 	p.elapsed += time.Since(start)
 	p.rows += int64(n)
-	if err == nil && n < maxRows {
+	if err == nil && n < maxRows && !dst.partial {
 		// End of stream. A SHORT return is the columnar end-of-stream signal, not
 		// merely a selective batch: [ColumnarFilter.FillChunk] documents that its
 		// scratch cursor persists across calls precisely so that "a short return

@@ -314,16 +314,18 @@ func (p *RollbackPool) Rollback(ctx context.Context, tx *Tx) error {
 		if j.tx == nil || j.ended {
 			return // the job was released, ended or handed over: nothing to settle
 		}
-		if r := recover(); r != nil {
-			// A panic while the rollback runs on the caller's goroutine
-			// (a step calls the store's metrics backend): the job, whose
-			// next pointer names the first record not yet undone, is handed
-			// to the background pool, as on a step's error, so the
-			// transaction still ends ABORTED and its stream is released
-			// (sprint 382 D653). The panic propagates.
-			if p.enqueue(j) == nil {
-				p.handedOff.Add(1)
-			}
+		// A panic while the rollback runs on the caller's goroutine, or the end
+		// of that goroutine by runtime.Goexit, which recover does not report (a
+		// step calls the store's metrics backend): the job, whose
+		// next pointer names the first record not yet undone, is handed
+		// to the background pool, as on a step's error, so the
+		// transaction still ends ABORTED and its stream is released
+		// (sprint 382 D653). The panic propagates.
+		r := recover()
+		if p.enqueue(j) == nil {
+			p.handedOff.Add(1)
+		}
+		if r != nil {
 			panic(r)
 		}
 	}()
@@ -485,6 +487,9 @@ func (p *RollbackPool) work(ctx context.Context) {
 // goroutine ([RollbackPool.driveContained]).
 var errRollbackPanic = errors.New("undo: panic in a background rollback")
 
+// errRollbackGoexit is the cause when something ended a pool goroutine with runtime.Goexit.
+var errRollbackGoexit = errors.New("undo: the goroutine of a background rollback was ended")
+
 // driveContained runs [RollbackPool.drive] on a pool goroutine, which the
 // library owns, and reports whether it returned normally. A panic (a
 // rollback step calls the store's metrics backend) is recovered only to be
@@ -498,6 +503,9 @@ func (p *RollbackPool) driveContained(ctx context.Context, j *rollbackJob, b *ro
 	defer func() {
 		r := recover()
 		if r == nil {
+			if !ok { // runtime.Goexit ends this goroutine: nobody would finish the job
+				p.failJob(j, errRollbackGoexit)
+			}
 			return
 		}
 		err := metrics.Contained(r, "undo.rollback.panics", errRollbackPanic)

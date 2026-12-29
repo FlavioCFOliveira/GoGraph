@@ -220,7 +220,7 @@ own `conform_test.go`, so `go test` on that package proves its conformance.
 | Suite | Contract | Entry points |
 |---|---|---|
 | `internal/testfw/conform/graphconf` | the interfaces of package `graph` | `graphconf.RunGraph`, `graphconf.RunGraphV2`, `graphconf.RunView` |
-| `internal/testfw/conform/indexconf` | the in-memory indexes, counts and statistics | `indexconf.RunHash`, `indexconf.RunBTree`, `indexconf.RunBSI`, `indexconf.RunLabel`, `indexconf.RunRelProp`, `indexconf.RunCounts`, `indexconf.RunCountStore`, `indexconf.RunStats` |
+| `internal/testfw/conform/indexconf` | the in-memory indexes, counts and statistics | `indexconf.RunHash`, `indexconf.RunBTree`, `indexconf.RunBSI`, `indexconf.RunLabel`, `indexconf.RunCounts`, `indexconf.RunCountStore`, `indexconf.RunStats` |
 | `internal/testfw/conform/btreeconf` | the B+trees of the paged store | `btreeconf.Run` |
 | `internal/testfw/conform/cacheconf` | the page cache | `cacheconf.Run` |
 | `internal/testfw/conform/walconf` | the write-ahead log over a filesystem | `walconf.Run` |

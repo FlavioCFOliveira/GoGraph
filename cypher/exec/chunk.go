@@ -88,6 +88,35 @@ type Chunk struct {
 	cols     []column
 	kept     *keptProps // properties of the nodes of column 0 (kept_props.go), or nil
 	capacity int
+	partial  bool // see TakePartial
+}
+
+// fillPayload is the bytes of strings and boxed values from which a fill ends before it has
+// the rows it was asked for: a batch of [DefaultChunkCapacity] rows with a large string each
+// took hundreds of megabytes before the consumer could count the first (rmp #4123).
+const fillPayload = 1 << 20
+
+// TakePartial reports whether the last [ChunkProducer.FillChunk] into c ended short of the
+// rows it was asked for because of their size and not at the end of the rows, and clears the
+// mark. A consumer that takes a short fill for the end asks after each fill.
+func (c *Chunk) TakePartial() bool {
+	p := c.partial
+	c.partial = false
+	return p
+}
+
+// payload returns the bytes behind the strings and the boxed values of row.
+func (c *Chunk) payload(row int) int64 {
+	var n int64
+	for j := range c.cols {
+		switch col := &c.cols[j]; col.store {
+		case stStr:
+			n += int64(len(col.str[row]))
+		case stBoxed:
+			n += expr.HeapSize(col.boxed[row])
+		}
+	}
+	return n
 }
 
 // storageTag selects which typed backing of a [column] is live.
@@ -1052,6 +1081,7 @@ func (c *Chunk) UnboxedColumns() int {
 // memory); zeroes the validity bitmap words while keeping the bitmap backing; and
 // restores the allValid fast path.
 func (c *Chunk) Reset() {
+	c.partial = false
 	if c.kept != nil {
 		c.kept.reset()
 	}

@@ -297,12 +297,8 @@ func TestBuildTargetNotEmpty(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"is-a-symlink", func(t *testing.T, dir string) {
-			real := dir + ".real"
-			if err := os.Mkdir(real, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(real, dir); err != nil {
+		{"is-a-symlink-to-nothing", func(t *testing.T, dir string) {
+			if err := os.Symlink(dir+".real", dir); err != nil {
 				t.Fatal(err)
 			}
 		}},

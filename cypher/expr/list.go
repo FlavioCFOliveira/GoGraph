@@ -11,8 +11,8 @@ package expr
 // here.
 //
 // NULL propagation:
-//   - Slicing: if the source list is NULL, return NULL. NULL bounds are treated
-//     as absent (start-of-list or end-of-list respectively).
+//   - Slicing: a NULL source or a NULL bound gives NULL; any other value of the
+//     wrong type is an InvalidArgumentType TypeError (rmp #4138).
 //   - Comprehension: if the source is NULL, return NULL (rmp #3324); any other
 //     non-list source is an InvalidArgumentType TypeError (rmp #3325).
 
@@ -25,13 +25,13 @@ import (
 // evalSlice evaluates a [ast.SliceExpr]: expr[from..to].
 //
 // Semantics:
-//   - When the source is NULL or not a list, the result is NULL.
+//   - A NULL source and a NULL bound give NULL: `list[1..null]`, `list[null..3]`
+//     and `list[null..null]`.
+//   - Any other source that is no List, and any other bound that is no Integer,
+//     is an InvalidArgumentType TypeError, as for a subscript (rmp #4138).
 //   - Bounds that are absent in the source (n.From or n.To is nil)
 //     default to 0 and len(list) respectively.
-//   - Bounds that are present but evaluate to NULL propagate to NULL
-//     for the whole slice — `list[1..null]`, `list[null..3]` and
-//     `list[null..null]` all return NULL per openCypher.
-//   - Negative lower bounds are resolved relative to the end of the
+//   - Negative bounds are resolved relative to the end of the
 //     list. Out-of-range bounds are clamped to [0, len(list)].
 //   - The result is the half-open slice [from, to).
 func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[string]Value, reg FunctionRegistry) (Value, error) {
@@ -42,48 +42,37 @@ func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[s
 	if IsNull(src) {
 		return Null, nil
 	}
+	// A nil Value is an absent bound.
+	var fromVal, toVal Value
+	if n.From != nil {
+		if fromVal, err = evalExpr(n.From, row, st, params, reg); err != nil {
+			return nil, err
+		}
+		if IsNull(fromVal) {
+			return Null, nil
+		}
+	}
+	if n.To != nil {
+		if toVal, err = evalExpr(n.To, row, st, params, reg); err != nil {
+			return nil, err
+		}
+		if IsNull(toVal) {
+			return Null, nil
+		}
+	}
+
 	list, ok := src.(ListValue)
 	if !ok {
-		// Slicing on a non-list → NULL per openCypher.
-		return Null, nil
+		return nil, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: cannot slice %s", src.Kind())}
 	}
-	ln := len(list)
-
-	from := 0
-	if n.From != nil {
-		fv, err := evalExpr(n.From, row, st, params, reg)
-		if err != nil {
-			return nil, err
-		}
-		if IsNull(fv) {
-			return Null, nil
-		}
-		iv, ok := fv.(IntegerValue)
-		if !ok {
-			return Null, nil
-		}
-		from = resolveIndex(int(iv), ln)
+	from, err := sliceBound(fromVal, 0, len(list))
+	if err != nil {
+		return nil, err
 	}
-
-	to := ln
-	if n.To != nil {
-		tv, err := evalExpr(n.To, row, st, params, reg)
-		if err != nil {
-			return nil, err
-		}
-		if IsNull(tv) {
-			return Null, nil
-		}
-		iv, ok := tv.(IntegerValue)
-		if !ok {
-			return Null, nil
-		}
-		// Both bounds wrap from the end when negative — `list[-3..-1]` is
-		// the openCypher equivalent of `list[len-3 .. len-1]`. The result
-		// remains a half-open interval [from, to).
-		to = resolveIndex(int(iv), ln)
+	to, err := sliceBound(toVal, len(list), len(list))
+	if err != nil {
+		return nil, err
 	}
-
 	if from > to {
 		from = to
 	}
@@ -96,6 +85,19 @@ func evalSlice(n *ast.SliceExpr, row RowContext, st *evalCallState, params map[s
 	result := make(ListValue, to-from)
 	copy(result, list[from:to])
 	return result, nil
+}
+
+// sliceBound returns the position in a list of length elements that the slice
+// bound v names, or absent when v is nil.
+func sliceBound(v Value, absent, length int) (int, error) {
+	if v == nil {
+		return absent, nil
+	}
+	iv, ok := v.(IntegerValue)
+	if !ok {
+		return 0, &EvalError{Msg: fmt.Sprintf("InvalidArgumentType: slice bound must be Integer, got %s", v.Kind())}
+	}
+	return resolveIndex(int(iv), length), nil
 }
 
 // resolveIndex resolves a list index, handling negative indices (from end).

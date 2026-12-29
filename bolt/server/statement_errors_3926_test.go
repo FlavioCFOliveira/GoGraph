@@ -211,6 +211,7 @@ var internal3926 = map[string]struct {
 	"exec.ErrSeekSetOverBudget":     {exec.ErrSeekSetOverBudget, "a wrong estimate of the planner"},
 	"exec.ErrPagedIndexUnavailable": {exec.ErrPagedIndexUnavailable, "callers answer without the index"},
 	"exec.ErrPropertyValueIsNull":   {exec.ErrPropertyValueIsNull, "a signal to skip the property"},
+	"exec.ErrScanBudget":            {exec.ErrScanBudget, "the engine gives its scans no budget of rows"},
 	"exec.ErrSchemaMismatch":        {exec.ErrSchemaMismatch, "the analysis compares the columns of UNION"},
 	"exec.ErrUnwindNilChild":        {exec.ErrUnwindNilChild, "misuse of a constructor"},
 	"exec.ErrUnwindNilListFn":       {exec.ErrUnwindNilListFn, "misuse of a constructor"},

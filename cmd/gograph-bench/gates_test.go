@@ -107,7 +107,7 @@ func TestCatalogueFresh(t *testing.T) {
 // over every shipped task family executes none of them (rmp #3592); an entry
 // leaves this list when a task type drives the package.
 var uncoveredComponent = map[string]string{
-	"graph/lpg/schema": "no bench-reachable path: its only module caller is cypher/sema.CheckSchema, which no non-test code calls",
+	"graph/lpg/schema": "no bench-reachable path: a host program declares a schema, and gograph-bench declares none",
 	"store/snapshot":   "legacy snapshot format, read only by internal/migrate and tooling; the paged engine never opens it and gograph-bench does not link it",
 }
 

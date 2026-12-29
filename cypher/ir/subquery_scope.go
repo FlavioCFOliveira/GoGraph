@@ -125,10 +125,13 @@ func (s *subqueryScope) dropped(p *ast.Projection, i int) []*ast.ProjectionItem 
 	if p.All {
 		return nil
 	}
+	columns := make(map[string]struct{}, len(p.Items))
+	for _, it := range p.Items {
+		columns[projectionColumnName(it)] = struct{}{}
+	}
 	var out []*ast.ProjectionItem
 	for _, name := range s.names {
-		kept := slices.ContainsFunc(p.Items, func(it *ast.ProjectionItem) bool { return projectionColumnName(it) == name })
-		if s.lastUse[name] > 2*i && !kept {
+		if _, kept := columns[name]; !kept && s.lastUse[name] > 2*i {
 			out = append(out, &ast.ProjectionItem{Expr: &ast.Variable{Name: name}})
 		}
 	}

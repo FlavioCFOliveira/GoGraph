@@ -6,48 +6,87 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestForConnection_4130: what a connection holds beyond its share leaves a part of the pool
-// alone, in how many steps soever it is taken, and the share of each other one is found there.
+// TestForConnection_4130: what a connection holds leaves the more alone the more it is, in how
+// many steps soever it is taken. While as many connections as there can be take all they get,
+// largest pieces first, a smaller piece finds room, and the share of each is there at the end.
 func TestForConnection_4130(t *testing.T) {
-	testfw.Begin(t)
-	const limit = 32 * connectionShare
+	env := testfw.Begin(t)
+	r := env.Rand()
+	const limit = 128 << 20 // what GOMEMLIMIT=1GiB gives
+	const share = limit / 8 / 1024
 	b := NewInboundBudget(limit)
-	take := func(c *InboundBudget, n int64) (held int64) {
-		for c.TryReserve(n) {
-			held += n
+	open := make([]*InboundBudget, 0, 1024)
+	next := func() *InboundBudget {
+		if len(open) == cap(open) {
+			t.Fatal("more connections than there can be")
+		}
+		open = append(open, b.ForConnection(1024))
+		return open[len(open)-1]
+	}
+	take := func(c *InboundBudget, piece, most int64) (held int64) {
+		for held+piece <= most && c.TryReserve(piece) {
+			held += piece
 		}
 		return held
 	}
-	greedy := b.ForConnection()
-	if held := take(greedy, connectionShare/16); held != limit-limit/reservedFraction {
+
+	// One connection alone, in random pieces: five eighths, less a piece.
+	alone, held := next(), int64(0)
+	for n := int64(1); alone.TryReserve(n); n = 1 + r.Int64N(1<<20) {
+		held += n
+	}
+	if held > limit/8*5 || held < limit/8*5-1<<20 {
 		t.Errorf("one connection holds %d of %d", held, limit)
 	}
-	others := make([]*InboundBudget, 0, limit/reservedFraction/connectionShare)
-	for i := range limit / reservedFraction / connectionShare {
-		c := b.ForConnection()
-		if c.TryReserve(connectionShare + 1) {
-			t.Errorf("connection %d took more than its share of what is kept", i)
+	alone.Release(held)
+
+	// The audit: 40 want half of a message of 15 MB, and here they keep what they get. A batch of
+	// 800 small maps still passes, and one text of 8 KiB beside 256 more that each hold 64 KiB
+	// (comment 9524).
+	batch := next()
+	for range 40 {
+		take(next(), 1<<20, 8<<20)
+	}
+	if got := take(batch, 64<<10, 896<<10); got != 896<<10 {
+		t.Errorf("beside 40 large holders one connection gets %d bytes", got)
+	}
+	batch.Release(896 << 10)
+	for range 256 {
+		take(next(), 64<<10, 64<<10)
+	}
+	if got := take(batch, 4<<10, 48<<10); got != 48<<10 {
+		t.Errorf("beside 256 holders of 64 KiB more one connection gets %d bytes", got)
+	}
+	batch.Release(48 << 10)
+
+	// The worst: every further connection takes all it gets, in smaller and smaller pieces.
+	for len(open) < cap(open)-1 {
+		c := next()
+		for piece := int64(1 << 20); piece > 0; piece /= 4 {
+			take(c, piece, limit)
 		}
-		if held := take(c, connectionShare/16); held != connectionShare {
-			t.Errorf("connection %d holds %d, want its share of %d", i, held, connectionShare)
-		}
-		others = append(others, c)
-	}
-	if b.remaining.Load() != 0 {
-		t.Errorf("%d bytes left", b.remaining.Load())
-	}
-	for _, c := range others {
-		c.Release(connectionShare)
-		if n := c.held.Load(); n != 0 {
-			t.Errorf("%d bytes held after the release", n)
+		if n := c.held.Load(); n < share {
+			t.Fatalf("connection %d holds %d, less than its share of %d", len(open), n, share)
 		}
 	}
-	greedy.Release(limit / 2)
-	if !greedy.TryReserve(limit / 4) {
-		t.Error("no room after a release")
+	if got := take(batch, 1<<10, share); got != share {
+		t.Errorf("the share of a connection that held nothing: %d bytes, want %d", got, share)
 	}
+	if got := take(next(), 1<<10, share); got != share {
+		t.Errorf("the share of the last connection: %d bytes, want %d", got, share)
+	}
+	if n := b.remaining.Load(); n < 0 {
+		t.Errorf("%d bytes remain", n)
+	}
+	for _, c := range open {
+		c.Release(c.held.Load())
+	}
+	if n := b.remaining.Load(); n != limit {
+		t.Errorf("%d of %d bytes free after the release", n, limit)
+	}
+
 	for _, off := range []*InboundBudget{nil, NewInboundBudget(0)} {
-		if c := off.ForConnection(); c.Enabled() || !c.TryReserve(1<<40) {
+		if c := off.ForConnection(1); c.Enabled() || !c.TryReserve(1<<40) {
 			t.Error("the view of a disabled budget has a limit")
 		}
 	}

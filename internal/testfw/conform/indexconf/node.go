@@ -203,7 +203,7 @@ type HashFactory[V comparable] func(b hash.Binding[V]) (HashIndex[V], error)
 func RunHash[V comparable](t *testing.T, keys Keys[V], factory HashFactory[V], caps Caps) {
 	t.Helper()
 	runContracts(t, subject[HashIndex[V], keyContent[V]]{
-		kind: "hash/" + keys.Name, fam: nodeOps, caps: caps,
+		kind: "hash/" + keys.Name, caps: caps,
 		fresh: func(w *world) (HashIndex[V], error) {
 			return factory(hash.Binding[V]{
 				Label: nameA, Property: nameX, LabelID: labelA, PropertyID: propX,
@@ -310,7 +310,7 @@ type BTreeFactory[V cmp.Ordered] func(b btree.Binding[V]) (BTreeIndex[V], error)
 func RunBTree[V cmp.Ordered](t *testing.T, keys Keys[V], factory BTreeFactory[V], caps Caps) {
 	t.Helper()
 	sub := subject[BTreeIndex[V], keyContent[V]]{
-		kind: "btree/" + keys.Name, fam: nodeOps, caps: caps, stableBytes: true,
+		kind: "btree/" + keys.Name, caps: caps, stableBytes: true,
 		fresh: func(w *world) (BTreeIndex[V], error) {
 			return factory(btree.Binding[V]{
 				Label: nameA, Property: nameX, LabelID: labelA, PropertyID: propX,
@@ -420,7 +420,7 @@ func checkCount(what string, budget, exact uint64) func(uint64, bool) error {
 // random committed state.
 func testBulkLoad[V cmp.Ordered](t *testing.T, env *testfw.Env, keys Keys[V], sub subject[BTreeIndex[V], keyContent[V]]) {
 	r := env.Rand()
-	g := newGen(r, nodeOps, poolNodes)
+	g := newGen(r, poolNodes)
 	tx := make([]op, 0, len(g.ids))
 	for _, id := range g.ids {
 		tx = append(tx, op{kind: opCreateNode, id: id, labels: 1 << labelA, props: map[uint32]value.PropertyValue{propX: g.value(r)}})

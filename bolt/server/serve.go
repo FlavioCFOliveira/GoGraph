@@ -564,8 +564,11 @@ type Options struct {
 	//   - [MaxInboundDecodeBytesUnlimited] (-1) → unlimited (explicit opt-out).
 	//   - a positive value → used verbatim.
 	//
-	// A connection that holds more than 64 KiB leaves one eighth of the ceiling to
-	// the others, so that large messages nobody finishes do not refuse small ones.
+	// The more a connection holds, the more of the ceiling it leaves to the others, so
+	// that large messages nobody finishes do not refuse ordinary ones: one eighth, and
+	// beside it 16 times what it holds, up to one quarter. One connection thus holds at
+	// most five eighths. Each can hold one eighth divided by MaxConnections at any time,
+	// 128 KiB with the defaults.
 	//
 	// GOMEMLIMIT alone cannot mitigate the DoS: in-flight decoded values are live,
 	// non-collectable memory during decode, so the ceiling must gate before the
@@ -1604,8 +1607,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// reassembly memory across ALL connections is centrally bounded
 	// (not only implicitly by MaxConnections × MaxMessageBytes). A disabled
 	// budget (MaxInboundDecodeBytesUnlimited) detaches the accounting.
-	// The connection's share is what large messages of others cannot take.
-	inbound := s.inbound.ForConnection()
+	// Through a view of its own, which leaves the more to the others the more it holds.
+	inbound := s.inbound.ForConnection(s.opts.MaxConnections)
 	unauthenticated.SetInboundBudget(inbound)
 	loggedIn.SetInboundBudget(inbound)
 	cw := proto.NewChunkedWriter(conn)
@@ -1943,6 +1946,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// coalescing until the client's Sync (postgres.c:5140 at 04c4c1c3), has no
 	// counterpart in Bolt, which defines no such landmark.
 	awaited := false // the reader waits for the message handled last
+	done := connCtx.Done()
 	for {
 		if awaited {
 			awaited = false
@@ -1952,7 +1956,13 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			return
 		}
 		select {
-		case <-connCtx.Done():
+		case <-done:
+			if sess.stored && len(msgCh) > 0 {
+				// The request for the result of a write that is committed is here: the client
+				// learns of the write before the connection ends (stored.go).
+				done = nil
+				continue
+			}
 			// Server shutdown or teardown: stop serving. The reader observes the
 			// same cancellation and exits; the deferred cleanup joins it. When the
 			// reader is what cancelled, it has noted its own reason first.
@@ -2020,6 +2030,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			}
 			continue
 		case res := <-msgCh:
+			done = connCtx.Done()
 			awaited = res.awaited
 			if res.err != nil {
 				if errors.Is(res.err, errUnauthenticatedTooLarge) {
@@ -2131,7 +2142,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			}
 
 			// Send all response messages.
-			done := false
+			over := false
 			for _, resp := range responses {
 				err := s.respond(cw, rb, peer, resp, remote)
 				if err == nil {
@@ -2141,10 +2152,10 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// plan nested too deep, fail the request; nothing of the message was
 				// sent (rmp #4067).
 				var enc *encodeError
-				done = !errors.As(err, &enc) || !s.writeResponse(cw, rb, peer, sess.unencodable(enc.err), remote)
+				over = !errors.As(err, &enc) || !s.writeResponse(cw, rb, peer, sess.unencodable(enc.err), remote)
 				break
 			}
-			if done {
+			if over {
 				return
 			}
 
@@ -2251,6 +2262,9 @@ func decodeWaiting(inbound *packstream.InboundBudget, dec *reqDecoder, res readR
 	if res.refused != nil {
 		return nil, res.refused
 	}
+	if isResultRequest(res.raw) {
+		inbound = nil // as small as what chargeWaiting leaves out, and it can ask for a stored write
+	}
 	return dec.decodeRequestBudgeted(res.raw, inbound)
 }
 
@@ -2264,6 +2278,11 @@ func isLogoff(raw []byte) bool {
 // connection context was cancelled first (the loop has gone away). It is the
 // reader goroutine's single hand-off point.
 func sendRead(ctx context.Context, ch chan<- readResultT, res readResultT) bool {
+	select {
+	case ch <- res: // also when ctx has ended: the loop may still answer it (stored.go)
+		return true
+	default:
+	}
 	select {
 	case ch <- res:
 		return true

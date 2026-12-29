@@ -89,8 +89,21 @@ func NewLabels(pairs ...Label) Labels {
 // The function is safe to call from any goroutine at any time;
 // in-flight events on the previous backend complete against the
 // previous pointer.
+//
+// A panic of b loses its event and changes nothing else: the operation that
+// emitted it goes on, and a commit is reported as the commit it is. The panic
+// is logged with its stack through slog.Default, at most once a minute.
+//
+// The methods of b run on the goroutines of the engine, some of them inside a commit.
+// They must return soon, and must not call the engine: a commit made in b waits for
+// the commit that called it, and for ever.
 func SetBackend(b Backend) {
-	internalmetrics.SetBackend(b)
+	switch b.(type) {
+	case nil, *Registry: // the registry of this module needs no guard
+		internalmetrics.SetBackend(b)
+	default:
+		internalmetrics.SetBackend(internalmetrics.Contain(b))
+	}
 }
 
 // Registry is the Prometheus text-exposition-format backend.

@@ -109,6 +109,7 @@ type Merge struct {
 	// iteration state, reset on each Init call
 	matched    []Row
 	createdRow Row
+	mem        rowMemory // of matched
 
 	matchedIdx int
 
@@ -466,6 +467,7 @@ func (op *Merge) WithIndexProber(prober MergeIndexProber) *Merge {
 // already holds rests on [mintNodeKey]'s probe (rmp #3015).
 func (op *Merge) Init(ctx context.Context) error {
 	op.resetRunState(ctx)
+	op.mem.begin(ctx)
 	seedNodeKeySequence(op.mutator)
 	return op.child.Init(ctx)
 }
@@ -485,7 +487,8 @@ func (op *Merge) Init(ctx context.Context) error {
 // predicate and the ON CREATE writes — the path that powers row-driven
 // MERGE shapes such as `MERGE (p:Person {login: prop.login})`.
 func (op *Merge) runMergeForChild(childRow Row) error {
-	op.matched = op.matched[:0]
+	op.matched = nil
+	op.mem.drop()
 	op.matchedIdx = 0
 	op.created = false
 	op.createdRow = nil
@@ -515,7 +518,11 @@ func (op *Merge) runMergeForChild(childRow Row) error {
 		// downstream projection sees both bindings.
 		combined := make([]Row, 0, len(rows))
 		for _, mr := range rows {
-			combined = append(combined, op.combineRows(childRow, mr))
+			row := op.combineRows(childRow, mr)
+			if err := op.mem.keep(row); err != nil {
+				return err
+			}
+			combined = append(combined, row)
 		}
 		return op.runOnMatchPath(combined)
 	}
@@ -668,6 +675,8 @@ func (op *Merge) branch() (created, more bool) {
 
 // Close closes the child operator.
 func (op *Merge) Close() error {
+	op.matched = nil
+	op.mem.end()
 	return op.child.Close()
 }
 

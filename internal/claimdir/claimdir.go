@@ -34,22 +34,65 @@ type Dir struct {
 	lost bool // the fsync that makes the name of the directory durable failed
 }
 
+// maxLinks bounds the links that [RealDir] follows itself.
+const maxLinks = 40
+
 // RealDir returns the absolute path of dir without symbolic links, so that [filepath.Dir] of it
 // is the directory that holds its name: not so for ".", or for a link to a directory. The last
-// element need not exist. A path that the operating system does not know, that of a file system
-// in memory, is only cleaned.
+// element need not exist, nor what a link leads to at the end: a migration can have moved that
+// away. A path that the operating system does not know, that of a file system in memory, is only
+// cleaned.
 func RealDir(dir string) string {
-	abs, err := filepath.Abs(dir)
+	path, err := filepath.Abs(dir)
 	if err != nil {
 		return filepath.Clean(dir)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return resolved
-	}
-	if parent, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-		return filepath.Join(parent, filepath.Base(abs))
+	for range maxLinks {
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			return resolved
+		}
+		parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+		if err != nil {
+			break
+		}
+		path = filepath.Join(parent, filepath.Base(path))
+		to, err := os.Readlink(path)
+		if err != nil {
+			return path // no link
+		}
+		if !filepath.IsAbs(to) {
+			to = filepath.Join(parent, to)
+		}
+		path = to
 	}
 	return filepath.Clean(dir)
+}
+
+// Follow returns the directory that a user names with dir: what it leads to when it is a symbolic
+// link, and else dir as it is. Whoever makes or replaces a store calls it once, at the entry, and
+// uses only the result: no link may stand in a store, but the directory itself may be one
+// (rmp #4140). A link that leads nowhere, to a disk that is not mounted for example, is an error;
+// path is then where it leads.
+func Follow(dir string) (path string, err error) {
+	if fi, err := os.Lstat(filepath.Clean(dir)); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+		return dir, nil //nolint:nilerr // whoever uses dir finds the error, or makes it
+	}
+	path = RealDir(dir)
+	if _, err := os.Stat(path); err != nil {
+		return path, fmt.Errorf("%s is a symbolic link that leads to no directory: %w", dir, err)
+	}
+	return path, nil
+}
+
+// RootHint returns what to add to the refusal of a directory that holds names, and is not empty for
+// that: the root of a file system can hold a directory that its maker put there. A store does not
+// go beside that one. It could not be renamed, as a restore and a migration do, and when the disk
+// is not mounted, an open would make an empty store below the mount point.
+func RootHint(names []string) string {
+	if slices.Contains(names, "lost+found") {
+		return " (lost+found: it is the root of a file system; name a directory in it)"
+	}
+	return ""
 }
 
 // CheckParent fails when the directory that is to hold the name dir does not exist, or cannot be
@@ -151,6 +194,8 @@ func (d *Dir) Finish() { _ = d.dirs.RemoveAll(filepath.Join(d.path, pagefile.Cop
 //
 // Only the caller that got the lock owns the directory. One that fails changes nothing,
 // except that an empty directory may stay behind.
+//
+// dir may be a symbolic link to the directory; [Dir.Path] is that directory.
 func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, error) {
 	dirs, ok := fsys.(pagefile.DirFS)
 	if !ok {
@@ -158,6 +203,12 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 	}
 	if inside(dir, source, osFiles) {
 		return nil, fmt.Errorf("%w: %s is inside %s", ErrTarget, dir, source)
+	}
+	if osFiles {
+		var err error
+		if dir, err = Follow(dir); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrTarget, err)
+		}
 	}
 	d := &Dir{fsys: fsys, dirs: dirs, path: dir, wal: filepath.Join(dir, walBase)}
 	lockName := filepath.Base(wal.LockPath(d.wal))
@@ -174,7 +225,7 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 	case err != nil:
 		return nil, err
 	case taken(names, lockName, false) != "":
-		return nil, fmt.Errorf("%w: %s holds %s", ErrTarget, dir, taken(names, lockName, false))
+		return nil, fmt.Errorf("%w: %s holds %s%s", ErrTarget, dir, taken(names, lockName, false), RootHint(names))
 	}
 	again := slices.Contains(names, pagefile.CopyDir)
 	if !osFiles {
@@ -204,6 +255,9 @@ func Claim(fsys pagefile.FS, dir, walBase, source string, osFiles bool) (*Dir, e
 	return d, nil
 }
 
+// Path returns the path of the directory, which is not a symbolic link.
+func (d *Dir) Path() string { return d.path }
+
 // Release gives up the lock; what is in the directory stays.
 func (d *Dir) Release() { d.lock.Unlock() }
 
@@ -213,8 +267,8 @@ func (d *Dir) Release() { d.lock.Unlock() }
 // last, when the rest is durably gone, so that a crash leaves nothing that looks like a
 // damaged store.
 //
-// When the removal of the control file cannot be made durable, it stops there: the rest and the
-// mark stay, for another call of Discard or for whoever removes the directory.
+// When the control file cannot be removed, or its removal not be made durable, it stops there: the
+// rest and the mark stay, for another call of Discard or for whoever removes the directory.
 func (d *Dir) Discard() error {
 	var errs []error
 	remove := func(p string) {
@@ -222,8 +276,12 @@ func (d *Dir) Discard() error {
 			errs = append(errs, err)
 		}
 	}
-	// The control file first: without it nothing is left that looks like a store.
+	// The control file first: without it nothing is left that looks like a store. While it is
+	// there, nothing else goes, or an open would report a damaged store (rmp #4140).
 	remove(wal.ControlPath(d.wal))
+	if len(errs) > 0 {
+		return fmt.Errorf("remove the unfinished copy: its files stay in %s: %w", d.path, errs[0])
+	}
 	remove(wal.ControlPath(d.wal) + ".tmp")
 	// And durably: a power failure could bring it back beside files that are gone (rmp #4121). So
 	// nothing else goes when that fails (rmp #4133).

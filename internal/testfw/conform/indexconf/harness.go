@@ -45,7 +45,6 @@ type subject[S index.Subscriber, C any] struct {
 	// in the build-log replay; the build-log rows are then gated with
 	// testfw.AwaitsFix (Lucene @AwaitsFix) until that task removes it.
 	awaitsBuildLog string
-	fam            family
 	caps           Caps
 	// stableBytes declares Serialize a function of the content alone, so
 	// two indexes holding the same content serialise to the same bytes.
@@ -122,7 +121,7 @@ func testMaintenance[S index.Subscriber, C any](t *testing.T, env *testfw.Env, s
 	if err := w.m.CreateIndex("subject", idx); err != nil {
 		t.Fatalf("indexconf: CreateIndex: %v", err)
 	}
-	g := newGen(r, sub.fam, poolNodes)
+	g := newGen(r, poolNodes)
 	var h history
 	for range testfw.AtLeast(r, maintainTxs) {
 		tx, _ := g.tx(r, maxTxOps)
@@ -140,7 +139,7 @@ func testMaintenance[S index.Subscriber, C any](t *testing.T, env *testfw.Env, s
 func testBuildLog[S index.Subscriber, C any](t *testing.T, env *testfw.Env, sub subject[S, C]) {
 	r := env.Rand()
 	w := newWorld()
-	g := newGen(r, sub.fam, poolNodes)
+	g := newGen(r, poolNodes)
 	var h history
 	for range buildTxs {
 		tx, _ := g.tx(r, maxTxOps)
@@ -217,7 +216,7 @@ func testDuplicate[S index.Subscriber, C any](t *testing.T, env *testfw.Env, sub
 	if n, names := w.m.Count(), w.m.ListIndexes(); n != 1 || len(names) != 1 || names[0] != "dup" {
 		t.Fatalf("indexconf: after the refused registrations Count = %d, ListIndexes = %v; want 1, [dup]", n, names)
 	}
-	g := newGen(r, sub.fam, poolNodes)
+	g := newGen(r, poolNodes)
 	for range buildTxs {
 		tx, _ := g.tx(r, maxTxOps)
 		w.commit(tx)
@@ -282,7 +281,7 @@ func testSerializer[S index.Subscriber, C any](t *testing.T, env *testfw.Env, su
 	if err := w.m.CreateIndex("subject", idx); err != nil {
 		t.Fatalf("indexconf: CreateIndex: %v", err)
 	}
-	g := newGen(r, sub.fam, poolNodes)
+	g := newGen(r, poolNodes)
 	commit := func() {
 		for range buildTxs {
 			tx, _ := g.tx(r, maxTxOps)
@@ -357,7 +356,7 @@ func testConcurrent[S index.Subscriber, C any](t *testing.T, env *testfw.Env, su
 	r := env.Rand()
 	for _, level := range stress.Levels(env) {
 		level = max(level, 2)
-		g := newGen(r, sub.fam, poolNodes)
+		g := newGen(r, poolNodes)
 		txs := make([][]op, concurTxs)
 		hist := make([]C, concurTxs+1)
 		hist[0] = sub.expect(g.plan)

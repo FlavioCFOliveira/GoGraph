@@ -9,7 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // clientlog.go — bounding the records a client can cause (rmp #4129).
@@ -44,6 +46,7 @@ const (
 	recordCommit
 	recordEncode
 	recordPanic
+	recordBookmark
 	recordKinds
 )
 
@@ -62,7 +65,7 @@ const (
 type clientLog struct {
 	log    *slog.Logger
 	start  time.Time
-	limits [recordKinds][2]recordLimit // the second one for errors told to the client in full
+	limits [recordKinds][2]recordLimit // the second one for errors a client can cause at will
 }
 
 func newClientLog(log *slog.Logger) *clientLog {
@@ -72,15 +75,15 @@ func newClientLog(log *slog.Logger) *clientLog {
 // write writes a record of kind with attrs and err, unless too many of the kind were written
 // lately. err may be nil.
 //
-// An error whose text the client did not receive is counted apart from those it did: the client
-// was sent to the log for it, and one that repeats a wrong statement must not hide it.
+// An error that a client can cause at will is counted apart from the others. Those are faults of
+// the server, whose cause only the log has, and a flood of the first must not hide them.
 func (c *clientLog) write(kind recordKind, level slog.Level, msg string, err error, attrs ...slog.Attr) {
 	ctx := context.Background()
 	if !c.log.Enabled(ctx, level) {
 		return // and nothing is counted as written
 	}
 	limit := &c.limits[kind][0]
-	if err != nil && (isClientFaultErr(err) || errors.Is(err, mvcc.ErrSerializationConflict)) {
+	if err != nil && clientCanCause(err) {
 		limit = &c.limits[kind][1]
 	}
 	emit, suppressed := limit.allow(time.Since(c.start))
@@ -94,6 +97,18 @@ func (c *clientLog) write(kind recordKind, level slog.Level, msg string, err err
 		attrs = append(attrs, slog.Uint64("suppressed_since_last_line", suppressed))
 	}
 	c.log.LogAttrs(ctx, level, msg, attrs...)
+}
+
+// clientCanCause reports whether a client can cause err as often as it wants: with a request that is
+// at fault, wrong credentials, two of its transactions that collide, transactions that stay open and
+// hold every write slot, or statements that use up the memory of all statements (rmp #4141). The code of a failed CALL { ... } IN TRANSACTIONS does not
+// say whose fault it is, so its cause decides.
+func clientCanCause(err error) bool {
+	if ite, ok := errors.AsType[*cypher.InTransactionsError](err); ok {
+		return clientCanCause(ite.Err)
+	}
+	return isClientFaultErr(err) || isAuthRefusal(err) ||
+		errors.Is(err, mvcc.ErrSerializationConflict) || errors.Is(err, store.ErrNoWriteSlot) || isMemoryPoolErr(err)
 }
 
 // clipError returns text, cut to maxLoggedError bytes.

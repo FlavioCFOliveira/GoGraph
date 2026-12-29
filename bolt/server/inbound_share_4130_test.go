@@ -6,70 +6,118 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
+	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestInboundShare_4130: while other connections hold large messages they do not finish, every
-// small request of an honest client goes through; it was refused for want of memory. A large
-// message passes once there is room.
+// TestInboundShare_4130: while 40 logged-in connections hold half of a large message each, or as
+// many results with large parameters, every ordinary request of an honest client is answered; it
+// was refused for want of memory, a batch of 80 small maps still after the first correction. A
+// large message passes once there is room, and nothing stays charged.
 func TestInboundShare_4130(t *testing.T) {
 	testfw.Begin(t)
-	const pool = 8 << 20
-	srv, addr := startTestServerHandle(t, server.Options{MaxInboundDecodeBytes: pool, ConnTimeout: time.Minute})
-	honest := openReady(t, addr, 5, 4)
-	defer honest.close(t)
-
-	// hold sends a message of so many full chunks without its end.
+	const (
+		pool    = 32 << 20 // the audit had 256 MiB, and eight times as much in each message
+		holders = 40
+		half    = 15 // chunks of 64 KiB: they take 16 while they arrive
+	)
+	batch := func(n int) map[string]any {
+		rows := make([]packstream.Value, n)
+		for i := range rows {
+			rows[i] = map[string]packstream.Value{"id": int64(1), "name": "name of the row", "age": int64(30)}
+		}
+		return map[string]any{"v": rows}
+	}
+	text := func(n int) map[string]any { return map[string]any{"v": strings.Repeat("x", n)} }
 	chunk := append([]byte{0xFF, 0xFF}, make([]byte, 0xFFFF)...)
-	hold := func(chunks int) *boltTestClient {
-		t.Helper()
-		c := openReady(t, addr, 5, 4)
-		if _, err := c.conn.Write(bytes.Repeat(chunk, chunks)); err != nil {
+	for _, tc := range []struct {
+		name string
+		hold func(t *testing.T, c *boltTestClient)
+	}{
+		{"unfinished messages", func(t *testing.T, c *boltTestClient) {
+			if _, err := c.conn.Write(bytes.Repeat(chunk, half)); err != nil {
+				t.Error(err)
+			}
+		}},
+		{"open results", func(t *testing.T, c *boltTestClient) {
+			c.sendRequest(t, &proto.Run{Query: "UNWIND range(1, 100000) AS i RETURN i, size($v) AS n", Parameters: text(half << 16), Extra: map[string]any{}})
+			c.recvResponse(t) // some are refused
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testfw.Begin(t)
+			srv, addr := startTestServerHandle(t, server.Options{MaxInboundDecodeBytes: pool, ConnTimeout: time.Minute})
+			honest := openReady(t, addr, 5, 4)
+			defer honest.close(t)
+			ask := func(what string, params map[string]any, want int64) {
+				t.Helper()
+				honest.run(t, "RETURN size($v) AS n", params)
+				if rows, _ := honest.pullAll(t); len(rows) != 1 || rows[0][0] != want {
+					t.Fatalf("%s: rows %v, want %d", what, rows, want)
+				}
+			}
+			held := make([]*boltTestClient, holders)
+			for i := range held {
+				held[i] = openReady(t, addr, 5, 4)
+				tc.hold(t, held[i])
+			}
+			// Half of the pool must be held, else this proves nothing.
+			for end := time.Now().Add(20 * time.Second); srv.InboundRemainingForTest() > pool/2; time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("%d of %d bytes are free", srv.InboundRemainingForTest(), pool)
+				}
+			}
+			for range 20 {
+				for _, n := range []int{1, 80, 400} {
+					ask("a batch of small maps", batch(n), int64(n))
+				}
+				ask("a text of 100 KiB", text(100<<10), 100<<10)
+			}
+
+			for _, c := range held {
+				c.close(t)
+			}
+			waitInboundFree(t, srv, pool)
+			ask("a text of 4 MiB", text(4<<20), 4<<20)
+			waitInboundFree(t, srv, pool)
+		})
+	}
+}
+
+// TestInboundShareOfEach_4130: 400 connections that each hold 64 KiB beside large ones do not keep a
+// new client out, nor its ordinary requests (comment 9524).
+func TestInboundShareOfEach_4130(t *testing.T) {
+	testfw.Begin(t)
+	const pool = 16 << 20
+	srv, addr := startTestServerHandle(t, server.Options{MaxInboundDecodeBytes: pool, ConnTimeout: time.Minute})
+	chunk := append([]byte{0xFF, 0xFF}, make([]byte, 0xFFFF)...)
+	held := make([]*boltTestClient, 0, 420)
+	for i := range cap(held) {
+		c := openReady(t, addr, 5, 4) // each login is one of the requests that must pass
+		n := 1
+		if i < 20 {
+			n = 9
+		}
+		if _, err := c.conn.Write(bytes.Repeat(chunk, n)); err != nil {
 			t.Fatal(err)
 		}
-		return c
+		held = append(held, c)
 	}
-	free := func(want int64, within time.Duration) bool {
-		for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(time.Millisecond) {
-			if srv.InboundFreeForTest(want) {
-				return true
-			}
-		}
-		return false
-	}
-	// The segments of 33 chunks take 32 chunks and 1 MiB, those of 17 take 32 chunks, those
-	// of 9 take 16. Three messages leave 1 MiB and 96 bytes.
-	holders := make([]*boltTestClient, 0, 4)
-	left := int64(pool)
-	for _, m := range []struct {
-		chunks int
-		takes  int64
-	}{{33, 32*0xFFFF + 1<<20}, {17, 32 * 0xFFFF}, {17, 32 * 0xFFFF}} {
-		holders = append(holders, hold(m.chunks))
-		if left -= m.takes; !free(left, 5*time.Second) {
-			t.Fatalf("a message of %d chunks does not leave %d bytes", m.chunks, left)
-		}
-	}
-	// The fourth took all but 112 bytes. Now it is refused, which nothing shows.
-	holders = append(holders, hold(9))
-	free(left-16*0xFFFF, 200*time.Millisecond)
-
-	text := map[string]any{"s": strings.Repeat("x", 8<<10)}
+	honest := openReady(t, addr, 5, 4)
+	defer honest.close(t)
 	for range 20 {
-		honest.run(t, "RETURN size($s) AS n", text)
+		honest.run(t, "RETURN size($s) AS n", map[string]any{"s": strings.Repeat("x", 8<<10)})
 		if rows, _ := honest.pullAll(t); len(rows) != 1 || rows[0][0] != int64(8<<10) {
 			t.Fatalf("rows %v", rows)
 		}
 	}
-
-	for _, c := range holders {
-		c.close(t)
+	if free := srv.InboundRemainingForTest(); free > pool/2 {
+		t.Errorf("%d of %d bytes are free: this proves nothing", free, pool)
 	}
-	waitInboundFree(t, srv, pool)
-	honest.run(t, "RETURN size($s) AS n", map[string]any{"s": strings.Repeat("x", 2<<20)})
-	if rows, _ := honest.pullAll(t); len(rows) != 1 || rows[0][0] != int64(2<<20) {
-		t.Fatalf("rows %v of a large message", rows)
+	for _, c := range held {
+		c.close(t)
 	}
 	waitInboundFree(t, srv, pool)
 }

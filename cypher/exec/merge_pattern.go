@@ -216,6 +216,7 @@ type MergePattern struct {
 	// iteration state, reset per child row
 	matched    []Row
 	createdRow Row
+	mem        rowMemory // of the bindings of a search, then of matched
 	// hopPropsForRow holds each hop's effective inline relationship property set
 	// (literals merged with any non-literal per-row values) computed ONCE per
 	// driving row in [MergePattern.runForRow]. Both the search predicate
@@ -252,6 +253,8 @@ type MergePattern struct {
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
 	pull Row
+	// fresh holds the first position of each fresh variable, for [MergePattern.AddFreshNode].
+	fresh map[string]int
 }
 
 // NewMergePattern creates an empty MergePattern; call AddBoundNode/
@@ -285,11 +288,13 @@ func (op *MergePattern) AddBoundNode(varName string, col int) *MergePattern {
 func (op *MergePattern) AddFreshNode(varName string, labels []string, props ast.Expression, outCol int) *MergePattern {
 	n := mergePatternNode{varName: varName, bound: false, labels: labels, propsMap: props, outCol: outCol}
 	if varName != "" {
-		for i := range op.nodes {
-			if !op.nodes[i].bound && op.nodes[i].aliasOf == 0 && op.nodes[i].varName == varName {
-				n.aliasOf = i + 1
-				break
+		if i, seen := op.fresh[varName]; seen {
+			n.aliasOf = i + 1
+		} else {
+			if op.fresh == nil {
+				op.fresh = make(map[string]int)
 			}
+			op.fresh[varName] = len(op.nodes)
 		}
 	}
 	op.nodes = append(op.nodes, n)
@@ -656,12 +661,17 @@ func (op *MergePattern) Init(ctx context.Context) error {
 	op.created = false
 	op.done = false
 	op.firedOnce = false
+	op.mem.begin(ctx)
 	seedNodeKeySequence(op.mutator)
 	return op.child.Init(ctx)
 }
 
 // Close closes the child operator.
-func (op *MergePattern) Close() error { return op.child.Close() }
+func (op *MergePattern) Close() error {
+	op.matched = nil
+	op.mem.end()
+	return op.child.Close()
+}
 
 // Next drives one search-or-create cycle per input row, buffering multiple
 // matches (Merge5-style multiplicity, generalised: a joint pattern can have
@@ -725,7 +735,9 @@ func (op *MergePattern) branch() (created, more bool) {
 // runForRow executes one search-or-create cycle against childRow, buffering
 // the resulting row(s) into op.matched or op.createdRow for Next to drain.
 func (op *MergePattern) runForRow(childRow Row) error {
+	clear(op.matched)
 	op.matched = op.matched[:0]
+	op.mem.drop()
 	op.matchedIdx = 0
 	op.created = false
 	op.createdRow = nil
@@ -780,6 +792,9 @@ func (op *MergePattern) runForRow(childRow Row) error {
 				return err
 			}
 			if err := op.applyItems(b, row, op.onMatchActions, op.onMatchEvals, op.onMatchSetAll); err != nil {
+				return err
+			}
+			if err := op.mem.keep(row); err != nil {
 				return err
 			}
 			op.matched = append(op.matched, row)
@@ -850,6 +865,9 @@ type bindingSlot struct {
 // binding is one complete joint solution: one slot per chain position, so the
 // hop connecting positions i and i+1 is described by slot i+1.
 type binding []bindingSlot
+
+// bindingBytes is the memory of a binding of n positions, in a list that grows.
+func bindingBytes(n int) int64 { return 40 + 24*int64(n) }
 
 // hopStorageOrder returns the chain-position indices, in EDGE-STORAGE order, of
 // the relationship instance bound for hop i.
@@ -994,6 +1012,9 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			// neither be matched against nor safely created.
 			return nil, errNullEndpoint("MERGE", first.varName)
 		}
+		if err := op.mem.keepBytes(bindingBytes(1)); err != nil {
+			return nil, err
+		}
 		frontier = []binding{{{node: id}}}
 	} else {
 		firstProps, epErr := op.searchNodeProps(0, childRow)
@@ -1009,6 +1030,9 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 			id, ok := nodeIDFromValue(r[0])
 			if !ok {
 				continue
+			}
+			if err := op.mem.keepBytes(bindingBytes(1)); err != nil {
+				return nil, err
 			}
 			frontier = append(frontier, binding{{node: id}})
 		}
@@ -1061,11 +1085,15 @@ func (op *MergePattern) search(childRow Row) ([]binding, error) {
 				if b.reusesRelationship(fromID, c) {
 					continue
 				}
+				if err := op.mem.keepBytes(bindingBytes(len(b) + 1)); err != nil {
+					return nil, err
+				}
 				extended := make(binding, len(b), len(b)+1)
 				copy(extended, b)
 				next = append(next, append(extended, bindingSlot(c)))
 			}
 		}
+		op.mem.dropBytes(int64(len(frontier)) * bindingBytes(hopIdx+1))
 		frontier = next
 	}
 	if !op.hasLateMaps() {

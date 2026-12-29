@@ -128,7 +128,7 @@ any other negative value is refused with the same error.
 | `DatabaseName` | `DefaultDatabaseName` (`neo4j`) | The name reported in result metadata for a client that selects no database. A client that names one has its own name echoed back. See the `db` note under [Protocol conformance notes](#protocol-conformance-notes). |
 | `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction, or an open autocommit result stream (see [Streamed results](#streamed-results)), may go without the client sending a message, after which the transaction is rolled back or the stream closed. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
-| `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the memory that messages received from **all** connections occupy: a message while it arrives and until it is decoded, its collections and texts while they are decoded, and the text and parameters of a `RUN` until its result ends — read to its last row, discarded, or closed with its transaction. Waiting messages and parameters below 4 KiB are not counted. A message of several chunks needs about twice its size for the moment in which its chunks are joined, and its encoded and decoded form together while it is decoded. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one; otherwise it takes one eighth of the cgroup memory limit, less the page cache, when that is below 1 GiB, and 1 GiB when it is not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. A connection that holds more than 64 KiB of the pool leaves one eighth of it to the others, so small requests go through while other connections hold large messages they do not finish; at 1 GiB that is room for 2,048 connections of 64 KiB. When the pool is drawn down, a message is discarded and answered with the retryable `Neo.TransientError.General.OutOfMemoryError`; the session enters `FAILED`, and the driver retries on the same connection. The ceiling bounds live memory. The process can occupy more, because Go collects unused memory late: set `GOMEMLIMIT` for a bound on the process. |
+| `MaxInboundDecodeBytes` | derived, or `DefaultMaxInboundDecodeBytes` (1 GiB) | Engine-wide ceiling on the memory that messages received from **all** connections occupy: a message while it arrives and until it is decoded, its collections and texts while they are decoded, and the text and parameters of a `RUN` until its result ends — read to its last row, discarded, or closed with its transaction. Waiting messages and parameters below 4 KiB are not counted. A message of several chunks needs about twice its size for the moment in which its chunks are joined, and its encoded and decoded form together while it is decoded. Zero derives one eighth of `GOMEMLIMIT` when the operator has set one; otherwise it takes one eighth of the cgroup memory limit, less the page cache, when that is below 1 GiB, and 1 GiB when it is not; `MaxInboundDecodeBytesUnlimited` (-1) opts out. The more a connection holds, the more of the pool it leaves to the others: one eighth, and beside it 16 times what it holds, up to one quarter. So ordinary requests, batches of some thousand rows with the default pool included, go through while other connections hold large messages they do not finish; one connection holds at most five eighths, and all large messages together no more. One eighth divided by `MaxConnections`, 128 KiB with the defaults, is there for each connection at any time. When the pool is drawn down, a message is discarded and answered with the retryable `Neo.TransientError.General.OutOfMemoryError`; the session enters `FAILED`, and the driver retries on the same connection. The ceiling bounds live memory. The process can occupy more, because Go collects unused memory late: set `GOMEMLIMIT` for a bound on the process. |
 | `DefaultTxTimeout` | `DefaultTxTimeout` (**0 — disabled**) | Total wall-clock lifetime of an explicit transaction when the client sends no `tx_timeout` of its own, however busy it is. A client-supplied `tx_timeout` takes precedence. PostgreSQL's `transaction_timeout` and Neo4j's `db.transaction.timeout` are also 0 by default. Without it, a transaction that keeps talking and never ends holds undo space and, once it has written, a write slot for as long as its connection lives. |
 | `DefaultStatementTimeout` | `DefaultStatementTimeout` (**0 — disabled**) | The autocommit counterpart: the bound applied to a bare `RUN` outside an explicit transaction when the client supplies no timeout: the `RUN` extra `tx_timeout` in milliseconds (the key the Bolt specification defines and the official drivers send), or, only when `tx_timeout` is absent, the legacy key `timeout`. A client timeout binds that one statement only. A `tx_timeout` that is not a positive Integer within range counts as unset and still disables the `timeout` fallback. Inside an explicit transaction a `RUN` timeout is not used; the transaction's own deadline, set at `BEGIN`, applies. **Disabled by default since rmp #2807** — 30 s until rmp #2806, then 30 minutes — matching PostgreSQL's `statement_timeout`. THE COST, stated plainly: a default server has no wall-clock bound on an autocommit statement, which is the state #1828 recorded as a defect. A super-linear query whose result collapses to a single row (a disconnected Cartesian product such as `MATCH (a),(b),(c),(d),(e) RETURN count(*)`) never trips the row or byte caps and pins a CPU core until it finishes or the client disconnects. What still bounds it: the engine's result caps for any statement whose result actually grows, `MaxConnections` for how many can run at once, and cancellation on disconnect. Set this field, or `MaxStatementTimeout`, to bound it by the clock. |
 | `MaxStatementTimeout` | 0 (no server-side cap) | Server-side ceiling on per-statement execution time. A client-supplied timeout (`tx_timeout`, or `timeout` when `tx_timeout` is absent) is silently clamped to it, and when positive it is applied unconditionally to a client that supplies none. |
@@ -179,9 +179,11 @@ receives both accept-loop and session-level events; leave it nil for the default
 **What clients can write to the log is bounded.** Of each kind of `WARN` and `ERROR`
 record that a client can cause, such as a malformed message, a failed statement or a
 refused password, the server writes up to 64 at once and then one each second; the
-next one it writes says in `suppressed_since_last_line` how many it left out. A
-statement error that the client received in full, and one it was sent to the log for,
-have separate limits. The text of an error is cut at 1 KiB. The
+next one it writes says in `suppressed_since_last_line` how many it left out. Errors
+that a client can cause at will (a statement at fault, also inside
+`CALL { … } IN TRANSACTIONS`, a refused password, a write conflict, an exhausted
+memory pool) and faults of the server (its storage, the backend of an `AuthHandler`)
+have separate limits, so a flood of the first does not hide the second. The text of an error is cut at 1 KiB. The
 [metrics](#metrics) count every `FAILURE` by its class and every connection by the reason
 of its end, without a limit. `DEBUG` records have no limit either.
 
@@ -288,34 +290,27 @@ bounded by `MaxConnections`.
 A read transaction holds one snapshot from its `BEGIN` to its end, so all its statements
 see the same state, whatever others commit meanwhile.
 
-### Read-your-own-writes IS guaranteed per connection
+### Every statement sees what was acknowledged before it
 
-**A statement run on a connection observes every commit already made on that
-connection** — autocommit or explicit transaction, in either order. The server binds
-one `cypher.Session` per connection (rmp #2329), a connection being a session by
-definition: one client, one ordered conversation.
+**A statement, and a transaction from its `BEGIN` on, sees every commit that the server has
+acknowledged before the request arrived, to any client and over any connection** (rmp #4148).
+So a session of a driver sees its own writes also when its statements take different
+connections of the pool, and one client sees what another one tells it is written.
 
-Without it a client could observe two things, and both were measured (rmp #2328):
+A write is acknowledged only once it is visible: the `RUN` of an autocommit write, and
+`COMMIT`, are answered when the commits before them have reached the disk too. A reader never
+waits for that.
 
-- a write followed by a read on the same connection might not see the write;
-- a connection writing repeatedly to one key might get a retriable serialization
-  error with nothing else contending for it.
+**Bookmarks** of this server are satisfied when they arrive. The server looks at those of a `RUN` or a
+`BEGIN` all the same:
 
-Both follow from the commit frontier being CONTIGUOUS: a commit is acknowledged at an
-instant that may not have published yet, because an *earlier* in-flight commit holds
-the frontier back, so the connection's next transaction could begin below its own
-commit. The session closes it by making the connection's next operation wait for the
-frontier to reach its own last commit before taking a snapshot.
-
-**Across connections nothing is promised beyond snapshot isolation**, which is the
-same contract any client-server database gives. A client that needs two connections
-to agree must coordinate them itself.
-
-The wait costs nothing when it is not needed — measured at 32.06 µs against 32.13 µs
-sessionless on a read-after-write loop
-([`benchmarks/session-ryow-2026-08-06.md`](benchmarks/session-ryow-2026-08-06.md)) —
-because it returns after one atomic load whenever the frontier has already passed.
-`lpg.mvcc.sessions.waiting` reports whether connections are actually waiting.
+* one of this store that names a commit the store does not have, because it lost commits that
+  a client was told of, fails the request with
+  `Neo.TransientError.Transaction.BookmarkTimeout`, as Neo4j does for a bookmark that the
+  database does not reach. It fails at once: a single server has nothing to wait for;
+* one of another store, a backup that was put back and a graph in memory of an earlier process
+  included, or of another form, says nothing about this store and is passed over, as Neo4j
+  does with the bookmark of another database. The log has a `WARN`.
 
 Both events are separately observable: `bolt.server.tx.idlereaped` counts
 transactions reaped for silence, `bolt.server.tx.timedout` those that exceeded
@@ -461,7 +456,8 @@ or `DISCARD` answers `FAILURE`, possibly after some records.
   sent. If the MVCC retention budget revokes an open stream's snapshot, the
   stream ends with `Neo.TransientError.Transaction.Outdated` after the rows
   already sent.
-- `MaxResultRows` and `MaxResultBytes` are enforced as rows are produced: a
+- `MaxResultRows` and `MaxResultBytes` are enforced over the whole stream as rows are
+  produced, the bytes by the size of the values as data ([Resource budgets](cypher.md#resource-budgets)): a
   stream that reaches a cap sends the rows below it, then
   `Neo.ClientError.General.LimitExceeded`.
 - An error raised while the rows are produced, including an internal fault,
@@ -475,7 +471,7 @@ or `DISCARD` answers `FAILURE`, possibly after some records.
   message receives `Neo.ClientError.Transaction.TransactionTimedOut`.
 - At most `cypher.EngineOptions.MaxDeferredResults` streams (default 256) hold
   a snapshot at once; past that, a statement is executed in full at `RUN`.
-- A streamed read that uses the parallel scan-and-project operator runs it
+- A read that uses the parallel scan-and-project operator runs it
   through a bounded, in-order window of morsels (rmp #3228): workers scan ahead
   by at most two morsels each, and stop when the client stops pulling.
 - Nodes and relationships returned by the statement's `RETURN` are encoded
@@ -517,10 +513,10 @@ single-stream.
 - **`bookmark`** — minted on the terminal `SUCCESS` of an **autocommit**
   statement and on the `COMMIT` `SUCCESS`, and omitted on a statement inside an
   explicit transaction, where the Bolt specification puts the bookmark on the
-  `COMMIT` (rmp #2563). The token names work that is already durable. The server
-  is single-host, so incoming bookmarks are logged and otherwise ignored.
-  Each `Server` numbers its own bookmarks, starting at 1 (rmp #3772); two
-  servers in one process do not share a sequence.
+  `COMMIT` (rmp #2563). The token names work that is already durable: a number of
+  the `Server`, starting at 1 (rmp #3772), the store and the instant,
+  `FB:k0000002a:<store>:<instant>`. Treat it as opaque. See
+  [what a statement sees](#every-statement-sees-what-was-acknowledged-before-it).
 - **`notifications`** — sent when the statement produced any, in Neo4j's
   notification shape.
 - **`plan`** / **`profile`** — sent when the statement carried an `EXPLAIN` or a
@@ -840,7 +836,7 @@ leak:
 | `bolt.server.tx.idlereaped` | Explicit transactions reaped for **silence** — no inbound message for `MaxTxIdleTime`. Separated from `tx.timedout` so an abandoned `BEGIN` is distinguishable from a legitimately long transaction. A strict subset of `tx.closed`. |
 | `bolt.server.tx.quotarejected` | `BEGIN`s refused because the authenticated principal already held `MaxOpenTxPerPrincipal` open transactions. A rising count means one principal is monopolising transactions. |
 | `bolt.server.tx.terminated` | Explicit transactions rolled back because an operator called `Server.TerminateTransaction`. Kept separate from the automatic reaps: only this one means a human had to intervene. A strict subset of `tx.closed`. |
-| `bolt.server.conn.panics` | Panics that ended a connection, or the report of its end: of the server, or of the host's `AuthHandler`, metrics backend or `Options.Logger`. Each is counted here and logged with its stack; when the backend or the logger is what panics, the other one still reports it. The other connections and the process go on. |
+| `bolt.server.conn.panics` | Panics that ended a connection, or the report of its end: of the server, or of the host's `AuthHandler` or `Options.Logger`. A panic of the metrics backend loses one event and ends nothing ([docs/metrics.md](metrics.md#backend-integration)). Each is counted here and logged with its stack; when the logger is what panics, the counter still reports it. The other connections and the process go on. |
 
 The three server-initiated endings — `tx.timedout`, `tx.idlereaped`, and
 `tx.terminated` — are mutually **disjoint**: exactly one of them counts any given
@@ -1016,6 +1012,8 @@ The rules are tested in the order below; the first match wins.
 | schema DDL inside an explicit transaction | `Neo.ClientError.Transaction.ForbiddenDueToTransactionType` |
 | `EXPLAIN` or `PROFILE` of `CALL { … } IN TRANSACTIONS` | `Neo.ClientError.Statement.SyntaxError` |
 | any refusal from the hand-written DDL parser, wrapped as `cypher: DDL parse: …` | `Neo.ClientError.Statement.SyntaxError` |
+| `cypher.ErrCommitted`: an error met behind the commit; tested before every rule above but `InTransactionsError` | `Neo.DatabaseError.Statement.ExecutionFailed` |
+| `cypher.ErrCommitUnknown`: a commit that the disk did not confirm; tested in the same place | `Neo.DatabaseError.Transaction.TransactionCommitFailed` |
 | (any other error) | `Neo.DatabaseError.General.UnknownError` |
 
 Two of these classifications are load-bearing for a driver's retry decision, and
@@ -1027,10 +1025,12 @@ rejected as the code for it, because the same driver rewrites that spelling to a
 `ClientError` *before* reading the classification, so it would never be retried.
 `wal.ErrDurabilityFailed` alone is deliberately **not** transient: the writer is
 poisoned and the next attempt fails the same way. A commit whose WAL fsync fails
-stops the store, and its error also wraps `store.ErrStoreUnavailable`, whose rule
-comes first: the client receives `Neo.TransientError.General.DatabaseUnavailable`.
-The drivers retry that code in a managed transaction. The retries succeed only
-once the host has closed the store and opened it again.
+stops the store, and nobody knows whether it is stored: the client receives
+`Neo.DatabaseError.Transaction.TransactionCommitFailed`, which no driver retries.
+Every later request to the stopped store receives
+`Neo.TransientError.General.DatabaseUnavailable`; the drivers retry that code in a
+managed transaction, and the retries succeed only once the host has closed the store
+and opened it again.
 
 Error matching uses `errors.Is` and `errors.As`, so wrapped errors are matched
 correctly.
@@ -1046,6 +1046,7 @@ session id. The rules are tested in this order:
 | `server.ErrSchemeUnknown`, `server.ErrAuthFailed` | `Authentication failed.` |
 | an error whose code is `Neo.ClientError.*` other than `Neo.ClientError.Security.*` | the error's own text |
 | `mvcc.ErrSerializationConflict` | the error's own text |
+| `cypher.ErrCommitted`, `cypher.ErrCommitUnknown` | what became of the writes, then the generic text of the last row |
 | `*cypher.InTransactionsError` (a failed `CALL { … } IN TRANSACTIONS` statement) | `<prefix>: <cause>`, where `<prefix>` is `InTransactionsError.Prefix()` and `<cause>` is the cause's message chosen by these same rules |
 | any other error | `An internal error occurred. See server logs for details (session: <id>).` |
 
@@ -1082,7 +1083,36 @@ A few codes are produced directly by the session handlers rather than by the
 | Illegal state transition (protocol error: the connection closes) | `Neo.ClientError.Request.Invalid` |
 | In-flight cursor cap exceeded (`MaxInFlightPerConnection`) | `Neo.ClientError.General.LimitExceeded` |
 | Unknown auth scheme | `Neo.ClientError.Security.AuthProviderFailed` |
-| Context cancelled mid-request or mid-`PULL`, or statement interrupted by `RESET` | `Neo.TransientError.General.RequestInterrupted` |
+| Context cancelled mid-request or mid-`PULL`, or statement interrupted by `RESET`; never behind the commit of a write, see below | `Neo.TransientError.General.RequestInterrupted` |
+
+#### What a client may conclude about a write
+
+A driver repeats a request that failed with a `TransientError`. So that code is sent only
+when nothing of the write is stored.
+
+| What the client gets | The write |
+|---|---|
+| `SUCCESS` for the `RUN` of an autocommit write, or for `COMMIT` | is stored |
+| `SUCCESS` for a `RUN` or `PULL` within a transaction | is not stored before the `SUCCESS` for its `COMMIT` |
+| any `TransientError` or `ClientError` for a `RUN`, `BEGIN` or `COMMIT` | is not stored; a `TransientError` may be repeated |
+| any failure for a `PULL` or `DISCARD` of an autocommit write | is stored; the message says so |
+| any failure for a `PULL` or `DISCARD` within a transaction | is not stored: the transaction is rolled back |
+| `Neo.DatabaseError.Statement.ExecutionFailed` | is stored, or for `CALL { … } IN TRANSACTIONS` a part of it; the message says so. Do not repeat it |
+| `Neo.DatabaseError.Transaction.TransactionCommitFailed` | is stored or not: the disk did not confirm the commit, and the store has stopped. Look for the data once the store is open again |
+| any other `DatabaseError` for a `RUN` or `COMMIT` | is not stored |
+| the end of the connection before the `SUCCESS` | is stored or not, as with every database: look for the data, or write with `MERGE` on a unique key |
+
+An autocommit write has ended before its `RUN` is answered. One that failed, for a UNIQUE
+value, a conflict, an error in a row or a limit for example, fails its `RUN`, and none of its rows
+is sent; a statement that only reads can fail at the `PULL`.
+
+The rows and counters of an autocommit write are ready when its `RUN` succeeds. Its `PULL`
+or `DISCARD` is therefore served also while the server shuts down, until the drain timeout
+of `Shutdown` closes the connection, and when `MaxInboundDecodeBytes` is used up. A failure
+behind the commit all the same, a value that PackStream cannot carry or a request at fault
+for example, begins with `the statement is committed, do not repeat it`, and has the code
+`Neo.DatabaseError.Statement.ExecutionFailed` or that of the client's fault. When the server
+ends before the `PULL` is there, the connection ends without an answer to it.
 
 ### Connection refused
 

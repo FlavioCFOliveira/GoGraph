@@ -13,7 +13,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/bsi"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -22,11 +21,10 @@ import (
 )
 
 // Relationship indexes and BSI over the paged engine (task 3502, proving
-// tasks 3439 and 3440): the paged RelCursor and the BSI operations served by
-// range scans return what the current engine's graph/index/relprop and
-// graph/index/bsi return on the same data, their documented supersets
-// (float64 projection, inclusive bounds, non-integers in BSI ranges)
-// filtered out.
+// tasks 3439 and 3440): the paged RelCursor returns what the model of the test
+// holds, and the BSI operations served by range scans return what
+// graph/index/bsi returns on the same data, its documented supersets
+// (inclusive bounds, non-integers in BSI ranges) filtered out.
 
 const (
 	kindRelHash  = 3 // cypher.IndexKind relationship hash
@@ -41,8 +39,8 @@ type relModel struct {
 	val        value.PropertyValue // zero Kind: no property w
 }
 
-// genRelValue draws the property value of a relationship: the kinds relprop
-// projects (numbers, strings) plus a boolean it does not index.
+// genRelValue draws the property value of a relationship: numbers, strings and a
+// boolean.
 func genRelValue(t *rapid.T, label string) value.PropertyValue {
 	switch rapid.IntRange(0, 6).Draw(t, label+"k") {
 	case 0, 1:
@@ -53,51 +51,6 @@ func genRelValue(t *rapid.T, label string) value.PropertyValue {
 		return value.StringValue(rapid.SampledFrom(genStrs).Draw(t, label+"s"))
 	}
 	return value.BoolValue(true)
-}
-
-// relRef builds the current engine's relationship indexes over the model:
-// a btree property index of (typ, w) and the LOOKUP index, fed through their
-// resolver exactly as the engine's fan-out feeds them. Handles are id+1
-// (0 is "no handle").
-func relRef(rels map[uint64]relModel, typ string) (prop, lookup *relprop.Index) {
-	resolve := func(s, e graph.NodeID, _ string, fn func(relprop.Instance)) {
-		for id, r := range rels {
-			if graph.NodeID(r.start) != s || graph.NodeID(r.end) != e {
-				continue
-			}
-			in := relprop.Instance{Handle: id + 1, Types: []string{r.typ}}
-			if r.val.Kind() != 0 {
-				in.Value, in.HasValue = r.val, true
-			}
-			fn(in)
-		}
-	}
-	project := func(v any) (string, float64, bool, bool) {
-		pv, ok := v.(value.PropertyValue)
-		if !ok {
-			return "", 0, false, false
-		}
-		if s, ok := pv.String(); ok && pv.Kind() == value.PropString {
-			return s, 0, true, true
-		}
-		if f, ok := projectNumeric(pv); ok {
-			return "", f, false, true
-		}
-		return "", 0, false, false
-	}
-	prop = relprop.New(relprop.KindBTree, relprop.Binding{Type: typ, Property: "w", Project: project, Resolve: resolve, TypeID: 1, PropertyID: 2})
-	lookup = relprop.New(relprop.KindLookup, relprop.Binding{Resolve: resolve})
-	seen := map[[2]uint64]bool{}
-	for _, r := range rels {
-		pair := [2]uint64{r.start, r.end}
-		if seen[pair] {
-			continue
-		}
-		seen[pair] = true
-		prop.Reconcile(graph.NodeID(r.start), graph.NodeID(r.end), resolve)
-		lookup.Reconcile(graph.NodeID(r.start), graph.NodeID(r.end), resolve)
-	}
-	return prop, lookup
 }
 
 // relHits collects a RelCursor's hits sorted by id and closes it.
@@ -111,19 +64,14 @@ func relHits(c *index.RelCursor) ([]index.RelHit, error) {
 	return out, c.Err()
 }
 
-// oldHits converts relprop hits to the paged form (handle id+1 → id), keeping
-// those whose model value satisfies keep (nil keeps all), sorted.
-func oldHits(hs []relprop.Hit, rels map[uint64]relModel, tok uint32, keep func(value.PropertyValue) bool) []index.RelHit {
+// relWant returns the hits of the relationships of type typ, whose token is tok, that the model
+// holds with a value that satisfies keep (nil keeps all), sorted by id.
+func relWant(rels map[uint64]relModel, typ string, tok uint32, keep func(value.PropertyValue) bool) []index.RelHit {
 	var out []index.RelHit
-	seen := map[uint64]bool{}
-	for _, h := range hs {
-		id := h.Handle - 1
-		r := rels[id]
-		if seen[id] || (keep != nil && !keep(r.val)) {
-			continue
+	for id, r := range rels {
+		if r.typ == typ && (keep == nil || r.val.Kind() != 0 && keep(r.val)) {
+			out = append(out, index.RelHit{ID: id, Start: r.start, End: r.end, Type: tok})
 		}
-		seen[id] = true
-		out = append(out, index.RelHit{ID: id, Start: uint64(h.Start), End: uint64(h.End), Type: tok})
 	}
 	slices.SortFunc(out, func(a, b index.RelHit) int { return int(a.ID) - int(b.ID) })
 	return out
@@ -133,8 +81,8 @@ func oldHits(hs []relprop.Hit, rels map[uint64]relModel, tok uint32, keep func(v
 // random relationships of two types (parallel edges and loops included) with
 // a property w are written, some changed or deleted, then a relationship
 // btree index on (type, w) is built. Equality and range seeks through
-// RelCursor return the relprop answer filtered to exact openCypher matches
-// (endpoints included), and LOOKUP returns relprop's SeekType answer.
+// RelCursor return the relationships of the model that match exactly
+// (endpoints included), and LOOKUP returns those of the type.
 func TestRelIndexParity(t *testing.T) {
 	ctx := context.Background()
 	g := openGraph(t)
@@ -220,7 +168,6 @@ func TestRelIndexParity(t *testing.T) {
 		tok := uint32(tokID) + 1
 		s, done := newestSnapshot(ctx, rt, g)
 		defer done()
-		ref, lookupRef := relRef(rels, typ)
 
 		var c index.RelCursor
 		c.Lookup(ctx, g.Components().Indexes, tok, 0, math.MaxUint64, s)
@@ -228,8 +175,8 @@ func TestRelIndexParity(t *testing.T) {
 		if err != nil {
 			rt.Fatalf("Lookup: %v", err)
 		}
-		if want := oldHits(lookupRef.SeekType(typ, nil), rels, tok, nil); !slices.Equal(got, want) {
-			rt.Fatalf("Lookup = %v, relprop %v", got, want)
+		if want := relWant(rels, typ, tok, nil); !slices.Equal(got, want) {
+			rt.Fatalf("Lookup = %v, model %v", got, want)
 		}
 		for q := range 5 {
 			v := genRelValue(rt, fmt.Sprintf("probe%d", q))
@@ -240,30 +187,9 @@ func TestRelIndexParity(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("SeekEqual(%v): %v", v, err)
 			}
-			keep := func(x value.PropertyValue) bool { return x.Kind() != 0 && equalValues(x, v) }
-			var old []relprop.Hit
-			switch {
-			case v.Kind() == value.PropString:
-				sv, _ := v.String()
-				old = ref.SeekString(sv, nil)
-			case isNum(v):
-				f, _ := projectNumeric(v)
-				old = ref.SeekNumber(f, nil)
-			default:
-				old = nil // relprop does not index booleans
-			}
-			want := oldHits(old, rels, tok, keep)
-			if v.Kind() == value.PropBool {
-				want = nil
-				for id, r := range rels {
-					if r.typ == typ && keep(r.val) {
-						want = append(want, index.RelHit{ID: id, Start: r.start, End: r.end, Type: tok})
-					}
-				}
-				slices.SortFunc(want, func(a, b index.RelHit) int { return int(a.ID) - int(b.ID) })
-			}
+			want := relWant(rels, typ, tok, func(x value.PropertyValue) bool { return equalValues(x, v) })
 			if !slices.Equal(got, want) {
-				rt.Fatalf("SeekEqual(%v) = %v, reference %v", v, got, want)
+				rt.Fatalf("SeekEqual(%v) = %v, model %v", v, got, want)
 			}
 		}
 		for q := range 5 {
@@ -275,29 +201,8 @@ func TestRelIndexParity(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("SeekRange: %v", err)
 			}
-			keep := func(x value.PropertyValue) bool { return x.Kind() != 0 && inRange(x, lo, hi) }
-			var old []relprop.Hit
-			if isNumBounds(lo, hi) {
-				l, h := math.Inf(-1), math.Inf(1)
-				if lo != nil {
-					l, _ = projectNumeric(lo.Value)
-				}
-				if hi != nil {
-					h, _ = projectNumeric(hi.Value)
-				}
-				old = ref.SeekNumberRange(l, h, nil)
-			} else {
-				var l, h string
-				if lo != nil {
-					l, _ = lo.Value.String()
-				}
-				if hi != nil {
-					h, _ = hi.Value.String()
-				}
-				old = ref.SeekStringRange(l, h, hi == nil, nil)
-			}
-			if want := oldHits(old, rels, tok, keep); !slices.Equal(got, want) {
-				rt.Fatalf("SeekRange(%v, %v) = %v, relprop (filtered) %v", lo, hi, got, want)
+			if want := relWant(rels, typ, tok, func(x value.PropertyValue) bool { return inRange(x, lo, hi) }); !slices.Equal(got, want) {
+				rt.Fatalf("SeekRange(%v, %v) = %v, model %v", lo, hi, got, want)
 			}
 			n, exact, err := p.CountRange(ctx, lo, hi, s, math.MaxUint64)
 			if err != nil || !exact || n != uint64(len(got)) {
@@ -332,15 +237,6 @@ func genNumOrStrBounds(t *rapid.T, q int) (lo, hi *index.Bound) {
 		return nil, bound(fmt.Sprintf("hi%d", q))
 	}
 	return bound(fmt.Sprintf("lo%d", q)), bound(fmt.Sprintf("hi%d", q))
-}
-
-// isNumBounds reports whether the set ends of a range are numeric.
-func isNumBounds(lo, hi *index.Bound) bool {
-	b := lo
-	if b == nil {
-		b = hi
-	}
-	return isNum(b.Value)
 }
 
 // TestRelIndexHashKindAndEndpoints proves that a relationship hash index (the

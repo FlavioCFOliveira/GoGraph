@@ -38,10 +38,11 @@ type Unwind struct {
 	child   Operator
 	listFn  UnwindListFn
 	ctx     context.Context //nolint:containedctx // stored for per-Next ctx check
-	curRow  Row             // current input row being expanded
-	curList expr.ListValue  // list being expanded
-	listIdx int             // index into curList
-	closed  bool            // guards Close against duplicate child.Close calls
+	elemFn  func(expr.Value) (expr.Value, error)
+	curRow  Row            // current input row being expanded
+	curList expr.ListValue // list being expanded
+	listIdx int            // index into curList
+	closed  bool           // guards Close against duplicate child.Close calls
 
 	// pull receives every child Next call of this operator (see nextRow), so the
 	// per-row pull does not heap-allocate its receiver.
@@ -65,6 +66,13 @@ func NewUnwind(child Operator, listFn UnwindListFn) (*Unwind, error) {
 		return nil, ErrUnwindNilListFn
 	}
 	return &Unwind{child: child, listFn: listFn}, nil
+}
+
+// WithElement gives each element of a list to fn as its row is made, and the row holds what fn
+// returns. It returns op and must be called before Init.
+func (op *Unwind) WithElement(fn func(expr.Value) (expr.Value, error)) *Unwind {
+	op.elemFn = fn
+	return op
 }
 
 // Init initialises the operator and its child. It clears all per-iteration
@@ -95,6 +103,12 @@ func (op *Unwind) Next(out *Row) (bool, error) {
 		if op.curList != nil && op.listIdx < len(op.curList) {
 			elem := op.curList[op.listIdx]
 			op.listIdx++
+			if op.elemFn != nil {
+				var err error
+				if elem, err = op.elemFn(elem); err != nil {
+					return false, err
+				}
+			}
 			newRow := make(Row, len(op.curRow)+1)
 			copy(newRow, op.curRow)
 			newRow[len(op.curRow)] = elem

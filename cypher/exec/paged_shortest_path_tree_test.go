@@ -113,9 +113,9 @@ func refPlain(t *testing.T, ps PagedSource, c treeConfig, src, dst uint64) expr.
 	case s.minHops == 0:
 		v, found = expr.ListValue{expr.IntegerValue(int64(src))}, true
 	case s.undirected:
-		v, found, err = s.cycleBranch(src)
+		v, found, err = s.cycleBranch(src, false)
 	default:
-		v, found, err = s.cycleDirected(src)
+		v, found, err = s.cycleDirected(src, false)
 	}
 	if err != nil {
 		t.Fatalf("reference search (%d, %d): %v", src, dst, err)

@@ -3,13 +3,17 @@ package server
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 )
 
 // TestRecordLimit_4129: the first records of a burst are all written, then one for each
@@ -62,5 +66,34 @@ func TestClientLog_4129(t *testing.T) {
 	}
 	if n := len(lines); n > recordBurst+10 { // the loop can take some seconds on a slow host
 		t.Errorf("%d records", n)
+	}
+}
+
+// TestClientCanCause_4141 parts what a client can cause at will from what only the log explains.
+func TestClientCanCause_4141(t *testing.T) {
+	testfw.Begin(t)
+	batch := func(err error) error { return &cypher.InTransactionsError{Err: err, Batch: 1} }
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{ErrAuthFailed, true},
+		{ErrSchemeUnknown, true},
+		{mvcc.ErrSerializationConflict, true},
+		{cypher.ErrMemoryPoolExhausted, true},
+		{store.ErrNoWriteSlot, true},
+		{cypher.ErrGlobalMemoryExceeded, true},
+		{exec.ErrSortMemoryExceeded, true},
+		{batch(exec.ErrSortMemoryExceeded), true},
+		{fmt.Errorf("statement: %w", batch(fmt.Errorf("batch: %w", cypher.ErrMemoryPoolExhausted))), true},
+		{errors.New("LDAP backend unreachable"), false},
+		{store.ErrIOFailure, false},
+		{store.ErrDiskFull, false},
+		{batch(store.ErrCorruption), false},
+		{batch(errors.New("internal")), false},
+	} {
+		if got := clientCanCause(tc.err); got != tc.want {
+			t.Errorf("clientCanCause(%v) = %t, want %t", tc.err, got, tc.want)
+		}
 	}
 }

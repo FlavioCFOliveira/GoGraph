@@ -2,7 +2,6 @@ package sema
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -2127,6 +2126,7 @@ func (a *analyser) checkExpr(e ast.Expression) {
 		a.checkExpr(v.Index)
 
 	case *ast.SliceExpr:
+		a.checkSliceTypes(v)
 		a.checkExpr(v.Expr)
 		a.checkExpr(v.From)
 		a.checkExpr(v.To)
@@ -2357,22 +2357,64 @@ func nonBooleanLiteralKind(e ast.Expression) (string, bool) {
 // Neo4j's front end (SemanticExpressionCheck.FilteringExpressions expects
 // CTList(CTAny) for the source) (rmp #3325).
 func (a *analyser) checkListSource(src ast.Expression) {
-	if kind, bad := nonListLiteralKind(src); bad {
-		a.error(nonListSourceError(kind+" literal", positionOf(src)))
-		return
+	if got, bad := a.staticNonList(src); bad {
+		a.error(nonListSourceError(got, positionOf(src)))
 	}
-	v, ok := src.(*ast.Variable)
-	if !ok {
-		return
+}
+
+// staticNonList describes e when it is statically known to be neither a List nor
+// null; see [analyser.checkListSource].
+func (a *analyser) staticNonList(e ast.Expression) (got string, bad bool) {
+	if kind, bad := nonListLiteralKind(e); bad {
+		return kind + " literal", true
 	}
-	sym, ok := a.scope.Lookup(v.Name)
-	if !ok {
-		return
+	if v, ok := e.(*ast.Variable); ok {
+		if sym, ok := a.scope.Lookup(v.Name); ok {
+			switch sym.Type {
+			case "node", "relationship", "path", "scalar", "map":
+				return sym.Type + " variable", true
+			}
+		}
 	}
-	switch sym.Type {
-	case "node", "relationship", "path", "scalar", "map":
-		a.error(nonListSourceError(sym.Type+" variable", v.Pos))
+	return "", false
+}
+
+// checkSliceTypes reports InvalidArgumentType for a slice whose operand is
+// statically known to be no List, or a bound of which is statically known to be
+// no Integer. What is not known here is left to the evaluation, which raises the
+// same error (rmp #4138).
+func (a *analyser) checkSliceTypes(s *ast.SliceExpr) {
+	if got, bad := a.staticNonList(s.Expr); bad {
+		a.error(sliceOperandError(got, positionOf(s.Expr)))
 	}
+	for _, bound := range [...]ast.Expression{s.From, s.To} {
+		if got, bad := a.staticNonInteger(bound); bad {
+			a.error(sliceBoundError(got, positionOf(bound)))
+		}
+	}
+}
+
+// staticNonInteger describes e when it is statically known to be neither an
+// Integer nor null. A "scalar" variable may hold an Integer.
+func (a *analyser) staticNonInteger(e ast.Expression) (got string, bad bool) {
+	switch e := e.(type) {
+	case *ast.IntLiteral:
+		return "", false
+	case *ast.ListLiteral:
+		return "List literal", true
+	case *ast.Variable:
+		if sym, ok := a.scope.Lookup(e.Name); ok {
+			switch sym.Type {
+			case "node", "relationship", "path", "map", "list":
+				return sym.Type + " variable", true
+			case relListType:
+				return "list variable", true
+			}
+		}
+		return "", false
+	}
+	kind, bad := nonListLiteralKind(e)
+	return kind + " literal", bad
 }
 
 // nonListLiteralKind classifies e as a literal expression of a known
@@ -2481,7 +2523,7 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 		return
 	}
 	hasAgg := false
-	keys := groupingKeys{vars: map[string]struct{}{}, props: map[string]struct{}{}}
+	keys := groupingKeys{vars: map[string]struct{}{}, props: map[string]struct{}{}, probe: &groupProbe{}}
 	for _, item := range proj.Items {
 		if containsAggregation(item.Expr) {
 			hasAgg = true
@@ -2516,6 +2558,7 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 			keys.vars[*item.Alias] = struct{}{}
 		}
 	}
+	*keys.probe = groupProbe{} // of the keys without the aliases
 	for _, s := range proj.OrderBy {
 		if s != nil {
 			check(s.Expr)
@@ -2525,15 +2568,45 @@ func (a *analyser) checkAmbiguousAggregation(proj *ast.Projection) {
 
 // groupingKeys are what an expression over a group can read outside an aggregate:
 // variables, and properties by their text.
-type groupingKeys struct{ vars, props map[string]struct{} }
+type groupingKeys struct {
+	vars, props map[string]struct{}
+	// locals are the variables of the comprehensions and reductions around.
+	locals *localVar
+	// probe is shared by the expressions tested against the same vars. It may be nil.
+	probe *groupProbe
+}
+
+// localVar is a variable of a comprehension or a reduce, and those of the ones around it.
+type localVar struct {
+	name  string
+	outer *localVar
+}
+
+// groupProbe is the scope [groupingKeys.readsUngrouped] analyses an expression in, and the first
+// variable the analysis read that is no grouping key. It has a symbol for each name in scope, so it
+// is made once for all expressions of a projection (rmp #4131).
+type groupProbe struct {
+	scope *Scope
+	first string
+}
 
 // with returns k with the variables locals of a comprehension or a reduce.
 func (k groupingKeys) with(locals ...string) groupingKeys {
-	k.vars = maps.Clone(k.vars)
 	for _, name := range locals {
-		k.vars[name] = struct{}{}
+		k.locals = &localVar{name: name, outer: k.locals}
 	}
 	return k
+}
+
+// holds reports whether the variable name can be read.
+func (k groupingKeys) holds(name string) bool {
+	for l := k.locals; l != nil; l = l.outer {
+		if l.name == name {
+			return true
+		}
+	}
+	_, ok := k.vars[name]
+	return ok
 }
 
 // ungrouped returns the first variable e reads outside an aggregate that k does not
@@ -2551,7 +2624,7 @@ func (k groupingKeys) ungrouped(a *analyser, e ast.Expression) (pos ast.Position
 	case nil:
 		return each()
 	case *ast.Variable:
-		if _, ok := k.vars[n.Name]; ok {
+		if k.holds(n.Name) {
 			return each()
 		}
 		return n.Pos, n.Name, true
@@ -2620,28 +2693,38 @@ func (k groupingKeys) ungrouped(a *analyser, e ast.Expression) (pos ast.Position
 // which are its own is for the analysis of e to say: e is analysed again, over symbols
 // that tell when they are read. Its errors are already reported.
 func (k groupingKeys) readsUngrouped(a *analyser, e ast.Expression) string {
-	first := ""
-	read := func(name string) {
-		if first == "" {
-			first = name
+	p := k.probe
+	if p == nil {
+		p = &groupProbe{}
+	}
+	if p.scope == nil {
+		p.scope = newScope()
+		read := func(name string) {
+			if p.first == "" {
+				p.first = name
+			}
+		}
+		for name := range k.vars {
+			p.scope.redefine(name, ast.Position{}, "any")
+		}
+		for _, name := range a.scope.visible() {
+			sym, _ := a.scope.Lookup(name)
+			seen := *sym
+			if _, ok := k.vars[name]; !ok {
+				seen.read = read
+			}
+			p.scope.symbols[name] = &seen
 		}
 	}
-	scope := newScope()
-	for name := range k.vars {
-		scope.redefine(name, ast.Position{}, "any")
-	}
-	for _, name := range a.scope.visible() {
-		sym, _ := a.scope.Lookup(name)
-		seen := *sym
-		if _, ok := k.vars[name]; !ok {
-			seen.read = read
-		}
-		scope.symbols[name] = &seen
+	p.first = ""
+	scope := p.scope.Child()
+	for l := k.locals; l != nil; l = l.outer {
+		scope.redefine(l.name, ast.Position{}, "any")
 	}
 	probe := a.nested(scope)
 	probe.grouped = k.props
 	probe.checkExpr(e)
-	return first
+	return p.first
 }
 
 // positionIn returns where e first names the variable name, but in a property k holds.

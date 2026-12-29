@@ -51,6 +51,13 @@ var (
 	// wraps the error of the failed write. A write refused before it logged
 	// anything does not cause it.
 	ErrWriteFailed = errors.New("paged: a write of the transaction failed half-way; it cannot commit")
+	// ErrCommitted is wrapped by an error met after the transaction was committed: its writes are
+	// stored and stay. Whoever repeats them writes them twice (rmp #4147).
+	ErrCommitted = errors.New("the transaction is committed; do not repeat it")
+	// ErrCommitUnknown is wrapped by the error of a commit whose record was written and not
+	// confirmed: the store has stopped, and only the next open finds out whether the transaction
+	// is committed. Read what it wrote before you repeat it (rmp #4147).
+	ErrCommitUnknown = errors.New("it is not known whether the transaction is committed; look before you repeat it")
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
 	// ErrTxTooLarge reports a write or a commit refused because the transaction
@@ -110,6 +117,8 @@ type Graph[N comparable, W any] struct {
 	// page cache's own fail-stop ([Graph.failStopCause]); every later operation
 	// refuses with it.
 	failed atomic.Pointer[error]
+	// acked is what [Graph.LastAcknowledged] returns.
+	acked atomic.Uint64
 
 	// building lists the property indexes whose build has begun and that
 	// are not yet registered (indexbuild.go): an immutable slice replaced
@@ -217,6 +226,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.txPool.New = func() any { return newTxWork(g) }
 	g.unacked, c.populating = c.populating, nil
 	g.unackedTurn = make(chan struct{}, 1)
+	g.acked.Store(c.Clock.ReadTS())
 	return g, nil
 }
 
@@ -725,9 +735,10 @@ func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.Wa
 // waits, in arrival order, until a slot frees or ctx ends, and fails with
 // [ErrNoWriteSlot] once no write transaction has ended for
 // [DefaultAdmissionWait]. Once the attempt has committed ctx no longer matters: Update
-// finishes the visibility wait and returns nil, so an error never stands for a
-// committed transaction, except one of a schema change that committed and could
-// not be put in force ([Graph.UpdateTS] reports its timestamp).
+// finishes the visibility wait and returns nil. An error that stands for a committed
+// transaction wraps [ErrCommitted], such as that of a schema change that committed and
+// could not be put in force ([Graph.UpdateTS] reports its timestamp), and one that may
+// stand for one wraps [ErrCommitUnknown]. After every other error nothing is stored.
 func (g *Graph[N, W]) Update(ctx context.Context, fn func(tx *Tx[N, W]) error) error {
 	_, err := g.UpdateTS(ctx, fn)
 	return err
@@ -796,8 +807,9 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 				// twice (rmp #4002). The wait ends once the earlier commits
 				// have published or given up, which they do on their own.
 				if werr := g.c.Clock.AwaitVisible(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
-					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w", ts, werr)
+					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w: %w", ts, ErrCommitted, werr)
 				}
+				g.acknowledged(ts)
 			}
 			return ts, err
 		}
@@ -901,7 +913,15 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 	if err != nil {
 		return 0, g.stopIfFatal(errors.Join(err, tx.Rollback(context.WithoutCancel(ctx))))
 	}
-	return tx.CommitTS(ctx)
+	settled := false
+	defer func() {
+		if !settled { // a panic behind the commit: the caller learns of the commit all the same
+			tx.awaitVisible(ctx)
+		}
+	}()
+	ts, err := tx.commit(ctx)
+	settled = true
+	return ts, err
 }
 
 // AwaitVisible blocks until every commit at or below ts is visible — until a
@@ -915,3 +935,18 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
 	return g.c.Clock.AwaitVisible(ctx, ts)
 }
+
+// acknowledged notes the commit at ts, which is visible, for [Graph.LastAcknowledged].
+func (g *Graph[N, W]) acknowledged(ts uint64) {
+	for {
+		cur := g.acked.Load()
+		if ts <= cur || g.acked.CompareAndSwap(cur, ts) {
+			return
+		}
+	}
+}
+
+// LastAcknowledged returns the timestamp of the newest commit whose caller was told of it, or of the
+// newest one that the open found. It names a commit and no abandoned timestamp, so a later open of a
+// durable store finds one at least as new. Safe for concurrent use.
+func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.acked.Load() }

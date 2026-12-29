@@ -23,10 +23,11 @@ func LockDir(walPath string) (*DirLock, error) {
 }
 
 // LockDirForReading takes the same lock for a caller that only reads the store: it creates no
-// lock file, and needs no permission to write. It fails with an error that satisfies
+// lock file, and needs no permission to write. Callers that read do not exclude each other where the
+// system has flock(2); each keeps out whoever writes. It fails with an error that satisfies
 // errors.Is(err, os.ErrNotExist) when there is none: nobody has the store open then.
 func LockDirForReading(walPath string) (*DirLock, error) {
-	f, err := lockFile(LockPath(walPath), os.O_RDONLY)
+	f, err := lockForReading(LockPath(walPath))
 	if err != nil {
 		return nil, err
 	}

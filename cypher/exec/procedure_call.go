@@ -56,6 +56,8 @@ type ProcedureCallOp struct {
 	// result row, or -1 for a column the procedure does not declare.
 	slots []int
 
+	mem rowMemory // of rows
+
 	currentDriverRow Row // driver row whose result is currently buffered
 
 	rowIdx    int
@@ -97,6 +99,7 @@ func (op *ProcedureCallOp) Init(ctx context.Context) error {
 	op.rows = nil
 	op.rowIdx = 0
 	op.doneChild = false
+	op.mem.begin(ctx)
 	if op.child != nil {
 		return op.child.Init(ctx)
 	}
@@ -189,6 +192,13 @@ func (op *ProcedureCallOp) Next(out *Row) (bool, error) {
 			return true, nil
 		}
 
+		op.mem.drop()
+		for _, r := range resultRows {
+			if err := op.mem.keep(r); err != nil {
+				return false, fmt.Errorf("exec: ProcedureCallOp %s: %w", op.fqn(), err)
+			}
+		}
+
 		// Buffer results and the driver row that produced them; loop back
 		// to emit them.
 		op.rows = resultRows
@@ -216,6 +226,7 @@ func yieldSlots(dst []int, yield []string, outputs []procs.NamedType) []int {
 // Close releases resources and closes the child operator.
 func (op *ProcedureCallOp) Close() error {
 	op.rows = nil
+	op.mem.end()
 	if op.child != nil {
 		return op.child.Close()
 	}

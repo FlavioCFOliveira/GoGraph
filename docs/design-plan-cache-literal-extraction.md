@@ -117,8 +117,8 @@ These sites were found by searching for every reference to `ast.{Int,Float,Strin
 | `parser/visitor.go:786` dynamic-key SET | Literal-sensitive | S13 |
 | `parser/visitor.go:33` / `source_map.go` projection text | Literal-sensitive (column name) | S3 |
 | `expr/eval.go:1660`, `:1691` bounded `COUNT{} = k` peephole | Plan-quality | A2 exception |
-| `sema/schema_check.go:349` `checkBinaryOp` | Literal-sensitive, **not on the engine path** (`api.go:6007`) | none needed; the gate keeps it in mind |
-| `sema/types.go:262` `InferType` | Not called by `Analyse`; only from `schema_check.go:375` | none needed |
+| `sema/schema_check.go:349` `checkBinaryOp` | Literal-sensitive, **not on the engine path**; removed since (rmp #3616) | none needed |
+| `sema/types.go:262` `InferType` | Not called by `Analyse`; only from tests since rmp #3616 | none needed |
 | `range_seek_plan.go:808`, `:1109`; `api.go:15697` `astLiteralToValue`; `api.go:21212`, `:21280` columnar constants; `correlated_seek_plan.go:325`, `:340`; `index_nested_loop_plan.go:457`; `expr/callsite.go:140` | Neutral (each resolves `*ast.Parameter` from `params`) | A1–A3 |
 | `seek_set_plan.go:379` `nullKeyEquality`; `exec/prop_map.go:196`, `:251` null handling | Literal-sensitive (null) | S11 |
 | `vle_prune_plan.go:204` `pruneExprSafe` | Neutral (accepts `*ast.Parameter`) | none |

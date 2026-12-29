@@ -151,6 +151,16 @@ type Union struct {
 	// [Operator] rather than a *Distinct. Only Init/Next/Close are ever called on
 	// it, and [PlanTree] sees through the wrapper.
 	inner Operator
+	// distinct is that Distinct itself.
+	distinct *Distinct
+}
+
+// WithByteBudget bounds the rows kept to find duplicates, as [Distinct.WithByteBudget]
+// does, and with estimateRow charges them to the memory of the statement (rmp #4123).
+// It returns op and must be called before Init.
+func (op *Union) WithByteBudget(maxBytes int64, estimateRow func(Row) int64) *Union {
+	op.distinct.WithByteBudget(maxBytes, estimateRow)
+	return op
 }
 
 // NewUnion creates a Union operator that deduplicates the concatenation of left
@@ -177,11 +187,12 @@ func NewUnionInstrumented(left, right Operator, maxDistinct int, instrument func
 	if instrument != nil {
 		inner = instrument(inner)
 	}
-	inner = NewDistinct(inner, maxDistinct)
+	distinct := NewDistinct(inner, maxDistinct)
+	inner = distinct
 	if instrument != nil {
 		inner = instrument(inner)
 	}
-	return &Union{inner: inner}
+	return &Union{inner: inner, distinct: distinct}
 }
 
 // Init initialises the operator.

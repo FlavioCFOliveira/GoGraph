@@ -319,7 +319,7 @@ A writer of an older frame version still reports them at once.
 | `store.wal.segment.rollover` | counter | Switches to a new WAL segment. |
 | `store.wal.segment.syncPrepared` | counter | Rollovers that found no prepared spare segment and created it synchronously. |
 | `store.wal.segment.created` | counter | WAL segment files created. |
-| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A metrics-backend panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
+| `store.wal.segment.preparer.panics` | counter | Source: `store/wal/writer.go`. A panic contained in the segment-preparer goroutine. The preparer exits with no spare segment and the store is not failed; the next rollover creates the segment synchronously (see `store.wal.segment.syncPrepared`). |
 | `store.wal.SyncGroup` | timer | Latency of one `wal.Writer.SyncGroup` call on a segmented writer (a paged writer delegates and records no timing). |
 | `store.wal.SyncGroup.leader` | counter | Group-commit rounds that issued the fsync. Leaders plus coalesced followers account for every round on either writer kind. |
 | `store.wal.SyncGroup.coalesced` | counter | Callers whose target was made durable by another round's fsync, without issuing their own. |
@@ -363,7 +363,7 @@ migrated.
 | `store.snapshot.WriteManifest`          | Write a snapshot manifest to an `io.Writer`.                   |
 | `store.snapshot.LoadManifest`           | Parse a snapshot manifest from an `io.Reader`.                 |
 | `store.snapshot.ReadManifestFile`       | Open + parse a manifest from disk.                             |
-| `store.snapshot.WriteIndexes`           | Serialise every registered index under `indexes/<name>.bin`.   |
+| `store.snapshot.WriteIndexes.errors`    | Counter: failures to write the `indexes/<name>.bin` files.     |
 | `store.snapshot.LoadIndexes`            | Read every `indexes/<name>.bin` referenced by the manifest.    |
 | `store.snapshot.indexes.written`         | Counter: number of index payloads a snapshot publish wrote.    |
 | `store.snapshot.indexes.corrupted`      | Counter: number of indexes whose file was missing or CRC-bad.  |
@@ -408,7 +408,7 @@ once per checkpoint by `Paged.RunOnce` and by the trigger loop.
 | `store.checkpoint.paged.errors`              | Counter: failed checkpoints.                                             |
 | `store.checkpoint.paged.pages_flushed`       | Counter: frames written back.                                            |
 | `store.checkpoint.paged.redo_distance_bytes` | Gauge: WAL bytes past the redo point at completion, the WAL a recovery would replay. |
-| `store.checkpoint.paged.panics`              | Counter: metrics-backend panics contained in the trigger-loop goroutine. Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
+| `store.checkpoint.paged.panics`              | Counter: panics contained in the trigger-loop goroutine. Counted as a failed checkpoint; the store fail-stops and the goroutine exits. |
 
 ### `store/undo`
 
@@ -435,12 +435,12 @@ Source: `store/undo/tx.go` (`undo.pages.allocated`), `store/undo/purge.go`
 | `undo.purge.held_commits` | gauge | Commits after that snapshot. |
 | `undo.retention.revocations` | counter | Snapshots revoked with `mvcc.ErrSnapshotTooOld`. |
 | `undo.retention.held_by_plain_reader_passes` / `.suspended_passes` | counter | Retention passes held by a plain reader / suspended. |
-| `undo.purge.panics` | counter | A metrics-backend panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
+| `undo.purge.panics` | counter | A panic contained in the purge goroutine. The undo store fail-stops, `Purger.Err` records the cause, and the goroutine exits. |
 | `undo.rollback.steps` | counter | Undo records restored by a rollback, inline or on the rollback pool; counted after each restore. |
 | `undo.rollback.completed` | counter | Rollbacks that logged END, released their undo stream and recorded the transaction ABORTED. |
 | `undo.rollback.handoffs` | counter | Rollbacks that `RollbackPool.Rollback` handed to the background rollback pool after an inline step returned a non-fatal error; the transaction stays ABORTING until the pool ends it. |
 | `undo.rollback.failures` | counter | Rollback jobs that failed; each fail-stops the undo store, and the transaction stays ABORTING for the next open to roll back. |
-| `undo.rollback.panics` | counter | A metrics-backend panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
+| `undo.rollback.panics` | counter | A panic contained in a rollback-pool goroutine. The job fails, the undo store fail-stops, and the goroutine exits. |
 
 ### `store/index`
 
@@ -484,7 +484,7 @@ counters as deltas since the previous publication. See
 | `store.pagecache.prefetch.queue.size` / `.capacity` | gauge | Prefetch requests queued / queue bound. |
 | `store.pagecache.goroutines{component}` | gauge | Live goroutines; `component` = `evictor` or `prefetch`. |
 | `store.pagecache.fpi.images` / `.fpi.bytes` | counter | Full-page images written to the WAL / their bytes (16 KiB minus the elided hole each). |
-| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A metrics-backend panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
+| `pagecache.writeback.panics` | counter | Source: `store/pagecache/evict.go`. A panic contained in a write-back goroutine. The Pager fail-stops and the goroutine exits. |
 
 ### `internal/memtrack` (store memory budget)
 
@@ -518,13 +518,13 @@ Source of the `paged.admission.*` series: `graph/lpg/paged/admission.go`.
 | `paged.schema.resume.dropped` | counter | Crash-interrupted definitions whose resumption failed and that were dropped. |
 | `paged.schema.leftover.drop_failures` | counter | Source: `graph/lpg/paged/indexbuild.go`. Attempts of a schema statement to drop the definitions that earlier, failed CREATEs could not drop, which failed too. The definitions stay listed for the next schema statement or open. |
 | `pagefile.leftover.remove_failures` | counter | Source: `store/pagefile/datafiles.go`. Opens that could not remove the mark `.bulk-build` of a creation or `.unfinished-copy` of a backup from a committed store. The store opens and the next open tries again; remove the directory by hand when the counter keeps rising. |
-| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A metrics-backend panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
+| `paged.schema.resume.panics` | counter | Source: `graph/lpg/paged/resume.go`. A panic contained in the schema-resumer goroutine. The store fail-stops and the goroutine exits. |
 
 ### `internal/metrics`
 
 | Metric | Type | Description |
 | --- | --- | --- |
-| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A metrics-backend panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
+| `metrics.publisher.panics` | counter | Source: `internal/metrics/publisher.go`, `internal/metrics/contain.go`. A panic contained in the publisher goroutine. The publisher stops publishing; store data paths are unaffected. |
 
 ### `store/recovery`
 
@@ -905,7 +905,7 @@ under the name of that variant:
 | --- | --- |
 | `bolt.server.conn.accepted` / `bolt.server.conn.closed` | Counter: connections admitted, and those of them that ended. |
 | `bolt.server.conn.rejected` | Counter: connections refused because `Options.MaxConnections` were open. |
-| `bolt.server.conn.panics` | Counter: panics contained in the goroutines of a connection, in the accept loop and at shutdown, a panic of the host's metrics backend or logger included. |
+| `bolt.server.conn.panics` | Counter: panics contained in the goroutines of a connection, in the accept loop and at shutdown, a panic of the host's logger included. |
 | `bolt.server.tx.opened` / `bolt.server.tx.closed` | Counter: explicit transactions opened, and ended in any way. |
 | `bolt.server.tx.abandoned` | Counter: transactions still open when their connection ended. Part of `closed`, as are the next three. |
 | `bolt.server.tx.timedout` | Counter: transactions rolled back at their total time limit. |
@@ -1008,6 +1008,10 @@ func (b *myBackend) SetGauge(name string, v float64)             { /* ... */ }
 
 func install() { metrics.SetBackend(&myBackend{}) }
 ```
+
+A panic of the backend loses its event and changes nothing else: the statement, the commit or
+the background goroutine that emitted it goes on. It is logged with its stack through
+`slog.Default`, at most once a minute.
 
 `metrics.SetBackend(nil)` restores the no-op default. Backend swaps are
 lock-free (`atomic.Pointer`), so a single global swap is safe even

@@ -60,7 +60,7 @@ func FromASTReserved(ctx context.Context, q ast.Query, reserve func(bytes int64)
 	// the fix for the rmp #2508 data race; see NameSubqueryAnonymousEntities for
 	// why it belongs here and not at the point of use.
 	NameSubqueryAnonymousEntities(q)
-	t := &translator{ctx: ctx, reserve: reserve}
+	t := &translator{ctx: ctx, reserve: reserve, root: q}
 	t.moveLateCompProps(q)
 	return t.query(q)
 }
@@ -110,7 +110,18 @@ func FromASTReserved(ctx context.Context, q ast.Query, reserve func(bytes int64)
 // seeds each branch separately; the fold records the order and the
 // de-duplication mode, and is not a pipeline to build in one piece.
 func TranslateSubquery(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
-	t := &translator{}
+	return translateSubquery(&translator{}, q, outerVars, argTag)
+}
+
+// TranslateSubqueryAfterDelete is [TranslateSubquery] for a statement that deletes: a node of
+// outerVars may be gone, and no pattern of the body finds it then ([Selection.BoundNode]).
+//
+// It is for the engine of package cypher, which knows the statement around the subquery.
+func TranslateSubqueryAfterDelete(q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
+	return translateSubquery(&translator{afterDelete: true}, q, outerVars, argTag)
+}
+
+func translateSubquery(t *translator, q ast.Query, outerVars []string, argTag uint32) (LogicalPlan, error) {
 	// The subquery is a NEW translator, so its anonymous-variable counter would
 	// otherwise restart at zero and mint `__anon_0` for the inner pattern's first
 	// anonymous entity — a name the outer scope may ALREADY have bound and which
@@ -228,6 +239,19 @@ type translator struct {
 	// inForeach is set while the body of a FOREACH that streams its elements is
 	// translated: no Eager may stand in it ([translator.foreachClause]).
 	inForeach bool
+	// sameDelete holds, when the current clause is the first of some DELETE clauses of
+	// variables that follow one another, all of them
+	// ([translator.isolateWrites]).
+	sameDelete []ast.UpdatingClause
+	// gone is [planFacts.gone] of the plan below the clause under translation.
+	gone bool
+	// root is the statement under translation; nil for the body of a subquery
+	// ([translator.deletes], which keeps its answer in deleting).
+	root     ast.Query
+	deleting *bool
+	// afterDelete says that the subquery under translation can read deleted entities
+	// ([TranslateSubqueryAfterDelete]).
+	afterDelete bool
 	// ctx stops the translation when it is done; checks counts the calls of
 	// [translator.stopped].
 	ctx    context.Context //nolint:containedctx // the translator lives for one call of FromASTContext
@@ -268,7 +292,7 @@ func (t *translator) subqueryBranch(q *ast.SingleQuery, outerVars []string, argT
 	// The caller does not say what the variables hold; the builder, which knows the
 	// columns, drops the check of one that holds nodes ([EntityCheck]).
 	outer := viewOf(outerVars)
-	arg := t.argument(&planFacts{live: outer, loose: outer}, false, argTag)
+	arg := t.argument(&planFacts{live: outer, loose: outer, gone: t.afterDelete}, false, argTag)
 	defer t.enterPerRow()()
 	plan, err := t.subqueryBody(q, arg)
 	if err != nil {
@@ -415,11 +439,12 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 			clauses = append(clauses, orderedClause{pos: positionFromNode(uc), kind: 1, uc: uc})
 		}
 		sortByPos(clauses)
-		for _, c := range clauses {
+		for i, c := range clauses {
 			var err error
 			if c.kind == 0 {
 				plan, err = t.readingClause(c.rc, plan)
 			} else {
+				t.sameDelete = deletesFrom(clauses, i, func(c orderedClause) ast.UpdatingClause { return c.uc })
 				plan, err = t.updatingClause(c.uc, plan)
 			}
 			if err != nil {
@@ -441,8 +466,9 @@ func (t *translator) singleQueryFrom(q *ast.SingleQuery, plan LogicalPlan) (Logi
 				return nil, err
 			}
 		}
-		for _, uc := range q.UpdatingClauses {
+		for i, uc := range q.UpdatingClauses {
 			var err error
+			t.sameDelete = deletesFrom(q.UpdatingClauses, i, func(uc ast.UpdatingClause) ast.UpdatingClause { return uc })
 			plan, err = t.updatingClause(uc, plan)
 			if err != nil {
 				return nil, err
@@ -642,6 +668,13 @@ func (t *translator) callClause(c *ast.Call, child LogicalPlan) (LogicalPlan, er
 // before the branch's first clause, which then binds every name afresh.
 func (t *translator) callSubqueryClause(c *ast.CallSubquery, child LogicalPlan) (LogicalPlan, error) {
 	outer := t.facts(child)
+	if c.InTransactions || t.deletes() {
+		// The body runs for one row after the other, or in transactions of its own: what
+		// one run deletes, a later one still holds.
+		o := *outer
+		o.gone = true
+		outer = &o
+	}
 	branches := ast.QueryBranches(c.Query)
 	if len(branches) == 0 {
 		return nil, &TranslateError{UnsupportedClause: "empty CALL subquery", Pos: c.Pos}
@@ -733,6 +766,7 @@ func (t *translator) updatingClause(uc ast.UpdatingClause, child LogicalPlan) (L
 	if err := t.stopped(); err != nil {
 		return nil, err
 	}
+	uc, child = t.takeValues(uc, child)
 	child = t.isolateWrites(uc, child)
 	switch v := uc.(type) {
 	case *ast.Create:

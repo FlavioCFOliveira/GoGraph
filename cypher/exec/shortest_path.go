@@ -733,6 +733,9 @@ func (op *ShortestPath) bfsShortestCycleForward(src uint64) (expr.Value, bool, e
 					continue
 				}
 				neighbour := uint64(edges[pos])
+				if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
+					continue // outside the subgraph the element predicates admit
+				}
 				if neighbour == src {
 					// Closing edge back to src. The first edge-simple closing
 					// edge found at this (minimum) BFS level wins.
@@ -908,6 +911,9 @@ func (op *ShortestPath) branchArcs(node uint64, seen map[uint64]struct{}) []scan
 				continue
 			}
 			seen[h] = struct{}{}
+			if op.elem != nil && !op.admitArc(node, uint64(edges[pos]), pos, isFwd) {
+				continue // outside the subgraph the element predicates admit
+			}
 			fwdPos, reversed := op.resolveFwdPos(spPredEntry{rawPos: pos, fwd: isFwd})
 			out = append(out, scanArc{
 				neighbour: uint64(edges[pos]),
@@ -1993,6 +1999,9 @@ func (op *AllShortestPaths) bfsAllShortestCycle(src uint64) ([]expr.ListValue, e
 					continue
 				}
 				neighbour := uint64(edges[pos])
+				if op.elem != nil && !op.admitArc(node, neighbour, pos, isFwd) {
+					continue // outside the subgraph the element predicates admit
+				}
 				if neighbour == src {
 					// Closing edge back to src. Record every such edge found at
 					// the minimum closing level (later levels are longer cycles
@@ -2142,6 +2151,9 @@ func (op *AllShortestPaths) branchArcs(node uint64, seen map[uint64]struct{}) []
 				continue
 			}
 			seen[h] = struct{}{}
+			if op.elem != nil && !op.admitArc(node, uint64(edges[pos]), pos, isFwd) {
+				continue // outside the subgraph the element predicates admit
+			}
 			fwdPos, reversed := op.resolveFwdPos(aspPredEntry{rawPos: pos, fwd: isFwd})
 			out = append(out, scanArc{neighbour: uint64(edges[pos]), handle: h, fwdPos: fwdPos, reversed: reversed})
 		}

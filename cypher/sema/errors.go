@@ -247,6 +247,28 @@ func nonListSourceError(got string, pos ast.Position) *ScopeError {
 	}
 }
 
+// sliceOperandError constructs a KindInvalidArgumentType ScopeError for a slice of
+// a value statically known not to be a List; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceOperandError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice needs a List, got " + got,
+	}
+}
+
+// sliceBoundError constructs a KindInvalidArgumentType ScopeError for a slice bound
+// statically known not to be an Integer; got describes it as in
+// [nonListSourceError] (rmp #4138).
+func sliceBoundError(got string, pos ast.Position) *ScopeError {
+	return &ScopeError{
+		Kind:    KindInvalidArgumentType,
+		Pos:     pos,
+		Message: "a slice bound must be an Integer, got " + got,
+	}
+}
+
 // propertyAccessError constructs a KindTypeMismatch ScopeError for a property of a
 // value statically known to be a scalar or a list.
 func propertyAccessError(pos ast.Position) *ScopeError {

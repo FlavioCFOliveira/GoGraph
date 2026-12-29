@@ -30,10 +30,6 @@ const (
 // It allocates nothing, and is safe for concurrent use.
 func HeapSize(v Value) int64 { return valueSlotBytes + heapBehind(v, math.MaxInt64) }
 
-// MapHeapSize returns the bytes that a map of n entries takes, without what is behind the
-// slots of its values.
-func MapHeapSize(n int) int64 { return mapBytes(n) }
-
 // heapBehind returns what v takes besides its slot. It stops adding up at limit, so a
 // caller that needs no more pays for no more.
 func heapBehind(v Value, limit int64) int64 {

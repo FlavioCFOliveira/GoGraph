@@ -102,6 +102,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/claimdir"
 	"github.com/FlavioCFOliveira/GoGraph/internal/csvguard"
 	"github.com/FlavioCFOliveira/GoGraph/store/bulk"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -197,8 +198,13 @@ func run(args []string, out io.Writer) (err error) {
 }
 
 // requireEmptyTarget refuses a store directory that exists and is not an
-// empty directory, with an error wrapping bulk.ErrTargetNotEmpty.
+// empty directory, or a symbolic link to one, with an error wrapping
+// bulk.ErrTargetNotEmpty.
 func requireEmptyTarget(dir string) error {
+	dir, err := claimdir.Follow(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", bulk.ErrTargetNotEmpty, err)
+	}
 	fi, err := os.Lstat(dir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -213,8 +219,12 @@ func requireEmptyTarget(dir string) error {
 		return fmt.Errorf("inspect target directory %q: %w", dir, err)
 	}
 	if len(entries) != 0 {
-		return fmt.Errorf("%w: %q holds %d entries; import into a fresh directory",
-			bulk.ErrTargetNotEmpty, dir, len(entries))
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		return fmt.Errorf("%w: %q holds %d entries%s; import into a fresh directory",
+			bulk.ErrTargetNotEmpty, dir, len(entries), claimdir.RootHint(names))
 	}
 	return nil
 }

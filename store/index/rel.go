@@ -14,8 +14,7 @@ import (
 // Relationship indexes (sprint 382 task 3439, catalogue need N56;
 // docs/storage-format-v1.md §12.5, §12.6; decisions D9a, D10a).
 //
-// They replace graph/index/relprop, whose structure is rebuilt from the graph
-// on open, with durable B+trees:
+// They are durable B+trees; graph/index/relprop describes them to the planner:
 //
 //   - a relationship-PROPERTY index (hash or btree kind, D10a: one ordered
 //     tree serves both) is a [PropIndex] registered with Entity [EntityRel]:

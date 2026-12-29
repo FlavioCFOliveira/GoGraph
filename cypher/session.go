@@ -1,41 +1,24 @@
 package cypher
 
-// session.go — the read-your-own-writes contract for a Cypher caller (rmp #2329).
+// session.go — what a statement sees of earlier commits, and the session of one caller (rmp #2329).
 //
-// # What an Engine promises, and what it does not
+// # What everybody is promised
 //
-// [Engine] gives every statement SNAPSHOT ISOLATION: a read observes a consistent
-// instant and never a partial transaction. It promises nothing ACROSS statements. A
-// caller that commits and then reads may take its snapshot at an instant the commit
-// has not reached, because a commit becomes visible when the CONTIGUOUS frontier
-// advances past it, and an earlier in-flight commit can hold that frontier back.
+// Every statement has SNAPSHOT ISOLATION, and its snapshot holds every commit that was
+// acknowledged to anybody before the statement began (rmp #4148): by whatever Engine method,
+// Session, transaction or Bolt connection of the same graph. So a caller sees what it wrote, and
+// also what somebody else told it is written. A commit is acknowledged only once it is visible
+// ([paged.Tx.CommitTS], [paged.Graph.UpdateTS]).
 //
-// That is correct snapshot isolation and it is what a database gives an unrelated
-// reader. It is not what a caller expects of ITSELF, and rmp #2328 measured the two
-// symptoms: a client that wrote and then read did not always see its own write, and
-// a client writing repeatedly to one key was refused with a serialization conflict
-// that nothing else had contended for.
+// Until rmp #4148 an explicit transaction was acknowledged before that, and only a Session covered
+// the gap, for its own commits. A DELETE over another connection then matched nothing, and said so
+// with a success, although the client had been told that the nodes are there.
 //
-// # Where the wait lives, and why not on the committer
+// # What a Session is for
 //
-// rmp #2328 fixed this at the substrate with [lpg.Session], which carries the
-// instant a caller committed at and waits for the frontier to reach it before the
-// caller's next operation takes its snapshot. This carries that up to Cypher.
-//
-// The wait is on the READ side deliberately. Putting it on the committer — making
-// commit return only once its own instant is visible — was evaluated and rejected in
-// rmp #2328: it makes every commit wait on every earlier in-flight commit, which is
-// exactly the convoy rmp #2302 and rmp #2193 removed.
-//
-// # Why the Engine's own methods keep the sessionless contract
-//
-// A session's wait is a cost, and it is only worth paying for a caller that has
-// something of its own to wait for. [Engine.Run] and friends are unchanged, so an
-// unrelated reader — the common case on a read-mostly workload — pays nothing. A
-// caller that needs the guarantee asks for it by name.
-//
-// This mirrors [lpg.Session] exactly, and it mirrors how every database driver
-// models the same thing: a session is the unit that remembers what you did.
+// It is one logical caller, and keeps the instant of its own commits, also of one whose Commit
+// ended in a panic. Its next operation makes sure that this instant is visible, which costs one
+// atomic load. A program that calls the Engine alone loses nothing.
 //
 // # Concurrency
 //
@@ -50,11 +33,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
-// Session is a Cypher caller that observes its own committed writes.
-//
-// Every statement run through it still gets snapshot isolation. What it adds is the
-// cross-statement guarantee the bare [Engine] does not make: a read issued after
-// this session's own commit observes that commit.
+// Session is one logical Cypher caller. A statement of it observes every commit it has made
+// before, as every statement observes every commit that was acknowledged before it began.
 //
 // Obtain one with [Engine.NewSession]. A Session holds no resources and needs no
 // close; it is a floor timestamp and a pointer to the engine.

@@ -41,7 +41,7 @@ var ErrInboundBudgetExceeded = errors.New("packstream: inbound decode memory bud
 // *InboundBudget, or one with limit <= 0, disables the ceiling (unlimited).
 //
 // Each connection draws on it through the view that [InboundBudget.ForConnection]
-// returns, which keeps a part of the pool for connections that hold little.
+// returns: the more a connection holds, the more it leaves to the others.
 //
 // InboundBudget is safe for concurrent use: limit and pool are immutable after
 // construction, remaining and held are atomic.
@@ -50,25 +50,46 @@ type InboundBudget struct {
 	remaining atomic.Int64   // bytes currently available in the shared pool; unused in a view
 	pool      *InboundBudget // the budget a view draws on; nil in the budget itself
 	held      atomic.Int64   // bytes the connection of a view holds
+	share     int64          // bytes a view may hold whatever the others hold
 }
 
-// Without a share of its own a connection that sends small messages is refused for as
-// long as others hold large ones they do not finish, and 40 can hold the default pool
-// (rmp #4130). So a connection that would hold more than connectionShare leaves
-// 1/reservedFraction of the pool alone, and one that holds no more may take all of it.
-// In a pool of 1 GiB that is room for the share of 2048 connections.
+// Clients decide how long they hold a message they do not finish, or a result they do not
+// read, and 40 of them can hold the default pool. The requests of all others would then be
+// refused (rmp #4130). So what a connection takes must leave a part of the pool alone, which
+// grows with what the connection holds:
+//
+//   - 1/sharedFraction of the pool belongs to the shares of the connections, one equal part for
+//     each. What a connection holds within its share needs no room beside it, so every
+//     connection has its share at any time;
+//   - beyond its share a connection leaves that part alone, and beside it stepFactor times what
+//     it holds, up to 1/stepFraction of the pool.
+//
+// Large messages thus have 5/8 of the pool together, and a smaller one still finds room where a
+// larger one is refused. All that a connection holds counts alike, as the memory it takes: a row
+// of a batch has a few bytes on the wire and close to 1 KiB decoded.
 const (
-	connectionShare  = 64 << 10 // 64 KiB
-	reservedFraction = 8
+	sharedFraction = 8
+	stepFactor     = 16
+	stepFraction   = 4
 )
 
-// ForConnection returns the view of b for one connection, to be used in place of b
-// for everything the connection holds. A disabled budget is its own view.
-func (b *InboundBudget) ForConnection() *InboundBudget {
+// ForConnection returns the view of b for one of at most connections connections, to be used in
+// place of b for everything that connection holds. It can always hold 1/(8*connections) of the
+// pool. A disabled budget is its own view.
+func (b *InboundBudget) ForConnection(connections int) *InboundBudget {
 	if !b.enabled() {
 		return b
 	}
-	return &InboundBudget{limit: b.limit, pool: b}
+	return &InboundBudget{limit: b.limit, pool: b, share: b.limit / sharedFraction / int64(max(connections, 1))}
+}
+
+// leave returns how much of the pool a connection that holds held bytes leaves to the others.
+func (b *InboundBudget) leave(held int64) int64 {
+	if held <= b.share {
+		return 0
+	}
+	step := b.limit / stepFraction
+	return b.limit/sharedFraction + stepFactor*min(held, step/stepFactor)
 }
 
 // Utilisation gauges of an enabled budget (rmp #2201), in bytes: in_use is
@@ -119,11 +140,7 @@ func (b *InboundBudget) tryReserve(n int64) bool {
 			b.held.Add(-n)
 		}
 	}()
-	var leave int64
-	if b.held.Add(n) > connectionShare {
-		leave = b.limit / reservedFraction
-	}
-	taken = b.pool.take(n, leave)
+	taken = b.pool.take(n, b.leave(b.held.Add(n)))
 	return taken
 }
 

@@ -26,8 +26,8 @@ var (
 )
 
 // BackupDir writes a backup of the store into dir while the store is in use. dir must be
-// absent or an empty directory, on any file system of the host, outside the store, and its
-// parent must exist. The backup is a store:
+// absent or an empty directory, or a symbolic link to one, on any file system of the host,
+// outside the store, and its parent must exist. The backup is a store:
 // copy it into an empty directory and open it to restore it. It holds every commit that
 // was acknowledged before BackupDir began, and those up to BackupInfo.End.
 //

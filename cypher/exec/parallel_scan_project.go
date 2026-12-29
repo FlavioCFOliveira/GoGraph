@@ -109,17 +109,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
-// errBudgetReached is an INTERNAL sentinel a worker returns from runMorsel once
-// the fleet-wide result budget (row count or byte estimate) is exceeded. It is
-// never propagated to the caller: runWorker treats it as a clean stop, keeps
-// the rows accumulated so far, and returns them with a nil error. The operator
-// therefore emits a bounded prefix of the result set (the budget plus a bounded
-// per-worker overshoot, stated numerically in
-// [ParallelScanProject.WithResultBudget]), and the engine's Result-drain layer —
-// which sums the same estimate — produces the canonical ErrResultRowsExceeded /
-// ErrResultBytesExceeded from that bounded set, exactly as it does on the serial
-// path. This keeps the cap error's definition in one place (package cypher)
-// without exec importing it.
+// ErrScanBudget reports that a [ParallelScanProject] stopped at the budget of
+// [ParallelScanProject.WithResultBudget]: it follows the rows made until then, so that
+// no operator takes them for all there are (rmp #4136).
+var ErrScanBudget = errors.New("exec: parallel scan stopped at its budget of rows or bytes")
+
+// errBudgetReached is what a worker returns from runMorsel once the fleet-wide budget is
+// exceeded. runFeed keeps the rows made so far and records the stop in op.cut.
 var errBudgetReached = errors.New("exec: parallel scan result budget reached")
 
 // SubplanFactory builds an independent physical sub-plan that scans exactly the
@@ -228,6 +224,11 @@ type ParallelScanProject struct {
 	flushBytes  int64 // per-worker byte batch; 0 disables the byte dimension
 	sharedRows  atomic.Int64
 	sharedBytes atomic.Int64
+	cut         atomic.Bool // a worker stopped at the budget
+
+	mem      windowMemory   // of the rows in the window
+	fallback SubplanFactory // for alone; nil: a refusal of memory ends the scan
+	alone    bool           // memory was refused: no workers from now on
 
 	entered bool // true once Init registered with the governor, so Close calls gov.Leave exactly once
 	// idBuf holds the collected input that the morsels slice, taken from the
@@ -236,9 +237,13 @@ type ParallelScanProject struct {
 	joined bool // true once the workers have been joined
 }
 
-// WithResultBudget threads the engine's per-query result-memory budget into the
-// operator so the morsel workers stop accumulating once the fleet-wide total
-// exceeds maxRows or maxBytes, bounding peak memory on the parallel path (#1830).
+// WithResultBudget bounds the rows the operator makes before its first Next, without
+// [ParallelScanProject.WithStreamWindow]: beyond maxRows rows or maxBytes bytes it emits the
+// rows made until then and ends with [ErrScanBudget]. The engine does not use it, as its
+// scans stream: an operator above the leaf needs every row (rmp #4136).
+//
+// The morsel workers stop accumulating once the fleet-wide total exceeds maxRows or
+// maxBytes, which bounds the peak memory of the parallel path (#1830).
 // maxRows/maxBytes of 0 leave that dimension unbounded (the engine convention);
 // estimateRow is the engine's coarse per-row byte estimate and may be nil to
 // disable byte-budget enforcement. It returns op for chaining and must be called
@@ -384,21 +389,14 @@ func (t *budgetTally) chargeBudget(row Row) bool {
 // in fact have fitted. For them that is the safe direction, because their
 // counter is the thing that produces the error.
 //
-// It is the WRONG direction here, and adopting it would be a correctness
-// regression, not a simplification. This operator's [errBudgetReached] is
-// INTERNAL and advisory: it never reaches the caller. The canonical
-// ErrResultRowsExceeded / ErrResultBytesExceeded comes from the engine's own
-// drain layer, which counts the rows this operator actually emitted, exactly. So
-// the two counters must agree on this ordering:
+// It is the WRONG direction here. A caller that counts the rows it takes against the
+// same cap must see more than the cap:
 //
 //   - POST-charge (what this does): the shared total UNDER-estimates, workers
 //     stop slightly LATE, the operator emits a prefix strictly LARGER than the
-//     cap, and the drain's exact count therefore trips the cap error. Correct.
-//   - PRE-charge: the shared total OVER-estimates, workers stop EARLY, the
-//     operator emits FEWER rows than the cap — so the drain's exact count never
-//     reaches it, no error is produced, and the caller receives a SILENTLY
-//     TRUNCATED result reported as success. Data loss, indistinguishable from a
-//     complete answer.
+//     cap, and the caller's exact count trips the cap error.
+//   - PRE-charge: the shared total OVER-estimates, workers stop EARLY, and the
+//     operator refuses a scan that would have fitted.
 //
 // This is why chargeBudget counts rows that have already been produced and
 // flushBudget publishes them afterwards. Do not "simplify" it into a
@@ -481,6 +479,13 @@ func NewParallelScanProject(g nodeWalker, factory SubplanFactory, morselSize int
 // #2344 removed the engine's visibility-barrier reader, is what bounds the
 // workers' lifetime.
 func (op *ParallelScanProject) Init(ctx context.Context) error {
+	if op.win.active {
+		// An operator that runs its inner plan once for each outer row starts it again
+		// without a Close, and a LIMIT leaves the workers of the window waiting. The
+		// window is theirs until they end.
+		op.cancel()
+		op.wg.Wait()
+	}
 	op.ctx = ctx
 	op.trap = new(panicTrap)
 	// A re-Init drops the previous buffer rather than pooling it: workers of
@@ -503,6 +508,7 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 	op.cancel = func() {}
 	op.sharedRows.Store(0)
 	op.sharedBytes.Store(0)
+	op.cut.Store(false)
 
 	// Register with the governor BEFORE collecting the input (rmp #2125), so a
 	// concurrent leaf computing its budget during this walk already counts this
@@ -531,6 +537,10 @@ func (op *ParallelScanProject) Init(ctx context.Context) error {
 
 	// A streamed read collects no id up front: its walk feeds the workers one
 	// morsel at a time, through the bounded window (rmp #3228).
+	if op.alone {
+		op.startAlone(rm, 0)
+		return nil
+	}
 	if op.win.enabled {
 		return op.startWindowed(ctx, rm)
 	}
@@ -746,14 +756,13 @@ func (op *ParallelScanProject) runFeed(ctx context.Context, next func(context.Co
 		if sub, rb, err = op.subFor(sub, rb, morsel); err != nil {
 			return nil, err
 		}
-		out, err = op.runMorsel(ctx, sub, morsel, &tally, out, &slab)
+		out, err = op.runMorsel(ctx, sub, morsel, &tally, &morselCharge{}, out, &slab)
 		if err != nil {
 			if errors.Is(err, errBudgetReached) {
 				// Fleet-wide result budget exceeded: keep the rows produced so far
-				// and stop dequeuing further work. The emitted prefix already
-				// exceeds the budget, so the drain layer trips the canonical cap
-				// error; peak memory is bounded to what is gathered here rather
-				// than the whole result set.
+				// and stop dequeuing further work. Next emits them and then
+				// ErrScanBudget.
+				op.cut.Store(true)
 				return out, nil
 			}
 			return nil, err
@@ -772,6 +781,11 @@ func (op *ParallelScanProject) runFeed(ctx context.Context, next func(context.Co
 // otherwise a fresh one from the factory, closing sub first. It also returns the
 // new sub-plan's rebinder (nil when it has none).
 func (op *ParallelScanProject) subFor(sub Operator, rb morselRebinder, morsel []graph.NodeID) (Operator, morselRebinder, error) {
+	return op.subWith(op.factory, sub, rb, morsel)
+}
+
+// subWith is subFor with the sub-plans of factory.
+func (op *ParallelScanProject) subWith(factory SubplanFactory, sub Operator, rb morselRebinder, morsel []graph.NodeID) (Operator, morselRebinder, error) {
 	if rb != nil {
 		rb.RebindMorsel(morsel)
 		return sub, rb, nil
@@ -779,7 +793,7 @@ func (op *ParallelScanProject) subFor(sub Operator, rb morselRebinder, morsel []
 	if sub != nil {
 		_ = sub.Close()
 	}
-	built, err := op.factory(morsel)
+	built, err := factory(morsel)
 	if err != nil {
 		return nil, nil, fmt.Errorf("exec: ParallelScanProject subplan build: %w", err)
 	}
@@ -838,7 +852,7 @@ func (op *ParallelScanProject) chargeMorsel(morsel []graph.NodeID) {
 // so it needs no synchronisation. The element Values are escaping-safe
 // (fully-materialised, never a reused lazy node), so copying them into the slab
 // and sharing them is sufficient and correct.
-func (op *ParallelScanProject) runMorsel(ctx context.Context, sub Operator, morsel []graph.NodeID, tally *budgetTally, out []rowBatch, slab *[]expr.Value) ([]rowBatch, error) {
+func (op *ParallelScanProject) runMorsel(ctx context.Context, sub Operator, morsel []graph.NodeID, tally *budgetTally, charge *morselCharge, out []rowBatch, slab *[]expr.Value) ([]rowBatch, error) {
 	if err := sub.Init(ctx); err != nil {
 		return out, err
 	}
@@ -875,6 +889,9 @@ func (op *ParallelScanProject) runMorsel(ctx context.Context, sub Operator, mors
 		if tally.chargeBudget(row) && op.flushBudget(tally) {
 			return out, errBudgetReached
 		}
+		if err := charge.row(ctx, row); err != nil {
+			return out, err
+		}
 	}
 	return out, nil
 }
@@ -903,11 +920,11 @@ func (op *ParallelScanProject) runSerialPlan(ctx context.Context, count bool) (b
 // over the morsels in order on the calling goroutine and returns its rows
 // directly. The row is the sub-plan's own buffer, valid until the next call —
 // the Volcano contract every serial operator gives. The result budget charges
-// the same private tally the one worker would, and stops the stream after the
-// row that trips it, so the emitted prefix is the one-worker path's.
+// the same private tally the one worker would, and the row that trips it is the
+// last one before [ErrScanBudget].
 func (op *ParallelScanProject) nextInline(out *Row) (bool, error) {
 	if op.stopped {
-		return false, nil
+		return false, ErrScanBudget
 	}
 	if op.inlineErr != nil {
 		return false, op.inlineErr
@@ -972,6 +989,9 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 	if op.inline {
 		return op.nextInline(out)
 	}
+	if op.alone {
+		return op.nextAlone(out)
+	}
 	if op.win.active {
 		return op.nextWindowed(out)
 	}
@@ -1004,6 +1024,9 @@ func (op *ParallelScanProject) Next(out *Row) (bool, error) {
 		op.pos = 0
 	}
 	if op.bi >= len(op.batches) {
+		if op.cut.Load() {
+			return false, ErrScanBudget
+		}
 		return false, nil
 	}
 	*out = op.batches[op.bi].row(op.pos)
@@ -1128,6 +1151,7 @@ func (op *ParallelScanProject) Close() error {
 		op.cancel()
 	}
 	op.wg.Wait()
+	op.mem.close()
 	// Every worker has returned, so nothing reads the input any more.
 	op.gov.putIDBuf(op.idBuf)
 	op.idBuf = nil

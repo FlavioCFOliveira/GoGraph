@@ -100,11 +100,18 @@ func (m *listMemory) grow(n int64) error {
 	return m.local.Grow(m.held - m.local.Used())
 }
 
-// close returns what was charged.
+// reset returns what was charged, for another list.
+func (m *listMemory) reset() {
+	m.held = 0
+	m.local.Close()
+}
+
+// close returns what was charged, and ends the use of the account.
 func (m *listMemory) close() {
 	if m.done != nil {
 		m.local.Close()
 		m.done()
+		m.done = nil
 	}
 }
 

@@ -673,6 +673,26 @@ func (v *LazyNodeValue) HasLabel(label string) bool {
 	return v.res.HasNodeLabel(v.id, label)
 }
 
+// nodeLabelsResolver is the optional extension of a [NodeResolver] that tests a list of labels
+// with one read of the node.
+type nodeLabelsResolver interface {
+	// HasNodeLabels reports whether the node carries every label of labels.
+	HasNodeLabels(id uint64, labels []string) bool
+}
+
+// hasLabels reports whether the node carries every label of labels.
+func (v *LazyNodeValue) hasLabels(labels []string) bool {
+	if r, ok := v.res.(nodeLabelsResolver); ok && len(labels) > 1 {
+		return r.HasNodeLabels(v.id, labels)
+	}
+	for _, l := range labels {
+		if !v.HasLabel(l) {
+			return false
+		}
+	}
+	return true
+}
+
 // Kind implements [Value]; a lazy node is a node.
 func (v *LazyNodeValue) Kind() Kind { return KindNode }
 
@@ -751,15 +771,40 @@ func ResolveLazyNodes(v Value) Value {
 	return r
 }
 
+// NodeBuilder is [ResolveLazyNodes] for a caller that bounds what is built. A list of lazy
+// nodes is small whatever the nodes hold, and can stand for gigabytes: Hold is told each node
+// or copy of a list or map (then node is nil), with the bytes behind its slot, as it is built.
+// An error of Hold ends the work.
+//
+// NodeBuilder is NOT safe for concurrent use.
+type NodeBuilder struct {
+	Hold func(node Value, bytes int64) error
+}
+
+// Resolve returns [ResolveLazyNodes] of v, or the error of Hold.
+func (b *NodeBuilder) Resolve(v Value) (Value, error) {
+	st := evalCallState{nodes: b}
+	r, _ := resolveLazyNodes(&st, v)
+	if st.work.err != nil {
+		return nil, st.work.err
+	}
+	return r, nil
+}
+
 // resolveLazyNodes is [ResolveLazyNodes], also reporting whether it replaced
 // anything. It ends early when the context of st does or its statement may not have the
-// nodes; the caller asks st.worker().Err().
+// nodes; the caller asks st.worker().Err(). st is no interface: it is on the stack of an
+// evaluation, and would escape.
 func resolveLazyNodes(st *evalCallState, v Value) (Value, bool) {
 	switch t := v.(type) {
 	case *LazyNodeValue:
+		if st.worker().Stopped(0) {
+			return v, false
+		}
 		if nv, built := t.Materialize(); built {
-			st.holdLazy(nodeBehind(&nv, math.MaxInt64))
-			return nv, true
+			r := Value(nv)
+			st.holdLazy(r, nodeBehind(&nv, math.MaxInt64))
+			return r, true
 		}
 	case ListValue:
 		if st.worker().Stopped(len(t)) {
@@ -775,11 +820,14 @@ func resolveLazyNodes(st *evalCallState, v Value) (Value, bool) {
 				continue
 			}
 			if out == nil {
-				st.holdLazy(listBytes(len(t)))
+				st.holdLazy(nil, listBytes(len(t)))
 				out = make(ListValue, len(t))
 				copy(out, t[:i])
 			}
 			out[i] = r
+			if st.worker().Stopped(0) {
+				return v, false
+			}
 		}
 		if out != nil {
 			return out, true
@@ -795,13 +843,16 @@ func resolveLazyNodes(st *evalCallState, v Value) (Value, bool) {
 				continue
 			}
 			if out == nil {
-				st.holdLazy(mapBytes(len(t)))
+				st.holdLazy(nil, mapBytes(len(t)))
 				out = make(MapValue, len(t))
 				for k2, e2 := range t {
 					out[k2] = e2
 				}
 			}
 			out[k] = r
+			if st.worker().Stopped(0) {
+				return v, false
+			}
 		}
 		if out != nil {
 			return out, true

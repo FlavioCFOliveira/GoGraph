@@ -1771,8 +1771,8 @@ func (w *Writer) leadGroupSyncLocked() error {
 		w.durableAt.Store(flushed)
 	}
 	w.syncs.Add(1)
+	w.groupCond.Broadcast() // before the metrics backend of the host, which may not return
 	metrics.IncCounter("store.wal.SyncGroup.leader", 1)
-	w.groupCond.Broadcast()
 	return nil
 }
 

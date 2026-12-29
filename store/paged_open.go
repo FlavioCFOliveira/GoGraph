@@ -273,8 +273,9 @@ func lookAtFormat(dir string, p formatProbe) (f dirFormat, version uint16, err e
 
 // inspectSettled is [inspectFormatWith], repeated under the lock of the directory when
 // the directory shows a store that is not complete: another process may be creating it.
-// That process holds the lock, and the caller gets wal.ErrWALLocked (rmp #3993). It
-// writes nothing: without a lock file nobody holds the lock.
+// That process holds the lock, and the caller gets wal.ErrWALLocked (rmp #3993). Two of
+// these looks do not exclude each other (rmp #4140). It writes nothing: without a lock file
+// nobody holds the lock.
 func inspectSettled(dir string, p formatProbe) (f dirFormat, version uint16, err error) {
 	f, version, err = inspectFormatWith(dir, p)
 	if err != nil || f == formatEmpty || f == formatPaged || p.wal != nil {
@@ -284,7 +285,7 @@ func inspectSettled(dir string, p formatProbe) (f dirFormat, version uint16, err
 	if held, err := pathExists(wal.LockPath(walPath)); err != nil || !held {
 		return f, version, err
 	}
-	l, err := wal.LockDir(walPath)
+	l, err := wal.LockDirForReading(walPath)
 	if errors.Is(err, fs.ErrNotExist) { // a migration has moved the directory away since
 		return inspectFormatWith(dir, p)
 	}

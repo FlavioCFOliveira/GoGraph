@@ -19,6 +19,8 @@ package exec
 //   - src == dst with MinHops >= 1, directed: the closing-arc BFS (#1779);
 //   - src == dst with MinHops >= 1, undirected: the Itai–Rodeh branch-collision
 //     search (#1785), and its multi-predecessor form for allShortestPaths;
+//   - conditions that are all on single nodes or relationships: the searches above, over the
+//     nodes and relationships they admit (rmp #3315, #4137);
 //   - a fused whole-path predicate: the exhaustive enumeration of
 //     relationship-unique paths in non-decreasing length.
 //
@@ -286,6 +288,29 @@ func (s *pagedPathSearch) admitArc(node uint64, arc pagedArc) (bool, error) {
 		}
 	}
 	return s.admitNode(arc.nbr)
+}
+
+// nextArc returns the next relationship of the traversal that [pagedTraversal.start] began at u;
+// ok is false after the last one. With admit set, the relationships and far nodes that the element
+// predicates do not admit are passed over, so a search that reads its arcs here runs over the
+// admitted subgraph.
+func (s *pagedPathSearch) nextArc(u uint64, admit bool) (arc pagedArc, ok bool, err error) {
+	for {
+		arc, ok = s.t.next()
+		if !ok {
+			return pagedArc{}, false, s.t.err()
+		}
+		if admit {
+			in, err := s.admitArc(u, arc)
+			if err != nil {
+				return pagedArc{}, false, err
+			}
+			if !in {
+				continue
+			}
+		}
+		return arc, true, nil
+	}
 }
 
 // ── path lists ─────────────────────────────────────────────────────────────
@@ -590,12 +615,39 @@ func (s *pagedPathSearch) treeExpand(u, dst uint64) (bool, error) {
 	return false, s.t.err()
 }
 
+// cycle answers the row (src, src): the path without a relationship when the bounds allow it, else
+// a shortest cycle through src. With admit set, only the arcs and nodes the element predicates
+// admit are crossed; the caller has admitted src. Every search below is exact on any graph, so it is
+// exact on the admitted subgraph (see shortest_path_elem.go, "Cycles").
+func (s *pagedPathSearch) cycle(src uint64, admit bool) (expr.Value, bool, error) {
+	switch {
+	case s.minHops == 0:
+		return expr.ListValue{expr.IntegerValue(int64(src))}, true, nil
+	case s.undirected:
+		return s.cycleBranch(src, admit)
+	default:
+		return s.cycleDirected(src, admit)
+	}
+}
+
+// allCycles is [pagedPathSearch.cycle] for allShortestPaths: every shortest one.
+func (s *pagedPathSearch) allCycles(src uint64, admit bool) ([]expr.ListValue, error) {
+	switch {
+	case s.minHops == 0:
+		return []expr.ListValue{{expr.IntegerValue(int64(src))}}, nil
+	case s.undirected:
+		return s.allCycleBranch(src, admit)
+	default:
+		return s.allCycleDirected(src, admit)
+	}
+}
+
 // ── shortestPath: directed cycle ────────────────────────────────────────────
 
 // cycleDirected is the directed shortest-cycle search through src (#1779): the
 // shortest src → m prefix followed by the first closing arc m → src that the
 // prefix does not already cross.
-func (s *pagedPathSearch) cycleDirected(src uint64) (expr.Value, bool, error) {
+func (s *pagedPathSearch) cycleDirected(src uint64, admit bool) (expr.Value, bool, error) {
 	if s.pred == nil {
 		s.pred = make(map[uint64]pagedPred)
 	}
@@ -612,7 +664,7 @@ func (s *pagedPathSearch) cycleDirected(src uint64) (expr.Value, bool, error) {
 		}
 		s.next = s.next[:0]
 		for _, u := range s.frontier {
-			closing, found, err := s.cycleDirectedNode(src, u)
+			closing, found, err := s.cycleDirectedNode(src, u, admit)
 			if err != nil {
 				return nil, false, err
 			}
@@ -635,12 +687,12 @@ func (s *pagedPathSearch) cycleDirected(src uint64) (expr.Value, bool, error) {
 
 // cycleDirectedNode expands u for [pagedPathSearch.cycleDirected]; it returns
 // the closing arc back to src when u carries one the prefix does not cross.
-func (s *pagedPathSearch) cycleDirectedNode(src, u uint64) (pagedArc, bool, error) {
+func (s *pagedPathSearch) cycleDirectedNode(src, u uint64, admit bool) (pagedArc, bool, error) {
 	s.t.start(u, s.dir)
 	for {
-		arc, ok := s.t.next()
-		if !ok {
-			break
+		arc, ok, err := s.nextArc(u, admit)
+		if err != nil || !ok {
+			return pagedArc{}, false, err
 		}
 		if arc.nbr == src {
 			if !s.prefixHas(src, u, arc.rel) {
@@ -659,7 +711,6 @@ func (s *pagedPathSearch) cycleDirectedNode(src, u uint64) (pagedArc, bool, erro
 			return pagedArc{}, false, err
 		}
 	}
-	return pagedArc{}, false, s.t.err()
 }
 
 // prefixHas reports whether the shortest src → node prefix crosses rel.
@@ -678,7 +729,7 @@ func (s *pagedPathSearch) prefixHas(src, node, rel uint64) bool {
 
 // cycleBranch is the undirected shortest-cycle search through src (#1785); see
 // [ShortestPath.bfsShortestCycleBranch] for the argument.
-func (s *pagedPathSearch) cycleBranch(src uint64) (expr.Value, bool, error) {
+func (s *pagedPathSearch) cycleBranch(src uint64, admit bool) (expr.Value, bool, error) {
 	if s.branches == nil {
 		s.branches = make(map[uint64]pagedBranchNode)
 	}
@@ -702,7 +753,10 @@ func (s *pagedPathSearch) cycleBranch(src uint64) (expr.Value, bool, error) {
 	s.next = s.next[:0]
 	s.t.start(src, s.dir)
 	for {
-		arc, ok := s.t.next()
+		arc, ok, err := s.nextArc(src, admit)
+		if err != nil {
+			return nil, false, err
+		}
 		if !ok {
 			break
 		}
@@ -727,9 +781,6 @@ func (s *pagedPathSearch) cycleBranch(src uint64) (expr.Value, bool, error) {
 			return nil, false, err
 		}
 	}
-	if err := s.t.err(); err != nil {
-		return nil, false, err
-	}
 	s.swapLevels()
 
 	for level := 1; len(s.frontier) > 0; level++ {
@@ -744,7 +795,10 @@ func (s *pagedPathSearch) cycleBranch(src uint64) (expr.Value, bool, error) {
 			un := s.branches[u]
 			s.t.start(u, s.dir)
 			for {
-				arc, ok := s.t.next()
+				arc, ok, err := s.nextArc(u, admit)
+				if err != nil {
+					return nil, false, err
+				}
 				if !ok {
 					break
 				}
@@ -770,9 +824,6 @@ func (s *pagedPathSearch) cycleBranch(src uint64) (expr.Value, bool, error) {
 						found, bestLen, wU, wV, wArc, selfLoop, parallel = true, l, u, arc.nbr, arc, false, false
 					}
 				}
-			}
-			if err := s.t.err(); err != nil {
-				return nil, false, err
 			}
 		}
 		if found && 2*(level+1) > bestLen {
@@ -1158,7 +1209,7 @@ func (s *pagedPathSearch) hopsHas(rel uint64) bool {
 // allCycleDirected enumerates every shortest directed cycle through src
 // (#1779): all closing arcs m → src found at the minimum closing level, each
 // with every shortest src → m prefix.
-func (s *pagedPathSearch) allCycleDirected(src uint64) ([]expr.ListValue, error) {
+func (s *pagedPathSearch) allCycleDirected(src uint64, admit bool) ([]expr.ListValue, error) {
 	s.resetLevels()
 	if err := s.seed(src); err != nil {
 		return nil, err
@@ -1176,7 +1227,10 @@ func (s *pagedPathSearch) allCycleDirected(src uint64) ([]expr.ListValue, error)
 		for _, u := range s.frontier {
 			s.t.start(u, s.dir)
 			for {
-				arc, ok := s.t.next()
+				arc, ok, err := s.nextArc(u, admit)
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					break
 				}
@@ -1208,9 +1262,6 @@ func (s *pagedPathSearch) allCycleDirected(src uint64) ([]expr.ListValue, error)
 				if err := s.linkPred(arc.nbr, n, pagedPred{parent: u, rel: arc.rel, in: arc.in}); err != nil {
 					return nil, err
 				}
-			}
-			if err := s.t.err(); err != nil {
-				return nil, err
 			}
 		}
 		s.swapLevels()
@@ -1262,8 +1313,8 @@ type pagedWitness struct {
 // allCycleBranch enumerates every shortest undirected relationship-unique cycle
 // through src (#1785); see [AllShortestPaths.bfsAllShortestCycleBranch] for the
 // argument. Its structures are per search and reserved as they grow.
-func (s *pagedPathSearch) allCycleBranch(src uint64) ([]expr.ListValue, error) {
-	c, err := newPagedCycleSearch(s, src)
+func (s *pagedPathSearch) allCycleBranch(src uint64, admit bool) ([]expr.ListValue, error) {
+	c, err := newPagedCycleSearch(s, src, admit)
 	if err != nil {
 		return nil, err
 	}
@@ -1303,6 +1354,7 @@ func (s *pagedPathSearch) allCycleBranch(src uint64) ([]expr.ListValue, error) {
 type pagedCycleSearch struct {
 	s         *pagedPathSearch
 	src       uint64
+	admit     bool // cross only what the element predicates admit
 	dist      map[uint64]int
 	apreds    map[uint64][]pagedArmPred
 	tags      map[uint64]map[uint64]struct{}
@@ -1321,13 +1373,14 @@ type pagedCycleSearch struct {
 
 // newPagedCycleSearch returns the state of one search from src, its initial
 // maps reserved.
-func newPagedCycleSearch(s *pagedPathSearch, src uint64) (*pagedCycleSearch, error) {
+func newPagedCycleSearch(s *pagedPathSearch, src uint64, admit bool) (*pagedCycleSearch, error) {
 	if err := s.t.reserve(2*pagedMapEntryBytes(16) + pagedMapEntryBytes(8)); err != nil {
 		return nil, err
 	}
 	return &pagedCycleSearch{
 		s:        s,
 		src:      src,
+		admit:    admit,
 		dist:     map[uint64]int{src: 0},
 		apreds:   map[uint64][]pagedArmPred{},
 		tags:     map[uint64]map[uint64]struct{}{},
@@ -1387,9 +1440,9 @@ func (c *pagedCycleSearch) seed() error {
 	s.next = s.next[:0]
 	s.t.start(c.src, s.dir)
 	for {
-		arc, ok := s.t.next()
-		if !ok {
-			break
+		arc, ok, err := s.nextArc(c.src, c.admit)
+		if err != nil || !ok {
+			return err
 		}
 		if arc.nbr == c.src {
 			if err := s.t.reserve(pagedArcBytes); err != nil {
@@ -1419,7 +1472,6 @@ func (c *pagedCycleSearch) seed() error {
 			return err
 		}
 	}
-	return s.t.err()
 }
 
 // expandLevel expands every frontier node at level: it discovers the nodes of
@@ -1430,16 +1482,16 @@ func (c *pagedCycleSearch) expandLevel(level int) error {
 	for _, u := range s.frontier {
 		s.t.start(u, s.dir)
 		for {
-			arc, ok := s.t.next()
+			arc, ok, err := s.nextArc(u, c.admit)
+			if err != nil {
+				return err
+			}
 			if !ok {
 				break
 			}
 			if err := c.visit(u, arc, level); err != nil {
 				return err
 			}
-		}
-		if err := s.t.err(); err != nil {
-			return err
 		}
 	}
 	return nil
@@ -1801,17 +1853,10 @@ func (op *PagedShortestPath) search(row Row) (expr.Value, bool, error) {
 
 // plain is the search without a predicate.
 func (op *PagedShortestPath) plain(src, dst uint64) (expr.Value, bool, error) {
-	s := &op.s
 	if src != dst {
-		return s.pair(src, dst)
+		return op.s.pair(src, dst)
 	}
-	if s.minHops == 0 {
-		return expr.ListValue{expr.IntegerValue(int64(src))}, true, nil
-	}
-	if s.undirected {
-		return s.cycleBranch(src)
-	}
-	return s.cycleDirected(src)
+	return op.s.cycle(src, false)
 }
 
 // pruned is the search with per-element predicates; see
@@ -1825,7 +1870,7 @@ func (op *PagedShortestPath) pruned(src, dst uint64, row Row) (expr.Value, bool,
 		found bool
 		err   error
 	)
-	if f.rest == nil && src != dst && s.minHops <= 1 {
+	if f.rest == nil && s.minHops <= 1 {
 		var okSrc, okDst bool
 		if okSrc, err = s.admitNode(src); err == nil && okSrc {
 			okDst, err = s.admitNode(dst)
@@ -1833,7 +1878,11 @@ func (op *PagedShortestPath) pruned(src, dst uint64, row Row) (expr.Value, bool,
 		if err != nil {
 			return nil, false, err
 		}
-		if okSrc && okDst {
+		switch {
+		case !okSrc || !okDst:
+		case src == dst:
+			path, found, err = s.cycle(src, true)
+		default:
 			path, found, err = s.admittedPair(src, dst)
 		}
 	} else {
@@ -2005,12 +2054,8 @@ func (op *PagedAllShortestPaths) search(row Row) ([]expr.ListValue, error) {
 		return s.exhaustive(src, dst, row, nil, s.pathPred, true)
 	case src != dst:
 		return s.allPair(src, dst, false)
-	case s.minHops == 0:
-		return []expr.ListValue{{expr.IntegerValue(int64(src))}}, nil
-	case s.undirected:
-		return s.allCycleBranch(src)
 	default:
-		return s.allCycleDirected(src)
+		return s.allCycles(src, false)
 	}
 }
 
@@ -2024,7 +2069,7 @@ func (op *PagedAllShortestPaths) pruned(src, dst uint64, row Row) ([]expr.ListVa
 		paths []expr.ListValue
 		err   error
 	)
-	if f.rest == nil && src != dst && s.minHops <= 1 {
+	if f.rest == nil && s.minHops <= 1 {
 		var okSrc, okDst bool
 		if okSrc, err = s.admitNode(src); err == nil && okSrc {
 			okDst, err = s.admitNode(dst)
@@ -2032,7 +2077,11 @@ func (op *PagedAllShortestPaths) pruned(src, dst uint64, row Row) ([]expr.ListVa
 		if err != nil {
 			return nil, err
 		}
-		if okSrc && okDst {
+		switch {
+		case !okSrc || !okDst:
+		case src == dst:
+			paths, err = s.allCycles(src, true)
+		default:
 			paths, err = s.allPair(src, dst, true)
 		}
 	} else {

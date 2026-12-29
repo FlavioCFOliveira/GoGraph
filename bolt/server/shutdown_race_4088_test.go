@@ -15,8 +15,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
-	cmetrics "github.com/FlavioCFOliveira/GoGraph/metrics"
 )
 
 // pipeListener is a listener without ports: Accept returns what the test sends to conns.
@@ -305,7 +305,8 @@ func (b *panickyBackend) SetGauge(string, float64) {
 func (*panickyBackend) ObserveLatency(string, time.Duration) {}
 
 // TestAcceptLoopPanic: a panic of the metrics backend in the accept loop closes the connection
-// it was about, and the next one is served (rmp #4097). Serve does not wait for the handler of a
+// it was about, and the next one is served (rmp #4097). The backend is set below the guard of
+// metrics.SetBackend, which contains such a panic (rmp #4147). Serve does not wait for the handler of a
 // connection that never got one, and the store is closed.
 func TestAcceptLoopPanic(t *testing.T) {
 	testfw.Begin(t)

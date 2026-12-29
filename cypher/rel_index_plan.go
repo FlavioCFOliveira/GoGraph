@@ -18,16 +18,14 @@ package cypher
 //
 // Declined (the plan is built exactly as before): an undirected hop, a
 // variable-length or Expand(Into) hop, a named path, sibling relationship
-// variables, more than one type, a leaf that is not the plan's first, an index
-// with unresolved instances (relprop.Index.Unresolved), a range wider than
-// [rangeSeekMaxSelectivity] of the indexed instances, and every write-path
-// build (only the read path sets buildOpts.relIndexSeekEnabled, so no pending
+// variables, more than one type, a leaf that is not the plan's first, a range
+// wider than [rangeSeekMaxSelectivity] of the relationships of the type, and
+// every write-path build (only the read path sets buildOpts.relIndexSeekEnabled, so no pending
 // delta of an open transaction can make the index stale under a seek).
 
 import (
 	"context"
 	"fmt"
-	"math"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -35,21 +33,17 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/procs"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 )
 
 // relSeekPlan is the access path chosen for one hop.
 type relSeekPlan struct {
-	idx   *relprop.Index
-	fetch func() []exec.RelIndexHit
-	// fetchCtx replaces fetch on the paged engine (sprint 382 task 3455): the
-	// instances the paged relationship indexes name at the reader's snapshot,
-	// every candidate rechecked (D9a), or the read failure.
-	fetchCtx func(context.Context) ([]exec.RelIndexHit, error)
-	detail   string
-	shape    int // relSeekEq, relSeekRange or relScanType
+	// fetch returns the instances the store's relationship indexes name at the
+	// reader's snapshot, every candidate rechecked (D9a), or the read failure.
+	fetch  func(context.Context) ([]exec.RelIndexHit, error)
+	detail string
+	shape  int // relSeekEq, relSeekRange or relScanType
 }
 
 // relIndexSeekBuildCount counts the relationship index access paths built; a
@@ -130,10 +124,9 @@ func matchRelIndexSite(sel *ir.Selection, bopts *buildOpts) (relIndexSite, bool)
 }
 
 // planRelIndexSite chooses the access path for site under the #2166 guards (the
-// read-path switch, the planner hints, unresolved instances, the selectivity
-// gate), or reports false.
+// read-path switch, the planner hints, the selectivity gate), or reports false.
 func planRelIndexSite(site relIndexSite, idxMgr *index.Manager, params map[string]expr.Value, bopts *buildOpts) (relSeekPlan, int, bool) {
-	if bopts == nil || !bopts.relIndexSeekEnabled || idxMgr == nil {
+	if bopts == nil || !bopts.relIndexSeekEnabled || idxMgr == nil || bopts.idxSnap.paged == nil {
 		return relSeekPlan{}, -1, false
 	}
 	ex := site.ex
@@ -203,29 +196,15 @@ func tryBuildRelIndexChild(
 		// stored-direction column): the fallback IS the plain plan.
 		return withInnerFilters(fallback, site.inner, schema, lw, params, reg, bopts), true, nil
 	}
+	// The leaf label is checked per instance at the reader's snapshot (task 3455).
 	cfg := exec.RelIndexScanConfig{
-		Fallback: fallback,
-		Fetch:    plan.fetch,
-		Detail:   plan.detail,
-		Incoming: ex.Direction == ir.DirectionIncoming,
+		Fallback:     fallback,
+		FetchContext: plan.fetch,
+		Detail:       plan.detail,
+		Incoming:     ex.Direction == ir.DirectionIncoming,
 	}
-	if plan.fetchCtx != nil {
-		// Paged engine (task 3455): no snapshot proof and no fallback run; the
-		// leaf label is checked per instance at the reader's snapshot.
-		cfg.Proof, cfg.Fetch, cfg.FetchContext = nil, nil, plan.fetchCtx
-		if site.leafLabel != "" {
-			cfg.Admit = pagedRelAdmit(bopts.idxSnap.paged, site.leafLabel)
-		}
-	} else if site.leafLabel != "" {
-		bitmap := labelBitmapOf(lw.g, site.leafLabel)
-		var admit func(graph.NodeID) bool
-		cfg.Admit = func(a graph.NodeID) bool {
-			if admit == nil {
-				bm := bitmap()
-				admit = func(id graph.NodeID) bool { return bm != nil && bm.Contains(uint64(id)) }
-			}
-			return admit(a)
-		}
+	if site.leafLabel != "" {
+		cfg.Admit = pagedRelAdmit(bopts.idxSnap.paged, site.leafLabel)
 	}
 	relIndexSeekBuildCount.Add(1)
 	bopts.hints.claim(relHintIdx)
@@ -257,10 +236,10 @@ func withInnerFilters(op exec.Operator, inner []*ir.Selection, schema map[string
 // relVar: a property index covering a comparison of relVar in sel, else a
 // LOOKUP index for an unlabelled leaf.
 //
-// ps, non-nil on the paged engine, makes the chosen plan fetch through the paged
-// relationship indexes; the catalogue (idxMgr) still decides which index exists.
+// The catalogue (idxMgr) decides which index exists; the chosen plan fetches from
+// the store through ps.
 func chooseRelSeek(ctx context.Context, ps exec.PagedSource, idxMgr *index.Manager, relVar, relType, leafLabel string, sel *ir.Selection, params map[string]expr.Value, hint *planHint) (relSeekPlan, bool) {
-	var lookup *relprop.Index
+	lookup := false
 	scanHint := hint != nil && hint.kind == hintScan
 	indexHint := hint != nil && hint.kind == hintIndex
 	for _, name := range idxMgr.ListIndexes() {
@@ -269,103 +248,36 @@ func chooseRelSeek(ctx context.Context, ps exec.PagedSource, idxMgr *index.Manag
 			continue
 		}
 		idx, ok := sub.(*relprop.Index)
-		// Every paged relationship has an id, so nothing is unresolved there
-		// (NOTE 4706).
-		if !ok || (ps == nil && idx.Unresolved() != 0) {
+		if !ok {
 			continue
 		}
 		if idx.IndexKind() == relprop.KindLookup {
-			lookup = idx
+			lookup = true
 			continue
 		}
 		t, prop := idx.BoundRelationship()
 		if t != relType || scanHint || (indexHint && prop != hint.prop) {
 			continue
 		}
-		if ps != nil {
-			if p, ok := pagedRelPropertySeek(ctx, ps, idx, name, relVar, relType, prop, sel, params, indexHint); ok {
-				return p, true
-			}
-			continue
-		}
-		if p, ok := relPropertySeek(idx, name, relVar, prop, sel, params, indexHint); ok {
+		if p, ok := pagedRelPropertySeek(ctx, ps, idx, name, relVar, relType, prop, sel, params, indexHint); ok {
 			return p, true
 		}
 	}
 	if indexHint {
 		return relSeekPlan{}, false
 	}
-	if lookup != nil && (leafLabel == "" || scanHint) {
-		if ps != nil {
-			return relSeekPlan{
-				idx:      lookup,
-				shape:    relScanType,
-				detail:   fmt.Sprintf("%s:%s", relVar, relType),
-				fetchCtx: pagedRelTypeFetch(ps, relType),
-			}, true
-		}
+	if lookup && (leafLabel == "" || scanHint) {
 		return relSeekPlan{
-			idx:    lookup,
 			shape:  relScanType,
 			detail: fmt.Sprintf("%s:%s", relVar, relType),
-			fetch:  func() []exec.RelIndexHit { return toRelHits(lookup.SeekType(relType, nil)) },
+			fetch:  pagedRelTypeFetch(ps, relType),
 		}, true
 	}
 	return relSeekPlan{}, false
 }
 
-// relPropertySeek builds the seek of idx (named name, bound to prop) for the
-// comparisons of relVar.prop in sel, if any.
-func relPropertySeek(idx *relprop.Index, name, relVar, prop string, sel *ir.Selection, params map[string]expr.Value, hinted bool) (relSeekPlan, bool) {
-	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
-	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
-		lo, hi := math.Inf(-1), math.Inf(1)
-		if np.lo != nil {
-			lo = np.lo.value
-		}
-		if np.hi != nil {
-			hi = np.hi.value
-		}
-		if lo == hi {
-			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
-				fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekNumber(lo, nil)) }}, true
-		}
-		if idx.IndexKind() != relprop.KindBTree || (!hinted && !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
-			return idx.CountNumberRange(lo, hi, budget)
-		})) {
-			return relSeekPlan{}, false
-		}
-		return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
-			fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekNumberRange(lo, hi, nil)) }}, true
-	}
-	sp, ok := extractStringRangePred(sel.PredicateExpr, relVar, params, false)
-	if !ok || sp.propKey != prop {
-		return relSeekPlan{}, false
-	}
-	lo, hasLo := relStringBound(sp.lo)
-	hi, hasHi := relStringBound(sp.hi)
-	if (sp.lo != nil && !hasLo) || (sp.hi != nil && !hasHi) {
-		return relSeekPlan{}, false
-	}
-	if hasLo && hasHi && lo == hi {
-		return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
-			fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekString(lo, nil)) }}, true
-	}
-	if idx.IndexKind() != relprop.KindBTree {
-		return relSeekPlan{}, false
-	}
-	open := !hasHi
-	if !hinted && !relRangeSelective(idx, func(budget uint64) (uint64, bool) {
-		return idx.CountStringRange(lo, hi, open, budget)
-	}) {
-		return relSeekPlan{}, false
-	}
-	return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
-		fetch: func() []exec.RelIndexHit { return toRelHits(idx.SeekStringRange(lo, hi, open, nil)) }}, true
-}
-
-// pagedRelPropertySeek is [relPropertySeek] on the paged engine: the same plan
-// shapes and gates, served by the paged relationship property index on
+// pagedRelPropertySeek builds the seek of idx (named name) for the comparisons of
+// relVar.prop in sel, if any, served by the store's relationship property index on
 // (relType, prop) with exact openCypher equality and exact open or closed
 // range ends (NOTE 4706); the range selectivity gate reads the durable E(type)
 // counter and the index's budgeted CountRange ([pagedRelRangeSelective]).
@@ -373,15 +285,15 @@ func pagedRelPropertySeek(ctx context.Context, ps exec.PagedSource, idx *relprop
 	detail := fmt.Sprintf("%s(%s) %s", name, prop, relVar)
 	if np, ok := extractNumericRangePred(sel.PredicateExpr, relVar, params); ok && np.propKey == prop {
 		if np.lo != nil && np.hi != nil && np.lo.sameExact(np.hi) {
-			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
-				fetchCtx: pagedRelEqFetch(ps, relType, prop, np.lo.prop())}, true
+			return relSeekPlan{shape: relSeekEq, detail: detail,
+				fetch: pagedRelEqFetch(ps, relType, prop, np.lo.prop())}, true
 		}
 		lo, hi := pagedNumericBound(np.lo), pagedNumericBound(np.hi)
 		if idx.IndexKind() != relprop.KindBTree || (!hinted && !pagedRelRangeSelective(ctx, ps, relType, prop, lo, hi)) {
 			return relSeekPlan{}, false
 		}
-		return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
-			fetchCtx: pagedRelRangeFetch(ps, relType, prop, lo, hi)}, true
+		return relSeekPlan{shape: relSeekRange, detail: detail,
+			fetch: pagedRelRangeFetch(ps, relType, prop, lo, hi)}, true
 	}
 	sp, ok := extractStringRangePred(sel.PredicateExpr, relVar, params, false)
 	if !ok || sp.propKey != prop {
@@ -396,44 +308,13 @@ func pagedRelPropertySeek(ctx context.Context, ps exec.PagedSource, idx *relprop
 		los, _ := lo.Value.String()
 		his, _ := hi.Value.String()
 		if los == his {
-			return relSeekPlan{idx: idx, shape: relSeekEq, detail: detail,
-				fetchCtx: pagedRelEqFetch(ps, relType, prop, lo.Value)}, true
+			return relSeekPlan{shape: relSeekEq, detail: detail,
+				fetch: pagedRelEqFetch(ps, relType, prop, lo.Value)}, true
 		}
 	}
 	if idx.IndexKind() != relprop.KindBTree || (!hinted && !pagedRelRangeSelective(ctx, ps, relType, prop, lo, hi)) {
 		return relSeekPlan{}, false
 	}
-	return relSeekPlan{idx: idx, shape: relSeekRange, detail: detail,
-		fetchCtx: pagedRelRangeFetch(ps, relType, prop, lo, hi)}, true
-}
-
-// relStringBound returns a string range bound's value; ok is false for a bound
-// that is not a string (the comparison is then left to the residual).
-func relStringBound(b *exec.RangeBound) (string, bool) {
-	if b == nil {
-		return "", false
-	}
-	s, ok := b.Value.(expr.StringValue)
-	return string(s), ok
-}
-
-// relRangeSelective applies the node range seek's gate to the indexed
-// instances: an exact in-range count within [rangeSeekMaxSelectivity] of the
-// index, over an index of at least [rangeSeekMinLabelPopulation] entries.
-func relRangeSelective(idx *relprop.Index, count func(budget uint64) (uint64, bool)) bool {
-	n := idx.Count()
-	if n < rangeSeekMinLabelPopulation {
-		return false
-	}
-	budget := uint64(float64(n) * rangeSeekMaxSelectivity)
-	_, exact := count(budget)
-	return exact
-}
-
-func toRelHits(hs []relprop.Hit) []exec.RelIndexHit {
-	out := make([]exec.RelIndexHit, len(hs))
-	for i, h := range hs {
-		out[i] = exec.RelIndexHit{Handle: h.Handle, Start: h.Start, End: h.End}
-	}
-	return out
+	return relSeekPlan{shape: relSeekRange, detail: detail,
+		fetch: pagedRelRangeFetch(ps, relType, prop, lo, hi)}, true
 }

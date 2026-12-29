@@ -52,6 +52,18 @@ func FailureCode(err error) string {
 		return "Neo.ClientError.Transaction.ForbiddenDueToTransactionType"
 	}
 
+	// The writes are stored, or may be: no driver may repeat them, whatever the error
+	// wraps, a transient one included (rmp #4147). Both codes are DatabaseErrors of the
+	// same Status.java (Neo4j 5.26.0): Statement.ExecutionFailed, and
+	// Transaction.TransactionCommitFailed, "The database was unable to commit the
+	// transaction."
+	if errors.Is(err, cypher.ErrCommitted) {
+		return codeStored
+	}
+	if errors.Is(err, cypher.ErrCommitUnknown) {
+		return "Neo.DatabaseError.Transaction.TransactionCommitFailed"
+	}
+
 	// Context errors first — they wrap common sentinel values.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "Neo.ClientError.Transaction.TransactionTimedOut"
@@ -331,7 +343,7 @@ func FailureCode(err error) string {
 	// enum General: MemoryPoolOutOfMemoryError, TransientError, "The memory pool
 	// limit was exceeded. The corresponding setting can be found in the error
 	// message"). Insight only: Neo4j is GPLv3 and no code is taken.
-	if errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded) {
+	if isMemoryPoolErr(err) {
 		return "Neo.TransientError.General.MemoryPoolOutOfMemoryError"
 	}
 	// One statement over its own memory bound ([cypher.ErrStatementMemoryExceeded],
@@ -620,6 +632,18 @@ func isClientFaultErr(err error) bool {
 	code := FailureCode(err)
 	return strings.HasPrefix(code, "Neo.ClientError.") &&
 		!strings.HasPrefix(code, "Neo.ClientError.Security.")
+}
+
+// isAuthRefusal reports whether err refuses the credentials, and is not a fault of the
+// [AuthHandler].
+func isAuthRefusal(err error) bool {
+	return errors.Is(err, ErrAuthFailed) || errors.Is(err, ErrSchemeUnknown)
+}
+
+// isMemoryPoolErr reports whether the memory that all statements share did not suffice: the
+// statement pool, or the engine-wide ceiling of result bytes.
+func isMemoryPoolErr(err error) bool {
+	return errors.Is(err, cypher.ErrMemoryPoolExhausted) || errors.Is(err, cypher.ErrGlobalMemoryExceeded)
 }
 
 // isResourceLimitErr reports whether err is one of the engine's per-query

@@ -74,6 +74,10 @@ type ColumnarProject struct {
 	chunkChild ChunkProducer
 	*Project
 	scratch      *Chunk // reused source-batch buffer for the chunk-input path
+	scratchPos   int    // the next row of scratch to project
+	scratchLen   int
+	scratchErr   error // that ended the fill of scratch; nil when there was none
+	scratchLast  bool  // scratch holds the last rows of the child
 	fillers      []ColumnFiller
 	chunkFillers []ChunkColumnFiller
 
@@ -93,6 +97,7 @@ type ColumnarProject struct {
 // engagement counter (rmp #2123).
 func (op *ColumnarProject) Init(ctx context.Context) error {
 	op.engaged = false
+	op.scratchPos, op.scratchLen, op.scratchErr, op.scratchLast = 0, 0, nil, false
 	return op.Project.Init(ctx)
 }
 
@@ -228,8 +233,9 @@ func (op *ColumnarProject) NewOutputChunk(capacity int) *Chunk {
 // column-major row into dst via the [ColumnFiller] extractors, returning the
 // number of complete rows appended (0 at end-of-stream). dst is the caller-owned
 // sink chunk, filled incrementally across calls; box-at-sink happens later at the
-// API boundary. It honours context cancellation before pulling each row. It
-// implements [ChunkProducer].
+// API boundary. It honours context cancellation before pulling each row. It ends
+// early, and marks dst ([Chunk.TakePartial]), once the strings and boxed values it
+// read take [fillPayload]. It implements [ChunkProducer].
 //
 // On a filler error the partially-appended row is left in dst but is not counted
 // in the returned n; the caller (the result-materialisation drain) records the
@@ -239,6 +245,8 @@ func (op *ColumnarProject) FillChunk(dst *Chunk, maxRows int) (int, error) {
 		op.engaged = true
 		metrics.IncCounter(metricColumnarProjectEngage, 1)
 	}
+	dst.partial = false
+	var payload int64
 	if op.chunkFillers != nil {
 		return op.fillChunkFromChunk(dst, maxRows)
 	}
@@ -272,41 +280,59 @@ func (op *ColumnarProject) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			return n, bErr
 		}
 		n++
+		if payload += dst.payload(dst.Len() - 1); payload >= fillPayload {
+			dst.partial = true
+			break
+		}
 	}
 	return n, nil
 }
 
-// fillChunkFromChunk is the chunk-input path (#1704 P3, #2045): it pulls up to
-// maxRows source rows from the [ChunkProducer] child column-major and projects each
-// through the [ChunkColumnFiller] extractors — which read the raw int64 NodeID
-// column unboxed (WithChunkInput) or copy an already-materialised scalar cell
-// unboxed (WithScalarChunkInput). Projection is 1:1 (never drops a row — it may
-// select/reorder columns but emits one output row per source row), so one child
-// pull per call suffices and no cross-call cursor is needed: a short child return
-// (n < maxRows) is end-of-stream, which the drain relies on. The source batch
-// buffer (op.scratch) is reused across calls and Reset before each pull. On a
-// filler error the partially-appended row is not counted in the returned n,
-// mirroring the row-input path so the ragged tail is never observed.
+// fillChunkFromChunk is the chunk-input path (#1704 P3, #2045): it pulls source rows
+// from the [ChunkProducer] child column-major and projects each through the
+// [ChunkColumnFiller] extractors — which read the raw int64 NodeID column unboxed
+// (WithChunkInput) or copy an already-materialised scalar cell unboxed
+// (WithScalarChunkInput). Projection is 1:1 (it may select/reorder columns but emits
+// one output row per source row). The source batch (op.scratch) is reused across calls;
+// a call that ends early for the size of the values leaves the rest of it to the next.
+// Fewer than maxRows rows without the mark of [Chunk.TakePartial] are the end of the
+// stream, which the drain relies on. On a filler error the partially-appended row is not
+// counted in the returned n, mirroring the row-input path so the ragged tail is never
+// observed.
 func (op *ColumnarProject) fillChunkFromChunk(dst *Chunk, maxRows int) (int, error) {
 	if maxRows <= 0 {
 		return 0, nil
 	}
-	if op.scratch == nil {
-		op.scratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
+	if op.scratchPos == op.scratchLen {
+		if op.scratch == nil {
+			op.scratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
+		}
+		op.scratch.Reset()
+		op.scratchPos = 0
+		op.scratchLen, op.scratchErr = op.chunkChild.FillChunk(op.scratch, maxRows)
+		op.scratchLast = !op.scratch.TakePartial() && op.scratchLen < maxRows
 	}
-	op.scratch.Reset()
-	n, err := op.chunkChild.FillChunk(op.scratch, maxRows)
-	for row := 0; row < n; row++ {
+	n := 0
+	var payload int64
+	for n < maxRows && op.scratchPos < op.scratchLen && payload < fillPayload {
 		for col, fill := range op.chunkFillers {
-			if fErr := fill(op.scratch, row, dst, col); fErr != nil {
-				return row, fmt.Errorf("exec: ColumnarProject column %d: %w", col, fErr)
+			if fErr := fill(op.scratch, op.scratchPos, dst, col); fErr != nil {
+				return n, fmt.Errorf("exec: ColumnarProject column %d: %w", col, fErr)
 			}
 		}
 		if bErr := op.chargeChunkRow(dst); bErr != nil {
-			return row, bErr
+			return n, bErr
 		}
+		op.scratchPos++
+		n++
+		payload += dst.payload(dst.Len() - 1)
 	}
-	return n, err
+	if op.scratchPos < op.scratchLen {
+		dst.partial = true
+		return n, nil
+	}
+	dst.partial = !op.scratchLast && op.scratchErr == nil
+	return n, op.scratchErr
 }
 
 // Close returns the chunk-input source batch to the node-scan chunk pool and
@@ -319,5 +345,6 @@ func (op *ColumnarProject) fillChunkFromChunk(dst *Chunk, maxRows int) (int, err
 func (op *ColumnarProject) Close() error {
 	releaseChunk(op.scratch)
 	op.scratch = nil
+	op.scratchPos, op.scratchLen, op.scratchErr, op.scratchLast = 0, 0, nil, false
 	return op.Project.Close()
 }

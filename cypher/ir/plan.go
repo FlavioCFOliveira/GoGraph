@@ -664,6 +664,10 @@ type Selection struct {
 	// [ShortestPath] directly below, which finds the shortest path that satisfies it.
 	// It is not a filter over the paths found without it (rmp #4104).
 	InSearch bool
+	// BoundNode, when not empty, names a node bound before the clause that an earlier
+	// clause may have deleted. The rows on which it is gone are dropped too; the predicate
+	// says only that it is not null (rmp #4139).
+	BoundNode string
 }
 
 // NewSelection creates a Selection operator with a string-only predicate.
@@ -2469,6 +2473,10 @@ type MergePattern struct {
 	OnMatchExprs   []MergeSetExpr
 	OnCreateSetAll []MergeSetAll
 	OnMatchSetAll  []MergeSetAll
+
+	// fresh holds the first position of each fresh node of Nodes, by its variable.
+	// [NewMergePattern] makes it; without it [MergePattern.NodesRead] looks through Nodes.
+	fresh map[string]int
 }
 
 // NodesRead returns the positions of the fresh nodes of m whose variables props reads,
@@ -2479,8 +2487,12 @@ func (m *MergePattern) NodesRead(props ast.Expression) []int {
 	}
 	var out []int
 	readsName(props, func(name string) bool {
-		i := slices.IndexFunc(m.Nodes, func(n MergePatternEndpoint) bool { return !n.Bound && n.Var == name })
-		if i >= 0 && !slices.Contains(out, i) {
+		i, ok := m.fresh[name]
+		if m.fresh == nil {
+			i = slices.IndexFunc(m.Nodes, func(n MergePatternEndpoint) bool { return !n.Bound && n.Var == name })
+			ok = i >= 0
+		}
+		if ok && !slices.Contains(out, i) {
 			out = append(out, i)
 		}
 		return false
@@ -2499,8 +2511,14 @@ func NewMergePattern(nodes []MergePatternEndpoint, hops []MergePatternHop, onCre
 	copy(oc, onCreate)
 	om := make([]string, len(onMatch))
 	copy(om, onMatch)
+	fresh := make(map[string]int, len(ns))
+	for i := range ns {
+		if _, dup := fresh[ns[i].Var]; !dup && !ns[i].Bound {
+			fresh[ns[i].Var] = i
+		}
+	}
 	return &MergePattern{
-		Nodes: ns, Hops: hs,
+		Nodes: ns, Hops: hs, fresh: fresh,
 		OnCreate: oc, OnMatch: om,
 		Child: child,
 	}

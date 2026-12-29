@@ -72,7 +72,7 @@ func TestOptionsLimits(t *testing.T) {
 	rows := []limitRow{
 		{name: "MaxConnections", opts: server.Options{MaxConnections: 2}, run: limitMaxConnections},
 		{name: "MaxMessageBytes", opts: server.Options{MaxMessageBytes: 4096}, run: limitMaxMessageBytes},
-		{name: "MaxInboundDecodeBytes", opts: server.Options{MaxInboundDecodeBytes: 4096}, run: limitInboundDecode},
+		{name: "MaxInboundDecodeBytes", opts: server.Options{MaxInboundDecodeBytes: 8192}, run: limitInboundDecode},
 		{name: "MaxInFlightPerConnection", opts: server.Options{MaxInFlightPerConnection: 3}, run: limitInFlight},
 		{name: "MaxOpenTxPerPrincipal", opts: server.Options{MaxOpenTxPerPrincipal: 1, Auth: twoUsers{}}, run: limitTxPerPrincipal},
 		{name: "MaxTxIdleTime", opts: server.Options{MaxTxIdleTime: timeBound}, run: limitTxIdle},

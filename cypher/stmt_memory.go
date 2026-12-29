@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
@@ -73,6 +74,42 @@ func planRetainsMemory(p ir.LogicalPlan) bool {
 	for _, ch := range p.Children() {
 		if planRetainsMemory(ch) {
 			return true
+		}
+	}
+	return false
+}
+
+// subqueryRetainsMemory reports whether a subquery in an expression of root can retain
+// memory that grows with its input. Its plan is made when the statement runs, so
+// [planRetainsMemory] does not see it. A body with clauses can sort, group and find
+// duplicates, and a path of variable length holds its state (rmp #4123).
+func subqueryRetainsMemory(root ast.Node) bool {
+	inBody := func(body ast.Query, pattern *ast.Pattern) bool {
+		if body != nil {
+			return true
+		}
+		if pattern == nil {
+			return false
+		}
+		for n := range ast.Walk(pattern) {
+			if rel, ok := n.(*ast.RelationshipPattern); ok && rel.Range != nil {
+				return true
+			}
+		}
+		return false
+	}
+	for n := range ast.Walk(root) {
+		switch sub := n.(type) {
+		case *ast.CollectSubquery:
+			return true
+		case *ast.CountSubquery:
+			if inBody(sub.Query, sub.Pattern) {
+				return true
+			}
+		case *ast.ExistsSubquery:
+			if inBody(sub.Query, sub.Pattern) {
+				return true
+			}
 		}
 	}
 	return false

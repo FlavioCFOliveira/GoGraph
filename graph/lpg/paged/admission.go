@@ -148,7 +148,14 @@ func (a *admission) acquire(ctx context.Context) error {
 	done := ctx.Done()
 	start := time.Now()
 	err := a.queue(ctx, done)
+	told := false
+	defer func() {
+		if !told && err == nil { // the host's code did not return: nobody holds the slot
+			a.release()
+		}
+	}()
 	metrics.ObserveLatency(metricAdmissionWait, time.Since(start))
+	told = true
 	if errors.Is(err, ErrNoWriteSlot) {
 		metrics.IncCounter(metricAdmissionRefused, 1)
 	}

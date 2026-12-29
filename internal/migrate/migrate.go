@@ -141,7 +141,8 @@ var (
 // Config configures [Migrate].
 //
 // Dir is the old store's directory (its snapshot under Dir/snapshot, its WAL
-// at Dir/wal). ScratchDir holds the external sorts' runs, in a folder of random name that
+// at Dir/wal), or a symbolic link to it: the directories of the migration then
+// stand beside the directory, not beside the link. ScratchDir holds the external sorts' runs, in a folder of random name that
 // the run creates and removes; "" selects
 // Dir + [ScratchSuffix]. MemoryBytes is
 // the memory budget, split between the migration's sorts, the bulk build and
@@ -168,7 +169,7 @@ type Config[N comparable, W any] struct {
 
 // Report describes a migration. It is a plain value.
 type Report struct {
-	// Dir is the migrated store; BackupDir the untouched source.
+	// Dir is the migrated store, never a symbolic link; BackupDir the untouched source.
 	Dir, BackupDir string
 	// Counts is what the new store holds, read back from it.
 	Counts Counts
@@ -245,6 +246,10 @@ func Migrate[N comparable, W any](ctx context.Context, cfg Config[N, W]) (rep *R
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
+	// A link to the store stays, and the names beside the store are those beside what it leads to.
+	// It may lead nowhere for now, when an interrupted publication has moved the store away: the plan
+	// judges the directories, so the error of Follow does not matter.
+	dir, _ = claimdir.Follow(dir)
 	staging, backup := dir+StagingSuffix, dir+BackupSuffix
 	rep = &Report{Dir: dir, BackupDir: backup}
 	pub := newPublisher()

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -438,6 +439,8 @@ type evalCallState struct {
 	budget evalBudget
 	mem    evalMemory
 	work   Work // holds the context of the evaluation
+	// nodes accounts for the nodes [resolveLazyNodes] builds in the place of mem, when not nil.
+	nodes *NodeBuilder
 }
 
 // evalContext returns the evaluation's cancellation context, or
@@ -653,6 +656,34 @@ func evalMapLiteral(n *ast.MapLiteral, row RowContext, st *evalCallState, params
 // Label predicate
 // ─────────────────────────────────────────────────────────────────────────────
 
+// fewLabels is the length up to which a list of labels is tested one by one: most nodes lack
+// one of the first.
+const fewLabels = 12
+
+// containsLabels reports whether have holds every label of want. Beyond the first ones it looks
+// them up in a set: a scan of have for each took time with the product of the two (rmp #4131).
+func containsLabels(have, want []string) bool {
+	first := want[:min(fewLabels, len(want))]
+	for _, l := range first {
+		if !slices.Contains(have, l) {
+			return false
+		}
+	}
+	if len(first) == len(want) {
+		return true
+	}
+	set := make(map[string]struct{}, len(have))
+	for _, l := range have {
+		set[l] = struct{}{}
+	}
+	for _, l := range want[len(first):] {
+		if _, ok := set[l]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // evalLabelPredicate evaluates `receiver:Label1:Label2`. The receiver
 // may be a Node (conjunctive label test against the node's labels) or
 // a Relationship (type-name match — a relationship has exactly one
@@ -667,6 +698,11 @@ func evalLabelPredicate(n *ast.LabelPredicate, row RowContext, st *evalCallState
 	if IsNull(recv) {
 		return Null, nil
 	}
+	if len(n.Labels) > fewLabels {
+		if err := st.spend(len(n.Labels)); err != nil {
+			return nil, err
+		}
+	}
 	switch r := recv.(type) {
 	case NodeValue:
 		if r.Deleted {
@@ -674,30 +710,13 @@ func evalLabelPredicate(n *ast.LabelPredicate, row RowContext, st *evalCallState
 			// to look for it would answer true (rmp #4085).
 			return BoolValue(false), nil
 		}
-		for _, want := range n.Labels {
-			found := false
-			for _, have := range r.Labels {
-				if have == want {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return BoolValue(false), nil
-			}
-		}
-		return BoolValue(true), nil
+		return BoolValue(containsLabels(r.Labels, n.Labels)), nil
 	case *LazyNodeValue:
 		// Lazy node fast path: test each required label membership on demand.
 		// The conjunction `n:A:B` is true iff every label is present; a
 		// node with no labels yields false (not null), matching the eager
 		// NodeValue branch above.
-		for _, want := range n.Labels {
-			if !r.HasLabel(want) {
-				return BoolValue(false), nil
-			}
-		}
-		return BoolValue(true), nil
+		return BoolValue(r.hasLabels(n.Labels)), nil
 	case RelationshipValue:
 		// A relationship has exactly one type; the openCypher spec
 		// only allows a single label after the colon. We accept the

@@ -177,7 +177,9 @@ func (e Entity) Labels() []string {
 		return nil
 	}
 	labels := nv.Labels
-	e.c.charge(perValueOverhead * int64(cap(labels)))
+	for _, l := range labels {
+		e.c.charge(int64(len(l)))
+	}
 	return labels
 }
 
@@ -193,17 +195,10 @@ func (e Entity) Labels() []string {
 // old engine Properties never fails.
 func (e Entity) Properties(visit func(key string, v lpg.PropertyValue)) error {
 	c := e.c
-	n := 0
 	sized := func(key string, v lpg.PropertyValue) {
-		n++
-		c.charge(estimatePropertySize(v) - perValueOverhead) // the slot is in the map
+		c.charge(int64(len(key)) + streamedPropertySize(v))
 		visit(key, v)
 	}
-	defer func() {
-		if n > 0 {
-			c.charge(expr.MapHeapSize(n))
-		}
-	}()
 	ps := pagedOf(c.g)
 	if c.rel && !c.resolved {
 		return nil
@@ -288,28 +283,22 @@ func pagedVisitCursor(ctx context.Context, ts *record.TokenStore, pc *kernel.Pro
 // RelationshipValue properties hold it.
 func PropertyToValue(v lpg.PropertyValue) expr.Value { return lpgPropToExpr(v) }
 
-// estimatePropertySize is [expr.HeapSize] of [lpgPropToExpr](v), computed without
-// converting a v of the common kinds.
-func estimatePropertySize(v lpg.PropertyValue) int64 {
+// streamedPropertySize is [streamedValueSize] of [lpgPropToExpr](v), computed without
+// converting v.
+func streamedPropertySize(v lpg.PropertyValue) int64 {
 	switch v.Kind() {
-	case lpg.PropInt64:
-		if i, ok := v.Int64(); ok {
-			return expr.HeapSize(expr.IntegerValue(i))
-		}
-	case lpg.PropFloat64:
-		return expr.HeapSize(expr.FloatValue(0))
 	case lpg.PropString:
 		if s, ok := v.String(); ok {
-			return expr.HeapSize(expr.StringValue(s))
+			return perValueOverhead + int64(len(s))
 		}
 	case lpg.PropList:
 		if elems, ok := v.List(); ok {
-			total := perValueOverhead + memListHeaderBytes
+			total := perValueOverhead
 			for _, el := range elems {
-				total += estimatePropertySize(el)
+				total += streamedPropertySize(el)
 			}
 			return total
 		}
 	}
-	return expr.HeapSize(lpgPropToExpr(v))
+	return perValueOverhead
 }

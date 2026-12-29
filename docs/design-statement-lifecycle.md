@@ -881,6 +881,14 @@ in this mode: no id is collected up front. The leaf's fleet-wide result budget i
 consumed in order, a per-worker stop would end the stream short of the cap. The
 streamed Result enforces the caps row by row.
 
+Since rmp #4136 every `ParallelScanProject` the engine plans runs in this mode, streamed or
+not. The result budget of the other mode ended the leaf at the first rows, which an
+operator above it took for all of them. Under a limit of memory the window has an account of
+its own (`WithWindowMemory`): a worker waits for the consumer when the window holds half of it,
+but never the worker of the morsel the consumer asks for, so one can always go on. When the
+account refuses more, the scan ends its workers and runs the remaining morsels, the refused one
+first, on the goroutine of the consumer (`WithSerialFallback`).
+
 Fixed on the way: a PULL n (or DISCARD n) whose peek at row n+1 met an error
 answered SUCCESS `has_more: false` and lost the error; a streamed result makes
 that error reachable, so the peek now ends the stream with FAILURE.

@@ -154,10 +154,11 @@ func pagedRelAdmit(ps exec.PagedSource, label string) func(graph.NodeID) bool {
 	}
 }
 
-// pagedRelRangeSelective is relRangeSelective on the paged engine: the type's
-// population is the durable relationship counter E(type) (relprop's Count has
-// no paged counterpart, NOTE 4706), and the in-range count is the paged index's
-// budgeted CountRange. A declined counter declines the seek, which keeps the scan
+// pagedRelRangeSelective applies the node range seek's gate to a relationship
+// index: the in-range count must lie within [rangeSeekMaxSelectivity] of the
+// type's population, which is the durable relationship counter E(type) (NOTE
+// 4706) and at least [rangeSeekMinLabelPopulation]. The in-range count is the
+// index's budgeted CountRange. A declined counter declines the seek, which keeps the scan
 // — a cost decision, never a correctness one. A read failure ends the statement
 // ([planReadFailed]).
 func pagedRelRangeSelective(ctx context.Context, ps exec.PagedSource, relType, prop string, lo, hi *sindex.Bound) bool {

@@ -359,8 +359,7 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 // list it reads the labels of the node once: one read for each took time with the square of
 // their number (rmp #4131).
 func (r pagedRead) nodeHasLabels(id uint64, labels []string) (bool, error) {
-	const few = 12
-	first := labels[:min(few, len(labels))] // most nodes lack one of these
+	first := labels[:min(fewLabels, len(labels))] // most nodes lack one of these
 	for _, label := range first {
 		if has, err := r.nodeHasLabel(id, label); err != nil || !has {
 			return false, err
@@ -377,7 +376,7 @@ func (r pagedRead) nodeHasLabels(id uint64, labels []string) (bool, error) {
 	for _, label := range nv.Labels {
 		carried[label] = struct{}{}
 	}
-	for _, label := range labels[few:] {
+	for _, label := range labels[len(first):] {
 		if _, ok := carried[label]; !ok {
 			return false, nil
 		}
@@ -716,6 +715,18 @@ func (r pagedNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool
 func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
 	rd := pagedReader(r.ps)
 	ok, err := rd.nodeHasLabel(id, label)
+	if err != nil {
+		_ = rd.fail(err) // recorded on the view, which fails the statement
+		return false
+	}
+	return ok
+}
+
+// HasNodeLabels reports whether node id carries every label of labels, which
+// [expr.LazyNodeValue] asks of a resolver that can tell at once.
+func (r pagedNodeResolver) HasNodeLabels(id uint64, labels []string) bool {
+	rd := pagedReader(r.ps)
+	ok, err := rd.nodeHasLabels(id, labels)
 	if err != nil {
 		_ = rd.fail(err) // recorded on the view, which fails the statement
 		return false

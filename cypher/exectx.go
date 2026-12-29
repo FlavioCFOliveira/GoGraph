@@ -182,6 +182,20 @@ func (e *Engine) refuseClosed() error {
 // TransientError.
 var ErrSerializationConflict = mvcc.ErrSerializationConflict
 
+// The errors of a write tell what became of it (rmp #4147). The error of an autocommit statement
+// ([Engine.RunInTx] and what leads to it) or of [ExplicitTx.Commit] that matches neither of the two
+// stands for a transaction of which nothing is stored: it can be repeated.
+// [InTransactionsError] says for itself how many batches stay.
+var (
+	// ErrCommitted is wrapped by an error met after the commit: the writes are stored, and whoever
+	// repeats them writes them twice.
+	ErrCommitted = lpg.ErrCommitted
+	// ErrCommitUnknown is wrapped by the error of a commit that the log did not confirm: the store has
+	// stopped, and only its next open finds out whether the writes are stored. Look for them before
+	// you repeat them.
+	ErrCommitUnknown = lpg.ErrCommitUnknown
+)
+
 // ErrTxPoisoned is returned by [ExplicitTx.Commit] when a prior
 // [ExplicitTx.Exec] call returned an [ErrStatementPipeline] error. A poisoned
 // transaction cannot be committed: Commit rolls it back and releases it
@@ -348,7 +362,26 @@ func (e *Engine) BeginTx(ctx context.Context) (*ExplicitTx, error) {
 // beginTxSession is [Engine.BeginTx] optionally bound to a caller session; see
 // [Session] and [ExplicitTx.sess].
 func (e *Engine) beginTxSession(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
-	defer cmetrics.Time("cypher.BeginTx").Stop()
+	start := cmetrics.Time("cypher.BeginTx")
+	tx, err := e.openTx(ctx, sess)
+	told := false
+	defer func() {
+		// The backend panicked or ended the goroutine: nobody gets the handle, and an open
+		// transaction would hold Close up (rmp #4147).
+		if !told && tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if tx != nil {
+		cmetrics.IncCounter("cypher.BeginTx.opened", 1)
+	}
+	start.Stop()
+	told = true
+	return tx, err
+}
+
+// openTx is [Engine.beginTxSession] without the metrics of an open transaction.
+func (e *Engine) openTx(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
 	if err := checkContext(ctx); err != nil {
 		cmetrics.IncCounter("cypher.BeginTx.errors", 1)
 		return nil, err
@@ -405,7 +438,21 @@ func (e *Engine) BeginReadTx(ctx context.Context) (*ExplicitTx, error) {
 // The session's only role on a read handle is the WAIT before the snapshot is taken:
 // a read transaction publishes no instant, so there is nothing to record.
 func (e *Engine) beginReadTxSession(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
-	defer cmetrics.Time("cypher.BeginReadTx").Stop()
+	start := cmetrics.Time("cypher.BeginReadTx")
+	tx, err := e.openReadTx(ctx, sess)
+	told := false
+	defer func() {
+		if !told && tx != nil { // as in beginTxSession
+			tx.release()
+		}
+	}()
+	start.Stop()
+	told = true
+	return tx, err
+}
+
+// openReadTx is [Engine.beginReadTxSession] without its latency.
+func (e *Engine) openReadTx(ctx context.Context, sess *lpg.Session[string, float64]) (*ExplicitTx, error) {
 	if err := checkContext(ctx); err != nil {
 		cmetrics.IncCounter("cypher.BeginReadTx.errors", 1)
 		return nil, err
@@ -494,7 +541,7 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 	// build or drain. On a panic recoverExecPanic rolls
 	// back the storage transaction, marks the handle finished so it cannot be
 	// used or double-released, and sets err.
-	defer tx.recoverExecPanic(&err)
+	defer tx.recoverExecPanic(&res, &err)
 	if err := checkContext(tx.ctx); err != nil {
 		return nil, err
 	}
@@ -655,14 +702,19 @@ func (tx *ExplicitTx) Rollback() (err error) {
 // choice gocritic's ptrToRefParam assumes.
 //
 //nolint:gocritic // ptrToRefParam: errp must be the caller's named-return pointer
-func (tx *ExplicitTx) recoverExecPanic(errp *error) {
-	if r := recover(); r != nil {
+func (tx *ExplicitTx) recoverExecPanic(resp **Result, errp *error) {
+	r := recover()
+	// Every return of Exec has a Result or an error. Without both, code of the host ended the
+	// goroutine (runtime.Goexit), and perhaps nobody is left to end the transaction (rmp #4147).
+	if r != nil || *resp == nil && *errp == nil {
 		// The storage transaction is aborted and the handle finished, so a
 		// later Rollback is ErrTxFinished (task 3450).
 		if tx.paged != nil && !tx.finished {
 			tx.finished = true
 			_ = tx.paged.tx.Rollback(context.WithoutCancel(tx.ctx)) // converting the panic; nothing further is actionable
 		}
+	}
+	if r != nil {
 		convertQueryPanic(r, errp, "cypher.ExplicitTx.Exec", "cypher.ExplicitTx.Exec.panics")
 	}
 	*errp = storeerr.Map(*errp) // a closed or stopped store, as in recoverQueryPanic

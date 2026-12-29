@@ -6,8 +6,9 @@ import (
 	"runtime/debug"
 )
 
-// hostpanic.go — a panic of what the host gave the server, its metrics backend, its logger or
-// its AuthHandler, ends one connection and not the process (rmp #4097).
+// hostpanic.go — a panic of what the host gave the server, its logger or its AuthHandler, ends one
+// connection and not the process (rmp #4097). One of its metrics backend ends in the guard that
+// metrics.SetBackend puts around it, and the connection goes on (rmp #4147).
 
 // panicked reports the recovered panic r, which ended the connection from remote: it counts it
 // and logs it with its stack. The backend or the logger may be what panicked, so each is tried on

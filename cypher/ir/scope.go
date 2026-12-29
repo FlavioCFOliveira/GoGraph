@@ -224,6 +224,10 @@ type planFacts struct {
 	leaf     string
 	// deletes reports a DELETE anywhere in the plan.
 	deletes bool
+	// gone says that a variable in scope can hold an entity that is deleted: the plan, or
+	// the one around it, deletes, or the entity comes from a transaction before this one
+	// (`CALL { … } IN TRANSACTIONS`).
+	gone bool
 	// whole reports that a `*` over the plan stands for exactly its columns ([starIsWhole]).
 	whole bool
 	// nodes are variables in scope known to hold a node, relations those known to hold a
@@ -278,6 +282,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 	f := &planFacts{}
 	for i, k := range kids {
 		f.rels = f.rels.union(k.rels, f.rels)
+		f.gone = f.gone || k.gone
 		if i > 0 && innerIsPrivate(p) {
 			// The other sets are those of the first child ([planFacts.outerOnly]). To unite
 			// them all the same extended the list the outer scope shares, and the next
@@ -325,6 +330,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		f.loose = f.loose.with(n.CollectVar)
 	case *CallSubquery:
 		f.outerOnly(t.facts(n.Outer))
+		f.gone = f.gone || n.InTransactions
 		for _, c := range n.Columns {
 			f.vars, f.live = f.vars.with(c), f.live.with(c)
 			if inner := t.facts(n.Inner); inner.loose.has(c) {
@@ -387,7 +393,7 @@ func (t *translator) derive(p LogicalPlan) *planFacts {
 		case *ProcedureCall:
 			f.loose = withAll(f.loose, e.YieldVars)
 		case *DeleteNode, *DeleteRelationship, *DetachDelete:
-			f.deletes = true
+			f.deletes, f.gone = true, true
 		}
 	}
 	deriveRowDistinct(f, p, &first, len(kids))
@@ -546,8 +552,17 @@ func (t *translator) checkEntities(plan LogicalPlan, paths ...*ast.PathPattern) 
 		return plan
 	}
 	c := &EntityCheck{Child: plan}
+	type place struct {
+		of   *[]string
+		name string
+	}
+	added := map[place]struct{}{}
 	add := func(to *[]string, name *string) {
-		if name != nil && f.loose.has(*name) && !f.checked.has(*name) && !slices.Contains(*to, *name) {
+		if name == nil || !f.loose.has(*name) || f.checked.has(*name) {
+			return
+		}
+		if _, dup := added[place{to, *name}]; !dup {
+			added[place{to, *name}] = struct{}{}
 			*to = append(*to, *name)
 		}
 	}
@@ -652,7 +667,7 @@ func (t *translator) argument(outer *planFacts, joined bool, tag uint32) *Argume
 	scope := outer.live
 	a := &Argument{Variables: scope.slice(), Tag: tag}
 	f := &planFacts{live: scope, vars: scope.layer(), loose: outer.loose, checked: outer.checked,
-		nodes: outer.nodes, relations: outer.relations, plain: outer.plain, oneRow: true}
+		nodes: outer.nodes, relations: outer.relations, plain: outer.plain, oneRow: true, gone: outer.gone}
 	if !joined {
 		f.live = scope.layer()
 	}

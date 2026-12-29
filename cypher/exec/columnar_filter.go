@@ -73,7 +73,7 @@ type ColumnarFilter struct {
 	boxScratch Row    // reused boxed-row buffer for the fallback predicate
 	scratchPos int    // cursor into scratch: index of the next row to examine
 	scratchLen int    // number of rows currently held in scratch
-	scanDone   bool   // true once the child returned a short batch (end-of-stream)
+	scanDone   bool   // true once the child returned a short batch without the mark of [Chunk.TakePartial] (end-of-stream)
 }
 
 // NewColumnarFilter creates a ColumnarFilter over a [ChunkProducer] child. predFn
@@ -149,11 +149,11 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 				return appended, err
 			}
 			op.scratchLen = n
-			if n < op.scratch.Cap() {
-				op.scanDone = true // a short child batch is end-of-stream
+			if !op.scratch.TakePartial() && n < op.scratch.Cap() {
+				op.scanDone = true // a short child batch is end-of-stream, unless it is marked
 			}
 			if n == 0 {
-				return appended, nil
+				continue
 			}
 		}
 		row := op.scratchPos

@@ -517,8 +517,7 @@ func TestPagedDiskFull_ResourceExhaustion_3490(t *testing.T) {
 
 	s.fs.setDiskFull(true)
 	c.sendRequest(t, &proto.Run{Query: query, Parameters: params, Extra: map[string]any{}})
-	c.recvSuccess(t) // an autocommit write executes during the drain, not at RUN
-	c.sendRequest(t, &proto.Pull{N: -1, QID: -1})
+	// The write has ended before its RUN is answered, so the RUN fails (rmp #4147).
 	checkFailure(t, c.recvRawFailure(t), failureWant{code: "Neo.TransientError.Request.ResourceExhaustion", transient: true})
 	if s.fs.faulted() == 0 {
 		t.Fatal("props.bin was never extended: the statement did not reach the injected disk-full")

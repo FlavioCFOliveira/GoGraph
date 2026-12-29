@@ -201,6 +201,18 @@ func carriesLabels(ctx context.Context, nc *kernel.NodeCursor, snap mvcc.Snapsho
 	if !ok {
 		return false, nil
 	}
+	const few = 12 // up to here one test for each label costs less than the list of the node
+	if len(labels) > few {
+		// One read of the list for each label took time with the product of the two (rmp #4131).
+		have, herr := nc.Labels(make([]uint32, 0, nc.LabelCount()))
+		if herr != nil {
+			return false, fmt.Errorf("exec: paged label recheck of node %d: %w", id, herr)
+		}
+		return !slices.ContainsFunc(labels, func(l uint32) bool {
+			_, has := slices.BinarySearch(have, l)
+			return !has
+		}), nil
+	}
 	for _, l := range labels {
 		has, herr := nc.HasLabel(l)
 		if herr != nil {

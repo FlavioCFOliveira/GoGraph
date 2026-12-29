@@ -69,6 +69,10 @@ type stmtLife struct {
 	// learns its peak. nil when the statement is not accounted.
 	mem      *memtrack.Stmt
 	memEntry *planCacheEntry
+	// open gives the row in hand of a streamed result an account, nil when nothing bounds
+	// it, and nodes builds the nodes that row holds, nil until there is one.
+	open  memoryOpener
+	nodes *streamedNodes
 }
 
 // own makes l the owner of snap, which l releases.
@@ -143,6 +147,9 @@ func (l *stmtLife) release() {
 	if l.rs != nil {
 		l.closeTree()
 	}
+	if l.nodes != nil {
+		l.nodes.mem.close()
+	}
 	if l.mem != nil {
 		endStmtMemory(l.memEntry, l.mem)
 		l.mem = nil
@@ -186,7 +193,7 @@ func (e *Engine) runMaterialised(ctx context.Context, op exec.Operator, cols []s
 		r.late = listMemory{ctx: ctx, open: (*poolMemory)(e)}
 		defer r.late.close()
 	}
-	r.materializeFresh(fresh)
+	r.materializeFresh(ctx, fresh)
 	ended = true
 	return r
 }

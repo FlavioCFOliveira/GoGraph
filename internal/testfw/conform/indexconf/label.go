@@ -60,7 +60,7 @@ func expectLabels(st *state) labelContent {
 func RunLabel(t *testing.T, factory LabelFactory, caps Caps) {
 	t.Helper()
 	runContracts(t, subject[LabelIndex, labelContent]{
-		kind: "label", fam: nodeOps, caps: caps, stableBytes: true,
+		kind: "label", caps: caps, stableBytes: true,
 		fresh:  func(*world) (LabelIndex, error) { return factory(label.ScopeNode), nil },
 		expect: expectLabels,
 		check:  checkLabels,

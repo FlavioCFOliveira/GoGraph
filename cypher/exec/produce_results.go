@@ -104,8 +104,10 @@ type ChunkProducer interface {
 	// NewOutputChunk returns a Chunk sized for this operator's output columns.
 	NewOutputChunk(capacity int) *Chunk
 	// FillChunk appends up to maxRows more output rows into dst (column-major) and
-	// returns the number of complete rows appended (0 at end-of-stream). dst must
-	// have been obtained from NewOutputChunk on the same operator.
+	// returns the number of complete rows appended (0 at end-of-stream). Fewer than
+	// maxRows are the end too, unless [Chunk.TakePartial] says that dst was large
+	// enough before. dst must have been obtained from NewOutputChunk on the same
+	// operator.
 	FillChunk(dst *Chunk, maxRows int) (int, error)
 }
 

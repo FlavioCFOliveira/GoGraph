@@ -137,7 +137,7 @@ const (
 // Errors of the bulk builder.
 var (
 	// ErrTargetNotEmpty reports a target that exists and is not an empty
-	// directory (a symbolic link included). Nothing was written.
+	// directory, or a symbolic link to one. Nothing was written.
 	ErrTargetNotEmpty = errors.New("bulk: build target is not an empty directory")
 	// ErrDataBeside is store.ErrDataBeside: the target holds no store, but the data of one
 	// stands beside it, left by a migration or a restore that was interrupted. Nothing was written.
@@ -393,7 +393,9 @@ type BuildStats struct {
 }
 
 // Build creates a paged store in dir from in. dir must be absent (it is
-// created, mode 0700, its parent must exist) or an empty directory. On
+// created, mode 0700, its parent must exist), an empty directory, or a
+// symbolic link to one. The root of a file system that holds lost+found is
+// not empty. On
 // success dir holds a committed paged store with an empty redo tail; on error
 // nothing Build created remains, unless the clean-up fails too: the error then
 // says so, and an open refuses dir as an uncommitted creation. See the file
@@ -421,7 +423,7 @@ func Build(ctx context.Context, dir string, in *Input, opts BuildOptions) (*Buil
 		return nil, err
 	}
 	defer tgt.lock.Unlock()
-	b := &builder{dir: dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
+	b := &builder{dir: tgt.dir, in: in, cfg: cfg, fs: cfg.fs, log: cfg.logger}
 	stats, err := b.run(ctx)
 	if err != nil {
 		if cerr := b.discard(&tgt); cerr != nil {

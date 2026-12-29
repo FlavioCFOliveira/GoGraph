@@ -298,8 +298,8 @@ func operatorName(op Operator) string {
 	return t.Name()
 }
 
-// RenderPlan renders the physical plan rooted at op as an indented tree, in the
-// same shape the logical-plan renderer uses so the two read alike:
+// RenderPlanNode renders a captured tree ([PlanTree], [PlanTreeWithEstimates]) as an indented tree,
+// in the same shape the logical-plan renderer uses so the two read alike:
 //
 //	ProduceResults
 //	└─ EagerAggregation
@@ -307,30 +307,8 @@ func operatorName(op Operator) string {
 //	      ├─ NodeByLabelScan [a:P]
 //	      └─ NodeByLabelScan [b:P]
 //
-// A profiled plan appends each operator's emitted rows and self time.
-//
-// # It carries NO cardinality estimates, and has no in-tree caller
-//
-// This is [PlanTree] followed by [RenderPlanNode], so the tree it walks has no
-// [PlanNode.Est] on any node and the rendering shows no `est. rows=` — which since
-// rmp #2765 makes it DIFFER from what [cypher.Engine.Explain] prints for the same
-// operator tree. That is why Engine.Explain no longer calls it: a plan-rendering
-// caller wants [PlanTreeWithEstimates] and the estimates map its build collected.
-//
-// Nothing in this module calls it any more, tests included. It is kept because
-// removing an exported function is an API change and because it remains the right
-// shorthand for a caller that genuinely holds only an operator tree — a build that
-// collected no estimates has nothing to render — but a caller reaching for it
-// because it is the shortest path to a string will get a plan quietly missing a
-// column, and should not.
-func RenderPlan(op Operator) string {
-	tree := PlanTree(op)
-	return RenderPlanNode(&tree)
-}
-
-// RenderPlanNode renders an already-captured tree, so a caller that kept a
-// [PlanNode] (for example from a profiling run whose operators are closed) can
-// still print it. It does not modify n.
+// The operators of the tree may be closed. A profiled plan appends each operator's emitted rows and
+// self time, and a tree with estimates its `est. rows=`. It does not modify n.
 //
 // When any node in the tree carries measurements, the ones that do not are
 // labelled "(not measured)" rather than left bare. That distinction is load

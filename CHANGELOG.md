@@ -242,7 +242,7 @@ no second type on a relationship. Address a relationship by its handle.
 **Removed packages.** `store/bulkimport`; use `store/bulk.Build` or `cmd/gograph-import`. Outside the API that
 [docs/semver.md](docs/semver.md) defines: `cmd/sim`, `cmd/sim-xrelease-helper`, `bench/csrorder` and `examples/`.
 
-**Removed identifiers.** 350, in 11 packages, listed with `apidiff` against the tag `v0.19.0`. None was marked as
+**Removed identifiers.** 373, in 13 packages, listed with `apidiff` against the tag `v0.19.0`. None was marked as
 deprecated before.
 
 - `bolt/server` (1):
@@ -255,9 +255,14 @@ deprecated before.
     `RecoveredIndexPayloads`, `RecoveredIndexes`. **Replacement:** `NewEngineWithOpened`, or `NewEngineWithStore`: the
     engine reads the schema from the store.
   - `EngineOptions.DisableCSRPairCache`; `ErrUndoFailed`. **Replacement:** none.
-- `cypher/exec` (2):
+- `cypher/exec` (3):
   - methods and fields of `ConstraintRegistry`: `SetStraddleAnyMarkForTest`, `ValidateStraddler`. **Replacement:**
     none.
+  - `RenderPlan`, which nothing called and which left out the estimates. **Replacement:** `RenderPlanNode` over
+    `PlanTree` or `PlanTreeWithEstimates`; `Engine.Explain` for a query (rmp #2770).
+- `cypher/sema` (2):
+  - `CheckSchema`, `SchemaError`, which no query ran. **Replacement:** none; the types that a program declares with
+    `graph/lpg/schema` are enforced when a value is written (rmp #3616).
 - `graph/adjlist` (66):
   - methods and fields of `AdjList`: `AddEdgeLabeled`, `AddEdgeLabeledH`, `AddEdgeLabeledWithProp`, `BeginCommit`,
     `BeginExclusiveBuild`, `CheckInvariants`, `ClearEdgeLabelSlotValue`, `ClearEdgeLabelSlots`,
@@ -274,6 +279,12 @@ deprecated before.
     `LabelInstanceBit`, `LabelValueMask`, `Snapshot`, `Writer`. **Replacement:** none. `AdjList` is now the builder of
     the interchange readers and generators: nodes, edges and weights. For labels, properties, versions and concurrent
     transactions use `graph/lpg`; for degrees and in-neighbours a `graph/csr` projection.
+- `graph/index/relprop` (19), whose `New` now takes the relationship type and the property:
+  - methods and fields of `Index`: `ApplyInState`, `ApplyResolved`, `Capture`, `ConsumesEdgeChanges`, `Count`,
+    `CountNumberRange`, `CountStringRange`, `Reconcile`, `SeekNumber`, `SeekNumberRange`, `SeekString`,
+    `SeekStringRange`, `SeekType`, `Unresolved`; `Binding`, `Hit`, `Instance`, `PairState`, `Resolver`.
+    **Replacement:** none; the store keeps the relationship indexes and answers their seeks, and an `Index` only
+    describes one to the planner. A query uses it as before (rmp #3616).
 - `graph/lpg` (169):
   - methods and fields of `Graph`: `AmbientWriteTx`, `ApplyAtomically`, `ApplyInsideLocked`, `ApplyInsideLockedTx`,
     `BeginCaptureRead`, `LatestViewOf`, `LockBarrier`, `LockBarrierCtx`, `MarkTxRevocable`, `UnlockBarrier`,
@@ -353,7 +364,7 @@ deprecated before.
     `ErrUnsupportedRecordVersion`, `IndexPayload`, `IndexRecord`, `Op`, `Open`, `OpenCtx`, `OpenCtxFS`, `OpenFS`,
     `Options`, `OptionsFromTxn`, `ReplayResult`, `ReplayWAL`, `Result`. **Replacement:** `store.OpenCtx`, which
     recovers the store and returns `store.ErrUncleanRecovery` or `store.ErrLegacyFormat` when it cannot.
-- `store/snapshot` (26):
+- `store/snapshot` (27):
   - `ApplyCSRToGraph`, `ApplyCSRToGraphWithWeightCodec`, `ApplyEdgeHandlesToGraph`, `ApplyLabelsToGraph`,
     `ApplyMapperToGraph`, `ApplyMapperToGraphWithCodec`, `ApplyPropertiesToGraph`, `ApplyTombstonesToGraph`,
     `CaptureGraph`, `CaptureGraphWithWeightCodec`, `WriteEdgeHandles`, `WriteLabels`, `WriteProperties`,
@@ -362,7 +373,8 @@ deprecated before.
     `WriteSnapshotFullWithMapperCodecAndConstraints`, `WriteSnapshotFullWithMapperCodecAndConstraintsFS`,
     `WriteSnapshotFullWithMapperCodecConstraintsAndIndexDefs`,
     `WriteSnapshotFullWithMapperCodecConstraintsAndIndexDefsFS`, `WriteSnapshotFullWithMapperCodecCtx`,
-    `WriteSnapshotFullWithWeightCodecCtx`, `WriteSnapshotFullWithWeightCodecCtxFS`, `WriteTombstones`.
+    `WriteSnapshotFullWithWeightCodecCtx`, `WriteSnapshotFullWithWeightCodecCtxFS`, `WriteTombstones`,
+    `WriteIndexes` (rmp #2595).
     **Replacement:** none; the package only reads and writes the components of the former format for the migration.
     For a backup, docs/persistence.md §11.
 - `store/txn` (12):
@@ -468,7 +480,15 @@ deprecated before.
   bytes instead of 16, a map of one entry 360 instead of 33. **A statement near its limit can now be refused**, by these
   two options and by `MaxResultBytes` and `GlobalMaxResultBytes`, which count alike: 1 GiB of results is 44 million
   integers instead of 67, or 3 million maps of one entry. The rows of a statement that only returns them count from
-  the first execution on (rmp #4123).
+  the first execution on. A streamed result (`RunStreamed`, and a reading statement outside a transaction over Bolt)
+  keeps no row, and counts for `MaxResultBytes` as before (rmp #4123).
+- `MaxStatementMemory` and `MemoryBudget` also count the distinct rows of a `UNION`, the matches of a `MERGE`, the rows of
+  a procedure, and the nodes `startNode()` and `endNode()` build. The nodes of a list that `collect(n)` made are charged
+  while they are built for the result, and not after: 20,000 times a node of 128 KiB took 2.7 GiB. A batch of a result or
+  of an aggregate ends at 1 MiB of strings, not only at 4,096 rows. What a parallel scan makes ahead of its consumer has
+  a quarter of the limit, and the scan goes on without workers when that does not suffice. `trim()`, `ltrim()`, `rtrim()` and `split()` copy the part they return: one letter of a string of 512 KiB kept
+  all of it in memory, and counted as a letter. Each took gigabytes under a limit of 128 MiB. **A statement near its
+  limit can now be refused** (rmp #4123).
 - `MaxStatementMemory` and `MemoryBudget` bound the strings and lists an expression builds.
   `size(split(s, ','))` over a large string, or a comprehension of `toLower(s)`, took gigabytes with every
   limit at 256 MiB. The results of functions also count for the 1 GiB of strings one evaluation may build
@@ -505,11 +525,13 @@ deprecated before.
   of the client: 14 MB sent wrote 254 MB. Of each kind the server now writes up to 64 records at once and then one each
   second, which says in `suppressed_since_last_line` how many it left out; an error is cut at 1 KiB. **A tool that counts
   lines of the log must read the metrics instead.** A malformed message before the login now closes the connection after
-  its `FAILURE`, as the Bolt specification asks for a message that is not `HELLO` or `LOGON` (rmp #4129).
-- `bolt/server`: connections that hold large messages they do not finish no longer refuse the small requests of all
-  others. A connection that holds more than 64 KiB of `Options.MaxInboundDecodeBytes` leaves one eighth of it to the
-  rest, so large messages have seven eighths of it together. `packstream.InboundBudget.ForConnection` is new
-  (rmp #4130).
+  its `FAILURE`, as the Bolt specification asks for a message that is not `HELLO` or `LOGON` (rmp #4129). Errors that a
+  client can cause at will and faults of the server have separate limits, so a flood of the first does not hide the
+  second (rmp #4141).
+- `bolt/server`: connections that hold large messages they do not finish no longer refuse the ordinary requests of all
+  others. The more a connection holds of `Options.MaxInboundDecodeBytes`, the more it leaves to the rest: one eighth,
+  and beside it 16 times what it holds, up to one quarter. **One connection holds at most five eighths**, 640 MiB with
+  the default of 1 GiB. `packstream.InboundBudget.ForConnection` is new (rmp #4130).
 - A node pattern with a long list of labels no longer takes memory with the square of its length when it is planned:
   5,000 labels, a text of 30 KB, took 400 MB outside every limit, and twice as many four times that. The filter over
   such a list looks at the context of the statement every 16 rows, not once in 4,096. The time to create a node with
@@ -678,6 +700,65 @@ deprecated before.
 
 ### Fixed
 
+- **A statement sees every commit that was acknowledged before it began**, to anybody and over any API, session or Bolt
+  connection. v0.19.0 promised that only within one `cypher.Session` or one Bolt connection. A driver session whose
+  statements took two connections of its pool could commit a node, be told so, and have the next `DELETE` or `SET` match
+  nothing and succeed, when an earlier commit of somebody else was on its way to the disk. The `Commit` of an
+  explicit transaction, and Bolt's `COMMIT`, now return once the commit is visible, as automatic writes did already. Bolt
+  bookmarks name the store and the instant: one of a commit that the store has lost fails with
+  `Neo.TransientError.Transaction.BookmarkTimeout`, and one of another store is passed over with a `WARN`. New:
+  `Engine.StoreLineage`, `Engine.LastAcknowledged` and `lpg.Graph.LastAcknowledged` (rmp #4148).
+- **A panic of the host's metrics backend no longer reaches the engine.** Behind a commit it ended the Bolt connection
+  without an answer to the `COMMIT`, which the Java and JavaScript drivers take for a transaction to repeat, and in the
+  Go API it reached the caller of a commit that is stored. In `BeginTx` it left a transaction open that nobody held, so
+  the store did not close (`paged: close while transactions remain`); in a goroutine of the store it stopped the store.
+  `metrics.SetBackend` contains it now: one event is lost, and the panic is logged with its stack. A backend that ends
+  its goroutine with `runtime.Goexit` during a commit, a rollback or a `BeginTx` no longer makes later commits and
+  `Close` wait for ever (rmp #4147).
+- **A write that is stored is no longer answered with an error that invites to repeat it.** An autocommit write over Bolt
+  is committed when its `RUN` succeeds; one that fails, for a UNIQUE value or an error in a row for example, now fails
+  its `RUN`, where v0.19.0 answered `SUCCESS` and failed the `PULL`. When the server was shut down before the `PULL`, that was answered with
+  `Neo.TransientError.General.RequestInterrupted`; whoever repeats such a request, as the drivers do in their managed
+  transactions, writes the data twice. v0.19.0 has the fault. The `PULL` is served now. The same held
+  for a `PULL` refused for want of inbound memory, for a `RESET` during `CALL { … } IN TRANSACTIONS`, and for a commit
+  that the disk did not confirm, which is `Neo.DatabaseError.Transaction.TransactionCommitFailed` now and was
+  `Neo.TransientError.General.DatabaseUnavailable`. In the Go API such errors wrap the new `cypher.ErrCommitted` or
+  `cypher.ErrCommitUnknown` (also in `graph/lpg`); after every other error of a write nothing is stored.
+  [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
+- A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
+  through its scan than `MaxResultRows` or `MaxResultBytes` admit. The parallel scan stopped at the limit, and an
+  aggregate, a sort, `DISTINCT`, `SKIP` or a join above it took the first rows for all of them:
+  `MATCH (n:M) WITH n.s + $p AS k RETURN count(k)` gave 35,875 for 60,000 nodes and a `$p` of 30 KB, with the default
+  options. The rows a scan reads no longer count for the limits. `RunStreamed` was right unless `MaxDeferredResults`
+  streams were open (rmp #4136).
+- `shortestPath()` and `allShortestPaths()` from a node to itself with a condition on each node or relationship, as in
+  `MATCH p = shortestPath((a)-[*1..]->(a)) WHERE all(x IN nodes(p) WHERE x.k > 0)`, search the cycles over the elements
+  that satisfy it. They listed every path before, and failed with "variable-length expand safety cap exceeded" on a graph
+  of 30 nodes without such a cycle. v0.19.0 has the fault (rmp #4137).
+- A slice of a value that is no list, as `'abc'[0..1]`, and one with a bound that is no Integer, as `[1, 2][0.5..2]`,
+  raise `InvalidArgumentType`, as a subscript does. They gave null without an error, in v0.19.0 too. A null list or bound
+  still gives null (rmp #4138).
+- A statement with a long list of names is planned and run in time and memory that follow its length. 100,000 relationship
+  types in a pattern predicate, as `WHERE (a)-[:T|T0|…]->()`, took 22 s and 65 GB of allocations against a deadline of 1 s,
+  and `count { … }` 87 s; the same square stood in the keys of an inline map, the labels of `ON MATCH SET` and of a test
+  `n:L0:L1:…` in an expression, and long `WITH` lists in a subquery. v0.19.0 has the fault (rmp #4131).
+- A subquery, a pattern comprehension or a pattern predicate in a value of `CREATE`, `SET`, `REMOVE` or `DELETE`, or in
+  the list of a `FOREACH`, reads the graph as the clause before left it. It saw what the same clause had written for
+  earlier rows, so the stored values depended on the order of the rows: over three nodes,
+  `MATCH (n:A) SET n.c = COUNT { (m:A) WHERE m.c IS NULL }` could store 3, 2 and 1, and stores 3 on each now. `MERGE` and
+  the body of a `FOREACH` keep reading row by row, as in Neo4j. v0.19.0 has the fault, and stores 1 on each
+  ([docs/cypher.md](docs/cypher.md#writing-data)) (rmp #4139).
+- A pattern finds no node that the same statement deleted, whatever its form. `MATCH (n)`, a path of length zero as in
+  `(n)-[*0..1]->(m)`, and `shortestPath((n)-[*0..]-(m))` returned the deleted node, and `MATCH ()-[r]->()` a deleted
+  relationship. v0.19.0 has the fault (rmp #4139).
+- `count(p)` no longer counts the rows in which the path `p` of an `OPTIONAL MATCH` is null. For a path of fixed length from
+  a node that was bound already it counted every row, so `WITH a, count(p) AS c WHERE c > 0 DETACH DELETE a` deleted
+  the nodes without a path too (rmp #4135).
+- A store directory may be a symbolic link wherever a store is made or replaced, not only where one is opened:
+  `store.Open` of a new store, `bulk.Build`, `BackupDir`, `check.Repair`, `gograph-import` and `gograph-migrate`, which
+  refused a link. The names beside the store stand beside the directory that the link leads to. A link that leads
+  nowhere, and the root of a file system (`lost+found`), are refused with an error that says so. Two calls of
+  `store.CheckFormat` at once on an old store no longer answer `wal.ErrWALLocked` (rmp #4140).
 - `duration.inDays(a, b)` counts whole days towards zero when `b` is before `a`. It gave one day too many when the
   difference was less than a second short of a whole number of days: -1 for `2020-01-01T23:59:59.5` and
   `2020-01-01T00:00`, not 0 (rmp #4134).

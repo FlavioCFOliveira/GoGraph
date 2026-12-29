@@ -290,7 +290,10 @@ model:
   graph's visibility-barrier RLock (`lpg.Graph.View`), so no worker goroutine
   outlives the barrier. The happens-before edge (worker return → `wg.Done` →
   `wg.Wait`) makes the combine race-free with no additional synchronisation.
-- **Result byte-budget (#1830 / #1841).** Thread `WithResultBudget(maxRows,
+- **Result byte-budget (#1830 / #1841). Superseded by rmp #4136:** a leaf must not end at a
+  budget of the result, because an operator above it takes the prefix for the whole input.
+  `ParallelScanProject` hands its rows over through a bounded window instead. The first
+  design was: thread `WithResultBudget(maxRows,
   maxBytes, estimateRow)` into every new leaf; workers check `overResultBudget`
   via shared atomics and stop accumulating at ≈ the budget plus one in-flight
   batch per worker. The drain layer then produces the canonical

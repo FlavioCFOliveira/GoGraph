@@ -112,7 +112,8 @@ func (b *backupSlot) stop(ctx context.Context) error {
 }
 
 // Backup writes a copy of the store into dir, which must be absent or empty and outside the
-// store, and whose parent must exist, while the store is in use.
+// store, and whose parent must exist, while the store is in use. It may be a symbolic link to such
+// a directory.
 // Writers never wait for it. The copy is a store of its own; see BackupInfo for what it
 // holds. On an error, a cancelled ctx or Close, what the backup created is removed, and
 // nothing else; what cannot be removed has no control file, so no open takes it for a
@@ -126,7 +127,7 @@ func (c *Components) Backup(ctx context.Context, dir string, o BackupOptions) (i
 	}
 	defer end()
 	defer metrics.Time("store.backup").Stop()
-	b := &backupRun{c: c, dir: dir, wal: filepath.Join(dir, WALFileName), start: time.Now(), rate: o.BytesPerSec, held: o.MaxHeldBytes}
+	b := &backupRun{c: c, dir: dir, start: time.Now(), rate: o.BytesPerSec, held: o.MaxHeldBytes}
 	info, err = b.run(bctx)
 	if err == nil {
 		return info, nil
@@ -141,7 +142,7 @@ func (c *Components) Backup(ctx context.Context, dir string, o BackupOptions) (i
 // backupRun is the state of one backup.
 type backupRun struct {
 	c        *Components
-	dir, wal string
+	dir, wal string // wal is set once dir is taken, and dir is then no symbolic link
 	start    time.Time
 	rate     int64
 	held     int64
@@ -165,6 +166,7 @@ func (b *backupRun) run(ctx context.Context) (info BackupInfo, err error) {
 	if err != nil {
 		return info, err
 	}
+	b.dir, b.wal = target.Path(), filepath.Join(target.Path(), WALFileName)
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, target.Discard())

@@ -2,9 +2,10 @@ package exec
 
 // parallel_scan_window.go — ParallelScanProject's streaming window (rmp #3228).
 //
-// A materialised read lets every worker buffer its whole output, joined by the
-// first Next. A STREAMED read must not: its result is never held whole
-// (rmp #1826), and neither is its input. With the window enabled:
+// Without it every worker buffers its whole output, joined by the first Next. The engine
+// always sets it: a streamed result is never held whole (rmp #1826), and an operator above
+// the leaf, an aggregate for example, needs every row and not the first ones that fit a
+// limit of the result (rmp #4136). With the window enabled:
 //
 //   - a FEEDER goroutine walks the node source and cuts its ids into morsels,
 //     handing each one over as soon as it is full — or, for a source scanned
@@ -44,7 +45,8 @@ package exec
 // A worker takes a token BEFORE it takes the next morsel, morsels are handed out
 // in walk order, and the consumer returns tokens in that order as it consumes
 // morsels. The morsels taken and not consumed are therefore always the next
-// `window` the consumer wants, so the one it waits for always has a worker.
+// `window` the consumer wants, so the one it waits for always has a worker. A worker
+// also waits for memory ([windowMemory]), but never the one of that morsel.
 
 import (
 	"context"
@@ -80,10 +82,15 @@ type windowState struct {
 	// ended.
 	ci     int
 	cur    []rowBatch
+	bytes  int64 // what cur is charged with
 	bi     int
 	pos    int
 	walked bool
 	done   bool
+	// first and ids serve a scan without workers: the morsels before first are not handed
+	// out again, and ids is the buffer of a range.
+	first int
+	ids   []graph.NodeID
 }
 
 // feedMorsel is one morsel of the walk, with its position in it. On a ranged
@@ -96,6 +103,7 @@ type feedMorsel struct {
 // windowMorsel is one morsel's output.
 type windowMorsel struct {
 	batches []rowBatch
+	bytes   int64 // charged to the statement
 	err     error
 }
 
@@ -107,10 +115,108 @@ func (w *windowState) reset() {
 // WithStreamWindow makes the operator stream: its node source is walked one
 // morsel at a time and its rows reach the consumer through a bounded, in-order
 // window of morsels, so neither its input nor its output is ever held whole
-// (rmp #3228). The engine sets it for a streamed read. It returns op.
+// (rmp #3228). It returns op.
 func (op *ParallelScanProject) WithStreamWindow() *ParallelScanProject {
 	op.win.enabled = true
 	return op
+}
+
+// WithWindowMemory counts the rows in the window of [ParallelScanProject.WithStreamWindow],
+// each with estimateRow, and charges them to the account that open returns. The workers wait
+// for the consumer when they are about to hold more than share bytes; only the morsel the
+// consumer asks for may go beyond, as far as the account allows. It returns op and must be
+// called before Init.
+func (op *ParallelScanProject) WithWindowMemory(estimateRow func(Row) int64, share int64, open MemoryOpener) *ParallelScanProject {
+	op.mem.estimate, op.mem.share, op.mem.open = estimateRow, share, open
+	return op
+}
+
+// WithSerialFallback lets the scan go on without workers once an account of memory refuses
+// them: factory builds the sub-plan that then runs on the goroutine of the consumer, one morsel
+// after the other, and holds the one row in hand. So the scan never asks for more memory than a
+// serial one. Without it the refusal ends the scan. It returns op and must be called before
+// Init.
+func (op *ParallelScanProject) WithSerialFallback(factory SubplanFactory) *ParallelScanProject {
+	op.fallback = factory
+	return op
+}
+
+// startAlone runs the scan from morsel first on without workers. The source is walked again,
+// by the same feeder, so the morsels are the same: at one snapshot its walk is always equal.
+func (op *ParallelScanProject) startAlone(rm *nodeRangeMorsels, first int) {
+	op.win.reset()
+	op.alone = true
+	op.live = false
+	w := &op.win
+	w.active = true
+	w.ranges = rm
+	w.first = first
+	w.feed = make(chan feedMorsel, 2)
+	w.fed = make(chan struct{})
+	wCtx, cancel := readfail.WithCancel(op.ctx)
+	op.cancel = cancel
+	op.trap = newPanicTrap(cancel)
+	op.startFeeder(wCtx)
+}
+
+// startFeeder starts the goroutine that walks the source.
+func (op *ParallelScanProject) startFeeder(ctx context.Context) {
+	trap := op.trap
+	op.wg.Add(1)
+	go func() {
+		defer op.wg.Done()
+		trap.run(ctx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", "feeder"), func(ctx context.Context) {
+			op.feedMorsels(ctx)
+		})
+	}()
+}
+
+// nextAlone emits the next row of a scan without workers. The row is the sub-plan's own,
+// valid until the next call.
+func (op *ParallelScanProject) nextAlone(out *Row) (bool, error) {
+	w := &op.win
+	for !w.done {
+		if op.live {
+			ok, err := op.sub.Next(out)
+			if ok || err != nil {
+				return ok, err
+			}
+			op.live = false
+		}
+		var fm feedMorsel
+		var ok bool
+		select {
+		case fm, ok = <-w.feed:
+		case <-op.trap.died:
+			op.trap.rethrow()
+		case <-op.ctx.Done():
+			return false, op.ctx.Err()
+		}
+		if !ok {
+			w.done = true
+			break
+		}
+		if w.ranges != nil {
+			ids, err := w.ranges.fill(op.ctx, uint64(fm.k), w.ids)
+			if err != nil {
+				return false, err
+			}
+			if w.ids = ids; len(ids) == 0 {
+				continue
+			}
+			fm.ids = ids
+		}
+		var err error
+		if op.sub, op.rb, err = op.subWith(op.fallback, op.sub, op.rb, fm.ids); err != nil {
+			return false, err
+		}
+		if err := op.sub.Init(op.ctx); err != nil {
+			return false, err
+		}
+		op.chargeMorsel(fm.ids)
+		op.live = true
+	}
+	return false, op.ctx.Err() // which has cut the walk short, if it ended
 }
 
 // startWindowed decides the worker budget and starts the feeder and the
@@ -133,6 +239,7 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeM
 			return err
 		}
 	}
+	op.mem.close()
 	w := &op.win
 	w.active = true
 	w.ranges = rm
@@ -148,13 +255,8 @@ func (op *ParallelScanProject) startWindowed(ctx context.Context, rm *nodeRangeM
 	op.cancel = cancel
 	trap := newPanicTrap(cancel)
 	op.trap = trap
-	op.wg.Add(nWorkers + 1)
-	go func() {
-		defer op.wg.Done()
-		trap.run(wCtx, pprof.Labels("component", "cypher-parallel-scan-project", "worker", "feeder"), func(ctx context.Context) {
-			op.feedMorsels(ctx)
-		})
-	}()
+	op.startFeeder(wCtx)
+	op.wg.Add(nWorkers)
 	for i := range nWorkers {
 		go func() {
 			defer op.wg.Done()
@@ -183,6 +285,10 @@ func (op *ParallelScanProject) feedMorsels(ctx context.Context) {
 func (op *ParallelScanProject) sendMorsels(ctx context.Context) (k int) {
 	w := &op.win
 	send := func(ids []graph.NodeID) bool {
+		if k < w.first {
+			k++
+			return ctx.Err() == nil
+		}
 		select {
 		case w.feed <- feedMorsel{k: k, ids: ids}:
 			k++
@@ -228,8 +334,8 @@ func (op *ParallelScanProject) runWindowWorker(ctx context.Context) {
 	w := &op.win
 	// No result budget: the fleet-wide budget stops each worker at a point of
 	// its own, and with the morsels consumed in order that would end the stream
-	// on a prefix SHORTER than the budget, a silent truncation. A streamed read's
-	// Result enforces the caps row by row, and the window bounds memory.
+	// on a prefix SHORTER than the budget, a silent truncation. The Result
+	// enforces the caps row by row, and the window bounds memory.
 	var tally budgetTally
 	var (
 		sub  Operator
@@ -286,8 +392,15 @@ func (op *ParallelScanProject) runWindowWorker(ctx context.Context) {
 		// Each morsel starts a fresh slab: its rows must stay intact while the
 		// consumer emits them and this worker fills the next morsel.
 		slab = nil
-		out, err := op.runMorsel(ctx, sub, fm.ids, &tally, nil, &slab)
-		slot <- windowMorsel{batches: out, err: err}
+		var charge morselCharge
+		if op.mem.on() {
+			charge.mem, charge.k = &op.mem, fm.k
+		}
+		out, err := op.runMorsel(ctx, sub, fm.ids, &tally, &charge, nil, &slab)
+		if err == nil {
+			err = charge.flush(ctx)
+		}
+		slot <- windowMorsel{batches: out, bytes: charge.total, err: err}
 		if err != nil {
 			return
 		}
@@ -307,6 +420,9 @@ func (op *ParallelScanProject) nextWindowed(out *Row) (bool, error) {
 			w.pos++
 			return true, nil
 		}
+		// The consumer has taken every row of the morsel.
+		op.mem.next(w.ci, w.bytes)
+		w.cur, w.bytes = nil, 0
 		if w.done || (w.walked && w.ci >= w.total) {
 			w.done = true
 			return false, op.ctx.Err() // which has cut the walk short, if it ended
@@ -341,8 +457,15 @@ func (op *ParallelScanProject) nextWindowed(out *Row) (bool, error) {
 		if m.err != nil {
 			w.done = true
 			op.trap.rethrow() // the error may be the effect of the stop
+			if op.fallback != nil && refusedMemory(m.err) {
+				op.cancel()
+				op.wg.Wait()
+				op.mem.close()
+				op.startAlone(w.ranges, w.ci-1) // the refused morsel
+				return op.nextAlone(out)
+			}
 			return false, m.err
 		}
-		w.cur, w.bi, w.pos = m.batches, 0, 0
+		w.cur, w.bytes, w.bi, w.pos = m.batches, m.bytes, 0, 0
 	}
 }

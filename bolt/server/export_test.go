@@ -51,8 +51,11 @@ func (s *Server) SetDrainTimeoutForTest(d time.Duration) { s.drainTimeout = d }
 
 // InboundFreeForTest reports whether the whole inbound budget of limit bytes is
 // available, so a test can prove that nothing kept a charge.
-func (s *Server) InboundFreeForTest(limit int64) bool {
+func (s *Server) InboundFreeForTest(limit int64) bool { return s.InboundRemainingForTest() == limit }
+
+// InboundRemainingForTest returns how much of the inbound budget is available.
+func (s *Server) InboundRemainingForTest() int64 {
 	// Read, not reserved for a moment: a message that arrives in that moment is refused.
 	remaining := reflect.ValueOf(s.inbound).Elem().FieldByName("remaining")
-	return (*atomic.Int64)(remaining.Addr().UnsafePointer()).Load() == limit
+	return (*atomic.Int64)(remaining.Addr().UnsafePointer()).Load()
 }

@@ -5,10 +5,9 @@ package exec_test
 //
 // Before the fix, ParallelScanProject accumulated the ENTIRE projected result
 // set into per-worker buffers before Next handed the first row to the drain
-// layer, so the engine's MaxResultRows / MaxResultBytes caps — enforced
-// incrementally at the drain — could not bound peak memory on the parallel
-// path. WithResultBudget threads the engine budget into the workers so they stop
-// accumulating once the fleet-wide total exceeds it.
+// layer. WithResultBudget makes the workers stop once the fleet-wide total exceeds
+// a budget; the scan then ends with ErrScanBudget and not as if it were complete
+// (rmp #4136).
 //
 // These tests are deliberately NON-VACUOUS: without WithResultBudget the
 // operator emits every matching row (10000 here), so asserting that a budgeted
@@ -20,6 +19,7 @@ package exec_test
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"testing"
 
@@ -27,6 +27,22 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 )
+
+// drainCut returns the rows op emits before its error, and the error.
+func drainCut(op exec.Operator) (rows []exec.Row, err error) {
+	defer func() { err = errors.Join(err, op.Close()) }()
+	if err := op.Init(context.Background()); err != nil {
+		return nil, err
+	}
+	for {
+		var row exec.Row
+		ok, err := op.Next(&row)
+		if !ok || err != nil {
+			return rows, err
+		}
+		rows = append(rows, row)
+	}
+}
 
 func TestParallelScanProject_ResultBudgetBoundsRows(t *testing.T) {
 	defer goleak.VerifyNone(t)
@@ -41,13 +57,12 @@ func TestParallelScanProject_ResultBudgetBoundsRows(t *testing.T) {
 
 	op := exec.NewParallelScanProject(buildWalker(n), evenTimesTenFactory, morselSz, nil).
 		WithResultBudget(maxRows, 0, nil)
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
+	rows, err := drainCut(op)
+	if !errors.Is(err, exec.ErrScanBudget) {
+		t.Fatalf("the scan ends with %v after %d rows, want ErrScanBudget", err, len(rows))
 	}
 
-	// The operator must emit MORE than the budget (so the drain layer trips its
-	// canonical ErrResultRowsExceeded) but FAR FEWER than the full result set (so
+	// The operator must emit MORE than the budget but FAR FEWER than the full result set (so
 	// peak memory is bounded, not the whole set).
 	if len(rows) <= maxRows {
 		t.Fatalf("emitted %d rows; want > maxRows=%d so the drain cap trips", len(rows), maxRows)
@@ -77,9 +92,9 @@ func TestParallelScanProject_ResultBudgetBoundsBytes(t *testing.T) {
 
 	op := exec.NewParallelScanProject(buildWalker(n), evenTimesTenFactory, morselSz, nil).
 		WithResultBudget(0, maxBytes, func(exec.Row) int64 { return bytesPerRow })
-	rows, err := exec.Drain(context.Background(), op)
-	if err != nil {
-		t.Fatalf("Drain: %v", err)
+	rows, err := drainCut(op)
+	if !errors.Is(err, exec.ErrScanBudget) {
+		t.Fatalf("the scan ends with %v after %d rows, want ErrScanBudget", err, len(rows))
 	}
 	if len(rows) >= allEven {
 		t.Fatalf("emitted %d rows; the byte budget did not bound materialisation (full set is %d)", len(rows), allEven)

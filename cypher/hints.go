@@ -1043,10 +1043,18 @@ func prepareJoinHint(root ir.LogicalPlan, v string) (ir.LogicalPlan, *ir.Selecti
 // leaf holds no such column: a relationship bound earlier has there the column of the
 // hop that matched it again, which is among leftRels (rmp #4107).
 func outerSiblings(hops []*ir.Expand, leftRels, rightRels []string) *ir.RelDisjoint {
+	seen := make(map[string]struct{}, len(leftRels)+len(rightRels))
+	for _, s := range leftRels {
+		seen[s] = struct{}{}
+	}
+	for _, s := range rightRels {
+		seen[s] = struct{}{}
+	}
 	var outer []string
 	for _, ex := range hops {
 		for _, s := range ex.SiblingRelVars {
-			if !slices.Contains(leftRels, s) && !slices.Contains(rightRels, s) && !slices.Contains(outer, s) {
+			if _, known := seen[s]; !known {
+				seen[s] = struct{}{}
 				outer = append(outer, s)
 			}
 		}

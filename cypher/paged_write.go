@@ -272,8 +272,20 @@ func (e *Engine) runPagedAttempts(
 	entrypoint string,
 	run func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error),
 	before func() error,
-) (*pagedAttempt, error) {
-	at := &pagedAttempt{}
+) (at *pagedAttempt, err error) {
+	at = &pagedAttempt{}
+	var last *paged.Tx[string, float64] // of the last attempt
+	defer func() {
+		// A panic after the commit, of a metrics backend for example, must not read as a
+		// statement that wrote nothing (rmp #4147). Any other goes on to the boundary.
+		if last == nil || last.CommitState() == nil {
+			return
+		}
+		if p := recover(); p != nil {
+			convertQueryPanic(p, &err, entrypoint, entrypoint+".panics")
+			err = fmt.Errorf("cypher: %w: %w", last.CommitState(), err)
+		}
+	}()
 	// Read-your-own-writes: the first attempt's snapshot is taken after the
 	// session's own commits are visible; a re-run's snapshot is newer still.
 	if sess != nil {
@@ -290,6 +302,7 @@ func (e *Engine) runPagedAttempts(
 		}()
 	}
 	ts, err := pg.UpdateTS(ctx, func(tx *paged.Tx[string, float64]) (ferr error) {
+		last = tx
 		at.discard()
 		defer func() {
 			if p := recover(); p != nil {
@@ -440,7 +453,6 @@ func (e *Engine) beginPagedTx(ctx context.Context, pg *paged.Graph[string, float
 	}
 	tx := &ExplicitTx{eng: e, ctx: ctx, sess: sess}
 	tx.paged = &pagedExplicit{pg: pg, tx: ptx}
-	cmetrics.IncCounter("cypher.BeginTx.opened", 1)
 	return tx, nil
 }
 
@@ -496,16 +508,21 @@ func (tx *ExplicitTx) commitPaged() (err error) {
 	ctx := context.WithoutCancel(tx.ctx)
 	ended := false
 	defer func() {
-		if r := recover(); r != nil {
-			if !ended {
-				_ = p.tx.Rollback(ctx) // converting the panic; the transaction must not stay open
-			} else if tx.sess != nil {
+		r := recover()
+		if !ended { // a panic, or runtime.Goexit: the transaction must not stay open
+			_ = p.tx.Rollback(ctx) // the panic is the outcome
+		}
+		if r != nil {
+			if ended && tx.sess != nil {
 				// The storage commit panicked and returned no timestamp; it
 				// may have published (D653). Every commit allocated so far
 				// covers it, so the session keeps read-your-own-writes.
 				tx.sess.Observe(p.pg.Components().Clock.Allocated())
 			}
 			convertQueryPanic(r, &err, "cypher.ExplicitTx.finish", "cypher.ExplicitTx.finish.panics")
+			if fate := p.tx.CommitState(); fate != nil {
+				err = fmt.Errorf("cypher: %w: %w", fate, err)
+			}
 		}
 	}()
 	if cerr := pagedCheckTxnOps(&p.st, tx.eng.maxTxnOps); cerr != nil {

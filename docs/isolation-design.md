@@ -144,20 +144,25 @@ a commit while excluding an earlier one.
 so no reader sees T. A rollback calls `Clock.Tick` after it ends
 (`undo.RollbackPool.end`), so the frontier also moves when no commit occurs.
 
-**Read-your-own-writes across transactions.** `Graph.UpdateTS` returns only
-after `Clock.AwaitVisible(c)` (decision D577). `Tx.CommitTS` does not wait;
-a caller that needs its next snapshot to include the commit uses
-`lpg.Session` (`Session.Observe`, `Session.Await`), as the Cypher session
-and each Bolt connection do.
+**An acknowledged commit is in every later snapshot** [rmp #4148]. Let `c` be acknowledged to
+anybody, and a snapshot `s` be asked for afterwards, by the same caller or another one, through any
+way. Then `s.StartTS ≥ c`: snapshot isolation is strict, it respects real time.
 
-A caller that skips this wait and, in its next transaction, writes an item its
-previous commit wrote can be refused with `mvcc.ErrSerializationConflict`: while
-a concurrent writer's earlier commit holds the frontier back, the new snapshot
-precedes the caller's own commit, whose version of the item is then committed
-after the snapshot (first-committer-wins). `TestViewSnapshotIsolation` (task
-3728) met this on the user-key entry (`ID_BY_KEY`, attributed to
-`mvcc.StoreNodeExistence`) of a node the writer had created in its previous
-transaction, and waits with `Graph.AwaitVisible` after each commit.
+* Every commit goes through `Tx.CommitTS` (explicit transactions, and `lpg` write transactions) or
+  `Graph.UpdateTS` (automatic writes, the batches of `CALL { … } IN TRANSACTIONS`, `pagedcommit`,
+  schema changes and index builds, D577). Both return only after `Clock.AwaitVisible(c)`, also with an
+  error or a panic that follows the commit. The frontier never moves back, so every snapshot taken
+  later begins at or above `c`. A reader never waits.
+* The committer has ended its transaction before it waits and holds no snapshot, admission slot,
+  claim, undo stream or latch. The context does not end the wait: its error would say that a
+  committed transaction failed (rmp #4002).
+
+**The wait ends.** It is for the commits with a lower timestamp, a finite number, each between the
+allocation of its timestamp and its end. In that stretch a commit runs no code of a caller, and waits
+for no snapshot, no other transaction and no lock that a reader holds: it logs one record, waits for
+the fsync of its group, publishes. Every way out ends the timestamp: `Clock.PublishCommit` on success,
+also when a schema change behind it fails; `Clock.AbandonCommit` when the record cannot be logged, when
+the fsync fails or the log is closed, when the publication fails, and in `Tx.settlePanickedCommit`.
 
 ## 5. Reading a record — undo-chain reads
 

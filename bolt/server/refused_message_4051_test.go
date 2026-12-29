@@ -183,7 +183,8 @@ func (l *acceptCounter) Accept() (net.Conn, error) {
 // connection of the first.
 func TestRefusedMessage_DriverRetriesOnTheSameConnection(t *testing.T) {
 	testfw.Begin(t)
-	const pool = 1 << 20
+	// The text needs 812 KiB while it arrives, more than fits beside the open result.
+	const pool = 1400 << 10
 	srv, err := server.NewServer(newEngine(t), server.Options{Auth: server.NoAuthHandler{}, MaxInboundDecodeBytes: pool})
 	if err != nil {
 		t.Fatal(err)

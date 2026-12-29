@@ -67,6 +67,9 @@ type Tx[N comparable, W any] struct {
 	readErr atomic.Pointer[error]
 	// doom is the conflict that doomed the transaction, once it has ended.
 	doom *mvcc.Conflict
+	// fate is what [Tx.CommitState] returns, and commitTS the timestamp of the commit.
+	fate     error
+	commitTS uint64
 }
 
 // txWork is the state and the working memory of one transaction at a time.
@@ -549,16 +552,35 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // [ErrWriteFailed], and one whose final state violates a schema constraint in
 // force with an *index.ConstraintError. A durability
 // failure fail-stops the store: the commit is neither published nor rolled
-// back, and every later operation is refused with an error wrapping
-// pagefile.ErrStoreUnavailable. The context is not observed once the COMMIT
+// back, its error wraps [ErrCommitUnknown], and every later operation is refused
+// with an error wrapping pagefile.ErrStoreUnavailable. The error of a failure
+// after the COMMIT record is durable wraps [ErrCommitted]. After any other error
+// nothing of the transaction is stored. The context is not observed once the COMMIT
 // record is being written, which for a record of many count deltas is a write of
 // up to 16 MiB.
 //
 // The transaction ends whatever Commit returns; a second call returns [ErrTxDone].
-// [Tx.CommitTS] is Commit reporting the commit timestamp.
+// [Tx.CommitTS] is Commit reporting the commit timestamp. Like it, Commit returns only once the
+// commit is visible to every new snapshot.
 func (t *Tx[N, W]) Commit(ctx context.Context) error {
 	_, err := t.CommitTS(ctx)
 	return err
+}
+
+// CommitState says what a panic out of [Tx.CommitTS], or behind it, leaves: an error matching
+// [ErrCommitted] when the transaction is committed, one matching [ErrCommitUnknown] when that is not
+// known, and nil when nothing of it is stored. Call it once the transaction has ended, on the
+// goroutine that ended it.
+func (t *Tx[N, W]) CommitState() error { return t.fate }
+
+// ended notes the fate of a transaction that is, or may be, committed and returns err, the error
+// met then, wrapped in it.
+func (t *Tx[N, W]) ended(fate, err error) error {
+	t.fate = fate
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("paged: %w: %w", fate, err)
 }
 
 // MarkCommitting records that the caller has decided to commit the
@@ -579,12 +601,30 @@ func (t *Tx[N, W]) MarkCommitting() error {
 }
 
 // CommitTS is [Tx.Commit] returning the transaction's commit timestamp: the
-// instant a session records so that its next operation waits for the
-// frontier to reach it (lpg.Session, [Graph.AwaitVisible]). It is 0 when the
+// instant a session records (lpg.Session). It is 0 when the
 // transaction wrote nothing (it published no instant) and when the commit
 // failed. Once the commit is published the timestamp is non-zero, even when
 // a schema change the transaction carried then fails to apply: that error is
 // returned with the timestamp, because the commit stands.
+//
+// # It returns only once the commit is visible (rmp #4148)
+//
+// Whoever learns of a commit may begin a transaction next, or tell somebody else, and that one must
+// see it. The frontier of the snapshots is contiguous: while an earlier commit is on its way to the
+// disk, it stays below this one. So CommitTS waits for that, also behind an error or a panic that
+// follows the commit, as [Graph.UpdateTS] does (sprint decision D577, rmp #4002). By then the
+// transaction has ended and holds nothing: no snapshot, no admission slot, no claim, no stream, no
+// latch. ctx does not end the wait, because its error would say that a committed transaction failed.
+//
+// The wait ends. It is for the commits with a lower timestamp, a finite number. Between its timestamp
+// and its end a commit waits for no snapshot, no other transaction and no lock that a reader holds: it
+// logs one record, waits for the fsync of its group, and publishes. The one code of the host that runs
+// there is the metrics backend. One that blocks holds up this commit and all later ones, and one that
+// commits through the same graph waits for itself, so a backend must do neither.
+// Every way out ends the timestamp: it is published on success, also when a schema change behind it
+// fails, and abandoned when the record cannot be logged, when the fsync fails or Close has shut the
+// log, and when the publication fails. A panic, and a hook or a metrics backend that ends the
+// goroutine with runtime.Goexit, count as the failure or the success at the same step (D653).
 //
 // The transaction ends whatever CommitTS returns.
 //
@@ -597,7 +637,26 @@ func (t *Tx[N, W]) MarkCommitting() error {
 // count effects and the writer is released; while the record's durability is
 // unknown the store fail-stops, as on a failed group commit. No panic leaves
 // the timestamp unfinished, which would park every later commit and Close.
+// The end of the goroutine by runtime.Goexit is settled in the same way.
 func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
+	defer t.awaitVisible(ctx) // after the end of the transaction, and also when commit panics
+	return t.commit(ctx)
+}
+
+// awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one,
+// and notes it as acknowledged.
+func (t *Tx[N, W]) awaitVisible(ctx context.Context) {
+	if t.fate != ErrCommitted { //nolint:errorlint // fate is one of two values
+		return
+	}
+	c := t.g.c.Clock
+	_ = c.AwaitVisible(context.WithoutCancel(ctx), t.commitTS) // it fails only with its context
+	t.g.acknowledged(t.commitTS)
+}
+
+// commit is [Tx.CommitTS] without the wait, for [Graph.UpdateTS], which first retires the hand-off
+// token of its writer.
+func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	if t.done.Load() {
 		return 0, ErrTxDone
 	}
@@ -611,8 +670,14 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 		if stage == commitPublished {
 			return // nothing left to settle; a panic propagates unchanged
 		}
-		if r := recover(); r != nil {
-			t.settlePanickedCommit(ctx, stage, ts, lsn)
+		r := recover()
+		if r == nil && stage == commitChecking && t.utx == nil {
+			return // a normal return: it left no undo stream, or gave it to the rollback
+		}
+		// A panic, or the end of the goroutine (runtime.Goexit), which recover does not report:
+		// from commitLogging on, a normal return sets commitPublished first.
+		t.settlePanickedCommit(ctx, stage, ts, lsn)
+		if r != nil {
 			panic(r)
 		}
 	}()
@@ -659,6 +724,7 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	}
 	ts = g.c.Clock.AllocateFor(t.info, false)
 	stage = commitLogging
+	t.commitTS = ts
 	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
 	var err error
 	lsn, err = t.utx.LogCommit(ctx, ts, t.walDeltas)
@@ -668,13 +734,18 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	if err != nil {
 		stage = commitPublished // settled here; a later panic has nothing to settle
 		g.c.Clock.AbandonCommit(t.info, ts)
-		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
+		err = g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
+		if errors.Is(err, pagefile.ErrStoreUnavailable) {
+			// The log failed under the record. It should not hold a whole one, but nobody has read it.
+			return 0, t.ended(ErrCommitUnknown, err)
+		}
+		return 0, err
 	}
 	stage = commitSyncing
 	if err := g.c.WAL.SyncGroup(lsn); err != nil {
 		stage = commitPublished
 		t.abandonUndurable(ts)
-		return 0, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err)))
+		return 0, t.ended(ErrCommitUnknown, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err))))
 	}
 	stage = commitDurable
 	if h := g.c.commitHooks; h != nil && h.AfterDurable != nil {
@@ -683,13 +754,14 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	stage = commitPublishing
 	if err := t.publishCommit(txid, ts); err != nil {
 		stage = commitPublished
-		return 0, err
+		return 0, t.ended(ErrCommitted, err)
 	}
 	stage = commitPublished
+	t.fate = ErrCommitted
 	if h := g.c.commitHooks; h != nil && h.AfterPublish != nil {
 		h.AfterPublish(txid, ts) // test seam (rmp #3962); nil in production
 	}
-	return ts, t.applySchema(ctx, ts)
+	return ts, t.ended(ErrCommitted, t.applySchema(ctx, ts))
 }
 
 // Stages of [Tx.CommitTS], for settling a panic raised inside it (D653).
@@ -723,6 +795,7 @@ func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	t.enterCreated()
 	t.unapplyDrops()
 	if err := g.c.Status.Commit(txid, ts); err != nil {
+		g.c.Clock.AbandonCommit(t.info, ts) // else every later commit would wait for ever (rmp #4148)
 		return g.failStop(fmt.Errorf("publish commit: %w", err))
 	}
 	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
@@ -762,13 +835,19 @@ func (t *Tx[N, W]) settlePanickedCommit(ctx context.Context, stage int, ts uint6
 	case commitChecking:
 		_ = t.rollback(ctx) // the panic is re-raised; a fatal rollback error fail-stopped the store
 	case commitLogging, commitSyncing:
+		t.fate = ErrCommitUnknown
 		t.abandonUndurable(ts)
 		_ = g.failStop(errors.New("paged: panic while the COMMIT record's durability was unknown")) // recorded as the store's fail-stop cause
 	case commitDurable:
+		t.fate = ErrCommitted
 		if err := t.publishCommit(t.txid.Load(), ts); err == nil {
 			_ = t.applySchema(ctx, ts) // the panic is re-raised; the commit stands as on an applySchema error
 		}
 	case commitPublishing:
+		t.fate = ErrCommitted
+		// The timestamp must end, or every later commit would wait for ever (rmp #4148). It
+		// changes nothing when the panic came behind the publication.
+		g.c.Clock.AbandonCommit(t.info, ts)
 		_ = g.failStop(errors.New("paged: panic while publishing a durable commit")) // recorded as the store's fail-stop cause
 	}
 }

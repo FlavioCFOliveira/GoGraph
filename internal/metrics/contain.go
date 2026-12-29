@@ -35,8 +35,8 @@ func Contained(r any, counter string, cause error) error {
 	return err
 }
 
-// discardPanic runs fn and discards a panic it raises. Only [Contained] uses
-// it, for the reports of a panic already contained.
+// discardPanic runs fn and discards a panic it raises. It is for the reports of
+// a panic already contained.
 func discardPanic(fn func()) {
 	defer func() { _ = recover() }() // see the doc comment: a report of an already-contained panic
 	fn()

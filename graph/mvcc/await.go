@@ -17,24 +17,27 @@ package mvcc
 //     and 4 writers; 3 at 8; 25 at 12. That rate tracks the number of concurrent
 //     writers, which is the frontier-lag signature, not a per-object contention one.
 //
-// # Where the wait goes, and why not on the committer
+// # Where the wait goes
 //
 // PostgreSQL and Memgraph both make a commit visible BEFORE Commit returns —
 // ProcArrayEndTransaction runs inside CommitTransaction, and Memgraph marks the
-// transaction committed under the engine lock before returning. Doing the same here
-// would mean every committer waits for every EARLIER in-flight commit, which is
-// precisely the convoy rmp #2302 and rmp #2193 removed to make writes scale.
+// transaction committed under the engine lock before returning. So does this engine:
+// every commit is acknowledged only once [Clock.AwaitVisible] has returned for it
+// (graph/lpg/paged: Tx.CommitTS and Graph.UpdateTS). The committer has ended its
+// transaction by then and holds nothing. So a snapshot begun after an acknowledgement
+// holds that commit, whoever begins it, and a reader never waits.
 //
-// So the wait is on the READ side: a session that has committed carries its own
-// commit instant as a FLOOR, and its next snapshot waits for the frontier to reach
-// it. Three properties follow, and they are why this placement was chosen:
+// It was not always so. rmp #2328 put the wait on the session that had committed, for its
+// next snapshot, because a committer that waits for every EARLIER commit in flight can
+// form a convoy (rmp #2302, #2193). Automatic writes wait since sprint decision D577, and
+// explicit transactions since rmp #4148: a DELETE over another connection had missed what
+// its client had been told is committed. Nobody holds a lock while waiting, and the
+// commits waited for are those of the fsync under way, so the cost is at most about one
+// more fsync of a group.
 //
-//   - a writer that does not immediately read never waits, so write throughput is
-//     untouched;
 //   - the snapshot is still taken at a contiguous frontier point, so it can never
 //     observe a state no serial order produced — which a snapshot pinned ABOVE the
-//     frontier could;
-//   - the cost falls exactly on the caller that needs the guarantee.
+//     frontier could.
 //
 // # The mechanism costs nothing when nobody is waiting
 //
