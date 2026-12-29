@@ -30,6 +30,7 @@ import (
 // hostHooks is the metrics backend and the log handler of a host. It keeps what it is told, and
 // panics when it is told armed.
 type hostHooks struct {
+	exit  bool // it ends the goroutine of a connection with runtime.Goexit instead (rmp #4150)
 	mu    sync.Mutex
 	armed string         // guarded by mu
 	seen  map[string]int // guarded by mu
@@ -40,6 +41,14 @@ func (h *hostHooks) told(kind, what string) {
 	defer h.mu.Unlock()
 	h.seen[what]++
 	if what == h.armed || kind == h.armed && strings.HasPrefix(what, "bolt") {
+		if h.exit {
+			buf := make([]byte, 64<<10)
+			if strings.Contains(string(buf[:runtime.Stack(buf, false)]), "(*Server).Serve(") {
+				return // the accept loop: a goroutine of the host
+			}
+			h.seen["Goexit"]++
+			runtime.Goexit()
+		}
 		h.seen[kind]++
 		panic("hook of the host: " + what)
 	}
@@ -151,16 +160,23 @@ func visit(t *testing.T, addr string, acceptFails chan struct{}) {
 // to its logger panics, one kind at a time, while clients come and go.
 func TestHostPanicEndsOneConnection_4097(t *testing.T) {
 	testfw.Begin(t)
-	calls := slices.Sorted(maps.Keys(hostPanics(t, "")))
+	calls := slices.Sorted(maps.Keys(hostPanics(t, "", false)))
 	calls = slices.DeleteFunc(calls, func(s string) bool { return !strings.HasPrefix(s, "bolt") })
 	t.Logf("%d kinds of calls: %q", len(calls), calls)
 	if len(calls) < 25 {
 		t.Errorf("only %d kinds of calls", len(calls))
 	}
+	ended := 0
+	defer func() {
+		t.Logf("%d goroutines were ended", ended)
+		if !t.Failed() && ended < len(calls)/2 {
+			t.Errorf("only %d goroutines were ended", ended)
+		}
+	}()
 	for _, what := range append(calls, everyMetric, everyRecord) {
 		t.Run(what, func(t *testing.T) {
 			testfw.Begin(t)
-			seen := hostPanics(t, what)
+			seen := hostPanics(t, what, false)
 			if seen[what] == 0 {
 				t.Error("not called")
 			}
@@ -173,16 +189,24 @@ func TestHostPanicEndsOneConnection_4097(t *testing.T) {
 				t.Errorf("the panic was not reported: logged %v, counted %d", logged, seen["bolt.server.conn.panics"])
 			}
 		})
+		t.Run("Goexit at "+what, func(t *testing.T) {
+			testfw.Begin(t)
+			seen := hostPanics(t, what, true)
+			if seen["Goexit"] != 0 && seen["bolt.server.conn.panics"] == 0 {
+				t.Error("the end of a goroutine was not reported")
+			}
+			ended += seen["Goexit"]
+		})
 	}
 }
 
 // hostPanics serves a bystander and the clients of [visit] while the hooks of the host panic at
-// what, checks what is left, and returns what the hooks were told during the visit.
-func hostPanics(t *testing.T, what string) map[string]int {
+// what, or end the goroutine of a connection there when exit is set, checks what is left, and returns what the hooks were told during the visit.
+func hostPanics(t *testing.T, what string, exit bool) map[string]int {
 	t.Helper()
 	const slots = 3
 	const budget = 1 << 20
-	hooks := &hostHooks{seen: map[string]int{}}
+	hooks := &hostHooks{seen: map[string]int{}, exit: exit}
 	srv, err := server.NewServer(newEngine(t), server.Options{
 		Auth: server.NoAuthHandler{}, Logger: slog.New(hooks), MaxConnections: slots, MaxInboundDecodeBytes: budget,
 	})

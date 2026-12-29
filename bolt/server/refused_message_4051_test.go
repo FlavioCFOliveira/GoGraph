@@ -53,8 +53,8 @@ func refusedRuns(t *testing.T) []refusedRun {
 	other := server.Options{MaxInboundDecodeBytes: refusalPool}
 	return []refusedRun{
 		{"size", run(strings.Repeat("x", refusalMax)), codeInvalidRequest, tooLarge},
-		{"pool, arriving", run(strings.Repeat("x", refusalPool+refusalPool/4)), codeInboundOOM, other},
-		{"pool, decoding", run(ints), codeInboundOOM, other},
+		{"pool, arriving", run(strings.Repeat("x", refusalPool+refusalPool/4)), codeInvalidRequest, other},
+		{"pool, decoding", run(ints), codeInvalidRequest, other},
 		{"nesting", nested, codeInvalidRequest, other},
 		{"length beyond the message", append(bytes.Clone(head), 0xD2, 0, 1, 0, 0, 'x'), codeInvalidRequest, other},
 		{"value cut", append(bytes.Clone(head), 0xC1, 0), codeInvalidRequest, other},

@@ -216,6 +216,7 @@ All time limits below are off by default, except the first two.
 | `ConnTimeout` | 0: off | 65 min | a silent connection. It also ends a longer statement; keep it above the `MaxConnectionLifetime` of the clients' pools (1 h in the Go driver) |
 | `MaxConnections` | 1024 | 256 | further connections are closed at once |
 | `MaxUnauthenticatedMessageBytes` | 16 KiB | default | a larger message of a client that has not logged in |
+| `MaxInboundDecodeBytes` | one eighth of `GOMEMLIMIT`, or 1 GiB | default: 640 MiB | the memory of all messages together. A message of large texts passes up to five sixteenths of it, one of many small values much less; what can never fit is refused with a `ClientError` ([bolt.md](bolt.md)). For the 16 MiB that `MaxMessageBytes` admits, set 52 MiB or more |
 | `MaxOpenTxPerPrincipal` | 2048 | 64 | further transactions of one user are refused |
 
 The server does not limit connections per client address. Do that in front of it.

@@ -183,14 +183,14 @@ func (p *Publisher) Err() error {
 // metrics.publisher.panics), recorded in [Publisher.Err], and the publisher
 // stops: it reports false, its goroutine exits, and no later publication
 // runs, Close's final one included, so Close never re-enters a backend that
-// panicked. Publishing nothing more after a panic is a loss of metrics only;
+// panicked. A runtime.Goexit is reported in the same way. Publishing nothing more after a panic is a loss of metrics only;
 // the store's data paths are unaffected.
 func (p *Publisher) publishContained() (ok bool) {
 	if p.failed.Load() != nil {
 		return false
 	}
 	defer func() {
-		if r := recover(); r != nil {
+		if r := Ended(recover(), ok); r != nil {
 			err := Contained(r, "metrics.publisher.panics", ErrPublisherPanicked)
 			p.failed.CompareAndSwap(nil, &err)
 			ok = false

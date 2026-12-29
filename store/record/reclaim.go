@@ -317,14 +317,25 @@ func (r *PageReclaimer) Start(ctx context.Context) error {
 	done := r.done
 	r.running.Store(true)
 	go pprof.Do(lctx, pprof.Labels("gograph", "page-reclaim", "store", r.label), func(ctx context.Context) {
+		returned := false
 		defer func() {
+			if !returned {
+				// Code of the host, its metrics backend for example, has ended this goroutine with
+				// runtime.Goexit: [PageReclaimer.Err] tells, and the next open frees the pages
+				// (rmp #4150). A panic ends the process, so it is not looked for.
+				r.failed.CompareAndSwap(nil, &errReclaimEnded)
+			}
 			r.running.Store(false)
 			close(done)
 		}()
 		r.run(ctx)
+		returned = true
 	})
 	return nil
 }
+
+// errReclaimEnded is the cause when something ended the worker with runtime.Goexit.
+var errReclaimEnded = errors.New("record: the goroutine of the page reclaimer was ended by runtime.Goexit")
 
 // Close stops the worker, then frees every queued page the reuse gate
 // allows, bounded by ctx; the store calls it after every reader ended (format

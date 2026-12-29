@@ -13,11 +13,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -114,13 +116,33 @@ func TestWorkerPanicEndsTheStatement_4117(t *testing.T) {
 	}
 }
 
-// TestDroppedResultWhoseClosePanics_4117: the panic is on a goroutine without a caller.
+// leakedPanics counts what ended the close of a dropped result.
+type leakedPanics struct{ n atomic.Int64 }
+
+func (b *leakedPanics) IncCounter(name string, _ uint64) {
+	if name == "cypher.result.leaked.panics" {
+		b.n.Add(1)
+	}
+}
+func (*leakedPanics) ObserveLatency(string, time.Duration) {}
+func (*leakedPanics) SetGauge(string, float64)             {}
+
+// TestDroppedResultWhoseClosePanics_4117: the panic, or the runtime.Goexit (rmp #4150), is on a
+// goroutine without a caller.
 func TestDroppedResultWhoseClosePanics_4117(t *testing.T) {
+	t.Run("panic", func(t *testing.T) { dropUnclosable(t, func() { panic("in Close") }) })
+	t.Run("Goexit", func(t *testing.T) { dropUnclosable(t, runtime.Goexit) })
+}
+
+func dropUnclosable(t *testing.T, end func()) {
 	testfw.Begin(t)
+	reported := &leakedPanics{}
+	cmetrics.SetBackend(reported)
+	defer cmetrics.SetBackend(nil)
 	e, g := streamGraph(t, 20, &EngineOptions{})
 	var closed atomic.Int64
 	e.treeForTest = func(op exec.Operator) exec.Operator {
-		return &watchedTree{Operator: op, onClose: func(exec.Operator) { closed.Add(1); panic("in Close") }}
+		return &watchedTree{Operator: op, onClose: func(exec.Operator) { closed.Add(1); end() }}
 	}
 	func() {
 		res, err := e.RunStreamed(t.Context(), "MATCH (n:N) RETURN n.v", nil)
@@ -129,9 +151,9 @@ func TestDroppedResultWhoseClosePanics_4117(t *testing.T) {
 		}
 		res.Next()
 	}()
-	for i := 0; closed.Load() == 0 || e.deferred.Load() != 0 || portCActiveReaders(g) != 0; i++ {
+	for i := 0; closed.Load() == 0 || reported.n.Load() == 0 || e.deferred.Load() != 0 || portCActiveReaders(g) != 0; i++ {
 		if i > 2000 {
-			t.Fatalf("closed %d times, %d quota units, %d snapshots", closed.Load(), e.deferred.Load(), portCActiveReaders(g))
+			t.Fatalf("closed %d times, reported %d times, %d quota units, %d snapshots", closed.Load(), reported.n.Load(), e.deferred.Load(), portCActiveReaders(g))
 		}
 		runtime.GC()
 	}

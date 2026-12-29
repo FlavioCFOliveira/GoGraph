@@ -1366,7 +1366,8 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		if cancel != nil {
 			cancel()
 		}
-		return s.failWith(codeInboundMemory, inboundMemoryMessage), nil
+		f := inboundFailure(s.inbound, charge)
+		return s.failWith(f.Code, f.Message), nil
 	}
 	defer func() { s.inbound.Release(charge) }() // 0 once the open result has it
 	params := map[string]any(m.Parameters)

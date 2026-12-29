@@ -166,7 +166,7 @@ func (cr *ChunkedReader) InMessage() bool { return cr.inMessage }
 // messages (always at least a struct header byte) and leaves callers free of
 // NOOP-awareness.
 //
-// Returns an error wrapping [packstream.ErrInboundBudgetExceeded] when the
+// Returns an error wrapping an [*packstream.InboundRefusal] when the
 // attached budget has no room for the message. The message is then read to its end
 // and discarded, and the next call reads the next one, unless InMessage reports
 // that its end was not reached.
@@ -229,7 +229,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 				return seg, nil
 			}
 			if !cr.reserve(size, &charged) {
-				return nil, fmt.Errorf("%w: joining a message of %d bytes", packstream.ErrInboundBudgetExceeded, size)
+				return nil, fmt.Errorf("%w: joining a message of %d bytes", &packstream.InboundRefusal{Need: charged + int64(size)}, size)
 			}
 			msg := make([]byte, 0, size)
 			for _, f := range filled {
@@ -269,7 +269,7 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 			// A message this small, a PULL or COMMIT, is less than what the connection holds anyway.
 			// Refusing it for want of memory would keep the answer of work that is done.
 			if (size > 0 || n > uncharged) && !cr.reserve(n, &charged) {
-				refused := fmt.Errorf("%w: reassembly buffer (cap=%d, in-flight=%d, chunk=%d)", packstream.ErrInboundBudgetExceeded, cr.maxMessageBytes, size, chunkLen)
+				need := charged + int64(n)
 				// What was read is of no use, and the client decides how long
 				// the rest takes: give it back first.
 				recycleSegments(filled, seg)
@@ -277,7 +277,13 @@ func (cr *ChunkedReader) ReadMessage() ([]byte, error) {
 				held := charged
 				charged = 0 // first: the release can panic, and is not repeated
 				cr.budget.Release(held)
-				if err := cr.skipMessage(chunkLen); err != nil {
+				rest, err := cr.skipMessage(chunkLen)
+				if total := int64(size) + rest; total > int64(chunkLen) { // several chunks, to be joined
+					need = max(need, 2*total)
+				}
+				refused := fmt.Errorf("%w: reassembly buffer (cap=%d, in-flight=%d, chunk=%d)",
+					&packstream.InboundRefusal{Need: need}, cr.maxMessageBytes, size, chunkLen)
+				if err != nil {
 					unfinished = true
 					return nil, fmt.Errorf("%w: discard the rest: %w", refused, err)
 				}
@@ -350,18 +356,21 @@ func (cr *ChunkedReader) reserve(n int, charged *int64) bool {
 }
 
 // skipMessage discards the rest of a message whose next chunk has chunkLen bytes.
-// The message cap does not apply: it bounds memory, and this takes none.
-func (cr *ChunkedReader) skipMessage(chunkLen int) error {
+// The message cap does not apply: it bounds memory, and this takes none. It returns the size of what
+// it discarded.
+func (cr *ChunkedReader) skipMessage(chunkLen int) (skipped int64, err error) {
 	for chunkLen > 0 {
-		if _, err := io.CopyN(io.Discard, cr.r, int64(chunkLen)); err != nil {
-			return midMessageEOF(err)
+		n, err := io.CopyN(io.Discard, cr.r, int64(chunkLen))
+		skipped += n
+		if err != nil {
+			return skipped, midMessageEOF(err)
 		}
 		if _, err := io.ReadFull(cr.r, cr.hdr[:]); err != nil {
-			return midMessageEOF(err)
+			return skipped, midMessageEOF(err)
 		}
 		chunkLen = int(binary.BigEndian.Uint16(cr.hdr[:]))
 	}
-	return nil
+	return skipped, nil
 }
 
 // fill appends the next n payload bytes to seg, which has room for them.

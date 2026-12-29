@@ -1102,13 +1102,15 @@ func (w *Writer) startPreparer(no uint64) {
 	w.spareMu.Unlock()
 	go pprof.Do(context.Background(), pprof.Labels("gograph", "wal-segment-preparer"), func(context.Context) {
 		defer w.prepWG.Done()
+		returned := false
 		defer func() {
 			// The preparer is a goroutine the library owns: a panic (its
 			// error path calls the metrics backend) is logged and counted
 			// only, as CLAUDE.md allows (sprint 382 D653), and it exits with
 			// no spare prepared; the rollover then creates the segment
-			// synchronously (takeSpare). The process does not crash.
-			if r := recover(); r != nil {
+			// synchronously (takeSpare). The process does not crash. A
+			// runtime.Goexit is treated in the same way.
+			if r := metrics.Ended(recover(), returned); r != nil {
 				_ = metrics.Contained(r, "store.wal.segment.preparer.panics", errPreparerPanic) // logged and counted; no store state to fail
 				w.spareMu.Lock()
 				w.prepRunning = false
@@ -1123,12 +1125,14 @@ func (w *Writer) startPreparer(no uint64) {
 			// The rollover slow path creates the segment synchronously and
 			// poisons the writer if that fails too.
 			metrics.IncCounter("store.wal.segment.prepareErrors", 1)
+			returned = true
 			return
 		}
 		w.spare, w.spareNo = f, no
 		// Counted once the spare is recorded: a panic raised by the metrics
 		// backend then loses no segment file (sprint 382 D653).
 		w.count(ctrSegmentCreated)
+		returned = true
 	})
 }
 

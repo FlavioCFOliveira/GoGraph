@@ -941,10 +941,10 @@ var errWriteBackPanic = errors.New("pagecache: panic in a write-back worker")
 // counted ([metrics.Contained], counter pagecache.writeback.panics), the Pager
 // fail-stops with the panic in its error, frame f leaves the write-back queue
 // dirty and waiting faulters are signalled, so they see the fail-stop, and the
-// goroutine exits. The process does not crash.
+// goroutine exits. The process does not crash. A runtime.Goexit is treated in the same way.
 func (e *Evictor) writeBackContained(ctx context.Context, f uint32) (ok bool) {
 	defer func() {
-		if r := recover(); r != nil {
+		if r := metrics.Ended(recover(), ok); r != nil {
 			err := metrics.Contained(r, "pagecache.writeback.panics", errWriteBackPanic)
 			_ = e.pager.fail(err) // reported by every later Pager call
 			e.queued[f>>6].And(^(uint64(1) << (f & 63)))

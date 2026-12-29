@@ -735,9 +735,11 @@ var errPurgePanic = errors.New("undo: panic in the purge worker")
 // fail-stops with the panic in its error — as a failed rollback job does —
 // purge records the same cause in [Purger.Err], and the goroutine exits. The
 // process does not crash; the next Open resumes purge from the TXHDRs.
+// A runtime.Goexit is treated in the same way.
 func (p *Purger) runContained(ctx context.Context) {
+	returned := false
 	defer func() {
-		if r := recover(); r != nil {
+		if r := metrics.Ended(recover(), returned); r != nil {
 			err := metrics.Contained(r, "undo.purge.panics", errPurgePanic)
 			_ = p.s.fail(err) // the store's fail-stop error is reported by every later call
 			e := fmt.Errorf("%w: %w", ErrPurgeFailed, err)
@@ -745,6 +747,7 @@ func (p *Purger) runContained(ctx context.Context) {
 		}
 	}()
 	p.run(ctx)
+	returned = true
 }
 
 // Drain purges on the caller's goroutine until nothing is left that may be purged now,

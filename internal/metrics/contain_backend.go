@@ -44,7 +44,7 @@ func (c *contained) caught(name string) {
 	}
 	stack := debug.Stack()
 	stack = stack[:min(len(stack), maxPanicStack)]
-	discardPanic(func() {
+	Report(func() {
 		slog.Default().Error("gograph: the metrics backend panicked; the event is lost",
 			slog.String("metric", name), slog.String("panic", fmt.Sprint(r)), slog.String("stack", string(stack)))
 	})

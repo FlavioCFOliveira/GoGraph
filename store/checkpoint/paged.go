@@ -428,10 +428,12 @@ var errCheckpointPanic = errors.New("checkpoint: panic in the paged checkpointer
 // Pager — the interrupted checkpoint is abandoned, which is harmless (file
 // comment), but no background checkpoint runs any more, so the WAL would grow
 // without bound. The goroutine exits; pending and later triggers receive
-// [ErrCheckpointerStopped]. The process does not crash.
+// [ErrCheckpointerStopped]. The process does not crash. A runtime.Goexit is treated in the
+// same way.
 func (c *Paged) loopContained(ctx context.Context) {
+	returned := false
 	defer func() {
-		if r := recover(); r != nil {
+		if r := metrics.Ended(recover(), returned); r != nil {
 			err := metrics.Contained(r, "store.checkpoint.paged.panics", errCheckpointPanic)
 			c.failures.Add(1)
 			msg := err.Error()
@@ -440,6 +442,7 @@ func (c *Paged) loopContained(ctx context.Context) {
 		}
 	}()
 	c.loop(ctx)
+	returned = true
 }
 
 // Stop stops the trigger loop and waits for its goroutine to exit, cancelling

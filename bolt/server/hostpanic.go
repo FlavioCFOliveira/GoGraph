@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
 // hostpanic.go — a panic of what the host gave the server, its logger or its AuthHandler, ends one
@@ -16,8 +18,8 @@ import (
 // deferred function that recovered r, so that the stack is the panicking one.
 func (s *Server) panicked(r any, in, remote string) {
 	stack := debug.Stack()
-	discardPanic(func() { incCounter(metricConnPanics) })
-	discardPanic(func() {
+	metrics.Report(func() { incCounter(metricConnPanics) })
+	metrics.Report(func() {
 		s.events.write(recordPanic, slog.LevelError, "bolt: recovered panic in "+in+"; closing connection", nil,
 			slog.String("remote", remote),
 			slog.Any("panic", r),
@@ -25,17 +27,12 @@ func (s *Server) panicked(r any, in, remote string) {
 	})
 }
 
-// discardPanic runs fn, a report of a panic that is already contained, and discards its own.
-func discardPanic(fn func()) {
-	defer func() { _ = recover() }() // see [Server.panicked]
-	fn()
-}
-
 // contain runs fn, which only reports to the host, outside the panic boundary of a connection's
-// handler. It reports a panic of fn and returns false.
+// handler. It reports a panic of fn and returns false. It reports a runtime.Goexit too, and does
+// not return then.
 func (s *Server) contain(in string, conn net.Conn, fn func()) (ok bool) {
 	defer func() {
-		if r := recover(); r != nil {
+		if r := metrics.Ended(recover(), ok); r != nil {
 			remote := ""
 			if conn != nil {
 				remote = conn.RemoteAddr().String()

@@ -2,6 +2,8 @@ package packstream
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -23,7 +25,26 @@ const (
 // total past its ceiling. It is a TRANSIENT backpressure signal, not a
 // malformed-message fault: a server should reject the message with a retryable
 // status and keep the connection alive.
+//
+// Every refusal of a message is an [*InboundRefusal], which says what the message needs: more than
+// [InboundBudget.MaxHeld] never fits, and is not transient.
 var ErrInboundBudgetExceeded = errors.New("packstream: inbound decode memory budget exceeded")
+
+// InboundRefusal is the error of a message the budget had no room for. It matches
+// [ErrInboundBudgetExceeded].
+type InboundRefusal struct {
+	// Need is the least number of bytes that the message has to hold at one moment, as far as it was
+	// read. It leaves out what else its connection holds.
+	Need int64
+}
+
+// Error implements error.
+func (e *InboundRefusal) Error() string {
+	return fmt.Sprintf("%v: the message needs at least %d bytes", ErrInboundBudgetExceeded, e.Need)
+}
+
+// Unwrap returns [ErrInboundBudgetExceeded].
+func (e *InboundRefusal) Unwrap() error { return ErrInboundBudgetExceeded }
 
 // InboundBudget is an engine-wide (per-Server) ceiling on the total decoded-
 // collection memory in flight across every connection's decoder at once.
@@ -90,6 +111,17 @@ func (b *InboundBudget) leave(held int64) int64 {
 	}
 	step := b.limit / stepFraction
 	return b.limit/sharedFraction + stepFactor*min(held, step/stepFactor)
+}
+
+// MaxHeld returns the most that one connection can hold when no other holds anything: 5/8 of the
+// pool. A disabled budget has no bound.
+//
+// Safe for concurrent use.
+func (b *InboundBudget) MaxHeld() int64 {
+	if !b.enabled() {
+		return math.MaxInt64
+	}
+	return b.limit - b.leave(b.limit)
 }
 
 // Utilisation gauges of an enabled budget (rmp #2201), in bytes: in_use is

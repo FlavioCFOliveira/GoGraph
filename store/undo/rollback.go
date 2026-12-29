@@ -487,9 +487,6 @@ func (p *RollbackPool) work(ctx context.Context) {
 // goroutine ([RollbackPool.driveContained]).
 var errRollbackPanic = errors.New("undo: panic in a background rollback")
 
-// errRollbackGoexit is the cause when something ended a pool goroutine with runtime.Goexit.
-var errRollbackGoexit = errors.New("undo: the goroutine of a background rollback was ended")
-
 // driveContained runs [RollbackPool.drive] on a pool goroutine, which the
 // library owns, and reports whether it returned normally. A panic (a
 // rollback step calls the store's metrics backend) is recovered only to be
@@ -498,14 +495,12 @@ var errRollbackGoexit = errors.New("undo: the goroutine of a background rollback
 // undo.rollback.panics), the panic value and its stack go into the fail-stop
 // error [RollbackPool.Err] and the undo store report, the job is failed — its
 // Tx released, the store fail-stopped, the transaction left ABORTING for the
-// next Open — and the goroutine exits. The process does not crash.
+// next Open — and the goroutine exits. The process does not crash. A runtime.Goexit is
+// treated in the same way: nobody would finish the job.
 func (p *RollbackPool) driveContained(ctx context.Context, j *rollbackJob, b *rollbackBuffers) (ok bool) {
 	defer func() {
-		r := recover()
+		r := metrics.Ended(recover(), ok)
 		if r == nil {
-			if !ok { // runtime.Goexit ends this goroutine: nobody would finish the job
-				p.failJob(j, errRollbackGoexit)
-			}
 			return
 		}
 		err := metrics.Contained(r, "undo.rollback.panics", errRollbackPanic)

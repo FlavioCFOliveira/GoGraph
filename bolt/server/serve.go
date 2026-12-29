@@ -1371,9 +1371,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		// exit (clean close, read/write error, idle timeout, recovered panic) to keep
 		// the derivation balanced and free of a phantom live connection.
 		release := func() {
+			// Deferred, because runtime.Goexit in the metrics backend would keep the slot.
+			defer func() {
+				<-s.sem
+				s.contain("accounting of the connection", conn, func() { noteSlots(s.sem) })
+			}()
 			s.contain("accounting of the connection", conn, func() { incCounter(metricConnClosed) })
-			<-s.sem
-			s.contain("accounting of the connection", conn, func() { noteSlots(s.sem) })
 		}
 		if !welcome {
 			_ = conn.Close() // the peer learns it from the closed connection
@@ -1394,7 +1397,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) (err error) {
 		go func(c net.Conn) {
 			defer s.endHandler()
 			defer release()
+			returned := false
+			defer func() {
+				if !returned { // handleConn has contained a panic, and closed the connection in any case
+					s.panicked(metrics.Ended(nil, returned), "connection handler", c.RemoteAddr().String())
+				}
+			}()
 			s.handleConn(acceptCtx, c)
+			returned = true
 		}(conn)
 	}
 }
@@ -1730,27 +1740,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// logged at Debug and nowhere else.
 	defer s.flushOnTeardown(cw, peer, remote)
 
-	go func() {
-		// close(readerDone) is the FIRST deferred call so it ALWAYS runs — even
-		// on a recovered panic below — and the teardown's `<-readerDone` join can
-		// never hang. The recover boundary mirrors the handleConn handler's: the
-		// reader is a goroutine the library owns, and per the CLAUDE.md "never
-		// crash" mandate we recover ONLY to (a) increment the conn-panic metric,
-		// (b) log the panic with remote + stack, and (c) cancel the connection so
-		// the message loop tears it down. We do not swallow-and-continue: the
-		// connection dies. Today ChunkedReader.ReadMessage / SetReadDeadline are
-		// panic-free on adversarial bytes, so this is defence-in-depth against a
-		// future framing/read-path change that could panic on crafted input —
-		// without it, such a panic would unwind uncaught and crash the WHOLE
-		// process, taking down every other live connection (#1491).
-		defer close(readerDone)
-		defer func() {
-			if r := recover(); r != nil {
-				peer.note(closePanic)
-				s.panicked(r, "connection reader", remote)
-				cancelConn()
-			}
-		}()
+	read := func() {
 		pprof.SetGoroutineLabels(
 			pprof.WithLabels(connCtx,
 				pprof.Labels("component", "bolt-server-reader", "remote", remote)),
@@ -1797,7 +1787,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			var refused error
 			switch {
 			case errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage():
-				refused = packstream.ErrInboundBudgetExceeded
+				refused = err
 			case authenticated && errors.Is(err, proto.ErrMessageTooLarge) && !isDeadline(err):
 				if err = mr.skipMessage(in); err == nil {
 					refused = proto.ErrMessageTooLarge
@@ -1848,6 +1838,32 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				}
 			}
 		}
+	}
+	go func() {
+		// close(readerDone) is the FIRST deferred call so it ALWAYS runs — even
+		// on a recovered panic below — and the teardown's `<-readerDone` join can
+		// never hang. The recover boundary mirrors the handleConn handler's: the
+		// reader is a goroutine the library owns, and per the CLAUDE.md "never
+		// crash" mandate we recover ONLY to (a) increment the conn-panic metric,
+		// (b) log the panic with remote + stack, and (c) cancel the connection so
+		// the message loop tears it down. We do not swallow-and-continue: the
+		// connection dies. Today ChunkedReader.ReadMessage / SetReadDeadline are
+		// panic-free on adversarial bytes, so this is defence-in-depth against a
+		// future framing/read-path change that could panic on crafted input —
+		// without it, such a panic would unwind uncaught and crash the WHOLE
+		// process, taking down every other live connection (#1491).
+		defer close(readerDone)
+		returned := false
+		defer func() {
+			// A runtime.Goexit too: without its reader the message loop would wait for ever.
+			if r := metrics.Ended(recover(), returned); r != nil {
+				peer.note(closePanic)
+				s.panicked(r, "connection reader", remote)
+				cancelConn()
+			}
+		}()
+		read()
+		returned = true
 	}()
 
 	// ── 3. Message loop ──────────────────────────────────────────────────
@@ -2214,10 +2230,14 @@ type readResultT struct {
 func (s *Server) refusal(err error, remote string) *proto.Failure {
 	switch {
 	case errors.Is(err, packstream.ErrInboundBudgetExceeded):
-		// Aggregate memory pressure, not a malformed message: a driver retries
-		// (#1845, CWE-770).
-		s.events.write(recordInboundMemory, slog.LevelWarn, "bolt: inbound decode memory budget exceeded", nil, slog.String("remote", remote))
-		return &proto.Failure{Code: codeInboundMemory, Message: inboundMemoryMessage}
+		// Aggregate memory pressure, not a malformed message (#1845, CWE-770).
+		var need int64
+		if r, ok := errors.AsType[*packstream.InboundRefusal](err); ok {
+			need = r.Need
+		}
+		s.events.write(recordInboundMemory, slog.LevelWarn, "bolt: inbound decode memory budget exceeded", nil,
+			slog.String("remote", remote), slog.Int64("needed", need))
+		return inboundFailure(s.inbound, need)
 	case errors.Is(err, proto.ErrMessageTooLarge):
 		s.events.write(recordTooLarge, slog.LevelWarn, "bolt: message exceeds Options.MaxMessageBytes", nil, slog.String("remote", remote))
 		return &proto.Failure{
@@ -2249,7 +2269,7 @@ func chargeWaiting(inbound *packstream.InboundBudget, raw []byte) readResultT {
 	case n < minInboundCharge:
 		return readResultT{raw: raw}
 	case !inbound.TryReserve(n):
-		return readResultT{refused: packstream.ErrInboundBudgetExceeded}
+		return readResultT{refused: &packstream.InboundRefusal{Need: n}}
 	default:
 		return readResultT{raw: raw, charged: n}
 	}
@@ -2265,7 +2285,11 @@ func decodeWaiting(inbound *packstream.InboundBudget, dec *reqDecoder, res readR
 	if isResultRequest(res.raw) {
 		inbound = nil // as small as what chargeWaiting leaves out, and it can ask for a stored write
 	}
-	return dec.decodeRequestBudgeted(res.raw, inbound)
+	msg, err := dec.decodeRequestBudgeted(res.raw, inbound)
+	if r, ok := errors.AsType[*packstream.InboundRefusal](err); ok {
+		r.Need += res.charged // the message holds both forms at once
+	}
+	return msg, err
 }
 
 // isLogoff reports whether raw is a LOGOFF request: a TINY_STRUCT marker with no

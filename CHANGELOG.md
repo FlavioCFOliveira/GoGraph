@@ -532,7 +532,9 @@ deprecated before.
 - `bolt/server`: connections that hold large messages they do not finish no longer refuse the ordinary requests of all
   others. The more a connection holds of `Options.MaxInboundDecodeBytes`, the more it leaves to the rest: one eighth,
   and beside it 16 times what it holds, up to one quarter. **One connection holds at most five eighths**, 640 MiB with
-  the default of 1 GiB. v0.19.0 has the fault. `packstream.InboundBudget.ForConnection` is new (rmp #4130).
+  the default of 1 GiB. v0.19.0 has the fault. `packstream.InboundBudget.ForConnection` is new (rmp #4130). A message
+  that does not fit an empty pool either is refused with `Neo.ClientError.Request.Invalid`, not with a `TransientError`
+  that drivers repeat without end; `packstream.InboundRefusal` and `InboundBudget.MaxHeld` are new (rmp #4152).
 - A node pattern with a long list of labels no longer takes memory with the square of its length when it is planned:
   5,000 labels, a text of 30 KB, took 400 MB outside every limit, and twice as many four times that. The filter over
   such a list looks at the context of the statement every 16 rows, not once in 4,096. The time to create a node with
@@ -938,6 +940,10 @@ deprecated before.
   It now ends that connection only, and what can still report it does: the counter `bolt.server.conn.panics`, or a log
   record with the stack. The transaction, the connection slot and the memory of the connection are given back
   (rmp #4097).
+- `runtime.Goexit` in the host's metrics backend or logger ended a background goroutine without a word. In a goroutine
+  of a Bolt connection it could keep the connection slot for ever, and `Shutdown` waited for it; in the checkpointer no
+  checkpoint ran any more. v0.19.0 is affected. It is now reported and treated like a panic of that goroutine
+  ([docs/metrics.md](docs/metrics.md#backend-integration)) (rmp #4150).
 - `bolt/server`: `Serve` ended for good when `Accept` failed once because the process had no free file
   descriptor. It now waits and tries again (rmp #3991).
 - GraphML: the writer gave one `<key>` id to a property with several kinds and to another whose name ended

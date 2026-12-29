@@ -316,7 +316,7 @@ func (d *Decoder) releaseShared() {
 
 // reserveShared charges cost bytes against the shared budget, drawing more from
 // the shared pool in steps of up to inboundReserveChunk when the local slack runs out.
-// It returns [ErrInboundBudgetExceeded] when the pool cannot satisfy the charge
+// It returns an [*InboundRefusal] when the pool cannot satisfy the charge
 // (fail-fast backpressure) WITHOUT consuming any slack, so the caller can reject
 // the message with the per-message budget left balanced. A nil budget is a
 // no-op.
@@ -334,7 +334,7 @@ func (d *Decoder) reserveShared(cost int64) error {
 		// A full chunk will not fit; try the exact remainder before giving up.
 		chunk = need
 		if !d.shared.tryReserve(chunk) {
-			return ErrInboundBudgetExceeded
+			return &InboundRefusal{Need: d.poolHeld + need}
 		}
 	}
 	d.poolHeld += chunk

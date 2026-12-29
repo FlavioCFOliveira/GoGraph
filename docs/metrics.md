@@ -1013,6 +1013,10 @@ A panic of the backend loses its event and changes nothing else: the statement, 
 the background goroutine that emitted it goes on. It is logged with its stack through
 `slog.Default`, at most once a minute.
 
+A backend must not call `runtime.Goexit`, which nothing can stop. When it ends a background goroutine of the
+library in that way, the goroutine reports it as a panic, in the log and in its `.panics` counter, and with the same
+effect: the store stops where the table of its counter says so. The page reclaimer reports it through `Health`.
+
 **The methods of a backend must return soon and must not call the engine.** They run on the goroutines of the engine,
 some of them inside a commit: a commit that a backend makes waits for the commit that called it, and for ever.
 

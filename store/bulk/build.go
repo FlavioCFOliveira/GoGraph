@@ -640,7 +640,8 @@ func (b *builder) discardLost(tgt *target, errs []error) error {
 // discard removes everything the failed build created in b.dir, and b.dir
 // itself when the build created it and nobody else has put anything there. When something
 // cannot be removed, the staging directory stays too, and the store opens refuse the
-// directory as an uncommitted creation. The build
+// directory as an uncommitted creation. When the control file cannot be taken back, or that not be
+// made durable, all files stay: the store is whole. The build
 // still holds the lock, and the directory was empty when it took it.
 func (b *builder) discard(tgt *target) error {
 	walPath := filepath.Join(b.dir, walBaseName)
@@ -655,10 +656,18 @@ func (b *builder) discard(tgt *target) error {
 	// durably gone; and a control file that was already moved out goes back into it first
 	// (rmp #4044).
 	if b.published {
-		if err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(filepath.Join(b.staging, walBaseName))); err != nil {
-			keep(b.fs.dirs.RemoveAll(wal.ControlPath(walPath))) // the build has failed: the store must not open
+		err := b.fs.renameWAL(wal.ControlPath(walPath), wal.ControlPath(filepath.Join(b.staging, walBaseName)))
+		if err != nil {
+			err = b.fs.dirs.RemoveAll(wal.ControlPath(walPath)) // the build has failed: the store must not open
 		}
-		keep(b.fs.syncWALDir(b.dir))
+		if err == nil {
+			err = b.fs.syncWALDir(b.dir)
+		}
+		// While the control file is there, or a power failure could bring it back, nothing else
+		// goes, or an open would report a damaged store (rmp #4150).
+		if err != nil {
+			return fmt.Errorf("bulk: remove the failed build: its files stay in %s: %w", b.dir, err)
+		}
 	}
 	for _, path := range []string{wal.SegmentDir(walPath), filepath.Join(b.dir, pagefile.PagesDir), filepath.Join(b.dir, pagefile.PagesTmpDir)} {
 		keep(b.fs.dirs.RemoveAll(path))

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"fmt"
+
 	"github.com/FlavioCFOliveira/GoGraph/bolt/packstream"
 	"github.com/FlavioCFOliveira/GoGraph/bolt/proto"
 )
@@ -10,12 +12,26 @@ import (
 // The engine keeps them, converted, for as long as the result is open, and a
 // client decides how long that is.
 
-// The FAILURE of a message or a statement the inbound budget has no room for. It
+// The FAILURE of a message or a statement the inbound budget has no room for now. It
 // is transient: a driver retries it.
 const (
 	codeInboundMemory    = "Neo.TransientError.General.OutOfMemoryError"
 	inboundMemoryMessage = "server inbound decode memory limit reached; retry later"
 )
+
+// inboundFailure is the FAILURE of a message, or of the parameters of a statement, that budget
+// refused and that needs need bytes: transient when it can pass once others give memory back, and an
+// error of the client, which no driver repeats, when not even an empty pool has room for it.
+func inboundFailure(budget *packstream.InboundBudget, need int64) *proto.Failure {
+	if most := budget.MaxHeld(); need > most {
+		return &proto.Failure{
+			Code: "Neo.ClientError.Request.Invalid",
+			Message: fmt.Sprintf("message too large for the inbound memory of the server: it needs at least %d bytes, and one connection can hold %d (MaxInboundDecodeBytes)",
+				need, most),
+		}
+	}
+	return &proto.Failure{Code: codeInboundMemory, Message: inboundMemoryMessage}
+}
 
 // Upper bounds of what a decoded value occupies, on 64-bit. They follow the
 // charges of the PackStream decoder, which TestDecoder_ChargeUpperBoundsGoAllocation

@@ -6404,15 +6404,17 @@ func (r *Result) closeLocked() error {
 }
 
 // closeLeaked is closeLocked for a Result that its caller dropped. It runs on a goroutine of
-// the runtime or of the library, where nobody else catches a panic: it is logged and counted.
+// the runtime or of the library, where nobody else catches a panic or a runtime.Goexit: it is logged and counted.
 func (r *Result) closeLeaked() {
+	returned := false
 	defer func() {
-		if p := recover(); p != nil {
+		if p := cmetrics.Ended(recover(), returned); p != nil {
 			var err error // nobody is left to receive it
 			convertQueryPanic(p, &err, "cypher.Result (dropped)", "cypher.result.leaked.panics")
 		}
 	}()
 	_ = r.closeLocked()
+	returned = true
 }
 
 // newResult wraps the construction of every Result returned by Run/RunInTx,
