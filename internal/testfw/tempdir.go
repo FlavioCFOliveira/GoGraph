@@ -3,6 +3,8 @@ package testfw
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 )
 
 // tempPrefix starts every directory [Env.TempDir] creates. It is listed in
@@ -17,13 +19,33 @@ const maxSanitized = 64
 // test end the directory is removed when the test passed and
 // GOGRAPH_TEST_LEAVE_TEMP is not 1; otherwise it is kept and its path logged
 // as "KEPT: <path>", so a failing test's files remain for inspection.
+//
+// The first directory of a test has that name. All others are in a second one of the kind, so a test
+// that takes one in each of a thousand rounds holds two of them in os.TempDir(), whose number
+// internal/tmphygiene bounds.
 func (e *Env) TempDir() string {
+	e.t.Helper()
+	if len(e.temps) < 2 {
+		e.temps = append(e.temps, e.newTemp())
+	}
+	e.tempCalls++
+	if e.tempCalls == 1 {
+		return e.temps[0]
+	}
+	dir := filepath.Join(e.temps[1], strconv.Itoa(e.tempCalls))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		e.t.Fatalf("testfw: TempDir: %v", err)
+	}
+	return dir
+}
+
+// newTemp creates a directory in os.TempDir().
+func (e *Env) newTemp() string {
 	e.t.Helper()
 	dir, err := os.MkdirTemp(os.TempDir(), fmt.Sprintf("%s%s-%016X-*", tempPrefix, sanitize(e.t.Name()), e.seed))
 	if err != nil {
 		e.t.Fatalf("testfw: TempDir: %v", err)
 	}
-	e.temps = append(e.temps, dir)
 	return dir
 }
 
