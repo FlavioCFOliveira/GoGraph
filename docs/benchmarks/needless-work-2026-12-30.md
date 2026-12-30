@@ -66,6 +66,38 @@ property changes a second with 4 workers.
 * **Locks between readers:** none seen. Reads scale 3.5 to 4 times on 4 cores.
 * **Count deltas in the log:** 2 %.
 
+## What came of it
+
+The causes were corrected in one pass (rmp #4171 to #4187 and #3381), commits `41ee0321` to `1d671960`. The old side is
+`b04d9901`. Both sides did the same work, checked by counts and digests. They ran in turns, each in a new process, 3 to 5 pairs, on
+Linux; a factor is the median of new divided by old, and the figure of a group the geometric mean of its factors.
+
+| Work | arm64 | x86-64 |
+|---|---:|---:|
+| 96 Portal BASE questions, one worker | 0.75 | 0.74 |
+| ... the best of them | 0.43 | 0.39 |
+| Six short lookups, 1,500 times each | 0.66 to 0.88 | not run |
+| 14 LDBC reads, 1 and 4 workers | 0.75, 0.76 | not run |
+| Bolt round trips, 1 and 4 connections | not run | 0.74, 0.80 |
+| Go API, in memory, one writer: node, relationship, property, label | 0.92, 0.94, 0.85, 0.65 | not run |
+| ... four writers | 0.61, 0.62, 0.48, 0.65 | not run |
+| Cypher writes on a store, 1 and 4 writers | 0.85 to 0.99 | not run |
+| Constraints and indexes over 1.5 M elements | 0.89 | 0.91 |
+| Bulk build; transactional load | 0.99; 0.98 | 0.99; not run |
+
+The needless work that is gone, counted by tests: one read of a node for the expressions of a row; no existence read for a
+scanned node; no relationship parsed for a property; 48 KB in place of 3.34 MB copied by the purge of 200 transactions; no write of the
+log at the commits of an in-memory graph; one read of each neighbour at a relabel in place of two; 3,149 bytes of log in place of
+5,664 for a number changed on a node with 150 relationships.
+
+**What is left:**
+
+* the operators of a cached plan are still built at each execution, because they hold its state (rmp #3381)
+* an in-memory graph still builds its log records (rmp #4176)
+* the undo record still holds the whole node; the cure changes the format ([design](../design-node-write-log.md), rmp #4177)
+* the hand-over from the reader to the message loop of a Bolt session, and three copies of each reply (rmp #4179)
+* a filter and `RETURN n` read the node twice, once for its properties and once for its labels (rmp #4171)
+
 ## Corrected since
 
 The first version said that a Bolt request spends 58 us in the server's code and 3.8 us in the engine. Both times are right,
