@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commitfate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
@@ -48,9 +48,9 @@ import (
 //     building set.
 //  4. A state transaction (POPULATING → POPULATING) commits at ts B; the
 //     build waits until no snapshot older than B is registered
-//     ([Graph.awaitSnapshotsFrom]). Every transaction whose maintenance may
-//     have run before step 3 started before B, so it has ended: its writes
-//     are committed (or rolled back) and visible to any later snapshot.
+//     and all they committed is visible ([Graph.awaitSnapshotsFrom]). Every transaction
+//     whose maintenance may have run before step 3 started before B, so it has ended: its
+//     writes are rolled back, or committed and visible to any later snapshot.
 //  5. Catch-up: a second scan, in bounded id-range transactions, inserts the
 //     entry of every value the newest committed state holds; an entry the
 //     bulk phase already wrote is not written again (PropIndex.Insert finds
@@ -190,6 +190,8 @@ type IndexSpec struct {
 	// 1 hash, 2 btree, 3 relationship hash, 4 relationship btree,
 	// 5 relationship lookup, 6 BSI).
 	Kind uint8
+	// BeforeOnline: see [ConstraintSpec].
+	BeforeOnline func(context.Context) (undo func(), err error)
 }
 
 // ConstraintSpec describes a constraint to create. It is a plain value.
@@ -206,10 +208,19 @@ type ConstraintSpec struct {
 	Entity record.SchemaEntity
 	// Kind is the constraint kind.
 	Kind index.ConstraintKind
+	// BeforeOnline, when it is not nil, runs in the transaction that makes the definition ONLINE,
+	// before it commits. Its error refuses the CREATE, which then leaves nothing. It runs again when
+	// that transaction does, with the write-admission slot held, and must begin no transaction. The
+	// undo it returned last, unless nil, runs when the transaction fails, before the definition is
+	// dropped, which needs a slot again.
+	//
+	// It is for a caller that needs something of its own to go with the definition: once ONLINE a
+	// definition is seen by others, and to take it back then would make their answers untrue.
+	BeforeOnline func(context.Context) (undo func(), err error)
 }
 
 // CreateIndex creates the index spec describes and returns its schema id once
-// it is ONLINE. A property index is built online (see the file comment):
+// it is ONLINE. A name that an index has already is refused with a [*SchemaExistsError]. A property index is built online (see the file comment):
 // concurrent writers run throughout and maintain it; the DDL transactions
 // and the catch-up transactions are bounded write transactions of
 // [Graph.Update]. A lookup index is ONLINE at once. Tokens spec names are
@@ -224,28 +235,32 @@ type ConstraintSpec struct {
 // transaction of g.
 func (g *Graph[N, W]) CreateIndex(ctx context.Context, spec IndexSpec) (_ uint32, err error) {
 	defer func() { err = g.stopIfFatal(err) }() // token creation, the bulk build and its registration run outside a Tx operation
+	made, ended := uint32(0), false
+	defer func() {
+		if !ended && made != 0 { // a panic, or runtime.Goexit, of code of the host
+			g.leaveToDrop(made)
+		}
+	}()
+	id, err := g.createIndex(ctx, spec, &made)
+	ended = true
+	return id, err
+}
+
+// createIndex is [Graph.CreateIndex]. It sets made to the id of the definition as soon as it has one.
+func (g *Graph[N, W]) createIndex(ctx context.Context, spec IndexSpec, made *uint32) (uint32, error) {
 	g.dropLeftovers(ctx)
 	def, err := g.indexDef(ctx, &spec)
 	if err != nil {
 		return 0, err
 	}
-	var id uint32
-	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
-		var cerr error
-		id, cerr = tx.CreateSchema(ctx, def)
-		return cerr
-	})
+	id, err := g.define(ctx, &def, made, spec.BeforeOnline)
 	if err != nil {
-		if ts == 0 {
-			return 0, err
-		}
-		// Committed, but not put in force: drop it.
-		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
+		return 0, err
 	}
 	if def.State == record.SchemaOnline {
 		return id, nil
 	}
-	if err := g.PopulateIndex(ctx, id); err != nil {
+	if err := g.populateIndex(ctx, id, spec.BeforeOnline); err != nil {
 		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
@@ -313,7 +328,12 @@ func (g *Graph[N, W]) schemaTokens(ctx context.Context, def *record.SchemaDef, t
 // After an error drop the definition and create it again, as [Graph.CreateIndex] does: a batch of
 // the failed call may still be rolled back in the background, and it would remove entries that
 // a second call on the same definition adds.
-func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) {
+func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) error {
+	return g.populateIndex(ctx, id, nil)
+}
+
+// populateIndex is [Graph.PopulateIndex] with the BeforeOnline of the spec.
+func (g *Graph[N, W]) populateIndex(ctx context.Context, id uint32, before func(context.Context) (func(), error)) (err error) {
 	defer func() { err = g.stopIfFatal(err) }() // the bulk build and its registration run outside a Tx operation
 	c := g.c
 	def, ok, err := c.Schema.Committed(ctx, id)
@@ -357,9 +377,7 @@ func (g *Graph[N, W]) PopulateIndex(ctx context.Context, id uint32) (err error) 
 			return err
 		}
 	}
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
-		return tx.SetSchemaState(ctx, id, record.SchemaOnline)
-	})
+	return g.putOnline(ctx, id, before)
 }
 
 // buildAndRegister runs steps 1a–3 of the file comment for the unregistered
@@ -693,7 +711,8 @@ func (g *Graph[N, W]) scanEntities(ctx context.Context, pd index.PropDef, s mvcc
 // An entry that is there because a transaction in flight wrote the same value is not
 // relied on, since the rollback of that transaction removes it (rmp #4035). Its entity is
 // put aside, and read again once every transaction of that time has ended
-// ([Graph.settleAside]).
+// ([Graph.settleAside]); so are the entities of an attempt that was rolled back
+// ([Graph.entryBatch]).
 func (g *Graph[N, W]) addEntries(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex) error {
 	hw := g.c.Kernel.NodeIDHighWater()
 	if pd.Entity == index.EntityRel {
@@ -773,21 +792,72 @@ type entryVisitor = func(id uint64, v value.PropertyValue) error
 // released and the tree id given to another index. Each batch therefore begins with a look at
 // the registry: p still there means that no drop was published before the snapshot of the
 // batch, and that snapshot then keeps purge from the tree until the batch has ended (rmp #4040).
+//
+// The transaction of a batch may meet a conflict, roll back and run again. The rollback takes away the
+// entries it added, also one that a writer has found there meanwhile and relies on; and the next attempt
+// may not see that writer yet. So every entity that an attempt visited which did not commit is put aside
+// too (rmp #4160).
+//
+// A rollback that meets an error which passes, such as a cache without a free frame, goes on in the pool
+// of the undo store. Until it ends the entries are there, and would be taken for settled: the batch waits
+// for it.
 func (g *Graph[N, W]) entryBatch(ctx context.Context, id uint32, p *index.PropIndex, aside *[]uint64, scan func(s mvcc.Snapshot, visit entryVisitor) error) error {
 	n := len(*aside)
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
-		*aside = (*aside)[:n] // the transaction may run again
+	var (
+		visited, undone []uint64 // by this attempt, and by those before it
+		writer          uint64   // the txid of this attempt, once it writes
+		refused         []uint64 // those of the attempts before it
+	)
+	err := g.Update(ctx, func(tx *Tx[N, W]) error {
+		*aside = (*aside)[:n]
+		undone = append(undone, visited...)
+		if len(undone) > 2*buildBatchIDs {
+			slices.Sort(undone)
+			undone = slices.Compact(undone)
+		}
+		if writer != 0 {
+			refused = append(refused, writer)
+		}
+		visited, writer = visited[:0], 0
 		if now, ok := g.c.Indexes.Property(p.Def().TreeID); !ok || now != p {
 			return errDropped(id)
 		}
 		return scan(tx.Snapshot(), func(ent uint64, v value.PropertyValue) error {
+			visited = append(visited, ent)
 			settled, err := tx.buildEntry(ctx, p, v, ent)
+			writer = tx.txid.Load()
 			if err == nil && !settled {
 				*aside = append(*aside, ent)
 			}
 			return err
 		})
 	})
+	for _, txid := range refused {
+		for err == nil {
+			if st, _ := g.c.Status.Resolve(txid); st != mvcc.StatusActive && st != mvcc.StatusAborting {
+				break
+			}
+			err = g.pause(ctx, asidePauseFloor)
+		}
+	}
+	if len(undone) > 0 {
+		*aside = append(*aside, undone...)
+		slices.Sort((*aside)[n:])
+		*aside = append((*aside)[:n], slices.Compact((*aside)[n:])...)
+	}
+	return err
+}
+
+// pause waits for d, or returns the error of ctx or of a store that closes.
+func (g *Graph[N, W]) pause(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.c.ended:
+		return ErrClosed
+	case <-time.After(d):
+		return nil
+	}
 }
 
 // settleAside adds the entries of the entities addEntries put aside, and returns aside
@@ -800,10 +870,12 @@ func (g *Graph[N, W]) entryBatch(ctx context.Context, id uint32, p *index.PropIn
 //
 // That wait does not cover a writer that is rolling back: a rollback whose context has
 // ended goes on in the pool of the undo store, without a snapshot, and may take long. So a
-// round that leaves entities is followed by a pause, twice as long each time up to
+// round that leaves entities is followed by batches of half the size, so that a conflict
+// makes fewer others wait, in the end none, and by a pause, twice as long each time up to
 // asidePauseCeiling: a build commits a few fences beside such a rollback, not one after
 // the other.
 func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropDef, p *index.PropIndex, aside []uint64) ([]uint64, error) {
+	size := buildBatchIDs
 	for pause := asidePauseFloor; len(aside) > 0; pause = min(2*pause, asidePauseCeiling) {
 		fence, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
 			return tx.SetSchemaState(ctx, id, record.SchemaPopulating)
@@ -815,7 +887,7 @@ func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropD
 			return nil, err
 		}
 		var left []uint64
-		for ids := range slices.Chunk(aside, buildBatchIDs) {
+		for ids := range slices.Chunk(aside, size) {
 			if err := g.entryBatch(ctx, id, p, &left, func(s mvcc.Snapshot, visit entryVisitor) error {
 				for _, ent := range ids {
 					if err := g.scanEntities(ctx, pd, s, ent, ent+1, visit); err != nil {
@@ -830,26 +902,37 @@ func (g *Graph[N, W]) settleAside(ctx context.Context, id uint32, pd index.PropD
 		if aside = left; len(aside) == 0 {
 			break
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-g.c.ended:
-			return nil, ErrClosed
-		case <-time.After(pause):
+		if err := g.pause(ctx, pause); err != nil {
+			return nil, err
 		}
+		size = max(size/2, 1)
 	}
 	return aside, nil
 }
 
 // awaitSnapshotsFrom waits until no snapshot that started before ts is
-// registered in the horizon: every transaction that began before the commit
-// at ts was published has ended. It polls the horizon with a bounded
+// registered in the horizon, and what those transactions committed is visible to every later
+// snapshot: every transaction that began before the commit at ts was published has ended by then.
+// It polls the horizon with a bounded
 // back-off and returns ctx's error when ctx ends first, or [ErrClosed] when Close
 // gives up waiting for them.
+//
+// The second half is a wait of its own. A transaction releases its snapshot once its commit is
+// published, and that commit is visible only when all those with an earlier timestamp have ended too.
+// Without it a build read the value before that commit and never the one of it (rmp #4160).
 //
 // When ctx carries a waitstate.Session (the isolation harness), the wait is
 // reported parked while the horizon is below ts.
 func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
+	if err := g.awaitHorizon(ctx, ts); err != nil {
+		return err
+	}
+	// Each of them took its timestamp before it released its snapshot.
+	return g.c.Clock.AwaitVisible(ctx, g.c.Clock.Allocated())
+}
+
+// awaitHorizon is the first half of [Graph.awaitSnapshotsFrom].
+func (g *Graph[N, W]) awaitHorizon(ctx context.Context, ts uint64) error {
 	if g.c.Horizon.Oldest(g.c.Clock.ReadTS()) >= ts {
 		return nil
 	}
@@ -886,13 +969,27 @@ func (g *Graph[N, W]) awaitSnapshotsFrom(ctx context.Context, ts uint64) error {
 
 // CreateConstraint creates the constraint spec describes and returns its
 // schema id once the pre-existing data is validated and the definition is
-// ONLINE (see the file comment). A violation by the pre-existing data is
+// ONLINE (see the file comment). A name or a rule that is there already is refused with a
+// [*SchemaExistsError]. A violation by the pre-existing data is
 // returned as the *index.ConstraintError of the store (or the error of the
 // UNIQUE insert); the definition is then dropped, as on any failure. A
 // store-level failure fail-stops the store, as in [Graph.CreateIndex]. It must
 // not be called while the caller holds a snapshot or a transaction of g.
-func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (_ uint32, err error) {
+func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec) (_ uint32, err error) { //nolint:gocritic // hugeParam: the spec is a value of the published API, and a CREATE is rare
 	defer func() { err = g.stopIfFatal(err) }() // token creation runs outside a Tx operation
+	made, ended := uint32(0), false
+	defer func() {
+		if !ended && made != 0 { // a panic, or runtime.Goexit, of code of the host
+			g.leaveToDrop(made)
+		}
+	}()
+	id, err := g.createConstraint(ctx, spec, &made)
+	ended = true
+	return id, err
+}
+
+// createConstraint is [Graph.CreateConstraint]. It sets made to the id of the definition as soon as it has one.
+func (g *Graph[N, W]) createConstraint(ctx context.Context, spec ConstraintSpec, made *uint32) (uint32, error) { //nolint:gocritic // hugeParam: the spec is a value of the published API, and a CREATE is rare
 	switch {
 	case spec.Entity != record.SchemaNodes && spec.Entity != record.SchemaRelationships:
 		return 0, fmt.Errorf("%w: entity %d", ErrInvalidSchemaSpec, spec.Entity)
@@ -911,20 +1008,11 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 	if err := g.schemaTokens(ctx, &def, spec.Token, spec.PropKey); err != nil {
 		return 0, err
 	}
-	var id uint32
-	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
-		var cerr error
-		id, cerr = tx.CreateSchema(ctx, def)
-		return cerr
-	})
+	id, err := g.define(ctx, &def, made, nil)
 	if err != nil {
-		if ts == 0 {
-			return 0, err
-		}
-		// Committed, but not put in force: drop it.
-		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
+		return 0, err
 	}
-	if err := g.validateConstraint(ctx, id); err != nil {
+	if err := g.validateConstraint(ctx, id, spec.BeforeOnline); err != nil {
 		return 0, g.endFailedBuild(ctx, id, spec.Name, err)
 	}
 	return id, nil
@@ -932,7 +1020,7 @@ func (g *Graph[N, W]) CreateConstraint(ctx context.Context, spec ConstraintSpec)
 
 // validateConstraint validates the pre-existing data against constraint id,
 // put in force by its creating commit, then makes it ONLINE.
-func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
+func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32, before func(context.Context) (func(), error)) error {
 	c := g.c
 	k, ok := c.Constraints.ByID(id)
 	if !ok {
@@ -961,9 +1049,7 @@ func (g *Graph[N, W]) validateConstraint(ctx context.Context, id uint32) error {
 	} else if err := g.checkExisting(ctx, k); err != nil {
 		return err
 	}
-	return g.Update(ctx, func(tx *Tx[N, W]) error {
-		return tx.SetSchemaState(ctx, id, record.SchemaOnline)
-	})
+	return g.putOnline(ctx, id, before)
 }
 
 // checkExisting checks every entity carrying k's token at a pinned snapshot
@@ -1007,52 +1093,91 @@ func (g *Graph[N, W]) checkExisting(ctx context.Context, k *index.Constraint) er
 	return cur.Err()
 }
 
-// endFailedBuild drops definition id, named name, whose build or validation failed with
-// err, and returns err, joined with the drop's error when that fails too.
-//
-// A CREATE takes several transactions, and err may be of one that committed. What that error says of
-// its own transaction is not true of the statement once the definition is dropped, so it matches
-// neither [ErrCommitted] nor [ErrCommitUnknown] any more. When it is not certain that the definition
-// is gone, the error matches [ErrCommitUnknown].
-func (g *Graph[N, W]) endFailedBuild(ctx context.Context, id uint32, name string, err error) error {
-	ctx = context.WithoutCancel(ctx) // a failed CREATE leaves nothing, whatever ctx's state
-	derr := g.dropFailed(ctx, id)
-	if derr == nil {
-		return withoutFate(err)
-	}
-	dropped := errors.Is(derr, ErrCommitted) // but not taken out of force: the store has failed
-	uncertain := !dropped && (hasFate(err) || hasFate(derr))
-	err = errors.Join(withoutFate(err), fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, withoutFate(derr)))
-	if uncertain {
-		return fmt.Errorf("%w: %w", ErrCommitUnknown, err)
-	}
+// SchemaExistsError reports a CREATE refused because a definition of its name is there, or for a
+// constraint one of the same rule. That definition may still be POPULATING, and gone when its own CREATE
+// fails.
+type SchemaExistsError struct {
+	// Name and State are those of the definition that is there.
+	Name  string
+	State record.SchemaState
+}
+
+// Error implements error.
+func (e *SchemaExistsError) Error() string {
+	return fmt.Sprintf("paged: the schema definition %q exists", e.Name)
+}
+
+// putOnline commits definition id ONLINE, after before when there is one.
+func (g *Graph[N, W]) putOnline(ctx context.Context, id uint32, before func(context.Context) (func(), error)) error {
+	_, err := g.updateOnline(ctx, before, func(tx *Tx[N, W]) (bool, error) {
+		return true, tx.SetSchemaState(ctx, id, record.SchemaOnline)
+	})
 	return err
 }
 
-// hasFate reports whether err tells what became of a transaction.
-func hasFate(err error) bool { return errors.Is(err, ErrCommitted) || errors.Is(err, ErrCommitUnknown) }
-
-// withoutFate returns err without what it tells of its transaction.
-func withoutFate(err error) error {
-	if !hasFate(err) {
+// updateOnline is [Graph.UpdateTS] of f, with before behind it when f says that it made a definition
+// ONLINE, and the undo of before when the transaction fails.
+func (g *Graph[N, W]) updateOnline(ctx context.Context, before func(context.Context) (func(), error), f func(*Tx[N, W]) (online bool, err error)) (uint64, error) {
+	var undo func()
+	ts, err := g.UpdateTS(ctx, func(tx *Tx[N, W]) error {
+		online, err := f(tx)
+		if err == nil && online && before != nil {
+			undo, err = before(ctx)
+		}
 		return err
+	})
+	if err != nil && undo != nil {
+		undo()
 	}
-	return &fatelessError{err}
+	return ts, err
 }
 
-// fatelessError is an error that matches all that err does, except [ErrCommitted] and
-// [ErrCommitUnknown]. It has no Unwrap, which would show them.
-type fatelessError struct{ err error }
-
-func (e *fatelessError) Error() string {
-	return strings.NewReplacer(ErrCommitted.Error()+": ", "", ErrCommitUnknown.Error()+": ", "").Replace(e.err.Error())
+// define commits def and returns its id, which it also stores in made as soon as there is one. It
+// refuses def with a [*SchemaExistsError]; no other CREATE commits between that look and the commit.
+// before is for a definition that is ONLINE from the first ([ConstraintSpec]).
+func (g *Graph[N, W]) define(ctx context.Context, def *record.SchemaDef, made *uint32, before func(context.Context) (func(), error)) (uint32, error) {
+	select {
+	case g.defineTurn <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	defer func() { <-g.defineTurn }()
+	for d, err := range g.c.Schema.All(ctx) {
+		if err != nil {
+			return 0, err
+		}
+		sameRule := def.Kind == record.SchemaConstraint && d.Entity == def.Entity && d.SubKind == def.SubKind && d.TokenID == def.TokenID && d.PropKeyID == def.PropKeyID
+		if d.Kind == def.Kind && (d.Name == def.Name || sameRule) {
+			return 0, &SchemaExistsError{Name: d.Name, State: d.State}
+		}
+	}
+	ts, err := g.updateOnline(ctx, before, func(tx *Tx[N, W]) (online bool, cerr error) {
+		*made, cerr = tx.CreateSchema(ctx, *def)
+		return def.State == record.SchemaOnline, cerr
+	})
+	if err != nil && (ts != 0 || errors.Is(err, ErrCommitted)) {
+		// Committed, but not put in force: drop it.
+		return 0, g.endFailedBuild(ctx, *made, def.Name, err)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return *made, nil
 }
 
-func (e *fatelessError) Is(target error) bool {
-	return target != ErrCommitted && target != ErrCommitUnknown && errors.Is(e.err, target)
+// endFailedBuild drops definition id, named name, whose build or validation failed with
+// err, and returns err, joined with the drop's error when that fails too.
+//
+// A CREATE takes several transactions, and err may be of one that committed. Once the definition is
+// dropped nothing of the statement is stored, and its error matches neither [ErrCommitted] nor
+// [ErrCommitUnknown] ([commitfate.Undone]).
+func (g *Graph[N, W]) endFailedBuild(ctx context.Context, id uint32, name string, err error) error {
+	derr := g.dropFailed(context.WithoutCancel(ctx), id) // a failed CREATE leaves nothing, whatever ctx's state
+	if derr != nil {
+		derr = fmt.Errorf("paged: drop failed schema definition %q (the next schema statement or open tries again): %w", name, derr)
+	}
+	return commitfate.Undone(err, derr)
 }
-
-func (e *fatelessError) As(target any) bool { return errors.As(e.err, target) }
 
 // dropFailed drops definition id after a failed build or validation, unless another
 // transaction has dropped it. The drop is not refused for undo space
@@ -1071,11 +1196,17 @@ func (g *Graph[N, W]) dropFailed(ctx context.Context, id uint32) error {
 		return tx.DropSchema(ctx, id)
 	})
 	if err != nil {
-		g.unackedMu.Lock()
-		g.unacked = append(g.unacked, populatingDef{id: id})
-		g.unackedMu.Unlock()
+		g.leaveToDrop(id)
 	}
 	return err
+}
+
+// leaveToDrop lists definition id for [Graph.DropUnacknowledgedSchema], which skips it when it is not
+// there or ONLINE.
+func (g *Graph[N, W]) leaveToDrop(id uint32) {
+	g.unackedMu.Lock()
+	g.unacked = append(g.unacked, populatingDef{id: id})
+	g.unackedMu.Unlock()
 }
 
 // dropLeftovers drops the definitions whose own CREATE failed and could not drop them. A

@@ -122,12 +122,14 @@ func TestPropertyTypeConstraint_DDLRejections(t *testing.T) {
 	for _, q := range []string{
 		"CREATE CONSTRAINT t2 FOR (n:A) REQUIRE n.p IS :: STRING",
 		"CREATE CONSTRAINT t1b FOR (n:A) REQUIRE n.p IS :: INTEGER",
+		// Success would say that the type is STRING (rmp #4159).
+		"CREATE CONSTRAINT t2 IF NOT EXISTS FOR (n:A) REQUIRE n.p IS :: STRING",
 	} {
 		if err := cdRunOne(t, eng, q); !errors.Is(err, exec.ErrConstraintAlreadyExists) {
 			t.Errorf("%s: got %v, want ErrConstraintAlreadyExists", q, err)
 		}
 	}
-	ptMust(t, eng, "CREATE CONSTRAINT t2 IF NOT EXISTS FOR (n:A) REQUIRE n.p IS :: STRING")
+	ptMust(t, eng, "CREATE CONSTRAINT t2 IF NOT EXISTS FOR (n:A) REQUIRE n.p IS :: INTEGER")
 	// The name t1 is held by the property-type constraint.
 	if err := cdRunOne(t, eng, "CREATE CONSTRAINT t1 FOR (n:A) REQUIRE n.other IS UNIQUE"); !errors.Is(err, exec.ErrConstraintNameConflict) {
 		t.Fatalf("name conflict: got %v", err)

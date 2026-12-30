@@ -10,6 +10,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commitfate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -945,7 +946,9 @@ func (g *Graph[N, W]) stopIfFatal(err error) error {
 		return nil
 	}
 	if errors.Is(err, wal.ErrDurabilityFailed) || errors.Is(err, pagefile.ErrStoreUnavailable) || errors.Is(err, undo.ErrFailed) {
-		return storeerr.Map(g.failStop(err))
+		// The cause of the stop is that of every later refusal too, and tells no fate. This error
+		// keeps the one it had (rmp #4159).
+		return commitfate.Keep(err, storeerr.Map(g.failStop(commitfate.Without(err))))
 	}
 	if (errors.Is(err, mvcc.ErrNoUndoStream) || errors.Is(err, undo.ErrUndoSpace)) && g.c.Closing() && !errors.Is(err, ErrClosed) {
 		// Rollback and purge have stopped, so what the write waited for comes back

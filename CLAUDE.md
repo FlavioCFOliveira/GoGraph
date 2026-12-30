@@ -8,7 +8,7 @@ engineering rules. Procedural detail lives in the documents it links:
 |---|---|
 | [`docs/agent-workflow.md`](docs/agent-workflow.md) | Execution sequence, sub-agent briefs, `rmp` work log, git execution, synergy, token economy in detail |
 | [`docs/prior-art.md`](docs/prior-art.md) | Reference projects, research method, inspiration protocol, copying rules |
-| [`docs/test-layers.md`](docs/test-layers.md) | Test layers, gates, budgets, and the test medium (RAM drive, `/Volumes/DataAUX`) |
+| [`docs/test-layers.md`](docs/test-layers.md) | Test layers, gates, budgets, and the test medium (RAM drive, `/Volumes/BKUP`) |
 | [`docs/isolation-design.md`](docs/isolation-design.md) | The isolation contract |
 | [`examples/README.md`](examples/README.md) | The examples mandate |
 
@@ -207,7 +207,7 @@ fewest iterations.
 * **Test cost:** size every new test's workload, iterations, goroutines, and
   duration to the smallest that still proves its claim.
 * **Test medium:** graph data files go on the RAM drive; build artefacts, caches,
-  test binaries, profiles, and logs go on `/Volumes/DataAUX`. Never repoint the Go
+  test binaries, profiles, and logs go on `/Volumes/BKUP`. Never repoint the Go
   cache variables to the internal disk. Mechanics and exceptions:
   [`docs/test-layers.md` § Test medium](docs/test-layers.md#test-medium-ram-drive-and-build-artefacts).
 * **Layers:** `short` (default), `soak` (`soak` tag or `SOAK_FULL=1`), `nightly`

@@ -521,14 +521,26 @@ func (tx *ExplicitTx) Exec(query string, params map[string]expr.Value) (res *Res
 		// INDEX|CONSTRAINT) stays rejected, since it would run with no storage
 		// transaction. SHOW then routes through Run, which
 		// dispatches it to the read-only runShow* handler.
-		if queryWritesGraph(query) || (ir.IsDDL(query) && !ir.IsShow(query)) {
-			// A writing CALL { … } IN TRANSACTIONS body is refused with the error
-			// its clause earns, not the read-only one (rmp #3201); a read-only
-			// body reaches runRead, which refuses it from the plan.
-			if queryHasInTransactions(query) && tx.eng.planHasInTransactions(query) {
+		if ir.IsDDL(query) && !ir.IsShow(query) {
+			return nil, ErrWriteInReadOnlyTx
+		}
+		// The words of the text only say that it may write: the plan decides. A read
+		// may use one as a name (MATCH (n) RETURN n.set), and an EXPLAIN of a write
+		// executes nothing (rmp #4161). What is not refused here runRead refuses, from
+		// the plan too: it has no storage transaction to write with.
+		if queryWritesGraph(query) {
+			entry, _, err := tx.eng.parseAndAnalyseContext(tx.ctx, query)
+			if err != nil {
+				return nil, err
+			}
+			// CALL { … } IN TRANSACTIONS is refused with the error its clause earns,
+			// not the read-only one (rmp #3201).
+			if entry.inTx != nil {
 				return nil, ErrInTransactionsNotAutocommit
 			}
-			return nil, ErrWriteInReadOnlyTx
+			if entry.containsWrite && entry.planMode != parser.PlanModeExplain {
+				return nil, ErrWriteInReadOnlyTx
+			}
 		}
 		// At the TRANSACTION's instant, not a fresh one (rmp #2307). Passing
 		// tx.view is the whole difference between snapshot isolation and

@@ -207,12 +207,12 @@ func TestFailureCode(t *testing.T) {
 		{
 			name: "ErrWriteInReadOnlyTx",
 			err:  cypher.ErrWriteInReadOnlyTx,
-			want: "Neo.ClientError.Request.Invalid",
+			want: "Neo.ClientError.Statement.AccessMode",
 		},
 		{
 			name: "ErrWriteInReadOnlyTx wrapped",
 			err:  fmt.Errorf("bolt: run: %w", cypher.ErrWriteInReadOnlyTx),
-			want: "Neo.ClientError.Request.Invalid",
+			want: "Neo.ClientError.Statement.AccessMode",
 		},
 		{
 			// rmp #2819, #2942: a token too long for the WAL. Wrapped as the

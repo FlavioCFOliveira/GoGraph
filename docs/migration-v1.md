@@ -148,7 +148,7 @@ with GoGraph v0.19.0 before the migration
 | 4. Identity | `migrate.identity` | Assign paged node ids; translate relationship endpoints. |
 | 5. Build | `migrate.build` | `store/bulk` builds the paged store into `<store>.migrating`. |
 | 6. Replay | `migrate.replay` | Open the staged store, raise its commit-timestamp floor, replay the WAL tail, make a checkpoint durable, close. |
-| 7. Publish | `migrate.publish` | Mark `<store>.migrating` as complete and fsync it. Rename `<store>` to `<store>.v2-backup`, then `<store>.migrating` to `<store>`; fsync the parent directory; remove the mark. |
+| 7. Publish | `migrate.publish` | Mark `<store>.migrating` as complete and fsync it. Rename `<store>` to `<store>.v2-backup` and fsync the parent directory; rename `<store>.migrating` to `<store>` and fsync it again; remove the mark. So the original always has a durable name. |
 
 Until the first rename of step 7 the source is untouched. A crash before it
 leaves a discardable `<store>.migrating`; the rerun deletes it and starts over.

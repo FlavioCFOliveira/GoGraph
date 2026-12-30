@@ -673,7 +673,7 @@ func (ru *runner) write() error {
 	params := map[string]packstream.Value{"k": k}
 	if ru.m.openTx() {
 		if ru.m.readOnly {
-			return ru.runStatement("write", q, params, nil, nil, 0, codeInvalid)
+			return ru.runStatement("write", q, params, nil, nil, 0, codeAccessMode)
 		}
 		if err := ru.runStatement("write", q, params, []string{"c"}, []string{fmt.Sprintf("(i:%d)", k)}, int(k), ""); err != nil {
 			return err
@@ -911,6 +911,9 @@ func checkRoutingTable(meta map[string]packstream.Value, addr string) error {
 	}
 	if rt["ttl"] != int64(300) {
 		return fmt.Errorf("rt.ttl %v, want 300", rt["ttl"])
+	}
+	if rt["db"] != "neo4j" {
+		return fmt.Errorf("rt.db %v, want neo4j", rt["db"])
 	}
 	servers, _ := rt["servers"].([]packstream.Value)
 	roles := map[string]bool{}

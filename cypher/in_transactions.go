@@ -166,14 +166,6 @@ func buildInTxOuter(plan ir.LogicalPlan, walker nodeWalkerIface, labelSrc labelR
 	return op, nil
 }
 
-// planHasInTransactions reports whether query compiles to a plan with a
-// `CALL { … } IN TRANSACTIONS` node. It parses through the plan cache, so it is
-// for the rare path that has already seen the word TRANSACTIONS.
-func (e *Engine) planHasInTransactions(query string) bool {
-	entry, _, err := e.parseAndAnalyse(query)
-	return err == nil && entry != nil && entry.inTx != nil
-}
-
 // inTxBatchSize evaluates the batch size of cs: its literal, its parameter, or
 // [DefaultInTransactionsBatchSize].
 func inTxBatchSize(ctx context.Context, cs *ir.CallSubquery, params map[string]expr.Value, reg expr.FunctionRegistry) (int64, error) {

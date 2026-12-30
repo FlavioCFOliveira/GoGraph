@@ -48,8 +48,8 @@ import (
 //     raised, the tail replayed ([ReplayTail]), the store counted, a checkpoint made durable,
 //     the store closed.
 //  7. Publish ([CrashpointPublish], publish.go): the staging store marked as complete, durably;
-//     <dir> renamed to <dir>.v2-backup, <dir>.migrating to <dir>; the parent directory fsynced;
-//     the mark removed.
+//     <dir> renamed to <dir>.v2-backup, then <dir>.migrating to <dir>, the parent directory
+//     fsynced after each; the mark removed.
 //
 // Atomicity: until step 7's first rename the source is untouched. What a rerun does after an
 // interruption is in the package comment, "The states of the publication".

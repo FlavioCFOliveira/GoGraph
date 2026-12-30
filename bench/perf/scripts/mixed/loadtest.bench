@@ -7,7 +7,7 @@
 # disk; RAM-drive figures measure the code path only, never production
 # durability or fsync cost):
 #
-#   gograph-bench sample -n 6 -data /Volumes/GGRam/mixed -out /Volumes/DataAUX/bench/mixed -set scale=small bench/perf/scripts/mixed/loadtest.bench
+#   gograph-bench sample -n 6 -data /Volumes/GGRam/mixed -out /Volumes/BKUP/bench/mixed -set scale=small bench/perf/scripts/mixed/loadtest.bench
 #
 # Every level does the same work: CypherMixedEngine's 1024 blocks, each nine
 # reads then one write (a 9:1 mix), partitioned over the workers by block

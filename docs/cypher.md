@@ -1199,6 +1199,10 @@ nothing registered) if a `UNIQUE` property already has duplicate values, or if a
 Constraint names must be unique across the database: creating a constraint whose
 name is already in use by a different constraint is rejected, as is re-declaring
 an already-existing constraint without `IF NOT EXISTS`.
+With `IF NOT EXISTS` a name in use by a different constraint is rejected too, and so is
+a type constraint on a property that has one for another type. While another engine over
+the same store still creates the constraint or index of that name, `CREATE` waits for the
+end of it, bounded by its context: `IF NOT EXISTS` succeeds only when the definition is in force.
 
 > **Cost note.** `CREATE CONSTRAINT` validates and back-fills a bound index over
 > every node carrying the label, so its cost is **O(N)** in the number of such
@@ -1756,8 +1760,9 @@ if _, err := tx.Exec("CREATE (:Person)", nil); errors.Is(err, cypher.ErrWriteInR
 }
 ```
 
-Over the Bolt protocol, `BEGIN` with `mode="r"` routes through `BeginReadTx`, and
-`ErrWriteInReadOnlyTx` maps to `Neo.ClientError.Request.Invalid`
+Over the Bolt protocol, `BEGIN` with `mode="r"` routes through `BeginReadTx`, an
+auto-commit `RUN` with it through `Session.RunAnyReadStreamed`, and
+`ErrWriteInReadOnlyTx` maps to `Neo.ClientError.Statement.AccessMode`
 (see [docs/isolation-design.md](isolation-design.md) and [docs/bolt.md](bolt.md)).
 
 ---
@@ -3017,4 +3022,4 @@ build. When editing this file, keep to these rules:
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `b146f72d`: the text that changed since `b581f3d6` was read again, and most of its examples were run; what the text says about commits and their errors, the size of values, the limit of streamed results and the memory of parallel scans was compared with the code. The other sections were not read again since `b581f3d6`. The gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `90faacfd` for the access mode over Bolt only (rmp #4161), and against `b146f72d`: the text that changed since `b581f3d6` was read again, and most of its examples were run; what the text says about commits and their errors, the size of values, the limit of streamed results and the memory of parallel scans was compared with the code. The other sections were not read again since `b581f3d6`. The gate runs every Cypher block. Figures with a date of their own were not measured again. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*

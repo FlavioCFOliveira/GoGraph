@@ -187,14 +187,13 @@ func FailureCode(err error) string {
 		return code
 	}
 
-	// A writing or DDL statement issued inside a read-only transaction (BEGIN
-	// with mode="r"). The request is invalid for the transaction's declared
-	// access mode — a deterministic client fault — so it maps to Neo4j's
-	// official request-invalid code. isClientFaultErr (derived from this
+	// A writing or DDL statement in access mode "r", of a BEGIN or of an
+	// autocommit RUN: a deterministic client fault, with the code Neo4j gives it
+	// (QueryRouterImpl.java, release 5.26; rmp #4161). isClientFaultErr (derived from this
 	// function) then forwards the sentinel's own message, which names only the
 	// access-mode violation and discloses nothing internal.
 	if errors.Is(err, cypher.ErrWriteInReadOnlyTx) {
-		return "Neo.ClientError.Request.Invalid"
+		return "Neo.ClientError.Statement.AccessMode"
 	}
 
 	// A write transaction that exceeds the store's per-transaction op cap

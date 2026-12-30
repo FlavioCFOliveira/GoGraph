@@ -580,9 +580,12 @@ func treeGone(err error) bool {
 }
 
 // UndoInsert applies the rollback of an IDXINS undo record (format §13.3,
-// §15.5). No other version needs an entry its transaction had to add: entries are
+// §15.5). No other version needs an entry that a writer of versions had to add: entries are
 // there from the write of a version on, and a build, which adds them later, does not
-// rely on one that may go ([Writer.Build]). So it deletes the entry the record names
+// rely on one that may go ([Writer.Build]). An entry that a build added may be needed: a writer
+// of the same value finds it and adds none. The build looks at each entity of a batch that was
+// rolled back once more, when those writers have ended (graph/lpg/paged entryBatch, rmp #4160).
+// So it deletes the entry the record names
 // from its property-index tree, logging the leaf change through lg — the CLR logger of the rollback, whose
 // WAL credits are taken after the stripe and before any latch
 // ([undo.CreditTaker]) — and reports whether

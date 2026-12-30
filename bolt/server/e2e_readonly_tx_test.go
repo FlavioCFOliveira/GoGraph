@@ -3,7 +3,7 @@ package server_test
 // e2e_readonly_tx_test.go — task #1573: a Bolt session that opens a read-only
 // transaction (BEGIN with mode="r", driven by neo4j.AccessModeRead) can read,
 // and is refused on a write with a Failure carrying the
-// "Neo.ClientError.Request.Invalid" code. The read-only path routes through
+// "Neo.ClientError.Statement.AccessMode" code. The read-only path routes through
 // cypher.Engine.BeginReadTx, which holds no writer lock or barrier and rejects
 // any writing/DDL statement before execution.
 
@@ -18,7 +18,7 @@ import (
 
 // TestE2E_ReadOnlyTx_ReadsAndRefusesWrites opens a read-mode session, seeds data
 // via a separate write session, then verifies the read-mode transaction reads
-// successfully and a write inside it is rejected with the request-invalid code.
+// successfully and a write inside it is rejected with the access-mode code.
 func TestE2E_ReadOnlyTx_ReadsAndRefusesWrites(t *testing.T) {
 	ctx := context.Background()
 	driver, addr := newDriverForTest(t)
@@ -54,7 +54,7 @@ func TestE2E_ReadOnlyTx_ReadsAndRefusesWrites(t *testing.T) {
 	}
 
 	// AC: a write inside the read-only transaction is refused with the
-	// request-invalid code. The error may surface from Run or from draining the
+	// access-mode code. The error may surface from Run or from draining the
 	// cursor depending on driver buffering; capture both.
 	wres, werr := tx.Run(ctx, `CREATE (:Forbidden)`, nil)
 	var failErr error
@@ -73,8 +73,8 @@ func TestE2E_ReadOnlyTx_ReadsAndRefusesWrites(t *testing.T) {
 	if !errors.As(failErr, &neoErr) {
 		t.Fatalf("expected *neo4j.Neo4jError, got %T: %v", failErr, failErr)
 	}
-	if neoErr.Code != "Neo.ClientError.Request.Invalid" {
-		t.Fatalf("write-refusal code = %q, want Neo.ClientError.Request.Invalid", neoErr.Code)
+	if neoErr.Code != "Neo.ClientError.Statement.AccessMode" {
+		t.Fatalf("write-refusal code = %q, want Neo.ClientError.Statement.AccessMode", neoErr.Code)
 	}
 	if !strings.Contains(strings.ToLower(neoErr.Msg), "read-only") {
 		t.Errorf("write-refusal message %q does not mention read-only", neoErr.Msg)

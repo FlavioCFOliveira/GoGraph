@@ -18,6 +18,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // TestReadTx_RejectsWriteAndDDL verifies that every writing clause and every
@@ -348,4 +349,40 @@ func readCountNoFatal(rtx *cypher.ExplicitTx) int64 {
 		return -1
 	}
 	return int64(c)
+}
+
+// TestReadTxDecidesByThePlan_4161: a read transaction accepts a read that uses a writing word as a name, and
+// an EXPLAIN of a write, as an autocommit statement does. It refuses every write, however it is written.
+func TestReadTxDecidesByThePlan_4161(t *testing.T) {
+	testfw.Begin(t)
+	eng, _ := storelessEngineWithGraph(t)
+	tx, err := eng.BeginReadTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		"MATCH (n) RETURN n.set", "MATCH (n) RETURN n.create AS merge", "MATCH (n:Delete) RETURN count(n)",
+		"EXPLAIN CREATE (:Q)", "PROFILE MATCH (n) RETURN n.set",
+	} {
+		res, err := tx.Exec(q, nil)
+		if err != nil {
+			t.Errorf("%s: %v", q, err)
+			continue
+		}
+		for res.Next() {
+		}
+		if err := errors.Join(res.Err(), res.Close()); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	for _, q := range []string{
+		"CREATE (:Q)", "MATCH (n) SET n.x = 1", "MERGE (:Q)", "MATCH (n) DETACH DELETE n", "MATCH (n) REMOVE n.x",
+		"FOREACH (x IN [1] | CREATE (:Q))", "CALL { CREATE (q:Q) RETURN q } RETURN q", "PROFILE CREATE (:Q)",
+		"CREATE INDEX i FOR (n:Q) ON (n.p)",
+	} {
+		if _, err := tx.Exec(q, nil); !errors.Is(err, cypher.ErrWriteInReadOnlyTx) {
+			t.Errorf("%s: %v, want ErrWriteInReadOnlyTx", q, err)
+		}
+	}
 }

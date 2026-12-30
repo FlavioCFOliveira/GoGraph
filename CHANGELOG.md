@@ -603,6 +603,8 @@ deprecated before.
   `bolt/proto.ChunkedReader.InMessage` (rmp #3989, #3990, #3991).
 - `bolt/server.Options.MaxUnauthenticatedMessageBytes` and `DefaultMaxUnauthenticatedMessageBytes`: the
   largest message of a client that is not logged in, 16 KiB by default (rmp #4051).
+- `bolt/server.Options.ServerAgent` and `DefaultServerAgent`, the agent the server names to clients, and
+  `cypher.Session.RunAnyReadStreamed`, which refuses a statement that writes (rmp #4161).
 - `graph/lpg/paged.ErrNodeDeleted`: a write to a node whose deletion the transaction sees; it wraps
   `ErrNodeNotFound` (rmp #3913).
 - `graph/lpg/paged.ErrWriteFailed`: a commit or a write refused because an earlier write of the transaction
@@ -628,6 +630,10 @@ deprecated before.
 
 ### Changed
 
+- `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
+  the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
+  `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`
+  (rmp #4161).
 - **A statement whose `*` stand for more than 174,762 columns together is refused** with
   `cypher.ErrStatementMemoryExceeded` when `EngineOptions.MaxStatementMemory` is not set: they need more than 128 MiB.
   About 590 clauses `WITH *, 1 AS a1`, `WITH *, 1 AS a2`, … reach it. Set `MaxStatementMemory` above 128 MiB to raise
@@ -708,6 +714,19 @@ deprecated before.
 
 ### Fixed
 
+- **The official Neo4j drivers and `cypher-shell` can use the Bolt server** ([docs/bolt.md](docs/bolt.md#driver-compatibility);
+  rmp #4161). v0.19.0 has all of these faults:
+  - the Java driver and `cypher-shell` refused the server for its agent, and `verifyAuthentication` of the Java driver
+    failed because `SHOW DEFAULT DATABASE` was not known;
+  - a server on every interface (`ListenAndServe(ctx, ":7687")`) gave `neo4j://` clients the address `[::]:7687`, which
+    nobody can reach; it now gives back the address the client used;
+  - an auto-commit write with access mode `r` was stored; it is refused before anything of it runs;
+  - the notification filters of `HELLO`, `BEGIN` and `RUN` had no effect, and the cartesian product warning was missing
+    for statements in a write transaction and for auto-commit writes, also in `Result.Notifications`;
+  - the routing table named no database, so the Python driver failed with `SessionExpired` over `neo4j://` when the
+    application named one;
+  - a read transaction (`BeginReadTx` too) refused a read that uses a writing word as a name, such as
+    `MATCH (n) RETURN n.set`, and `EXPLAIN` of a write.
 - **A statement sees every commit that was acknowledged before it began**, to anybody and over any API, session or Bolt
   connection. v0.19.0 promised that only within one `cypher.Session` or one Bolt connection. A driver session whose
   statements took two connections of its pool could commit a node, be told so, and have the next `DELETE` or `SET` match
@@ -731,6 +750,20 @@ deprecated before.
   say that the write may be stored. In the Go API such errors wrap the new `cypher.ErrCommitted` or
   `cypher.ErrCommitUnknown` (also in `graph/lpg`); after every other error of a write nothing is stored.
   A failed `CREATE CONSTRAINT` or `CREATE INDEX` never wraps `ErrCommitted`: its definition is dropped (rmp #4156).
+  When that is not certain, because the store has stopped, it wraps `ErrCommitUnknown` (rmp #4159).
+- An index created beside writers no longer lacks the value of a transaction that ended while the build read and was
+  not visible yet; a query through the index lost that row. A `UNIQUE` constraint created beside writers could lack
+  the entry of a node too, and then accepted a second node with its value (rmp #4160).
+- `CREATE CONSTRAINT … IS UNIQUE` no longer reports a duplicate that never was when a transaction exchanges the values
+  of two nodes meanwhile (rmp #4160).
+- Two engines over one store that create a constraint or an index of the same name at once no longer both succeed with
+  two definitions; `paged.CreateIndex` and `CreateConstraint` refuse a name in use with the new
+  `*paged.SchemaExistsError` (rmp #4159).
+- `CREATE CONSTRAINT … IF NOT EXISTS` no longer succeeds when the constraint is not in force: while another engine
+  over the store still creates it, after a `CREATE` that failed and could not drop its definition, when a constraint
+  on relationships has the name, and when the property has a constraint for another type (rmp #4159).
+- A `CREATE` of a constraint or an index that runs out of time no longer takes back a definition that is in force
+  already, on which another engine may have relied (rmp #4159).
   [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
   through its scan than `MaxResultRows` or `MaxResultBytes` admit. The parallel scan stopped at the limit, and an

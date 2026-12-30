@@ -69,7 +69,7 @@ master="${seedvar%%:*}"
 seed=$((16#$master & 0x7FFFFFFFFFFFFFFF))
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-outdir=/Volumes/DataAUX/cache/gograph-campaign
+outdir=/Volumes/BKUP/cache/gograph-campaign
 bin="$outdir/neo4jdiff"
 report="$outdir/neo4jdiff-$seed.json"
 mkdir -p "$outdir"

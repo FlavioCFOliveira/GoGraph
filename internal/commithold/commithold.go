@@ -9,6 +9,8 @@
 // and the commit path then pays one nil check.
 package commithold
 
+import "github.com/FlavioCFOliveira/GoGraph/store/undo"
+
 // Hooks holds the commit-path hooks of one paged store.
 //
 // A Hooks value is read by every committing goroutine; its fields must not
@@ -26,4 +28,9 @@ type Hooks struct {
 	// published and before the transaction applies the rest of its schema
 	// changes to the registries (rmp #3962).
 	AfterPublish func(txid, commitTS uint64)
+
+	// BeforeUndo runs before a step of a rollback. Its error fails the step before it has done
+	// anything, as a want of page frames does; the rollback then goes on in the pool of the undo
+	// store (rmp #4160).
+	BeforeUndo func(rec *undo.Record) error
 }

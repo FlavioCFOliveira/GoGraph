@@ -30,7 +30,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-const dir4093 = "/sim/store"
+const (
+	dir4093      = "/sim/store"
+	original4093 = "the old store" // what its log holds
+)
 
 // What the node of the store holds.
 const (
@@ -236,7 +239,7 @@ func newHost4093(t *testing.T, env *testfw.Env) *host4093 {
 	f(fsys.MkdirAll(dir4093+"/snapshot"), fsys.SyncDir("/"))
 	w, err := fsys.OpenFile(dir4093+"/wal", os.O_CREATE|os.O_RDWR, pagefile.Buffered)
 	f(err)
-	_, err = w.WriteAt([]byte("the old store"), 0)
+	_, err = w.WriteAt([]byte(original4093), 0)
 	f(err, w.Sync(), w.Close(), fsys.SyncDir(dir4093), fsys.SyncDir("/sim"))
 	return h
 }
@@ -329,6 +332,19 @@ func (h *host4093) powerFails() {
 	before := h.names()
 	h.d.CrashHost()
 	h.note("the power fails; there was %s, there is %s", before, h.names())
+	h.wantOriginal()
+}
+
+// wantOriginal fails the test when the old store has no name: nobody here deletes it (rmp #4162).
+func (h *host4093) wantOriginal() {
+	h.t.Helper()
+	es, err := h.d.ReadDir("/sim")
+	for _, e := range es {
+		if b, err := h.d.ReadFile("/sim/" + e.Name() + "/wal"); err == nil && string(b) == original4093 {
+			return
+		}
+	}
+	h.t.Errorf("the old store is gone (%v)\n%s", err, strings.Join(h.history, "\n"))
 }
 
 // finish follows the documents: the migration is run until it reports success or that the store is
@@ -398,12 +414,13 @@ func changes4093(t *testing.T, env *testfw.Env) (ops []faultfs.Op, publication i
 func TestPublicationWithOneFault(t *testing.T) {
 	env := testfw.Begin(t)
 	ops, from := changes4093(t, env)
-	// One fsync more than rename, rename, fsync: that of the mark.
+	// An fsync after the mark, and one after each rename: the name of the backup is durable before the
+	// store takes the one of the original.
 	kinds := make([]faultfs.Kind, 0, len(ops))
 	for _, op := range ops[max(from-1, 0):] {
 		kinds = append(kinds, op.Kind)
 	}
-	if want := []faultfs.Kind{faultfs.KindRename, faultfs.KindSyncDir, faultfs.KindRename, faultfs.KindRename, faultfs.KindSyncDir, faultfs.KindRemove}; from == 0 || !slices.Equal(kinds, want) {
+	if want := []faultfs.Kind{faultfs.KindRename, faultfs.KindSyncDir, faultfs.KindRename, faultfs.KindSyncDir, faultfs.KindRename, faultfs.KindSyncDir, faultfs.KindRemove}; from == 0 || !slices.Equal(kinds, want) {
 		t.Errorf("the publication does %v, want %v", kinds, want)
 		from = max(int64(len(ops))-3, 1)
 	}
@@ -434,6 +451,39 @@ func TestPublicationWithOneFault(t *testing.T) {
 		}
 	}
 	t.Logf("%d changes, the publication from %d; %d runs", len(ops), from, runs)
+}
+
+// TestRerunAfterALostFsync_4162: an fsync of a directory fails in the publication, and what it had to
+// write is lost, though every listing shows it. The rerun dies in any of its changes, the system
+// writes on its own what it still has to write, and the power fails. The rerun took the name <dir>,
+// the only one that the original had on the disk, for the store; and it removed the old mark, the
+// only one that the staging store had there, before it made the new one.
+func TestRerunAfterALostFsync_4162(t *testing.T) {
+	env := testfw.Begin(t)
+	ops, from := changes4093(t, env)
+	lost := 0
+	for n := max(from, 1); n <= int64(len(ops)) && !t.Failed(); n++ {
+		if op := ops[n-1]; op.Kind != faultfs.KindSyncDir {
+			continue
+		}
+		lost++
+		for k, reached := int64(1), true; reached && !t.Failed(); k++ {
+			h := newHost4093(t, env)
+			h.d.ForbidOutcomes() // the changes of names happen in their order, and whole
+			if err := h.migrate(fault4093{n: n, after: -1, fsync: true}); err == nil {
+				t.Fatalf("no failure of the fsync %d\n%s", n, strings.Join(h.history, "\n"))
+			}
+			reached = errors.Is(h.migrate(fault4093{n: k}), errDied4093)
+			if err := errors.Join(h.d.DirSync(dir4093), h.d.DirSync(dir4093+StagingSuffix), h.d.DirSync("/sim")); err != nil {
+				t.Fatal(err)
+			}
+			h.powerFails()
+			h.finish()
+		}
+	}
+	if lost < 3 && !t.Failed() {
+		t.Errorf("the publication does %d fsyncs of a directory, want that of the mark and one after each rename", lost)
+	}
 }
 
 // TestPublicationWithManyFaults interrupts the reruns too.

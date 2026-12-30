@@ -187,6 +187,10 @@ func (t *Tx[N, W]) editIndexed(e index.Entity, tokens []uint32, key uint32, list
 // written, when the entry is there but a transaction in flight may still take it away
 // ([index.ErrEntryUnsettled]): it is to be added again once that transaction has ended.
 //
+// So it is when another entity holds v by a version that the snapshot of t does not see. v is the value
+// of id at that snapshot, so the two need never have been there together: they may have exchanged their
+// values. Only a holder in the snapshot is a violation (rmp #4160).
+//
 // The entry is looked for before t becomes a writer: the bulk phase of the build has written
 // nearly all of them, and a batch that adds none has nothing to log or to sync (rmp #4019). A
 // UNIQUE constraint has no bulk phase, and its insert looks for more than the entry.
@@ -205,6 +209,12 @@ func (t *Tx[N, W]) buildEntry(ctx context.Context, p *index.PropIndex, v value.P
 	}
 	if errors.Is(err, index.ErrEntryUnsettled) {
 		return false, nil
+	}
+	if double := (*index.ConstraintError)(nil); errors.As(err, &double) && double.Reason == index.ReasonDuplicate {
+		seen, serr := t.g.c.Constraints.NewestSeenAt(ctx, p.Def().Entity, double.Holder, t.Snapshot())
+		if serr != nil || !seen {
+			return false, serr
+		}
 	}
 	return err == nil, err
 }

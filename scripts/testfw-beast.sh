@@ -47,7 +47,7 @@ if [[ -n "${TESTFW_RAM:-}" ]]; then
 	data="$(testfw_ram_dir)/beast-$$" || exit 2
 	mkdir "$data"
 fi
-logdir="${TESTFW_LOG_DIR:-/Volumes/DataAUX/cache/gograph-campaign}"
+logdir="${TESTFW_LOG_DIR:-/Volumes/BKUP/cache/gograph-campaign}"
 mkdir -p "$logdir"
 log="$logdir/testfw-beast-$$.log"
 

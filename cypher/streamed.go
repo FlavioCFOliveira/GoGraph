@@ -21,11 +21,13 @@ package cypher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
@@ -112,6 +114,41 @@ func (s *Session) RunAnyStreamed(ctx context.Context, query string, params map[s
 		return nil, err
 	}
 	return s.eng.RunStreamed(ctx, query, converted)
+}
+
+// RunAnyReadStreamed is [Session.RunAnyStreamed] for a caller that asked to read only. A
+// statement that would change data or the schema is refused with [ErrWriteInReadOnlyTx]
+// before any of it runs; EXPLAIN runs nothing, and passes. The plan decides, not the
+// words of the text, so a property named `set` is no write.
+//
+// A procedure is always taken for a reading one: none of the built-in procedures changes
+// data or the schema, and [procs.Signature] does not say whether one of the host does.
+func (s *Session) RunAnyReadStreamed(ctx context.Context, query string, params map[string]any) (*Result, error) {
+	converted, err := BindParams(params)
+	if err != nil {
+		return nil, err
+	}
+	if ir.IsDDL(query) && !ir.IsShow(query) {
+		return nil, ErrWriteInReadOnlyTx
+	}
+	// Only the write path runs CALL { … } IN TRANSACTIONS, also when its body reads.
+	if queryHasInTransactions(query) {
+		entry, _, err := s.eng.parseAndAnalyseContext(ctx, query)
+		if err == nil && entry.inTx != nil {
+			if entry.containsWrite && entry.planMode != parser.PlanModeExplain {
+				return nil, ErrWriteInReadOnlyTx
+			}
+			return s.RunInTx(ctx, query, converted)
+		}
+	}
+	if err := s.awaitOwnWrites(ctx); err != nil {
+		return nil, err
+	}
+	res, err := s.eng.RunStreamed(ctx, query, converted)
+	if errors.Is(err, ErrWriteInReadOnlyTx) {
+		return nil, ErrWriteInReadOnlyTx // without the advice for a caller of Run
+	}
+	return res, err
 }
 
 // runReadStreamed builds plan at a fresh revocable snapshot and returns a

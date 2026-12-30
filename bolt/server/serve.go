@@ -475,6 +475,13 @@ type Options struct {
 	// the text of an error is cut at 1 KiB.
 	Logger *slog.Logger
 
+	// ServerAgent is the agent this server names in the SUCCESS of HELLO. Empty
+	// defaults to [DefaultServerAgent].
+	//
+	// The official Java driver, and cypher-shell with it, refuses a server whose agent
+	// does not begin with "Neo4j/", so another beginning keeps them out.
+	ServerAgent string
+
 	// DatabaseName is the name this server reports as the database serving a
 	// result, in the `db` field of the RUN and terminal PULL/DISCARD SUCCESS
 	// metadata. Empty defaults to [DefaultDatabaseName].
@@ -1122,6 +1129,9 @@ func NewServer(eng *cypher.Engine, opts Options) (*Server, error) {
 	// something, and it is exactly the clause that used to swallow a negative.
 	// [DefaultConnTimeout], [DefaultTxTimeout], [DefaultStatementTimeout] and
 	// [DefaultMaxTxIdleTime] document the values and what disabling them costs.
+	if opts.ServerAgent == "" {
+		opts.ServerAgent = DefaultServerAgent
+	}
 	if opts.DatabaseName == "" {
 		opts.DatabaseName = DefaultDatabaseName
 	}
@@ -1645,6 +1655,10 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	sess.setDefaultStmtTimeout(s.opts.DefaultStatementTimeout)
 	sess.setClock(s.clk)
 	sess.setDatabaseName(s.opts.DatabaseName)
+	sess.agent = s.opts.ServerAgent
+	if a := conn.LocalAddr(); a != nil {
+		sess.connAddr = a.String()
+	}
 	sess.setMaxTxIdle(s.opts.MaxTxIdleTime)
 	sess.setTxQuota(s.txQuota)
 	sess.setTxRegistry(s.txReg, remote)
