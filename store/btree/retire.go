@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -327,6 +328,53 @@ func (t *Tree) excludeRelease(ctx context.Context, lg Logger) (*releaseGate, err
 	return g, nil
 }
 
+// pageWalk is a position in a walk over the pages of an unreachable tree, level by level
+// through the sibling links. It names no page that the walk has passed, so a walk can go on from
+// it when those pages have been freed and are in use again. It is a value of fixed size, however
+// large the tree is.
+type pageWalk struct {
+	tree  *Tree
+	at    uint64 // the page to read next; 0 at the end of the walk
+	below uint64 // first page of the level below, known once the first page of the level is read
+	n     uint64 // pages of the level already read
+	lvl   int    // level of at; -1 for the root, whose level is not known yet
+}
+
+// next reads the page at w into img, moves w past it and returns its number. After an error w is
+// where it was.
+func (w *pageWalk) next(ctx context.Context, img *[PageSize]byte) (uint64, error) {
+	t, p := w.tree, w.at
+	e := t.env
+	if w.n > e.alloc.Extent() || !e.checkPage(p) {
+		return 0, corrupt(e.kind, p, "B+tree level chain invalid")
+	}
+	if err := t.copyPage(ctx, p, img); err != nil {
+		return 0, err
+	}
+	n := imgNode(img)
+	if reason, ok := n.conforms(t.desc, t.owner, w.lvl); !ok {
+		return 0, corrupt(e.kind, p, reason)
+	}
+	if w.lvl < 0 {
+		if int(n.level) >= MaxTreeHeight {
+			return 0, corrupt(e.kind, p, "B+tree deeper than MaxTreeHeight")
+		}
+		w.lvl = int(n.level)
+	}
+	if w.n == 0 {
+		w.below = n.leftmost
+	}
+	w.n++
+	w.at = n.right
+	if w.at == 0 && w.lvl > 0 {
+		*w = pageWalk{tree: t, at: w.below, lvl: w.lvl - 1}
+	}
+	return p, nil
+}
+
+// walkBatch is the number of pages a walk passes on at a time.
+const walkBatch = 128
+
 // walkPages calls fn with every page of the unreachable tree rooted at root,
 // in batches, level by level through the sibling links. Each page is copied
 // before fn sees it, so fn may retire it.
@@ -337,52 +385,106 @@ func (t *Tree) walkPages(ctx context.Context, root uint64, fn func(pages []uint6
 		pe = new(pageEdit)
 	}
 	defer e.done(pe)
-	var batch [128]uint64
+	var batch [walkBatch]uint64
 	nb := 0
-	flush := func() error {
-		if nb == 0 {
-			return nil
+	for w := (pageWalk{tree: t, at: root, lvl: -1}); w.at != 0; {
+		p, err := w.next(ctx, &pe.img)
+		if err != nil {
+			return err
 		}
-		err := fn(batch[:nb])
-		nb = 0
-		return err
-	}
-	limit := e.alloc.Extent()
-	first, lvl := root, -1
-	for range MaxTreeHeight {
-		next := uint64(0)
-		for p, i := first, uint64(0); p != 0; i++ {
-			if i > limit || !e.checkPage(p) {
-				return corrupt(e.kind, p, "B+tree level chain invalid")
-			}
-			if err := t.copyPage(ctx, p, &pe.img); err != nil {
+		batch[nb] = p
+		nb++
+		if nb == len(batch) || w.at == 0 {
+			if err := fn(batch[:nb]); err != nil {
 				return err
 			}
-			n := imgNode(&pe.img)
-			if reason, ok := n.conforms(t.desc, t.owner, lvl); !ok {
-				return corrupt(e.kind, p, reason)
-			}
-			if lvl < 0 {
-				lvl = int(n.level)
-			}
-			if p == first {
-				next = n.leftmost
-			}
-			batch[nb] = p
-			nb++
-			if nb == len(batch) {
-				if err := flush(); err != nil {
-					return err
-				}
-			}
-			p = n.right
+			nb = 0
 		}
-		if lvl <= 0 {
-			return flush()
-		}
-		first, lvl = next, lvl-1
 	}
-	return corrupt(e.kind, root, "B+tree deeper than MaxTreeHeight")
+	return nil
+}
+
+// Hand-over of the pages of a tree that nothing names any more (rmp #4168). Its pages are RETIRED
+// and its directory entry or anchor slot is clear, so nothing on disk leads to them: a walk that an
+// error or the end of ctx stops must go on from where it stood. It must not begin again, by the
+// tree id or by the anchor: the pages before the position may be free and in use again by now, and
+// the id may name another tree.
+//
+// The positions of the stopped walks wait in env.handing. Each is taken off while a goroutine walks
+// from it, so no page is handed over twice. They are in memory only: after the end of the process
+// the scan of the space maps finds the pages ([Directory.ResumeReleases]).
+
+// maxHandOvers bounds the stopped walks that wait. Purge finishes one before it releases another
+// tree, so only many failed bulk loads get here. The pages of one more stay RETIRED until the next
+// open.
+const maxHandOvers = 256
+
+// handOver hands every page from w on to the Reclaimer. Each page is copied before it is handed
+// over and never read after. When it fails, it has handed over the pages it read, and the rest
+// waits for finishHandOvers.
+func (e *env) handOver(ctx context.Context, w pageWalk) error {
+	pe, _ := e.edits.Get().(*pageEdit)
+	if pe == nil {
+		pe = new(pageEdit)
+	}
+	defer e.done(pe)
+	var batch [walkBatch]uint64
+	nb := 0
+	for w.at != 0 {
+		p, err := w.next(ctx, &pe.img)
+		if err != nil {
+			e.retire(batch[:nb]...)
+			e.keepHandOver(w)
+			return err
+		}
+		batch[nb] = p
+		nb++
+		if nb == len(batch) || w.at == 0 {
+			e.retire(batch[:nb]...)
+			nb = 0
+		}
+	}
+	return nil
+}
+
+// keepHandOver puts the stopped walk w behind those that wait.
+func (e *env) keepHandOver(w pageWalk) {
+	e.handMu.Lock()
+	defer e.handMu.Unlock()
+	if len(e.handing) == maxHandOvers {
+		metrics.IncCounter("store.btree.handover.dropped", 1)
+		return
+	}
+	e.handing = append(e.handing, w)
+}
+
+// finishHandOvers goes on with the walks that wait, up to the first that fails again; that one
+// goes behind the others.
+func (e *env) finishHandOvers(ctx context.Context) error {
+	for {
+		e.handMu.Lock()
+		if len(e.handing) == 0 {
+			e.handMu.Unlock()
+			return nil
+		}
+		w := e.handing[0]
+		e.handing = slices.Delete(e.handing, 0, 1)
+		e.handMu.Unlock()
+		if err := e.handOver(ctx, w); err != nil {
+			return err
+		}
+	}
+}
+
+// FinishReleases hands the pages over that an earlier [Directory.Release], or the end of a failed
+// bulk load, could not read. It returns nil when none is left but those another goroutine is
+// handing over, and the first error otherwise: the caller tries again later. With nothing to do it
+// costs one uncontended lock.
+func (dir *Directory) FinishReleases(ctx context.Context) error {
+	if err := dir.env.finishHandOvers(ctx); err != nil {
+		return fmt.Errorf("btree: hand over the pages of a released tree: %w", err)
+	}
+	return nil
 }
 
 // AppendDropped appends to dst the ids of the trees that are DROPPED and whose release has not
@@ -460,7 +562,12 @@ func (dir *Directory) ResumeReleases(ctx context.Context) error {
 			}
 		}
 	}
-	return dir.resumeBulkLoads(ctx)
+	if err := dir.resumeBulkLoads(ctx); err != nil {
+		return err
+	}
+	// The Reclaimer's scan finds every RETIRED page: one that still waits here would be handed
+	// over twice.
+	return dir.FinishReleases(ctx)
 }
 
 // DropEmpty removes nodeID's sub-tree when every one of its leaves is empty

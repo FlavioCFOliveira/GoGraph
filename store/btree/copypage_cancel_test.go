@@ -8,7 +8,7 @@ import (
 )
 
 // TestCopyPageObservesCancellation: copyPage, the per-page step of the
-// sibling and level walks (checkRun, walkPages, retireLevel), fails with ctx's
+// sibling and level walks (checkRun, pageWalk.next, retireLevel), fails with ctx's
 // error on a resident page. The page cache does not check ctx on a hit (task
 // 3607), so without this check those walks would run to their end on a
 // cancelled context when every page is resident.

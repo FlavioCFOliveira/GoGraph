@@ -774,6 +774,15 @@ deprecated before.
   already, on which another engine may have relied (rmp #4159).
 - A read of a data page that failed once in the purge, or a want of page frames there because the data device was full
   for a moment, no longer stops the store until it is opened again; the purge tries the version again (rmp #4167).
+- A `CREATE INDEX` or `CREATE CONSTRAINT` could free pages that a live index was using, which damaged that index. It
+  took an index build of more than 128 pages that failed, a page read that failed while its pages were given back, a
+  second one while the next build went on with that, and a third build after other indexes had grown into the pages
+  already free. Also, one failed read while the pages of a dropped index or of a failed build were given back kept the
+  rest out of use until the next open; the purge now goes on where it stopped. A page there that stays unreadable is
+  named by `Health` and no longer slows down every writer (rmp #4168).
+- A write whose context ended, or whose page read failed, while it took ids of deleted nodes or relationships for new
+  ones could lose up to 64 of them for good. The same during `Engine.RefreshStatistics` kept pages of the replaced
+  statistics out of use until the next open (rmp #4168).
 - `paged.Tx.CreateSchema` refuses the name or the rule of a definition that exists with `*paged.SchemaExistsError`; it
   stored a second one (rmp #4163).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go

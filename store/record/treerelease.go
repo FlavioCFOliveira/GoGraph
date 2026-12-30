@@ -70,6 +70,11 @@ func (q *treeQueue) add(tree uint32) {
 func (p *SchemaPurger) AfterPass(ctx context.Context) (released bool, err error) {
 	q := &p.queue
 	defer func() { p.waiting.Store(int64(len(q.first) + len(q.then))) }()
+	// Pages that an error kept from the reclaimer after the release of their tree, or after a
+	// failed index build.
+	if err := p.dir.FinishReleases(ctx); err != nil {
+		return false, err
+	}
 	if !q.found {
 		if err := p.findDropped(ctx); err != nil {
 			return false, err
@@ -88,8 +93,12 @@ func (p *SchemaPurger) AfterPass(ctx context.Context) (released bool, err error)
 			if err := p.releaseDropped(ctx, q.first[len(q.first)-1]); err != nil {
 				return released, err
 			}
+			// Off the queue before its last pages are handed over: its id is free (rmp #4168).
 			q.first = q.first[:len(q.first)-1]
 			released = true
+			if err := p.dir.FinishReleases(ctx); err != nil {
+				return released, err
+			}
 		}
 		if len(q.then) == 0 {
 			return released, nil
