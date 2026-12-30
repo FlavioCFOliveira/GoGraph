@@ -482,36 +482,66 @@ func slottedAt(r *fref, n *node, i int) (off, klen, vlen int, flags EntryFlags, 
 	return off, klen, vlen, flags, true
 }
 
-// cmpAt compares the key of entry i of a page with key; ok is false when the
-// entry does not decode.
-func (t *Tree) cmpAt(r *fref, n *node, i int, key []byte) (int, bool) {
+// search returns the index of the first entry of a page whose key is >= key — > key when after is
+// set — and whether an entry met on the way equals key: without after that is the entry returned.
+// ok is false when an entry read on the way does not decode. The layout and the entry
+// width are the same for the whole page, so they are chosen once (rmp #4186).
+func (t *Tree) search(r *fref, n *node, key []byte, after bool) (idx int, found, ok bool) {
 	if t.desc.Layout == LayoutFixed {
-		return cmpWordsFrame(r, HeaderBytes+i*t.desc.widthAt(n.level), key), true
+		idx, found = searchFixed(r, int(n.count), t.desc.widthAt(n.level)/8, key, after)
+		return idx, found, true
 	}
-	off, klen, _, _, ok := slottedAt(r, n, i)
-	if !ok {
-		return 0, false
-	}
-	return cmpBytesFrame(r, off+entryHeaderBytes, klen, key), true
-}
-
-// childFor returns the entry index and child page an internal page routes key
-// to: the last entry whose separator is <= key, or -1 and the leftmost child.
-func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
 	lo, hi := 0, int(n.count)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		c, ok := t.cmpAt(r, n, mid, key)
+		off, klen, _, _, ok := slottedAt(r, n, mid)
 		if !ok {
-			return 0, 0, false
+			return 0, false, false
 		}
-		if c <= 0 {
+		c := cmpBytesFrame(r, off+entryHeaderBytes, klen, key)
+		found = found || c == 0
+		if c < 0 || after && c == 0 {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
-	slot := lo - 1
+	return lo, found, true
+}
+
+// searchFixed is [Tree.search] on a FIXED page of count entries of width words each. A FIXED key
+// has at least one word ([Descriptor.Validate]); the first one mostly decides.
+func searchFixed(r *fref, count, width int, key []byte, after bool) (idx int, found bool) {
+	first, rest := le.Uint64(key), key[8:]
+	lo, hi := 0, count
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		at := HeaderBytes/8 + mid*width
+		var less bool
+		if w := r.load(at); w != first {
+			less = w < first
+		} else if c := cmpWordsFrame(r, 8*(at+1), rest); c != 0 {
+			less = c < 0
+		} else {
+			found, less = true, after
+		}
+		if less {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, found
+}
+
+// childFor returns the entry index and child page an internal page routes key
+// to: the last entry whose separator is <= key, or -1 and the leftmost child.
+func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
+	next, _, ok := t.search(r, n, key, true)
+	if !ok {
+		return 0, 0, false
+	}
+	slot := next - 1
 	if slot < 0 {
 		return -1, n.leftmost, true
 	}
@@ -528,25 +558,8 @@ func (t *Tree) childFor(r *fref, n *node, key []byte) (int, uint64, bool) {
 
 // leafSearch returns the index of the first entry whose key is >= key and
 // whether it equals key.
-func (t *Tree) leafSearch(r *fref, n *node, key []byte) (int, bool, bool) {
-	lo, hi := 0, int(n.count)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		c, ok := t.cmpAt(r, n, mid, key)
-		if !ok {
-			return 0, false, false
-		}
-		if c < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo == int(n.count) {
-		return lo, false, true
-	}
-	c, ok := t.cmpAt(r, n, lo, key)
-	return lo, ok && c == 0, ok
+func (t *Tree) leafSearch(r *fref, n *node, key []byte) (idx int, found, ok bool) {
+	return t.search(r, n, key, false)
 }
 
 // copyOut appends n bytes at 8-aligned page offset off to dst.

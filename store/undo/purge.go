@@ -77,10 +77,10 @@ const (
 //
 // # Steps for one transaction T (undo design §4.2)
 //
-//  1. Walk T's records forward from its TXHDR. Each undo page is copied out
+//  1. Walk T's records forward from its TXHDR. The records are copied out
 //     through the purge's Vacuum ring (pagecache.Vacuum: purge does not flush
 //     the shared cache); no undo latch is held while the data side latches a
-//     data page (3390 C5).
+//     data page (3390 C5). See "The image of a page".
 //  2. Hand every record that needs data-side work to the [RecordPurger]: an
 //     UPDATE with FlagPurgeAction of a COMMITTED T (tombstone removal, id
 //     release, overflow-chain free, stale index entries — one PURGE REMOVE
@@ -170,6 +170,20 @@ const (
 // therefore the one that replaced T's version, in a chain that no purge has cut: nothing
 // that the two versions name has been freed.
 //
+// # The image of a page (rmp #4182)
+//
+// Purge reads undo records in a private image of one page. The image grows with the walk, by
+// [imgChunk] bytes or one record, and later transactions of the same page go on in it, so the
+// bytes of a page are copied about once. That is right because an undo page only grows
+// until it is freed, with three exceptions:
+//
+//   - the TXHDR of a transaction changes when it ends: [Purger.refresh] copies it again;
+//   - purge cuts back-links ([Store.CutBackLink]): [Purger.takeCuts] cuts them in the image too;
+//   - purge clears a flag of a TXHDR ([Purger.logPurged]) and drops the image.
+//
+// Only purge frees undo pages. It drops the image when it frees its page, and at the beginning
+// of each pass.
+//
 // # Goroutine
 //
 // One purge worker per store (3390 C13), labelled gograph=undo-purge and
@@ -201,6 +215,8 @@ const (
 	advanceBodyBytes = 24
 	purgeMinBackoff  = time.Millisecond
 	purgeMaxBackoff  = 100 * time.Millisecond
+	// imgChunk is how many bytes of a page purge copies at a time, unless a record is longer.
+	imgChunk = 1024
 	// purgeStreamBytes is the RAM charged per stream of purge state.
 	purgeStreamBytes = 128
 )
@@ -469,6 +485,9 @@ type Purger struct {
 	img      [pagefile.PageSize / 8]uint64
 	imgPage  uint64 // page held in img; 0 = none
 	imgInfo  PageInfo
+	imgFrom  int    // img holds the bytes [imgFrom, imgTo) of the page, below its lower
+	imgTo    int    //
+	imgCuts  uint64 // Store.cuts that img has taken in
 	recBytes [MaxRecordBytes]byte
 	hdr      [8]uint64
 	ops      [1 + advanceMaxMaps]wal.OpBuffer
@@ -524,6 +543,9 @@ type Purger struct {
 	// loadFault is a test seam (export_test.go): when set, loadPage calls it
 	// before copying a page and returns its error. Nil outside tests.
 	loadFault atomic.Pointer[func(page uint64) error]
+	// copied is a test seam (export_test.go): when set, it is called with the size in bytes of
+	// each copy into img. Nil outside tests.
+	copied atomic.Pointer[func(page uint64, bytes int)]
 	// readyFault is a test seam (export_test.go): when set and it returns
 	// true for a head transaction's txid, ready reports that head not yet
 	// released, as between a commit's publication and its stream release.
@@ -1168,6 +1190,7 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 	defer p.passFrom.Store(0)
 	p.hw = max(p.hw, horizon)
 	p.imgPage = 0 // pages may have been freed and reused since the last pass
+	p.imgCuts = p.s.cuts.Load()
 
 	for i := range p.streams {
 		ps := &p.streams[i]
@@ -1677,42 +1700,125 @@ func (p *Purger) copy(ctx context.Context, page uint64, first int, dst []uint64,
 	}
 }
 
-// loadPage copies undo page page of stream i into p.img (through the ring)
-// unless it is already there and !fresh, and validates its header.
-func (p *Purger) loadPage(ctx context.Context, page uint64, i int, fresh bool) (*PageInfo, error) {
-	if !fresh && p.imgPage == page {
+// loadPage makes p.img the image of undo page page of stream i, holding at least the TXHDR
+// that may be at byte offset from, and returns the page's header. When the image is of that page
+// already it is returned as it is, unless fresh asks for the present header and that TXHDR.
+func (p *Purger) loadPage(ctx context.Context, page uint64, i int, fresh bool, from int) (*PageInfo, error) {
+	same := p.imgPage == page
+	if same && !fresh {
 		return &p.imgInfo, nil
 	}
-	p.imgPage = 0
-	if err := p.s.checkPage(page); err != nil {
-		return nil, p.s.fail(err)
+	end := from + imgChunk
+	if same = same && p.imgFrom <= from && from <= p.imgTo; same && p.imgTo-from >= TxHdrBytes {
+		end = from + TxHdrBytes // what follows it is in the image
 	}
-	if f := p.loadFault.Load(); f != nil {
-		if err := (*f)(page); err != nil {
-			return nil, err
-		}
-	}
-	if err := p.copy(ctx, page, 8, p.img[8:], &p.hdr, true); err != nil {
+	end = min(end, pagefile.PageSize)
+	old := p.imgInfo
+	pi, err := p.copyImage(ctx, page, i, from, end)
+	if err != nil {
 		return nil, err
 	}
-	copy(p.img[:8], p.hdr[:])
-	pi, err := pageInfo(&p.hdr, page)
-	if err != nil {
-		return nil, p.s.fail(err)
-	}
-	if pi.Stream != uint32(i) { //nolint:gosec // G115: i < MaxStreams.
-		return nil, p.s.fail(corruptPage(page, "undo page belongs to another stream"))
+	lower := int(pi.Header.Lower)
+	if same {
+		if pi.Seq != old.Seq || lower < p.imgTo {
+			return nil, p.s.fail(corruptPage(page, "undo page shrank or changed its place in the stream"))
+		}
+		p.imgTo = max(p.imgTo, min(end, lower))
+	} else {
+		p.imgFrom, p.imgTo = from, max(from, min(end, lower))
 	}
 	p.imgPage, p.imgInfo = page, pi
 	return &p.imgInfo, nil
 }
 
+// copyImage copies the bytes [from, end) of undo page page into p.img, which holds no page after
+// it, and returns the page's header, validated.
+func (p *Purger) copyImage(ctx context.Context, page uint64, i, from, end int) (PageInfo, error) {
+	p.imgPage = 0
+	if err := p.s.checkPage(page); err != nil {
+		return PageInfo{}, p.s.fail(err)
+	}
+	if f := p.loadFault.Load(); f != nil {
+		if err := (*f)(page); err != nil {
+			return PageInfo{}, err
+		}
+	}
+	if f := p.copied.Load(); f != nil {
+		(*f)(page, end-from)
+	}
+	if err := p.copy(ctx, page, from/8, p.img[from/8:end/8], &p.hdr, true); err != nil {
+		return PageInfo{}, err
+	}
+	pi, err := pageInfo(&p.hdr, page)
+	if err != nil {
+		return PageInfo{}, p.s.fail(err)
+	}
+	if pi.Stream != uint32(i) { //nolint:gosec // G115: i < MaxStreams.
+		return PageInfo{}, p.s.fail(corruptPage(page, "undo page belongs to another stream"))
+	}
+	return pi, nil
+}
+
+// extend makes p.img hold the bytes [off, end) of its page, which lie below the lower of
+// p.imgInfo. The header stays the one that loadPage returned: what was appended since is not seen.
+func (p *Purger) extend(ctx context.Context, off, end int) error {
+	from := off
+	if p.imgFrom <= off && off <= p.imgTo {
+		if end <= p.imgTo {
+			return nil
+		}
+		from = p.imgTo
+	}
+	page, info := p.imgPage, p.imgInfo
+	to := min(max(end, from+imgChunk), int(info.Header.Lower))
+	pi, err := p.copyImage(ctx, page, int(info.Stream), from, to)
+	if err != nil {
+		return err
+	}
+	if pi.Seq != info.Seq || pi.Header.Lower < info.Header.Lower {
+		return p.s.fail(corruptPage(page, "undo page shrank or changed its place in the stream"))
+	}
+	if from == off {
+		p.imgFrom = off
+	}
+	p.imgPage, p.imgTo = page, to
+	return nil
+}
+
+// takeCuts applies to p.img the back-link that the last PurgeRecord cut, if any: the image must
+// not name a record whose transaction is purged.
+func (p *Purger) takeCuts() {
+	n := p.s.cuts.Load()
+	if n == p.imgCuts {
+		return
+	}
+	at := Ptr(p.s.lastCut.Load())
+	if off := int(at.Offset()) + backLinkOff; n != p.imgCuts+1 {
+		p.imgPage = 0 // more than one: copy the page again
+	} else if at.Page() == p.imgPage && off < p.imgTo {
+		p.img[off/8] = 0
+	}
+	p.imgCuts = n
+}
+
 // frameAt validates the record frame at byte offset off of p.img (whose lower
-// is lower) and returns its size and kind.
-func (p *Purger) frameAt(page uint64, off, lower int) (int, Kind, error) {
+// is lower) and returns its size and kind. The image holds the whole record then.
+func (p *Purger) frameAt(ctx context.Context, page uint64, off, lower int) (int, Kind, error) {
+	if lower-off < FrameBytes {
+		return 0, 0, p.s.fail(corruptPage(page, "undo record frame out of range"))
+	}
+	if err := p.extend(ctx, off, off+FrameBytes); err != nil {
+		return 0, 0, err
+	}
 	w := p.img[off/8]
 	n := int(w >> 32)
-	if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off || p.img[(off+n)/8-1] != uint64(n) {
+	if (w>>16)&0xFFFF != 0 || n < FrameBytes || n%8 != 0 || n > lower-off {
+		return 0, 0, p.s.fail(corruptPage(page, "undo record frame out of range"))
+	}
+	if err := p.extend(ctx, off, off+n); err != nil {
+		return 0, 0, err
+	}
+	if p.img[(off+n)/8-1] != uint64(n) {
 		return 0, 0, p.s.fail(corruptPage(page, "undo record frame out of range"))
 	}
 	return n, Kind(w), nil //nolint:gosec // G115: kind byte extraction by design.
@@ -1780,7 +1886,7 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 		ps.freeFrom, ps.freeSeq = e.Head.Page(), hp.Seq
 	}
 	page, off := ps.head.Page(), int(ps.head.Offset())
-	pi, err := p.loadPage(ctx, page, i, true)
+	pi, err := p.loadPage(ctx, page, i, true, off)
 	if err != nil {
 		return err
 	}
@@ -1805,11 +1911,11 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 		}
 		hdrPage, hdrOff = next, PageHeaderBytes
 	}
-	ip, err := p.loadPage(ctx, hdrPage, i, false)
+	ip, err := p.loadPage(ctx, hdrPage, i, false, hdrOff)
 	if err != nil {
 		return err
 	}
-	n, kind, err := p.frameAt(hdrPage, hdrOff, int(ip.Header.Lower))
+	n, kind, err := p.frameAt(ctx, hdrPage, hdrOff, int(ip.Header.Lower))
 	if err != nil {
 		return err
 	}
@@ -1876,7 +1982,7 @@ func (p *Purger) refresh(ctx context.Context, i int) (err error) {
 // nextPage copies next, the page after page (whose sequence is seq), into
 // p.img and checks the chain link.
 func (p *Purger) nextPage(ctx context.Context, next, seq, page uint64, i int) (PageInfo, error) {
-	np, err := p.loadPage(ctx, next, i, true)
+	np, err := p.loadPage(ctx, next, i, true, PageHeaderBytes)
 	if err != nil {
 		return PageInfo{}, err
 	}
@@ -1983,7 +2089,7 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 			return false, err
 		}
 		page, off := pos.Page(), int(pos.Offset())
-		pi, err := p.loadPage(ctx, page, i, false)
+		pi, err := p.loadPage(ctx, page, i, false, off)
 		if err != nil {
 			return false, err
 		}
@@ -2003,7 +2109,7 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 					continue
 				}
 			}
-			n, kind, err := p.frameAt(page, off, lower)
+			n, kind, err := p.frameAt(ctx, page, off, lower)
 			if err != nil {
 				return false, err
 			}
@@ -2033,7 +2139,7 @@ func (p *Purger) walk(ctx context.Context, i int, budget *int) (found bool, err 
 			if !refreshed {
 				// The tail may have grown since the copy.
 				refreshed = true
-				if _, err := p.loadPage(ctx, page, i, true); err != nil {
+				if _, err := p.loadPage(ctx, page, i, true, off); err != nil {
 					return false, err
 				}
 				continue
@@ -2108,6 +2214,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 		return nil
 	}
 	rel, err := p.actions.PurgeRecord(ctx, tx, &r)
+	p.takeCuts()
 	if rel.Kind.Valid() { // also with an error: the retry finds the id free and does not name it again
 		p.ids.Add(1)
 		for _, h := range p.hooks {
@@ -2152,12 +2259,12 @@ func (p *Purger) purgedBefore(ctx context.Context, i int, cause error) error {
 func (p *Purger) endsFull(ctx context.Context, i int) (bool, error) {
 	ps := &p.streams[i]
 	page := ps.tx.Page()
-	pi, err := p.loadPage(ctx, page, i, true)
+	pi, err := p.loadPage(ctx, page, i, true, int(ps.tx.Offset()))
 	if err != nil {
 		return false, err
 	}
 	for off, lower := int(ps.tx.Offset())+TxHdrBytes, int(pi.Header.Lower); off < lower; {
-		n, kind, err := p.frameAt(page, off, lower)
+		n, kind, err := p.frameAt(ctx, page, off, lower)
 		if err != nil {
 			return false, err
 		}
@@ -2494,7 +2601,9 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	p.prec = pagecache.PageRecord{Main: p.main, Changes: p.changes, TxID: txid, Type: wal.RecPurge}
 	_, err = s.logger.LogWith(&p.credits, &p.log, &p.prec)
 	clear(p.changes)
-	p.imgPage = 0
+	if slices.ContainsFunc(frees, func(fp freePage) bool { return fp.page == p.imgPage }) {
+		p.imgPage = 0
+	}
 	if err != nil {
 		return s.fail(fmt.Errorf("log PURGE ADVANCE of stream %d: %w", i, err))
 	}

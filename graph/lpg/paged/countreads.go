@@ -2,9 +2,13 @@ package paged
 
 import (
 	"context"
+	"errors"
+	"math"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -31,10 +35,31 @@ import (
 // not claim the node header, so [Tx.relabelCounts] rules on the node's dense
 // entries after the relabel is written ([record.Claims.CheckDenseDelete]).
 
-// countReads maps a node id to the sorted labels the transaction's count
-// deltas were computed from. It is owned by its transaction.
+// # Unchanged pages (rmp #4178)
+//
+// A read notes the LSN of the node's page, taken before the read, when the version it met, the
+// newest one, is visible to the transaction. Each change of a node is logged and gives the page a
+// new LSN, higher than every one before. So when the page has that LSN at the commit, the version
+// that was read is the newest one still, and committed: the check would pass, and the node is
+// not read again. A node whose newest version is the transaction's own needs no check either:
+// nobody else can write it before the transaction ends.
+
+// countRead is one recorded read.
+type countRead struct {
+	labels []uint32 // sorted; never modified after it is stored
+	id     uint64
+	lsn    uint64 // LSN of the node's page before the read; noPageLSN proves nothing
+	own    bool   // the newest version is the transaction's own
+}
+
+// noPageLSN is no page LSN: the end of the log never comes there.
+const noPageLSN = math.MaxUint64
+
+// countReads holds the node labels the transaction's count deltas were computed from. It is owned
+// by its transaction.
 type countReads struct {
-	labels map[uint64][]uint32
+	index map[uint64]int // node id to its place in reads
+	reads []countRead    // in the order of the first read, so nodes of one page follow each other
 	// arena backs the recorded label sets, so recording a read appends to a
 	// buffer the pooled transaction keeps instead of allocating a copy per
 	// node (task 3527). A recorded set is never modified after it is stored;
@@ -42,14 +67,39 @@ type countReads struct {
 	arena []uint32
 }
 
+// countReadBytes is the size of a countRead.
+const countReadBytes = 48
+
 // reset forgets every read, keeping the map and, up to the retained-scratch
-// bound, the arena.
+// bound, the reads and the arena.
 func (c *countReads) reset() {
-	clear(c.labels)
+	clear(c.index)
 	if cap(c.arena)*4 > maxRetainedScratch {
 		c.arena = nil
 	}
 	c.arena = c.arena[:0]
+	if cap(c.reads)*countReadBytes > maxRetainedScratch {
+		c.reads = nil
+	}
+	clear(c.reads) // they hold label sets of old arenas
+	c.reads = c.reads[:0]
+}
+
+// of returns the recorded read of node id, or nil. It is valid until the next read is recorded.
+func (c *countReads) of(id uint64) *countRead {
+	if i, ok := c.index[id]; ok {
+		return &c.reads[i]
+	}
+	return nil
+}
+
+// add records the first read of a node.
+func (c *countReads) add(r countRead) {
+	if c.index == nil {
+		c.index = make(map[uint64]int)
+	}
+	c.index[r.id] = len(c.reads)
+	c.reads = append(c.reads, r)
 }
 
 // keep returns a sorted copy of labels held in the arena.
@@ -64,27 +114,105 @@ func (c *countReads) keep(labels []uint32) []uint32 {
 // countLabelsOf is [Tx.labelsOf] for labels a count delta is computed from:
 // the read is recorded, and a second read of the same node that disagrees
 // with the first (a newer statement snapshot of a bounded transaction, D574)
-// refuses the transaction at once.
+// refuses the transaction at once. A node whose page has not changed since the first
+// read is not read again.
 func (t *Tx[N, W]) countLabelsOf(ctx context.Context, id uint64, dst []uint32) ([]uint32, bool, error) {
-	out, ok, err := t.labelsOf(ctx, id, dst)
-	if err != nil || !ok {
-		return out, ok, err
+	lsn, err := t.g.nodePageLSN(ctx, id) // before the read
+	if err != nil {
+		return dst, false, err
 	}
-	return out, true, t.noteCountLabels(id, out)
+	if r := t.creads.of(id); r != nil && !r.own && lsn != noPageLSN && r.lsn == lsn {
+		// Its newest version was visible to an earlier snapshot of the transaction, so
+		// to this one too.
+		return append(dst, r.labels...), true, nil
+	}
+	out, own, ok, err := t.newestLabels(ctx, id, dst)
+	if err != nil {
+		return out, false, err
+	}
+	if !ok { // the newest version is not the one the transaction sees
+		if out, ok, err = t.labelsOf(ctx, id, dst); err != nil || !ok {
+			return out, ok, err
+		}
+		lsn = noPageLSN
+	}
+	return out, true, t.noteCountLabels(countRead{id: id, lsn: lsn, own: own}, out)
 }
 
-// noteCountLabels records labels as what node id's count deltas were
-// computed from.
-func (t *Tx[N, W]) noteCountLabels(id uint64, labels []uint32) error {
-	if t.creads.labels == nil {
-		t.creads.labels = make(map[uint64][]uint32)
+// newestLabels appends the labels of the newest version of node id to dst when the transaction
+// sees that version; own reports that it is the transaction's. ok is false when it sees an
+// older version or none.
+func (t *Tx[N, W]) newestLabels(ctx context.Context, id uint64, dst []uint32) (_ []uint32, own, ok bool, err error) {
+	nbuf, charged := t.g.work.nodeBufs.get()
+	defer t.g.work.nodeBufs.put(nbuf, charged)
+	rec, err := t.readForCount(ctx, id, nbuf)
+	if err != nil {
+		return dst, false, false, err
 	}
-	prev, seen := t.creads.labels[id]
-	if !seen {
-		t.creads.labels[id] = t.creads.keep(labels)
+	if !rec.InUse() || rec.Slot.Header.Has(record.FlagDeleted) {
+		return dst, false, false, nil
+	}
+	txid := t.txid.Load()
+	ts, err := t.g.c.Status.StampTS(rec.Slot.Header.Stamp, txid)
+	if err != nil || !mvcc.Visible(ts, t.startTS, txid) {
+		return dst, false, false, err
+	}
+	body, err := rec.Parse(t.g.c.Nodes.EntryBytes())
+	if err != nil {
+		return dst, false, false, err
+	}
+	if _, chained := body.LabelChain(); chained {
+		dst, err = t.nodeLabels(ctx, id, &body, nil, dst)
+	} else {
+		dst = body.AppendLabels(dst)
+	}
+	return dst, ts == txid, err == nil, err
+}
+
+// readForCount copies the newest version of node id into buf.
+func (t *Tx[N, W]) readForCount(ctx context.Context, id uint64, buf *record.NodeBuffer) (*record.NodeRecord, error) {
+	if f := t.g.c.countRead; f != nil {
+		f(id) // test seam (rmp #4178); nil in production
+	}
+	return t.g.c.Nodes.Read(ctx, id, buf)
+}
+
+// nodePageLSN returns the LSN of the page of node id, or noPageLSN when a writer has the page.
+func (g *Graph[N, W]) nodePageLSN(ctx context.Context, id uint64) (uint64, error) {
+	page, _, ok := record.NodeLocation(id)
+	if !ok {
+		return noPageLSN, nil // the read rules on the id
+	}
+	f, err := g.c.Pager.Fault(ctx, pagefile.FileKindNodes, page)
+	switch {
+	case errors.Is(err, pagecache.ErrPageOutOfRange):
+		return noPageLSN, nil // as above: an id far past the end names no node (rmp #4052)
+	case err != nil:
+		return noPageLSN, err
+	}
+	v, ok := g.c.Frames.OptimisticBegin(f, pagecache.MakeBinding(uint8(pagefile.FileKindNodes), page))
+	if !ok {
+		return noPageLSN, nil
+	}
+	var w [1]uint64
+	g.c.Arena.CopyWords(f, 0, w[:]) // word 0 of a page is its LSN (format §4.1)
+	if !g.c.Frames.Validate(f, v) {
+		return noPageLSN, nil
+	}
+	return w[0], nil
+}
+
+// noteCountLabels records labels as what the count deltas of node r.id were
+// computed from, in the read that r describes.
+func (t *Tx[N, W]) noteCountLabels(r countRead, labels []uint32) error {
+	prev := t.creads.of(r.id)
+	if prev == nil {
+		r.labels = t.creads.keep(labels)
+		t.creads.add(r)
 		return nil
 	}
-	if sameLabels(prev, labels) {
+	if sameLabels(prev.labels, labels) {
+		prev.lsn, prev.own = r.lsn, r.own
 		return nil
 	}
 	return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, 0, t.startTS, t.txid.Load()))
@@ -95,14 +223,14 @@ func (t *Tx[N, W]) noteCountLabels(id uint64, labels []uint32) error {
 // still hold when the transaction overwrites the node; its own relabel then
 // becomes what later deltas are computed from.
 func (t *Tx[N, W]) ownLabelWrite(id uint64, oldL, newL []uint32) error {
-	prev, seen := t.creads.labels[id]
-	if !seen {
+	prev := t.creads.of(id)
+	if prev == nil {
 		return nil
 	}
-	if !sameLabels(prev, oldL) {
+	if !sameLabels(prev.labels, oldL) {
 		return t.claimant.Doom(mvcc.NewConflict(mvcc.StoreNodeLabels, 0, t.startTS, t.txid.Load()))
 	}
-	t.creads.labels[id] = t.creads.keep(newL)
+	prev.labels, prev.own = t.creads.keep(newL), true
 	return nil
 }
 
@@ -110,22 +238,40 @@ func (t *Tx[N, W]) ownLabelWrite(id uint64, oldL, newL []uint32) error {
 // newest version must be the transaction's own, or carry the recorded labels;
 // when it is another transaction's version still in flight, the committed
 // version it replaces must carry them too. Otherwise the transaction is
-// doomed with a serialization conflict.
+// doomed with a serialization conflict. A node is read only when its page has
+// changed since the first read (see the file comment).
 func (t *Tx[N, W]) validateCountReads(ctx context.Context) error {
-	if len(t.creads.labels) == 0 {
+	if len(t.creads.reads) == 0 {
 		return nil
 	}
 	nbuf, charged := t.g.work.nodeBufs.get()
 	defer t.g.work.nodeBufs.put(nbuf, charged)
-	for id, want := range t.creads.labels {
+	at, now := uint64(math.MaxUint64), uint64(noPageLSN) // the last page looked at, and its LSN
+	for i := range t.creads.reads {
+		r := &t.creads.reads[i]
+		if r.own {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rec, err := t.g.c.Nodes.Read(ctx, id, nbuf)
+		if r.lsn != noPageLSN {
+			if page, _, _ := record.NodeLocation(r.id); page != at {
+				var err error
+				if now, err = t.g.nodePageLSN(ctx, r.id); err != nil {
+					return err
+				}
+				at = page
+			}
+			if now == r.lsn {
+				continue
+			}
+		}
+		rec, err := t.readForCount(ctx, r.id, nbuf)
 		if err != nil {
 			return err
 		}
-		if err := t.validateCountRead(ctx, id, want, rec); err != nil {
+		if err := t.validateCountRead(ctx, r.id, r.labels, rec); err != nil {
 			return err
 		}
 	}

@@ -743,7 +743,7 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	stage = commitSyncing
-	if err := g.c.WAL.SyncGroup(lsn); err != nil {
+	if err := g.logDurable(lsn); err != nil {
 		stage = commitPublished
 		t.abandonUndurable(ts)
 		return 0, t.ended(ErrCommitUnknown, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err))))
@@ -763,6 +763,18 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		h.AfterPublish(txid, ts) // test seam (rmp #3962); nil in production
 	}
 	return ts, t.ended(ErrCommitted, t.applySchema(ctx, ts))
+}
+
+// logDurable makes the log durable up to lsn, the end of a COMMIT record. In the in-memory mode
+// ([Graph.InMemory]) nothing can read the log after a crash, so it writes nothing (rmp #4176): the
+// log goes to its file when its buffer is full or a page is written back, and a commit after a
+// failure of that write fails as one whose own write fails. A store on a directory that is kept
+// always waits, with [Options.NoSync] too: somebody may open that directory again.
+func (g *Graph[N, W]) logDurable(lsn int64) error {
+	if g.InMemory() {
+		return g.c.WAL.Poisoned()
+	}
+	return g.c.WAL.SyncGroup(lsn)
 }
 
 // Stages of [Tx.CommitTS], for settling a panic raised inside it (D653).

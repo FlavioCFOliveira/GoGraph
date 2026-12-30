@@ -3,6 +3,7 @@ package paged_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -80,13 +82,14 @@ func installPanicBackend(t *testing.T, b panicBackend) {
 // the process-wide metrics backend.
 func TestCommitPanicAfterDurablePublishesTheCommit(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(t *testing.T, p *panicOnce) *paged.Options
+		name    string
+		durable bool // on a directory that is kept: a commit in memory syncs no log (rmp #4176)
+		setup   func(t *testing.T, p *panicOnce) *paged.Options
 	}{
-		{"AfterDurable hook", func(_ *testing.T, p *panicOnce) *paged.Options {
+		{"AfterDurable hook", false, func(_ *testing.T, p *panicOnce) *paged.Options {
 			return &paged.Options{CommitHooks: &commithold.Hooks{AfterDurable: func(uint64, uint64) { p.fire() }}}
 		}},
-		{"metrics backend in SyncGroup", func(t *testing.T, p *panicOnce) *paged.Options {
+		{"metrics backend in SyncGroup", true, func(t *testing.T, p *panicOnce) *paged.Options {
 			// Both counters are emitted only once the caller's COMMIT record
 			// is durable.
 			installPanicBackend(t, panicBackend{p: p, frame: ").CommitTS(",
@@ -98,7 +101,17 @@ func TestCommitPanicAfterDurablePublishesTheCommit(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
 			p := &panicOnce{}
-			pg, err := paged.OpenInMemory(ctx, intConfig(), c.setup(t, p))
+			open := func() (*paged.Graph[int, int64], error) { return paged.OpenInMemory(ctx, intConfig(), c.setup(t, p)) }
+			if c.durable {
+				open = func() (*paged.Graph[int, int64], error) {
+					o, err := store.OpenPagedCtx(ctx, filepath.Join(t.TempDir(), "db"), intStoreOptions(), c.setup(t, p))
+					if err != nil {
+						return nil, err
+					}
+					return o.Paged(), nil
+				}
+			}
+			pg, err := open()
 			if err != nil {
 				t.Fatal(err)
 			}

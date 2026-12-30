@@ -27,10 +27,11 @@ func SetCloseQuiesceWaitForTest(c *Components, d time.Duration) { c.quiesceWait 
 // [Tx.validateCountReads] copied is withdrawn before its stamp is resolved
 // (task 3484). t must have recorded a count read of id.
 func CountReadCheckForTest[N comparable, W any](ctx context.Context, t *Tx[N, W], id uint64) (func() error, error) {
-	want, ok := t.creads.labels[id]
-	if !ok {
+	r := t.creads.of(id)
+	if r == nil {
 		return nil, fmt.Errorf("node %d: no count read recorded", id)
 	}
+	want := r.labels
 	buf := new(record.NodeBuffer)
 	rec, err := t.g.c.Nodes.Read(ctx, id, buf)
 	if err != nil {
@@ -38,6 +39,10 @@ func CountReadCheckForTest[N comparable, W any](ctx context.Context, t *Tx[N, W]
 	}
 	return func() error { return t.validateCountRead(ctx, id, want, rec) }, nil
 }
+
+// SetCountReadForTest installs f, called for each node that a transaction reads to work out its
+// count deltas or to check them at commit (rmp #4178). Call it before the first transaction.
+func SetCountReadForTest(c *Components, f func(id uint64)) { c.countRead = f }
 
 // AdmissionForTest returns the write-admission limit of g and the slots held now.
 func AdmissionForTest[N comparable, W any](g *Graph[N, W]) (limit, held int) {

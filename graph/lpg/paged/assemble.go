@@ -148,6 +148,9 @@ type Components struct {
 
 	// commitHooks is Options.CommitHooks (test seam, D591).
 	commitHooks *commithold.Hooks
+	// countRead, when set, is called for each node that a transaction reads for its count
+	// deltas or their check (countreads.go). Test seam, set before the first transaction.
+	countRead func(id uint64)
 	// admit is the write-admission gate of the graph built over these
 	// components (admission.go, task 3522).
 	admit *admission
@@ -169,6 +172,9 @@ type Components struct {
 	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
+	// dropLog makes the log files of a store without fsync drop what is written to them: Close
+	// sets it for an in-memory store, whose files it deletes.
+	dropLog atomic.Bool
 	// tempLock is the lock that says tempDir is in use (memdir.go), nil without one;
 	// Close releases it after it deleted tempDir.
 	tempLock *os.File
@@ -506,7 +512,7 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	case o.WALFS != nil:
 		c.WAL, err = wal.OpenFSCtx(ctx, o.WALFS, c.WALPath, walOpts)
 	case o.NoSync:
-		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{}, c.WALPath, walOpts)
+		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{drop: &c.dropLog}, c.WALPath, walOpts)
 	default:
 		c.WAL, err = wal.OpenCtx(ctx, c.WALPath, walOpts)
 	}
@@ -1355,6 +1361,9 @@ func (c *Components) doClose(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("paged: final checkpoint: %w", err))
 		}
 		c.stop()
+	}
+	if c.tempDir != "" {
+		c.dropLog.Store(true) // the close of the log writes what it still holds
 	}
 	errs = append(errs, c.release())
 	if c.Exporter != nil {

@@ -179,6 +179,11 @@ type Store struct {
 	transactions atomic.Uint64
 	commits      atomic.Uint64
 	overwrites   atomic.Uint64
+
+	// cuts counts the back-links that purge cut, lastCut is the record of the last one
+	// ([Purger.takeCuts]).
+	cuts    atomic.Uint64
+	lastCut atomic.Uint64
 }
 
 // New returns the undo store over cfg. It validates the configuration

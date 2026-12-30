@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -15,7 +16,8 @@ import (
 // as a durable store, but nothing is ever forced to the device, because the
 // directory is deleted at Close and nothing in it must survive a crash. The
 // two filesystems below are the only difference: every Sync and directory
-// sync is a no-op. They are used only for a directory created by
+// sync is a no-op. A commit does not even write the log ([Tx.logDurable]): the log goes to its file
+// when its buffer is full, when a page is written back, and at a checkpoint. They are used only for a directory created by
 // os.MkdirTemp (mode 0700, owned by this process), so no other user can
 // plant a link inside it.
 
@@ -58,16 +60,21 @@ func (noSyncDataFile) Sync() error { return nil }
 // noSyncWALFS is the WAL filesystem of the in-memory mode: the
 // operating-system filesystem with every file and directory sync elided. It
 // satisfies the WAL writer's filesystem seam (wal.OpenFSWithOptions). It is
-// stateless and safe for concurrent use.
-type noSyncWALFS struct{ wal.OSIdentity }
+// safe for concurrent use.
+type noSyncWALFS struct {
+	wal.OSIdentity
+	// drop, when not nil and set, makes every write to a log file do nothing: the store is
+	// closing and its directory goes with it ([Components.Close], rmp #4176).
+	drop *atomic.Bool
+}
 
 // OpenFile opens path with flag at mode 0600.
-func (noSyncWALFS) OpenFile(path string, flag int) (wal.WALFile, error) {
-	f, err := os.OpenFile(filepath.Clean(path), flag, 0o600)
+func (f noSyncWALFS) OpenFile(path string, flag int) (wal.WALFile, error) {
+	file, err := os.OpenFile(filepath.Clean(path), flag, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return noSyncWALFile{f}, nil
+	return noSyncWALFile{File: file, drop: f.drop}, nil
 }
 
 // Rename atomically moves oldPath onto newPath.
@@ -98,6 +105,15 @@ func (noSyncWALFS) MkdirAll(dir string) error { return os.MkdirAll(dir, 0o700) }
 // noSyncWALFile is a WAL file whose Sync does nothing.
 type noSyncWALFile struct {
 	*os.File
+	drop *atomic.Bool // of the filesystem
+}
+
+// Write implements wal.WALFile.
+func (f noSyncWALFile) Write(b []byte) (int, error) {
+	if f.drop != nil && f.drop.Load() {
+		return len(b), nil
+	}
+	return f.File.Write(b)
 }
 
 // Sync implements wal.WALFile; it does nothing (in-memory mode).

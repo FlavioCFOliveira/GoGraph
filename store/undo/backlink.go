@@ -45,6 +45,7 @@ type BackLinkCut struct {
 	// Change is the undo page's change after Apply: one PUT of 8 zero bytes
 	// at the field.
 	Change pagecache.PageChange
+	at     Ptr
 	frame  uint32
 	off    int
 	ops    wal.OpBuffer
@@ -61,6 +62,8 @@ func (c *BackLinkCut) Apply(s *Store) {
 	ops, _ := c.ops.Bytes()                       // the PUT is inside the page body by CutBackLink's checks
 	s.logger.BeginChange(c.frame)
 	atomic.StoreUint64(&s.arena.Words(c.frame)[(c.off+backLinkOff)/8], 0)
+	s.lastCut.Store(uint64(c.at)) // for the image that purge holds ([Purger.takeCuts])
+	s.cuts.Add(1)
 	c.Change = pagecache.PageChange{Frame: c.frame, Ops: ops}
 }
 
@@ -132,7 +135,7 @@ func (s *Store) CutBackLink(ctx context.Context, p Ptr, txid uint64, targetKind 
 		return ErrBackLinkGone
 	}
 	c.Change = pagecache.PageChange{}
-	c.frame, c.off, c.held = f, off, true
+	c.at, c.frame, c.off, c.held = p, f, off, true
 	return nil
 }
 
