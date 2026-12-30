@@ -493,7 +493,8 @@ func (w *Writer) begin(ctx context.Context, n int) error {
 // the entry stays for as long as a version needs it.
 //
 // An entry that is not there needs no such care: the build adds it, and only the rollback of
-// the build removes it. No older transaction can name it by the id of the tree, since that id
+// the build removes it, after which the build looks at the entity again (graph/lpg/paged
+// entryBatch). No older transaction can name it by the id of the tree, since that id
 // was not given out before the rollbacks of such transactions had ended
 // (store/record treerelease.go, rmp #4040).
 func (w *Writer) present(ctx context.Context, p *PropIndex, id uint64, key []byte) error {

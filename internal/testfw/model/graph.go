@@ -152,7 +152,7 @@ func (g *Graph[N, W]) CreateIndex(spec paged.IndexSpec) (uint64, error) {
 // (index.AppendFoldedKey) it fails with an error wrapping
 // index.ErrConstraintViolation and declares nothing. It panics when a Tx is
 // open.
-func (g *Graph[N, W]) CreateConstraint(spec paged.ConstraintSpec) (uint64, error) {
+func (g *Graph[N, W]) CreateConstraint(spec paged.ConstraintSpec) (uint64, error) { //nolint:gocritic // hugeParam: the spec is a value of the published API, and a CREATE is rare
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.mustBeIdle("CreateConstraint")

@@ -1576,8 +1576,8 @@ type Engine struct {
 	// gate — the next statement of an explicit transaction does — and a DDL waiting
 	// for the strong hold stops every new weak one, so a statement that held the
 	// gate and waited for a slot closed a cycle of all three. A DDL takes the strong
-	// hold for the catalogue change only: it runs no storage transaction, and so
-	// needs no slot, while it holds it.
+	// hold for the catalogue change only, a CREATE also for the commit that makes its
+	// definition ONLINE, whose slot it has by then: it waits for no slot while it holds it.
 	//
 	// The semantics are unchanged and that is deliberate: this is an implementation
 	// substitution, not a contract change. MVCC cannot subsume this gate, because
@@ -3960,9 +3960,9 @@ func dropIndexCounter(existed bool) func(*exec.QueryCounters) {
 // [context.DeadlineExceeded]).
 //
 // Every DDL path calls it before it touches the index manager or the constraint
-// registry. On the paged CREATE paths the store has already created the
-// definition, and a refused acquisition drops it again (undoPagedCreate), so a
-// refused acquisition leaves no schema state behind.
+// registry. On the paged CREATE paths it is taken in the transaction that makes the
+// definition ONLINE (onlineGate); a refused acquisition ends that transaction and drops
+// the definition, so it leaves no schema state behind.
 //
 // An autocommit write holds the gate shared for its whole statement, so a DDL
 // can wait behind an in-flight statement for as long as that statement runs

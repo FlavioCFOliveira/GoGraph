@@ -561,7 +561,11 @@ func (c *Components) assembleTx(o *Options, streams int) error {
 	}
 	c.add(func() error { c.Undo.Close(); return nil })
 	c.router = &record.RollbackRouter{}
-	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: c.router, Label: o.Label}); err != nil {
+	var restorer undo.Restorer = c.router
+	if h := c.commitHooks; h != nil && h.BeforeUndo != nil {
+		restorer = hookedRestorer{restorer, h.BeforeUndo}
+	}
+	if c.Rollback, err = undo.NewRollbackPool(&undo.RollbackConfig{Store: c.Undo, Status: c.Status, Clock: c.Clock, Restorer: restorer, Label: o.Label}); err != nil {
 		return fmt.Errorf("paged: rollback pool: %w", err)
 	}
 	c.add(func() error { c.Rollback.Close(); return nil })
@@ -1199,6 +1203,19 @@ func (c *Components) loadSchema(ctx context.Context) error {
 		return fmt.Errorf("paged: load constraints: %w", err)
 	}
 	return nil
+}
+
+// hookedRestorer is a [undo.Restorer] with the test seam [commithold.Hooks.BeforeUndo].
+type hookedRestorer struct {
+	undo.Restorer
+	before func(*undo.Record) error
+}
+
+func (r hookedRestorer) Restore(ctx context.Context, rec *undo.Record, lg *undo.CLRLogger) error {
+	if err := r.before(rec); err != nil {
+		return err
+	}
+	return r.Restorer.Restore(ctx, rec, lg)
 }
 
 // registerIndex registers def's property index when def is a property index

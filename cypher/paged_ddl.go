@@ -70,9 +70,12 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/relprop"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commitfate"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/proptype"
 	"github.com/FlavioCFOliveira/GoGraph/internal/waitstate"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -465,14 +468,64 @@ func pagedSchemaByName(ctx context.Context, pg *paged.Graph[string, float64], ki
 	return record.SchemaDef{}, false, nil
 }
 
-// dropPagedSchema drops definition id in one storage transaction.
-func dropPagedSchema(ctx context.Context, pg *paged.Graph[string, float64], id uint32) error {
-	return pg.Update(ctx, func(tx *paged.Tx[string, float64]) error { return tx.DropSchema(ctx, id) })
+// settledSchemaByName is [pagedSchemaByName] once the definition is ONLINE or absent. A definition that
+// is POPULATING belongs to a CREATE that has not succeeded: one of another engine or of the Go API that
+// is still at work, which it waits for, or one that failed and could not drop it, which it drops. An
+// answer that rests on such a definition would be untrue when that CREATE fails (rmp #4159). An open
+// drops every such definition, so none waits for ever.
+func settledSchemaByName(ctx context.Context, pg *paged.Graph[string, float64], kind record.SchemaDefKind, name string) (record.SchemaDef, bool, error) {
+	const longest = 50 * time.Millisecond
+	for delay := time.Millisecond; ; delay = min(2*delay, longest) {
+		def, found, err := pagedSchemaByName(ctx, pg, kind, name)
+		switch {
+		case err != nil || !found || def.State == record.SchemaOnline:
+			return def, found, err
+		case def.State != record.SchemaPopulating:
+			return def, true, fmt.Errorf("cypher: the definition %q is %s: drop it first", name, pagedSchemaStateName(def.State))
+		}
+		if err := pg.Health(); errors.Is(err, lpg.ErrStoreUnavailable) || errors.Is(err, lpg.ErrClosed) {
+			return def, true, fmt.Errorf("cypher: another CREATE of %q is not finished: %w", name, err)
+		}
+		if err := pg.DropUnacknowledgedSchema(ctx); err != nil && !errors.Is(err, ErrCommitted) {
+			return def, true, fmt.Errorf("cypher: the definition %q of an earlier CREATE that failed is still there: %w", name, commitfate.Without(err))
+		}
+		select {
+		case <-ctx.Done():
+			return def, true, fmt.Errorf("cypher: another CREATE of %q is not finished: %w", name, ctx.Err())
+		case <-time.After(delay):
+		}
+	}
+}
+
+// otherPropertyType reports whether the property that p names has a type constraint for another type than
+// that of p, and which one.
+func (e *Engine) otherPropertyType(kind exec.ConstraintKind, p *ir.CreateConstraint) (has string, other bool) {
+	if kind != exec.ConstraintPropertyType {
+		return "", false
+	}
+	has, ok := e.constraintReg.PropertyTypeOf(p.Label, p.Property)
+	if !ok {
+		return "", false
+	}
+	want, err := proptype.Parse(p.PropertyType)
+	return has, err != nil || want.String() != has
+}
+
+// dropPagedSchema drops definition id in one storage transaction. gone says that there was nothing to
+// drop: another engine over the store has dropped it since the caller looked.
+func dropPagedSchema(ctx context.Context, pg *paged.Graph[string, float64], id uint32) (gone bool, err error) {
+	err = pg.Update(ctx, func(tx *paged.Tx[string, float64]) error { return tx.DropSchema(ctx, id) })
+	if errors.Is(err, record.ErrInvalidSchema) || errors.Is(err, record.ErrSchemaNotFound) {
+		if _, live, lerr := pg.Components().Schema.Committed(ctx, id); lerr == nil && !live {
+			return true, nil
+		}
+	}
+	return false, err
 }
 
 // runPagedDDL executes a schema statement on a store-backed engine (see the
 // file comment).
-func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float64], plan ir.LogicalPlan, params map[string]expr.Value) (*Result, error) {
+func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float64], plan ir.LogicalPlan, params map[string]expr.Value) (res *Result, err error) {
 	switch p := plan.(type) {
 	case *ir.ShowConstraints:
 		return e.runShowPagedConstraints(ctx, pg, p.Projection, params)
@@ -482,6 +535,13 @@ func (e *Engine) runPagedDDL(ctx context.Context, pg *paged.Graph[string, float6
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if r := recover(); r != nil { // one of its transactions may be committed
+			res = nil
+			convertQueryPanic(r, &err, "cypher schema statement", "cypher.RunInTx.panics")
+			err = fmt.Errorf("%w: %w", ErrCommitUnknown, err)
+		}
+	}()
 	release, err := e.lockPagedDDL(ctx)
 	if err != nil {
 		return nil, err
@@ -528,31 +588,35 @@ func (e *Engine) createPagedIndex(ctx context.Context, pg *paged.Graph[string, f
 	if _, err := e.idxMgr.GetIndex(p.Name); err == nil {
 		return exists()
 	}
-	def, found, err := pagedSchemaByName(ctx, pg, record.SchemaIndex, p.Name)
-	if err != nil {
-		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
-	}
-	if found {
-		// Created through another engine over the same store: catalogue it
-		// here when it is usable, and answer as for an existing index.
-		if def.State == record.SchemaOnline {
+	gate := onlineGate{e: e}
+	defer gate.release()
+	spec := pagedIndexSpec(p)
+	spec.BeforeOnline = gate.take
+	for {
+		def, found, err := settledSchemaByName(ctx, pg, record.SchemaIndex, p.Name)
+		if err != nil {
+			return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
+		}
+		if found {
+			// Created through another engine over the same store: catalogue it
+			// here, and answer as for an existing index.
 			if rerr := e.registerPagedSchemaLocked(ctx, pg, &def); rerr != nil {
 				return nil, rerr
 			}
+			return exists()
 		}
-		return exists()
-	}
-	id, err := pg.CreateIndex(ctx, pagedIndexSpec(p))
-	if err != nil {
+		_, err = pg.CreateIndex(ctx, spec)
+		if err == nil {
+			break
+		}
+		gate.release()
+		if faster := (*paged.SchemaExistsError)(nil); errors.As(err, &faster) {
+			continue // another engine was: look at what it made
+		}
 		return nil, fmt.Errorf("exec: CreateIndex %q: %w", p.Name, err)
 	}
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, errors.Join(err, e.undoPagedCreate(ctx, pg, id))
-	}
-	rerr := e.registerPagedIndexCatalogue(p, true)
-	e.schemaGate.StrongUnlock()
-	if rerr != nil {
-		return nil, errors.Join(rerr, e.undoPagedCreate(ctx, pg, id))
+	if err := e.registerPagedIndexCatalogue(p, true); err != nil {
+		return nil, notCatalogued(err)
 	}
 	return countedDDLResult(func(c *exec.QueryCounters) { c.IndexesAdded++ }), nil
 }
@@ -567,13 +631,41 @@ func (e *Engine) registerPagedSchemaLocked(ctx context.Context, pg *paged.Graph[
 	return e.registerPagedDef(ctx, pg, def, true)
 }
 
-// undoPagedCreate drops definition id after its catalogue registration
-// failed, whatever ctx's state: a failed CREATE leaves nothing.
-func (e *Engine) undoPagedCreate(ctx context.Context, pg *paged.Graph[string, float64], id uint32) error {
-	if err := dropPagedSchema(context.WithoutCancel(ctx), pg, id); err != nil {
-		return fmt.Errorf("cypher: drop schema definition %d after a failed registration: %w", id, err)
+// onlineGate is the strong hold of the schema gate of a CREATE. It is taken in the transaction that makes
+// the definition ONLINE, before its commit (paged.ConstraintSpec.BeforeOnline), and kept until the catalogue
+// has the entry. So a refused hold refuses the CREATE while no other engine has seen the definition; once
+// ONLINE it is never taken back, for another engine may have answered IF NOT EXISTS by it (rmp #4159). The
+// order is that of every writer, the write-admission slot before the gate ([Engine.schemaGate]), and the
+// commit waits for no other slot.
+type onlineGate struct {
+	e    *Engine
+	held bool
+}
+
+// take takes the hold under ctx unless it is there: the transaction may run again. The store calls undo
+// when that transaction fails.
+func (g *onlineGate) take(ctx context.Context) (undo func(), err error) {
+	if !g.held {
+		if err := g.e.lockSchemaForDDL(ctx); err != nil {
+			return nil, err
+		}
+		g.held = true
 	}
-	return nil
+	return g.release, nil
+}
+
+// release gives the hold back, if there is one.
+func (g *onlineGate) release() {
+	if g.held {
+		g.held = false
+		g.e.schemaGate.StrongUnlock()
+	}
+}
+
+// notCatalogued is the error of a CREATE whose definition is ONLINE and could not be entered in the
+// planner catalogue of this engine: the next statement tries again ([Engine.syncPagedSchema]).
+func notCatalogued(err error) error {
+	return fmt.Errorf("cypher: %w: enter the definition in the planner catalogue: %w", ErrCommitted, err)
 }
 
 // dropPagedIndex executes DROP INDEX: the catalogue entry first, then the
@@ -594,8 +686,14 @@ func (e *Engine) dropPagedIndex(ctx context.Context, pg *paged.Graph[string, flo
 	catalogued := e.unregisterPagedIndexCatalogue(p.Name, true)
 	e.schemaGate.StrongUnlock()
 	if found {
-		if err := dropPagedSchema(ctx, pg, def.ID); err != nil {
-			if catalogued && def.State == record.SchemaOnline {
+		gone, err := dropPagedSchema(ctx, pg, def.ID)
+		switch {
+		case gone && p.IfExists:
+			return emptyDDLResult(), nil
+		case gone:
+			return nil, fmt.Errorf("exec: DropIndex %q: %w", p.Name, index.ErrIndexNotFound)
+		case err != nil:
+			if catalogued && def.State == record.SchemaOnline && !errors.Is(err, ErrCommitted) {
 				// The definition stays: so does its catalogue entry.
 				err = errors.Join(err, e.registerPagedSchemaLocked(context.WithoutCancel(ctx), pg, &def))
 			}
@@ -618,47 +716,76 @@ func (e *Engine) createPagedConstraint(ctx context.Context, pg *paged.Graph[stri
 			p.Name, exec.ErrConstraintNameConflict, constraintKindString(rk), rl, rp)
 	}
 	if e.constraintAlreadyRegistered(kind, p.Label, p.Property) {
+		if has, other := e.otherPropertyType(kind, p); other {
+			return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: a constraint for the type %s on (:%s).%s already exists",
+				p.Name, exec.ErrConstraintAlreadyExists, has, p.Label, p.Property)
+		}
 		if p.IfNotExists {
 			return emptyDDLResult(), nil
 		}
 		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: an equivalent %s constraint on (:%s).%s already exists",
 			p.Name, exec.ErrConstraintAlreadyExists, constraintKindString(kind), p.Label, p.Property)
 	}
-	def, found, err := pagedSchemaByName(ctx, pg, record.SchemaConstraint, p.Name)
-	if err != nil {
-		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w", p.Name, err)
-	}
-	if found {
-		// Created through another engine over the same store.
-		if def.State == record.SchemaOnline {
-			if rerr := e.registerPagedSchemaLocked(ctx, pg, &def); rerr != nil {
-				return nil, rerr
-			}
+	gate := onlineGate{e: e}
+	defer gate.release()
+	for look := p.Name; ; { // and then the name of a constraint of the same rule that is in the way
+		def, found, err := settledSchemaByName(ctx, pg, record.SchemaConstraint, look)
+		if err != nil {
+			return nil, fmt.Errorf("cypher: cannot create constraint %q: %w", p.Name, err)
 		}
-		if p.IfNotExists {
-			return emptyDDLResult(), nil
+		if found {
+			return e.existingPagedConstraint(ctx, pg, p, kind, &def)
 		}
-		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: the name is already in use",
-			p.Name, exec.ErrConstraintAlreadyExists)
-	}
-	id, err := pg.CreateConstraint(ctx, paged.ConstraintSpec{
-		Name: p.Name, Token: p.Label, PropKey: p.Property, TypeText: p.PropertyType,
-		Entity: record.SchemaNodes, Kind: pagedKindOfExec(kind),
-	})
-	if err != nil {
+		if look != p.Name { // it has gone meanwhile
+			look = p.Name
+			continue
+		}
+		_, err = pg.CreateConstraint(ctx, paged.ConstraintSpec{
+			Name: p.Name, Token: p.Label, PropKey: p.Property, TypeText: p.PropertyType,
+			Entity: record.SchemaNodes, Kind: pagedKindOfExec(kind), BeforeOnline: gate.take,
+		})
+		if err == nil {
+			break
+		}
+		gate.release()
+		if faster := (*paged.SchemaExistsError)(nil); errors.As(err, &faster) {
+			look = faster.Name // another engine was: look at what it made
+			continue
+		}
 		return nil, fmt.Errorf("cypher: cannot create %s constraint on (:%s).%s: %w",
 			constraintKindString(kind), p.Label, p.Property,
 			exec.FromPagedConstraintError(err, pagedConstraintNames{ts: pg.Tokens()}))
 	}
-	if err := e.lockSchemaForDDL(ctx); err != nil {
-		return nil, errors.Join(err, e.undoPagedCreate(ctx, pg, id))
-	}
-	rerr := e.registerPagedConstraintCatalogue(p.Name, p.Label, p.Property, kind, p.PropertyType)
-	e.schemaGate.StrongUnlock()
-	if rerr != nil {
-		return nil, errors.Join(rerr, e.undoPagedCreate(ctx, pg, id))
+	if err := e.registerPagedConstraintCatalogue(p.Name, p.Label, p.Property, kind, p.PropertyType); err != nil {
+		return nil, notCatalogued(err)
 	}
 	return countedDDLResult(func(c *exec.QueryCounters) { c.ConstraintsAdded++ }), nil
+}
+
+// existingPagedConstraint answers a CREATE CONSTRAINT whose name, or whose rule, is that of def, which is
+// ONLINE and was created through another engine over the same store or through the Go API.
+func (e *Engine) existingPagedConstraint(ctx context.Context, pg *paged.Graph[string, float64], p *ir.CreateConstraint, kind exec.ConstraintKind, def *record.SchemaDef) (*Result, error) {
+	if err := e.registerPagedSchemaLocked(ctx, pg, def); err != nil {
+		return nil, err
+	}
+	token, prop, err := pagedDefNames(ctx, pg.Tokens(), def)
+	if err != nil {
+		return nil, err
+	}
+	if def.Entity != record.SchemaNodes || pagedindex.ConstraintKind(def.SubKind) != pagedKindOfExec(kind) || token != p.Label || prop != p.Property {
+		// Another rule: always an error, IF NOT EXISTS included.
+		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: name is already used by a constraint on %s.%s",
+			p.Name, exec.ErrConstraintNameConflict, token, prop)
+	}
+	if has, other := e.otherPropertyType(kind, p); other {
+		return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: it exists for the type %s",
+			p.Name, exec.ErrConstraintAlreadyExists, has)
+	}
+	if p.IfNotExists {
+		return emptyDDLResult(), nil
+	}
+	return nil, fmt.Errorf("cypher: cannot create constraint %q: %w: it exists with the name %q",
+		p.Name, exec.ErrConstraintAlreadyExists, def.Name)
 }
 
 // dropPagedConstraint executes DROP CONSTRAINT: the catalogue entry first,
@@ -686,8 +813,14 @@ func (e *Engine) dropPagedConstraint(ctx context.Context, pg *paged.Graph[string
 	if cerr != nil {
 		return nil, cerr
 	}
-	if err := dropPagedSchema(ctx, pg, def.ID); err != nil {
-		if def.State == record.SchemaOnline {
+	gone, err := dropPagedSchema(ctx, pg, def.ID)
+	switch {
+	case gone && p.IfExists:
+		return emptyDDLResult(), nil
+	case gone:
+		return nil, fmt.Errorf("cypher: DROP CONSTRAINT %q: %w", p.Name, exec.ErrConstraintNotFound)
+	case err != nil:
+		if def.State == record.SchemaOnline && !errors.Is(err, ErrCommitted) {
 			// The definition stays: so does its catalogue entry.
 			err = errors.Join(err, e.registerPagedSchemaLocked(context.WithoutCancel(ctx), pg, &def))
 		}

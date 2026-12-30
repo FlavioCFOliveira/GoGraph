@@ -102,7 +102,7 @@ func TestCreateConstraint_ConcurrentWriter_NoDeadlock(t *testing.T) {
 	// deadlock freezes the sequence and trips it.
 	const (
 		attempts = 10
-		deadline = 15 * time.Second
+		deadline = 60 * time.Second // for a deadlock, not for speed: it takes 10 s under the race detector
 	)
 	constraintErr := make(chan error, 1)
 	go func() {

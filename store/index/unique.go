@@ -277,6 +277,27 @@ func (c *Constraints) InsertUnique(ctx context.Context, k *Constraint, w *Writer
 	}
 }
 
+// NewestSeenAt reports whether the newest version of entity id is visible to snapshot s: what an insert
+// found of it was there at s then. A version whose transaction is in flight is not.
+func (c *Constraints) NewestSeenAt(ctx context.Context, e Entity, id uint64, s mvcc.Snapshot) (bool, error) {
+	h, err := c.x.header(ctx, e, id)
+	if err != nil {
+		return false, err
+	}
+	ts := h.Stamp
+	if h.Uncommitted() {
+		var st mvcc.TxStatus
+		switch st, ts = c.x.status.Resolve(h.Stamp); st {
+		case mvcc.StatusCommitted, mvcc.StatusAbsent: // absent: committed before every snapshot, ts says so
+		case mvcc.StatusInvalid:
+			return false, corrupt("version stamped by a txid never minted")
+		default:
+			return false, nil
+		}
+	}
+	return ts <= s.StartTS, nil
+}
+
 // uniqueInsert is one insert of [Constraints.InsertUnique]: the entry key of v
 // for entity id and the value stripe it is decided under.
 type uniqueInsert struct {

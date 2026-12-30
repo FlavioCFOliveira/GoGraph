@@ -12,6 +12,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/commitfate"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
@@ -53,11 +54,11 @@ var (
 	ErrWriteFailed = errors.New("paged: a write of the transaction failed half-way; it cannot commit")
 	// ErrCommitted is wrapped by an error met after the transaction was committed: its writes are
 	// stored and stay. Whoever repeats them writes them twice (rmp #4147).
-	ErrCommitted = errors.New("the transaction is committed; do not repeat it")
+	ErrCommitted = commitfate.ErrCommitted
 	// ErrCommitUnknown is wrapped by the error of a commit whose record was written and not
 	// confirmed: the store has stopped, and only the next open finds out whether the transaction
 	// is committed. Read what it wrote before you repeat it (rmp #4147).
-	ErrCommitUnknown = errors.New("it is not known whether the transaction is committed; look before you repeat it")
+	ErrCommitUnknown = commitfate.ErrUnknown
 	// ErrNotKeyed reports a GraphV2 read of a node that has no user key.
 	ErrNotKeyed = errors.New("paged: node has no user key")
 	// ErrTxTooLarge reports a write or a commit refused because the transaction
@@ -146,6 +147,9 @@ type Graph[N comparable, W any] struct {
 	unackedMu   sync.Mutex
 	unacked     []populatingDef
 	unackedTurn chan struct{}
+	// defineTurn holds a token for the one CREATE at a time that looks for a definition of the same
+	// name and commits its own; it is not held while the index is built or the data checked.
+	defineTurn chan struct{}
 	// statsAcct is the store's one planner-statistics memory account
 	// ([Graph.PlannerStatsAccount]), created once.
 	statsAcctOnce sync.Once
@@ -226,6 +230,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.txPool.New = func() any { return newTxWork(g) }
 	g.unacked, c.populating = c.populating, nil
 	g.unackedTurn = make(chan struct{}, 1)
+	g.defineTurn = make(chan struct{}, 1)
 	g.acked.Store(c.Clock.ReadTS())
 	return g, nil
 }
