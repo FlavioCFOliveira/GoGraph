@@ -17,6 +17,9 @@ a `benchstat` delta against the previous run, indexed in
 each individual change measurable and reviewable, and every entry is gated on
 TCK staying at 3897/3897 and ACID/race remaining green.
 
+Needless work that profiles have found, with its causes and tasks:
+[`needless-work-2026-12-30.md`](needless-work-2026-12-30.md).
+
 ## Convention
 
 Each release ships its own file: `<version>.md`. The file
