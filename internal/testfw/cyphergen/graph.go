@@ -18,7 +18,7 @@ import (
 // integer, NaN and the infinities included), booleans, and lists of up to
 // three scalars without NaN (homogeneous nine times in ten). One number in four
 // is an [edgeInt] or an [edgeFloat], where the two kinds of number meet: an integer
-// sum of those may overflow, and the evaluator then skips the statement.
+// sum of those may overflow, which fails the statement in the evaluator and in the engine.
 //
 // Temporal, spatial, time and byte values are left out: the Fragment profile
 // has no literal of those kinds and the evaluator does not implement their

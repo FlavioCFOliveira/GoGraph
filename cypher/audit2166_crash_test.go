@@ -12,7 +12,7 @@ package cypher
 // TestAudit2166CrashChild. Kill points:
 //
 //   - mid-backfill: a watcher SIGKILLs the child once the paged engine's
-//     PopulateIndex is on a goroutine stack (the index is not yet ONLINE);
+//     populateIndex is on a goroutine stack (the index is not yet ONLINE);
 //   - wal.sync.pre-datasync: a WAL record is flushed to the OS, not fsynced; a
 //     process kill keeps it (page cache survives a process crash);
 //   - post-ack: the DDL returned success.
@@ -94,7 +94,7 @@ func TestAudit2166CrashChild(t *testing.T) {
 	if sc.kill == "backfill" {
 		go func() {
 			for {
-				if strings.Contains(auditAllStacks(), "PopulateIndex") {
+				if strings.Contains(auditAllStacks(), ").populateIndex(") {
 					_ = os.WriteFile(filepath.Join(dir, "killed-in-backfill"), nil, 0o600) //nolint:gosec // G703: dir is the t.TempDir the parent test passed to its own child
 					_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 				}
@@ -158,7 +158,7 @@ func TestAudit2166_CrashDuringRelIndexDDL(t *testing.T) {
 			if which == "lk" && sc.kill == "backfill" {
 				// No backfill window exists for a LOOKUP index (rmp #3759):
 				// paged indexDef creates it ONLINE, so CreateIndex never
-				// calls PopulateIndex and the watcher has nothing to kill.
+				// calls populateIndex and the watcher has nothing to kill.
 				// Its one crash window, the commit of the schema record,
 				// is the create/pre-datasync row.
 				continue

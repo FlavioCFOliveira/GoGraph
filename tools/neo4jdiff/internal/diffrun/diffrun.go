@@ -26,6 +26,11 @@
 // so an ORDER BY difference is not detected. Error MESSAGES are not compared:
 // only that both engines refused.
 //
+// A sum of integers that leaves Int64 is no divergence: Neo4j then returns a
+// float, and GoGraph the exact integer, or an error when the total itself does
+// not fit (rmp #4166). Such a statement is counted in Report.SumOverflows and
+// ends its sequence, because the two databases may differ after it.
+//
 // # Concurrency
 //
 // [Run] drives everything from the calling goroutine; nothing here is safe for
@@ -35,9 +40,13 @@ package diffrun
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/canon"
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/gen"
 	"github.com/FlavioCFOliveira/GoGraph/tools/neo4jdiff/internal/target"
 )
@@ -111,6 +120,7 @@ type Report struct {
 	Statements       int           `json:"statements"`
 	Agreements       int           `json:"agreements"`
 	BothErrors       int           `json:"bothErrors"`
+	SumOverflows     int           `json:"sumOverflows"`
 	Timeouts         int           `json:"timeouts"`
 	GenerationAborts int           `json:"generationAborts"`
 	BudgetExhausted  bool          `json:"budgetExhausted"`
@@ -134,6 +144,41 @@ func Compare(ref, gg target.Outcome) string {
 	default:
 		return ""
 	}
+}
+
+// numberLiteral matches a number of a canonical row.
+var numberLiteral = regexp.MustCompile(`-?\d+(\.\d+)?(e[+-]?\d+)?`)
+
+// sumOverflow reports whether a divergence is the known difference in the sum of integers
+// that leaves Int64: GoGraph's error of sum(), or rows that agree when every integer is
+// read as a float.
+func sumOverflow(kind, stmt string, ref, gg target.Outcome) bool {
+	if !strings.Contains(strings.ToLower(stmt), "sum(") {
+		return false
+	}
+	switch kind {
+	case KindGoGraphOnlyErr:
+		return strings.Contains(gg.ErrorText(), "ArithmeticOverflow: sum() result exceeds Int64 range")
+	case KindRows:
+		return slices.Equal(asFloats(ref.Rows), asFloats(gg.Rows))
+	}
+	return false
+}
+
+// asFloats returns rows, sorted, with each number in the canonical form of a float.
+func asFloats(rows []string) []string {
+	out := make([]string, len(rows))
+	for i, row := range rows {
+		out[i] = numberLiteral.ReplaceAllStringFunc(row, func(s string) string {
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return s
+			}
+			return canon.Float(f)
+		})
+	}
+	slices.Sort(out)
+	return out
 }
 
 // SideOf reports an outcome.
@@ -173,6 +218,7 @@ func (r *Report) Merge(o *Report) {
 	r.Statements += o.Statements
 	r.Agreements += o.Agreements
 	r.BothErrors += o.BothErrors
+	r.SumOverflows += o.SumOverflows
 	r.Timeouts += o.Timeouts
 	r.GenerationAborts += o.GenerationAborts
 }
@@ -213,6 +259,10 @@ func runSequence(ctx context.Context, cfg Config, seq int, ref Reference, gg Eng
 			return nil
 		}
 		if kind := Compare(ro, go2); kind != "" {
+			if sumOverflow(kind, stmt, ro, go2) {
+				rep.SumOverflows++
+				return nil
+			}
 			rep.Divergences = append(rep.Divergences, Divergence{
 				Kind: kind, Statement: stmt, Prefix: slices.Clone(prefix),
 				Reference: side(ro), GoGraph: side(go2),

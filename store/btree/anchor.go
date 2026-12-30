@@ -176,8 +176,8 @@ func (dir *Directory) resumeBulkLoads(ctx context.Context) error {
 // (§12.1). A page already RETIRED (an abort cut after some of its records)
 // stays as it is. An anchor equal to the owner's current root is corruption:
 // a published root is never an anchor, and retiring it would free a live
-// tree. When the hand-over walk fails, the pages stay RETIRED and the
-// Reclaimer's scan of the space maps finds them at the next open.
+// tree. It returns nil once the slot is clear: when the hand-over walk
+// fails, [Directory.FinishReleases] goes on with it.
 func (e *env) retireAnchored(ctx context.Context, slot int, anchor uint64) error {
 	if !e.checkPage(anchor) {
 		return corrupt(e.kind, pagefile.MetaPageNo, "bulk-load anchor outside the file or reserved")
@@ -218,5 +218,8 @@ func (e *env) retireAnchored(ctx context.Context, slot int, anchor uint64) error
 	if err := e.clearAnchor(ctx, slot); err != nil {
 		return err
 	}
-	return t.retireAll(ctx, anchor)
+	// The slot names nothing now, and the anchor may be freed and reused at once: the caller must
+	// not come back with it. FinishReleases reports the error if it lasts.
+	_ = e.handOver(ctx, pageWalk{tree: &t, at: anchor, lvl: -1})
+	return nil
 }

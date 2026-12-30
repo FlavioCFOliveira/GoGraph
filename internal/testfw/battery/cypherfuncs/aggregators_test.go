@@ -10,6 +10,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/cyphergen"
 )
@@ -119,17 +120,35 @@ func hasNaN(vals []expr.Value) bool {
 func naiveSum(vals []expr.Value) aggOutcome {
 	ns := nums(vals)
 	acc := new(big.Int)
+	for _, v := range ns {
+		i, ok := v.(expr.IntegerValue)
+		if !ok {
+			break
+		}
+		if !acc.Add(acc, big.NewInt(int64(i))).IsInt64() {
+			return aggOutcome{err: true}
+		}
+	}
+	return naiveExactSum(vals)
+}
+
+// naiveExactSum follows the sum() of the engine (internal/exactsum, rmp #4166): the exact
+// total of the integers, an error when it leaves the int64 range, and a float when there is
+// one among them.
+func naiveExactSum(vals []expr.Value) aggOutcome {
+	ns := nums(vals)
+	acc := new(big.Int)
 	promoted := false
 	var mag float64
 	for _, v := range ns {
-		if i, ok := v.(expr.IntegerValue); ok && !promoted {
+		if i, ok := v.(expr.IntegerValue); ok {
 			acc.Add(acc, big.NewInt(int64(i)))
-			if !acc.IsInt64() {
-				return aggOutcome{err: true}
-			}
 			continue
 		}
 		promoted = true
+	}
+	if !promoted && !acc.IsInt64() {
+		return aggOutcome{err: true}
 	}
 	if !promoted {
 		return aggOutcome{v: expr.IntegerValue(acc.Int64())}
@@ -300,6 +319,9 @@ func runAgg(f funcs.AggregatorFactory, vals []expr.Value) (expr.Value, error) {
 			return nil, err
 		}
 	}
+	if err := exactsum.Err(a); err != nil {
+		return nil, err
+	}
 	return a.Result(), nil
 }
 
@@ -326,6 +348,10 @@ func TestAggregators(t *testing.T) {
 		}, false},
 		{"count(*)", funcs.NewCountStarAgg(), func(v []expr.Value) aggOutcome { return aggOutcome{v: expr.IntegerValue(len(v))} }, false},
 		{"sum", funcs.NewSumAgg(), typed(naiveSum, func(v []expr.Value) aggOutcome {
+			sum, _ := naiveDurationSum(v)
+			return aggOutcome{v: sum}
+		}), true},
+		{"sum of the engine", exactsum.New, typed(naiveExactSum, func(v []expr.Value) aggOutcome {
 			sum, _ := naiveDurationSum(v)
 			return aggOutcome{v: sum}
 		}), true},
@@ -357,6 +383,8 @@ func TestAggregators(t *testing.T) {
 		{expr.IntegerValue(math.MaxInt64)}, {expr.IntegerValue(math.MinInt64)},
 		{expr.IntegerValue(math.MinInt64), expr.IntegerValue(math.MaxInt64)},
 		{expr.IntegerValue(math.MaxInt64), expr.IntegerValue(1)},
+		{expr.IntegerValue(math.MaxInt64), expr.IntegerValue(1), expr.IntegerValue(-5)},
+		{expr.IntegerValue(math.MaxInt64), expr.IntegerValue(1), expr.FloatValue(0.5)},
 		// An Integer no float64 holds, alone and among Floats, and an Integer
 		// next to a Float it is not equal to (rmp #3784).
 		{expr.IntegerValue(2990878854280362149)},

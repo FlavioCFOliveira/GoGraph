@@ -184,9 +184,12 @@ func (dir *Directory) Drop(ctx context.Context, id uint32) error {
 // entry RELEASING (it keeps its root page); SYS PAGE_RETIRE records mark every
 // page of the tree RETIRED; an SMO record clears the entry; then the pages are
 // handed to the Reclaimer. Release is idempotent on a RELEASING entry, which
-// [Directory.ResumeReleases] uses after a crash. A caller that re-runs
-// Release after the entry was cleared receives ErrTreeNotFound: the release
-// is complete.
+// [Directory.ResumeReleases] uses after a crash.
+//
+// Release returns nil once the entry is clear, and the caller must not run it
+// again: the id may name another tree by then. When it could not read every
+// page to hand it over, [Directory.FinishReleases] goes on; until then, or
+// until the next open, the rest stays RETIRED.
 func (dir *Directory) Release(ctx context.Context, id uint32) error {
 	if id == 0 || id >= MaxTrees {
 		return fmt.Errorf("%w: tree id %d", ErrTreeNotFound, id)
@@ -213,10 +216,12 @@ func (dir *Directory) Release(ctx context.Context, id uint32) error {
 	if err := dir.clearReleased(ctx, id, root); err != nil {
 		return err
 	}
-	if root == 0 {
-		return nil
+	if root != 0 {
+		// The release is done and the id may be given out again: a caller that retried it for
+		// this error could meet another tree. FinishReleases reports the error if it lasts.
+		_ = e.handOver(ctx, pageWalk{tree: t, at: root, lvl: -1})
 	}
-	return t.retireAll(ctx, root)
+	return nil
 }
 
 // markReleasing sets RELEASING on the DROPPED entry of id (one SMO record,
@@ -276,15 +281,4 @@ func (dir *Directory) clearReleased(ctx context.Context, id uint32, root uint64)
 		return err
 	}
 	return e.commit(s, id, wal.SMOSubTreeDrop)
-}
-
-// retireAll hands every page of the unreachable tree rooted at root to the
-// Reclaimer, level by level through the sibling links. Each page is copied
-// before it is retired, so the walk never reads a retired page. The pages are
-// already RETIRED in the space map (Release).
-func (t *Tree) retireAll(ctx context.Context, root uint64) error {
-	return t.walkPages(ctx, root, func(pages []uint64) error {
-		t.env.retire(pages...)
-		return nil
-	})
 }

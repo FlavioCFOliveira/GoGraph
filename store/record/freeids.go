@@ -153,8 +153,10 @@ func (f *FreeIDs) bitset(ctx context.Context, ki int, entry uint64) (uint64, boo
 }
 
 // write stores entry's new bitset (old, present) as the leaf change logged
-// by lg: Insert when absent, Delete when it becomes zero, else Update. A merge
-// error after a logged delete is returned: the change itself is durable.
+// by lg: Insert when absent, Delete when it becomes zero, else Update. An error
+// that may pass, of the merge after a logged delete, is not returned: the ids
+// are out of the tree, and a caller that took the change for undone would lose
+// them for good (rmp #4168). A later delete merges the leaf.
 func (f *FreeIDs) write(ctx context.Context, ki int, entry, old, next uint64, present bool, lg btree.Logger) error {
 	var kb [freeIDKeyBytes]byte
 	var vb [freeIDValueBytes]byte
@@ -172,11 +174,25 @@ func (f *FreeIDs) write(ctx context.Context, ki int, entry, old, next uint64, pr
 		if err == nil && !found {
 			return corrupt("free-id entry vanished under its stripe")
 		}
+		if found && mergeMayPass(err) {
+			return nil // the delete is logged; only its merge failed
+		}
 		return err
 	case !present:
 		return t.Insert(ctx, btree.Entry{Key: key, Value: vb[:]}, lg)
 	}
 	return t.Update(ctx, btree.Entry{Key: key, Value: vb[:]}, lg)
+}
+
+// mergeMayPass reports whether err, of the merge after a logged delete, says only that
+// the merge was not done: the context ended, a latch was busy, or a [pagecache.Transient]
+// error. Damage and a stopped store are reported also when the context has ended too.
+func mergeMayPass(err error) bool {
+	if errors.Is(err, pagefile.ErrCorrupt) || errors.Is(err, pagefile.ErrStoreUnavailable) {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, pagecache.ErrWouldBlock) || pagecache.Transient(err)
 }
 
 // freeIDRecord is the pooled logger of one single-block free-id record and

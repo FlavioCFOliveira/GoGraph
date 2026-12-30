@@ -723,14 +723,16 @@ func (s *StatsStore) retireEntry(ctx context.Context, d *statsDoomed, pages []ui
 	lg := &btree.RecordLogger{Logger: s.env.logger, Credits: &cr, Main: wal.AppendSysMain(nil, wal.SysStatsPut, nil), Type: wal.RecSys}
 	found, err := s.tree.Delete(ctx, d.key[:], lg)
 	s.env.wal.ReleaseCredits(&cr)
+	if found && len(pages) > 0 {
+		// Also with an error, which is that of the merge after the logged delete: nothing names
+		// the pages now, so no later cleanup would find them (rmp #4168).
+		s.reclaim.Retire(pagefile.FileKindProps, pages)
+	}
 	if err != nil {
 		return pages, err
 	}
 	if !found {
 		return pages, statsCorrupt("entry vanished during its retirement")
-	}
-	if len(pages) > 0 {
-		s.reclaim.Retire(pagefile.FileKindProps, pages)
 	}
 	return pages, nil
 }

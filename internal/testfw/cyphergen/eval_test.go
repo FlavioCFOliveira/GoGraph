@@ -137,6 +137,12 @@ func TestEvaluateTCK(t *testing.T) {
 			q:     "MATCH (n) RETURN n.v AS v, count(*) AS c", want: []string{"alt(1 | f:1) | 2", "null | 1"}},
 		{name: "aggregation over no rows without a key returns defaults", q: "MATCH (n) RETURN count(*) AS c, sum(n.v) AS s, collect(n.v) AS l, max(n.v) AS m",
 			want: []string{"0 | 0 | [] | null"}},
+		{name: "sum of integers past Int64 and back", nodes: numbers(iv(math.MaxInt64), iv(905), iv(-2000)),
+			q: "MATCH (n) RETURN sum(n.v) AS s", want: []string{"9223372036854774712"}},
+		{name: "sum of integers past Int64 and a float", nodes: numbers(iv(math.MaxInt64), iv(905), fv(0.5)),
+			q: "MATCH (n) RETURN sum(n.v) AS s", want: []string{"~9.223372036854776e+18±10240"}},
+		{name: "sum of distinct numbers with a float that is dropped", nodes: numbers(iv(1), fv(1)),
+			q: "MATCH (n) RETURN sum(DISTINCT n.v) AS s", want: []string{"~1±6.661338147750939e-16"}},
 		{name: "aggregation over no rows with a key returns no row", q: "MATCH (n) RETURN n.v AS v, count(*) AS c", want: nil},
 	}
 	for _, tc := range cases {
@@ -157,6 +163,15 @@ func TestEvaluateTCK(t *testing.T) {
 			}
 		})
 	}
+}
+
+// numbers returns a node for each value, under the key v.
+func numbers(vals ...value.PropertyValue) []tNode {
+	nodes := make([]tNode, len(vals))
+	for i, v := range vals {
+		nodes[i] = tNode{props: map[string]value.PropertyValue{"v": v}}
+	}
+	return nodes
 }
 
 // TestEvaluateCollect checks Aggregation5 [1]: collect() drops nulls, and its
@@ -201,8 +216,8 @@ func TestEvaluateOutcomes(t *testing.T) {
 		// So does a row that writes both, when another one writes the first of them.
 		{"MATCH (a:A), (b:A) WHERE id(a) = 0 SET a.k = 1, b.k = 2", func(err error) bool { return errors.Is(err, ErrOrderDependent) }},
 		{"MATCH (a:A), (b:A) WHERE id(a) = 1 SET a.k = 1, b.k = 2", func(err error) bool { return errors.Is(err, ErrOrderDependent) }},
-		// Integers may overflow before the first float comes (rmp #4164).
-		{"UNWIND [9223372036854775807, 905, 0.5] AS x RETURN sum(x) AS s", func(err error) bool { return errors.Is(err, ErrUnsupported) }},
+		// The total of the integers decides, and not a step before the last (rmp #4166).
+		{"MATCH (n:A) RETURN sum(9223372036854775807) AS s", func(err error) bool { var e *EvalError; return errors.As(err, &e) }},
 		// DELETE of a node that keeps a relationship (DeleteConnectedNode).
 		{"MATCH (n:B) DELETE n", func(err error) bool { var e *EvalError; return errors.As(err, &e) }},
 		{"MATCH (n) WITH n RETURN n", func(err error) bool { return errors.Is(err, ErrUnsupported) }},

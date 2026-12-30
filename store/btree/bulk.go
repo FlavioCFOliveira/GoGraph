@@ -415,8 +415,9 @@ func (b *bulk) finishPage(s *smo, pe *pageEdit, top bool) error {
 // is kept), so no page the slot still names is freed. When marking or
 // clearing fails, the pages stay named by the slot (or RETIRED) and the slot
 // is lost: the next takeAnchor or the next open retires them (anchor.go).
-// When the hand-over walk fails, the pages stay RETIRED and the Reclaimer's
-// scan of the space maps finds them at the next open.
+// When the hand-over walk fails, [Directory.FinishReleases] goes on with it;
+// the pages of a dense.bin load stay RETIRED, and the Reclaimer's scan of the
+// space maps finds them at the next open.
 func (b *bulk) abort(ctx context.Context) error {
 	t := b.t
 	e := t.env
@@ -431,7 +432,7 @@ func (b *bulk) abort(ctx context.Context) error {
 	var errs []error
 	for i := range b.levels {
 		if first := b.levels[i].first; first != 0 {
-			if err := t.retireLevel(ctx, first, i, true); err != nil {
+			if err := t.retireLevel(ctx, first, i); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -451,20 +452,18 @@ func (b *bulk) abort(ctx context.Context) error {
 		return errors.Join(errs...)
 	}
 	b.putSlot()
-	for i := range b.levels {
+	// The first page of the highest level leads to every page (anchor.go).
+	for i := len(b.levels) - 1; i >= 0; i-- {
 		if first := b.levels[i].first; first != 0 {
-			if err := t.retireLevel(ctx, first, i, false); err != nil {
-				errs = append(errs, err)
-			}
+			return e.handOver(ctx, pageWalk{tree: t, at: first, lvl: i})
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
-// retireLevel walks the chain of pages of level lvl starting at first: with
-// mark set it marks them RETIRED in SYS PAGE_RETIRE records (retire.go);
-// otherwise it hands them, already RETIRED, to the Reclaimer.
-func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, mark bool) error {
+// retireLevel walks the chain of pages of level lvl starting at first and
+// marks them RETIRED in SYS PAGE_RETIRE records (retire.go).
+func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int) error {
 	e := t.env
 	pe, _ := e.edits.Get().(*pageEdit)
 	if pe == nil {
@@ -477,12 +476,8 @@ func (t *Tree) retireLevel(ctx context.Context, first uint64, lvl int, mark bool
 		if nb == 0 {
 			return nil
 		}
-		if mark {
-			if err := e.markRetired(ctx, batch[:nb]); err != nil {
-				return err
-			}
-		} else {
-			e.retire(batch[:nb]...)
+		if err := e.markRetired(ctx, batch[:nb]); err != nil {
+			return err
 		}
 		nb = 0
 		return nil

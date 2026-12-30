@@ -580,6 +580,17 @@ in one group; `stDev()`, `stDevP()`, `percentileCont()` and `percentileDisc()` a
 numbers. Any other value ends the statement with `InvalidArgumentType`. `count()`,
 `min()`, `max()` and `collect()` accept values of every type.
 
+The result of `sum()` over numbers depends on the values and not on the order of the rows:
+
+- only Integers: the exact Integer total. A total outside Int64 ends the statement with
+  `ArithmeticOverflow`; a total that fits is returned, however large the sum is on the way.
+  Neo4j returns a Float in both cases.
+- at least one Float: a Float, and never an overflow. For `sum(DISTINCT x)` a Float counts also
+  when it equals an Integer, as `1.0` and `1`. The last bits of a sum of Floats can depend on the
+  order of the rows, because floating-point addition is not associative.
+
+A sum of durations fails only when the total is [out of range](#temporal-values), not when a sum on the way is.
+
 ```cypher
 MATCH (n:Person)
 RETURN n.city AS city, count(n) AS residents

@@ -727,6 +727,13 @@ deprecated before.
     application named one;
   - a read transaction (`BeginReadTx` too) refused a read that uses a writing word as a name, such as
     `MATCH (n) RETURN n.set`, and `EXPLAIN` of a write.
+- **`sum()` over numbers no longer fails or passes by the order of the rows** (rmp #4166). It failed with
+  `ArithmeticOverflow` as soon as the running total of the Integers left Int64. Now only the total of all rows counts, so
+  some sums that failed return: `UNWIND [9223372036854775807, 905, -2000] AS x RETURN sum(x)` gives 9223372036854774712,
+  and with a Float among the values, `[9223372036854775807, 905, 0.5]`, the sum is always a Float. A sum of Integers whose
+  total does not fit an Int64 still fails. `sum(DISTINCT x)` over `1` and `1.0` is a Float in both orders; it was an
+  Integer when `1` came first. A sum of durations fails in the same way only when its total is out of range.
+  `funcs.SumAgg`, for programs that call it themselves, keeps its rule for each step.
 - **A statement sees every commit that was acknowledged before it began**, to anybody and over any API, session or Bolt
   connection. v0.19.0 promised that only within one `cypher.Session` or one Bolt connection. A driver session whose
   statements took two connections of its pool could commit a node, be told so, and have the next `DELETE` or `SET` match
@@ -749,6 +756,7 @@ deprecated before.
   `Neo.DatabaseError.Transaction.TransactionCommitFailed`; it was `Neo.DatabaseError.General.UnknownError`, which does not
   say that the write may be stored. In the Go API such errors wrap the new `cypher.ErrCommitted` or
   `cypher.ErrCommitUnknown` (also in `graph/lpg`); after every other error of a write nothing is stored.
+  [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
   A failed `CREATE CONSTRAINT` or `CREATE INDEX` never wraps `ErrCommitted`: its definition is dropped (rmp #4156).
   When that is not certain, because the store has stopped, it wraps `ErrCommitUnknown` (rmp #4159).
 - An index created beside writers no longer lacks the value of a transaction that ended while the build read and was
@@ -766,9 +774,17 @@ deprecated before.
   already, on which another engine may have relied (rmp #4159).
 - A read of a data page that failed once in the purge, or a want of page frames there because the data device was full
   for a moment, no longer stops the store until it is opened again; the purge tries the version again (rmp #4167).
+- A `CREATE INDEX` or `CREATE CONSTRAINT` could free pages that a live index was using, which damaged that index. It
+  took an index build of more than 128 pages that failed, a page read that failed while its pages were given back, a
+  second one while the next build went on with that, and a third build after other indexes had grown into the pages
+  already free. Also, one failed read while the pages of a dropped index or of a failed build were given back kept the
+  rest out of use until the next open; the purge now goes on where it stopped. A page there that stays unreadable is
+  named by `Health` and no longer slows down every writer (rmp #4168).
+- A write whose context ended, or whose page read failed, while it took ids of deleted nodes or relationships for new
+  ones could lose up to 64 of them for good. The same during `Engine.RefreshStatistics` kept pages of the replaced
+  statistics out of use until the next open (rmp #4168).
 - `paged.Tx.CreateSchema` refuses the name or the rule of a definition that exists with `*paged.SchemaExistsError`; it
   stored a second one (rmp #4163).
-  [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
   through its scan than `MaxResultRows` or `MaxResultBytes` admit. The parallel scan stopped at the limit, and an
   aggregate, a sort, `DISTINCT`, `SKIP` or a join above it took the first rows for all of them:

@@ -101,6 +101,38 @@ cfg.GetCertificate = reloader.GetCertificate
 opts := server.Options{TLSConfig: cfg}
 ```
 
+To require a certificate from each client (mutual TLS), set `ClientAuth` and the
+CAs that issue the client certificates:
+
+```go
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+
+	"github.com/FlavioCFOliveira/GoGraph/bolt/server"
+)
+
+func mutualTLS(cert tls.Certificate, clientCAs []byte) (*tls.Config, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(clientCAs) {
+		return nil, errors.New("no CA certificate for clients")
+	}
+	cfg := server.DefaultTLSConfig()
+	cfg.Certificates = []tls.Certificate{cert}
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	cfg.ClientCAs = pool
+	return cfg, nil
+}
+```
+
+A client must send its leaf certificate and every intermediate that is not in
+`ClientCAs`. A client that is refused gets no Bolt session. With TLS 1.3 it sees the
+refusal at its first read, after its own handshake has succeeded. A valid
+certificate does not replace the login: the `Auth` handler still decides, and it is
+not given the certificate. `CertReloader` changes the certificate of the server only,
+never `ClientCAs`.
+
 ## Limits and backpressure
 
 `Options` exposes the bounds that protect the server under load.

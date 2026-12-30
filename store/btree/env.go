@@ -91,6 +91,11 @@ type env struct {
 	lostMu sync.Mutex
 	lost   []lostAnchor
 
+	// handing lists the hand-over walks that an error stopped (retire.go),
+	// at most maxHandOvers, guarded by handMu.
+	handMu  sync.Mutex
+	handing []pageWalk
+
 	// gates exclude the steps of a [Tree.Delete] and the splits of a tree from
 	// its release or drop (Tree.excludeRelease), by the tree's owner.
 	gates [releaseGates]releaseGate

@@ -287,6 +287,7 @@ type testReclaimer struct {
 	mu      sync.Mutex
 	retired map[pagefile.FileKind][]uint64
 	dup     []uint64
+	after   func(pages []uint64) // when set, runs after each hand-over
 }
 
 func newTestReclaimer() *testReclaimer {
@@ -295,6 +296,9 @@ func newTestReclaimer() *testReclaimer {
 
 // Retire implements Reclaimer.
 func (r *testReclaimer) Retire(k pagefile.FileKind, pages []uint64) {
+	if r.after != nil {
+		defer r.after(pages)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, p := range pages {

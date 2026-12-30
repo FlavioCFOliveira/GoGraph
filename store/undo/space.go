@@ -124,7 +124,7 @@ func (s *Store) halfFull() bool { return s.LiveUndoBytes() >= s.spaceLimit/2 }
 
 // makesRoom reports whether it is worth waiting for purge: it is behind its horizon and does not
 // fail.
-func (p *Purger) makesRoom() bool { return p.behind() && p.Retrying() == nil && p.Err() == nil }
+func (p *Purger) makesRoom() bool { return p.behind() && p.stalled() == nil && p.Err() == nil }
 
 // addLivePages adjusts the held page count by n (negative when purge frees).
 func (s *Store) addLivePages(n int64) { s.livePages.Add(n) }
@@ -186,7 +186,7 @@ func (s *Store) spaceErr() error {
 	held := ""
 	if p := s.purger.Load(); p != nil {
 		held = p.heldText()
-		if cause := p.Retrying(); cause != nil {
+		if cause := p.stalled(); cause != nil {
 			return fmt.Errorf("%w: %d live undo bytes, limit %d; purge keeps failing: %v", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, cause) //nolint:errorlint // the class of this error is ErrUndoSpace alone
 		}
 	}

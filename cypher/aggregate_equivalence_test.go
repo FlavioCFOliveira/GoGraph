@@ -8,7 +8,7 @@ package cypher_test
 //   #1759  sum() over an empty / all-NULL input must return integer 0, not NULL.
 //
 // These drive the real aggregate path through Engine.Run (the bug lived in the
-// distinctAggregator wrapper and SumAgg.Result, not in the standalone DISTINCT
+// distinctAggregator wrapper and the Result of sum(), not in the standalone DISTINCT
 // operator that the cypher/exec unit tests exercise).
 //
 // Also gates the 2026-07-02 production-readiness audit finding F2:

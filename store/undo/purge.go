@@ -365,7 +365,8 @@ type PurgeConfig struct {
 	Hooks []PurgeHook
 	// AfterPass, when non-nil, is called on the purge goroutine at the end of every pass,
 	// under pagecache.TryOnly, for work that a record purger put off; it reports whether it
-	// did some. Its errors are treated as those of Actions.
+	// did some. After a [pagecache.Transient] error it is called again 10 ms to 1 s later, and
+	// purge goes on meanwhile; its other errors are treated as those of Actions.
 	AfterPass func(ctx context.Context) (progress bool, err error)
 	// Retention, when non-nil, is enforced after every pass (task 3429).
 	Retention *Retention
@@ -446,6 +447,11 @@ type Purger struct {
 	ret     *Retention
 	// afterPass is PurgeConfig.AfterPass.
 	afterPass func(ctx context.Context) (bool, error)
+	// afterErr is the transient error of its last call, afterWait the wait after it and
+	// afterDue its end; the last two belong to the purge goroutine.
+	afterErr  atomic.Pointer[error]
+	afterWait time.Duration
+	afterDue  time.Time
 	acct      *memtrack.Account
 	acctB     int64
 	maxTxs    int
@@ -869,13 +875,48 @@ func (p *Purger) Err() error {
 	return nil
 }
 
-// Retrying returns the transient error that ended the last pass, or nil. Purge repeats
-// the pass until it succeeds.
+// Retrying returns the transient error that ended the last pass, or that of the last
+// [PurgeConfig.AfterPass], or nil. Purge repeats what failed until it succeeds.
 func (p *Purger) Retrying() error {
+	if err := p.stalled(); err != nil {
+		return err
+	}
+	if e := p.afterErr.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
+
+// stalled returns the transient error that ended the last pass, or nil. While there is one
+// purge frees little or no history; after an error of AfterPass alone it goes on.
+func (p *Purger) stalled() error {
 	if e := p.retrying.Load(); e != nil {
 		return *e
 	}
 	return nil
+}
+
+// callAfterPass calls AfterPass, unless it waits after an error. A transient error does not
+// end the pass: one page that stays unreadable would hold up the purge of all history, and
+// with it every writer (rmp #4168).
+func (p *Purger) callAfterPass(ctx context.Context) (progress bool, err error) {
+	if p.afterPass == nil || time.Now().Before(p.afterDue) {
+		return false, nil
+	}
+	progress, err = p.afterPass(ctx)
+	switch {
+	case err == nil:
+		p.afterErr.Store(nil)
+		p.afterWait = 0
+	case ctx.Err() == nil && pagecache.Transient(err):
+		failed := err
+		p.afterErr.Store(&failed)
+		metrics.IncCounter("undo.purge.retries", 1)
+		p.afterWait = min(max(2*p.afterWait, pagecache.RetryMinBackoff), pagecache.RetryMaxBackoff)
+		p.afterDue = time.Now().Add(p.afterWait)
+		err = nil
+	}
+	return progress, err
 }
 
 // PublishMetrics sets the gauges of the undo space, of the commit-status rings and of
@@ -1240,11 +1281,9 @@ func (p *Purger) pass(ctx context.Context) (progress, more bool, err error) {
 
 	p.publish(ctx, horizon)
 	p.reached.Add(1)
-	if p.afterPass != nil {
-		did, err := p.afterPass(ctx)
-		if progress = progress || did; err != nil {
-			return progress, false, err
-		}
+	did, err := p.callAfterPass(ctx)
+	if progress = progress || did; err != nil {
+		return progress, false, err
 	}
 	// A reader is revoked for the history it holds, so only once the history
 	// it does not hold is gone: a pass that a bound or an unreleased head

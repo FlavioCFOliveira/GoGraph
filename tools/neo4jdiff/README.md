@@ -32,7 +32,9 @@ directory.
   names and the same multiset of rows, or when both fail. Rows are rendered
   canonically (`internal/canon`): entities by labels/type and properties, never
   by identity; floats to 15 significant digits. Row order and error messages
-  are not compared.
+  are not compared. A sum of integers that leaves Int64 is counted as
+  `sumOverflows` and not as a divergence: Neo4j returns a float, GoGraph the exact
+  integer, or an error when the total does not fit.
 * **Crash isolation.** Each sequence runs in a child process. A GoGraph fault
   the runtime cannot recover (a stack overflow) kills only the child; the parent
   reports it as `gograph-crash` with the statement the child journalled.
