@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -71,7 +72,7 @@ func TestGoexitInTheBackground_4150(t *testing.T) {
 			cancel()
 			_ = tx.Rollback(ended) // the pool takes it over
 		}},
-		{name: "write-back", frame: "(*Evictor).writeBack(", opts: paged.Options{PageCacheBytes: 8 << 20}, work: func(t *testing.T, pg *paged.Graph[int, int64], b *exit4150) {
+		{name: "write-back", frame: "(*Evictor).writeBack(", opts: paged.Options{PageCacheBytes: 8 << 20, WALFS: faultfs.OSWALFS{}}, work: func(t *testing.T, pg *paged.Graph[int, int64], b *exit4150) {
 			tx, err := pg.Begin(t.Context())
 			if err != nil {
 				t.Fatal(err)

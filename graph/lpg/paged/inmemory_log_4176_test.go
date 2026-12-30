@@ -135,8 +135,18 @@ func TestInMemoryCommitWritesNoLog_4176(t *testing.T) {
 // the old values.
 func TestInMemoryBeyondLogAndCache_4176(t *testing.T) {
 	testfw.Begin(t)
+	t.Run("no log", func(t *testing.T) { beyondLogAndCache(t, false) })
+	t.Run("log", func(t *testing.T) { beyondLogAndCache(t, true) })
+}
+
+// beyondLogAndCache is the test with the log of a given filesystem, or with none (rmp #4188).
+func beyondLogAndCache(t *testing.T, log bool) {
 	ctx := t.Context()
-	g, err := paged.OpenInMemory(ctx, intConfig(), quiet4176())
+	opts := quiet4176()
+	if log {
+		opts.WALFS = logFS4176{bytes: new(atomic.Int64), full: new(atomic.Bool)}
+	}
+	g, err := paged.OpenInMemory(ctx, intConfig(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,8 +210,8 @@ func TestInMemoryBeyondLogAndCache_4176(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := g.Components()
-	if end := c.WAL.InsertPos(); end < 2*wal.MinBufferBytes || c.Pager.Stats().PagesWritten == 0 {
-		t.Errorf("log of %d bytes and %d pages written: the test shows little", end, c.Pager.Stats().PagesWritten)
+	if st := c.WAL.Stats(); log && st.Bytes < 2*uint64(wal.MinBufferBytes) || !log && st.Bytes != 0 || c.Pager.Stats().PagesWritten == 0 {
+		t.Errorf("log of %d bytes and %d pages written", st.Bytes, c.Pager.Stats().PagesWritten)
 	}
 	if err := g.Close(ctx); err != nil {
 		t.Fatal(err)

@@ -726,7 +726,10 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	ts = g.c.Clock.AllocateFor(t.info, false)
 	stage = commitLogging
 	t.commitTS = ts
-	t.walDeltas = t.deltas.AppendWAL(t.walDeltas[:0])
+	t.walDeltas = t.walDeltas[:0]
+	if !g.InMemory() { // the record carries them for recovery only
+		t.walDeltas = t.deltas.AppendWAL(t.walDeltas)
+	}
 	var err error
 	lsn, err = t.utx.LogCommit(ctx, ts, t.walDeltas)
 	if cap(t.walDeltas)*32 > maxRetainedScratch { // 32 B each
@@ -766,9 +769,10 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 }
 
 // logDurable makes the log durable up to lsn, the end of a COMMIT record. In the in-memory mode
-// ([Graph.InMemory]) nothing can read the log after a crash, so it writes nothing (rmp #4176): the
-// log goes to its file when its buffer is full or a page is written back, and a commit after a
-// failure of that write fails as one whose own write fails. A store on a directory that is kept
+// ([Graph.InMemory]) nothing can read the log after a crash, so it waits for nothing (rmp #4176). There
+// is no log then (rmp #4188), unless a test gave a filesystem for it ([Options.WALFS]): that one goes to
+// its file when its buffer is full or a page is written back, and a commit after a failure of that
+// write fails as one whose own write fails. A store on a directory that is kept
 // always waits, with [Options.NoSync] too: somebody may open that directory again.
 func (g *Graph[N, W]) logDurable(lsn int64) error {
 	if g.InMemory() {

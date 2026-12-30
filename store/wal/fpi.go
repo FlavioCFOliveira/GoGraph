@@ -139,6 +139,9 @@ func (w *Writer) AppendRecordFPI(build func(horizon int64) ([]byte, error)) (int
 // change is in memory but not in the log, so the pages must not be written back
 // (the writer's own write failures poison it, see [Writer]).
 //
+// The writer of an in-memory graph keeps no record: it does not call build and returns the
+// position after the record all the same (insert_v5.go, rmp #4188).
+//
 // It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
 // Safe for concurrent use with distinct c.
 func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]byte, error)) (int64, error) {
@@ -146,6 +149,9 @@ func (w *Writer) AppendRecordFPIWith(c *Credits, build func(horizon int64) ([]by
 	if p == nil {
 		metrics.IncCounter("store.wal.AppendRecordFPI.errors", 1)
 		return 0, ErrNotPaged
+	}
+	if p.drop {
+		return p.dropFrame()
 	}
 	for {
 		h := w.fpiHorizon.Load()

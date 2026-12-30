@@ -95,7 +95,7 @@ func SetOnStep(s *DynStore, f func(at Step, id uint64)) {
 func SlotCheck(ctx context.Context, s *NodeStore, id uint64) (func() (same, byVersion bool, err error), error) {
 	var w, check [NodeSlotWords]uint64
 	var sl NodeSlot
-	sc, err := s.readSlotSection(ctx, id, &w, &sl)
+	sc, err := s.readSlotSection(ctx, nil, id, &w, &sl)
 	if err != nil {
 		return nil, err
 	}

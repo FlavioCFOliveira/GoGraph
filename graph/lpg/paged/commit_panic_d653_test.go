@@ -17,6 +17,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -375,7 +376,7 @@ func TestCommitRolloverCallsNoMetricsBackend(t *testing.T) {
 	ctx := context.Background()
 	p := &panicOnce{}
 	installPanicBackend(t, panicBackend{p: p, frame: ").CommitTS(", names: []string{"store.wal.segment.rollover"}})
-	pg, err := paged.OpenInMemory(ctx, intConfig(), &paged.Options{})
+	pg, err := paged.OpenInMemory(ctx, intConfig(), &paged.Options{WALFS: faultfs.OSWALFS{}}) // without it there is no log (rmp #4188)
 	if err != nil {
 		t.Fatal(err)
 	}

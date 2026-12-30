@@ -76,6 +76,14 @@ import (
 //     space of the frame ([pagedLog.makeRoom]), so a full disk refuses the
 //     append with [ErrNoRoom] and leaves the log as it was.
 //
+// # A log that nobody reads (rmp #4188)
+//
+// The writer of an in-memory graph ([logDropper]) keeps no record. An append reserves
+// [droppedRecordBytes] and returns their end, which is durable at once: positions rise with every
+// record, as the page LSNs, the recLSNs and the trigger of the checkpoint need, and nothing waits for
+// a write. [Writer.AppendRecordFPIWith] does not even call the function that builds the record.
+// There is no buffer, no write and no new segment, and a checkpoint publishes no control file.
+//
 // No goroutine is started: the log is written by the goroutines that need it
 // written, exactly as before.
 
@@ -91,6 +99,11 @@ const (
 	// MaxBufferBytes is the largest WAL buffer [Options] accepts.
 	MaxBufferBytes int64 = 1 << 30
 )
+
+// droppedRecordBytes is the distance between the positions of two records that are not kept
+// ([pagedLog.drop]): about the size of a record of a load, so that checkpoints, whose trigger
+// is the growth of the log, come about as often as with a log.
+const droppedRecordBytes = 512
 
 // epochStripes is the number of striped completion counters per epoch. Eight
 // matches PostgreSQL's NUM_XLOGINSERT_LOCKS (xlog.c:151): the decrement after
@@ -160,6 +173,10 @@ type epochStripe struct {
 type pagedLog struct {
 	w *Writer
 
+	// drop says that no record is kept ([logDropper]); set once. ring is nil then, and every
+	// position handed out is durable.
+	drop bool
+
 	// ring is the WAL buffer; ringCap its size; directOver the largest frame
 	// copied through it (half the ring) and the cap of pre-acquired credits.
 	ring       []byte
@@ -221,9 +238,10 @@ type syncWaiter struct {
 // newPagedLog returns the insertion state of w, whose open-time scan has set
 // the end of the log. It runs before w is shared.
 func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
+	d, ok := w.fsys.(logDropper)
 	p := &pagedLog{
 		w:            w,
-		ring:         make([]byte, bufBytes),
+		drop:         ok && bool(d.DropsLog()),
 		ringCap:      bufBytes,
 		directOver:   bufBytes / 2,
 		resPos:       w.appendedPos,
@@ -231,6 +249,9 @@ func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
 		planSegBytes: w.fileBase + (w.appendedPos - w.segStart),
 		free:         bufBytes,
 		written:      w.appendedPos,
+	}
+	if !p.drop {
+		p.ring = make([]byte, bufBytes)
 	}
 	p.waiterPool.New = func() any { return &syncWaiter{ch: make(chan struct{}, 1)} }
 	w.durableAt.Store(w.durablePos)
@@ -502,6 +523,23 @@ func (p *pagedLog) drain() int64 {
 	return upto
 }
 
+// dropFrame is the append of a log that keeps no record: it returns the position after a record of
+// [droppedRecordBytes]. The position is durable before anybody can learn of it.
+func (p *pagedLog) dropFrame() (int64, error) {
+	if err := p.usable(); err != nil {
+		return 0, err
+	}
+	p.resMu.Lock()
+	defer p.resMu.Unlock()
+	if err := p.admitLocked(); err != nil {
+		return 0, err
+	}
+	p.resPos += droppedRecordBytes
+	p.w.durableAt.Store(p.resPos)
+	p.w.insertPos.Store(p.resPos)
+	return p.resPos, nil
+}
+
 // copyIn copies b into the ring at cursor off, wrapping at the end.
 func (p *pagedLog) copyIn(off int64, b []byte) {
 	i := off % p.ringCap
@@ -516,6 +554,10 @@ func (p *pagedLog) copyIn(off int64, b []byte) {
 // with ctx. With check set, the reservation is refused (ok false, nothing
 // appended, nothing consumed) when the FPI horizon is no longer horizon.
 func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, check bool, horizon int64) (lsn int64, ok bool, err error) {
+	if p.drop {
+		lsn, err := p.dropFrame()
+		return lsn, err == nil, err
+	}
 	if len(payload) > maxFrameSize {
 		p.w.count(ctrEncodeErrors)
 		return 0, false, ErrFrameTooLarge
@@ -756,6 +798,9 @@ func (p *pagedLog) popBound() {
 // way and at upto. It returns the poison error on failure. The caller holds
 // writeMu.
 func (p *pagedLog) writeLocked(upto int64) error {
+	if p.drop {
+		return nil // nothing is buffered
+	}
 	for {
 		if err := p.err(); err != nil {
 			return err
@@ -1055,6 +1100,13 @@ func (w *Writer) AcquireCredits(ctx context.Context, c *Credits, n int64) error 
 	if c.n+n > p.directOver {
 		return fmt.Errorf("%w: %d bytes requested, %d held, cap %d", ErrCreditsTooLarge, n, c.n, p.directOver)
 	}
+	if p.drop { // there is no buffer to wait for
+		if err := p.usable(); err != nil {
+			return err
+		}
+		c.n += n
+		return nil
+	}
 	if err := p.acquire(ctx, n, true); err != nil {
 		return err
 	}
@@ -1070,7 +1122,9 @@ func (w *Writer) ReleaseCredits(c *Credits) {
 	if p == nil || c.n == 0 {
 		return
 	}
-	p.held.Add(-c.n)
-	p.release(c.n)
+	if !p.drop {
+		p.held.Add(-c.n)
+		p.release(c.n)
+	}
 	c.n = 0
 }

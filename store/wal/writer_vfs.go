@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/nolog"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 )
 
@@ -90,6 +91,15 @@ type walFS interface {
 	ReadDir(dir string) ([]string, error)
 	// MkdirAll creates dir and any missing parent.
 	MkdirAll(dir string) error
+}
+
+// logDropper is implemented by a filesystem whose log nobody will ever read: that of an in-memory
+// graph (graph/lpg/paged), which deletes its directory at Close. A [PagedVersion] writer over it
+// hands out positions and keeps no record ([pagedLog.drop]).
+type logDropper interface {
+	// DropsLog reports whether the writer keeps no record. The type of its result is internal,
+	// so no filesystem of a caller of the module has this method by accident.
+	DropsLog() nolog.Answer
 }
 
 // osWALFS is the production WAL filesystem backend over the os package.

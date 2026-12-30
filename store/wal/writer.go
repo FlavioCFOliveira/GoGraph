@@ -1967,6 +1967,10 @@ func (w *Writer) markCheckpoint(redoPos, floor int64) error {
 	c.OldestRetainedPos = uint64(or) //nolint:gosec // G115: positions are non-negative
 	c.PrevFramePosAtOR = framePosToCtl(prev)
 	c.CheckpointRedoPos = uint64(redoPos) //nolint:gosec // G115: positions are non-negative
+	if w.pl != nil && w.pl.drop {
+		w.ctl = c // no open will read the file
+		return nil
+	}
 	if err := w.publishControl(&c, "checkpoint.control-tmp-pre-rename", "checkpoint.control-renamed-pre-dirfsync"); err != nil {
 		metrics.IncCounter("store.wal.MarkCheckpoint.errors", 1)
 		return err

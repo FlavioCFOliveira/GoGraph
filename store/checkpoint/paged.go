@@ -872,17 +872,21 @@ func (c *Paged) record(p0 uint64) (int64, error) {
 		// before P0 and before any captured state.
 		MaxCommitTS: c.mclock.Allocated(),
 	}
-	main, err := wal.AppendCheckpointMain(c.mainBuf[:0], &m)
-	if err != nil {
-		return 0, fmt.Errorf("checkpoint: encode record: %w", err)
-	}
-	c.mainBuf = main
-	rec, err := wal.EncodeRecord(c.recBuf[:0], &wal.Record{Type: wal.RecCheckpoint, Main: main})
-	if err != nil {
-		return 0, fmt.Errorf("checkpoint: encode record: %w", err)
-	}
-	c.recBuf = rec
-	lsn, err := c.wlog.AppendRecord(rec)
+	// The record has no page, so the horizon does not matter to it. The log of an in-memory graph
+	// does not ask for the bytes.
+	lsn, err := c.wlog.AppendRecordFPIWith(nil, func(int64) ([]byte, error) {
+		main, err := wal.AppendCheckpointMain(c.mainBuf[:0], &m)
+		if err != nil {
+			return nil, fmt.Errorf("encode record: %w", err)
+		}
+		c.mainBuf = main
+		rec, err := wal.EncodeRecord(c.recBuf[:0], &wal.Record{Type: wal.RecCheckpoint, Main: main})
+		if err != nil {
+			return nil, fmt.Errorf("encode record: %w", err)
+		}
+		c.recBuf = rec
+		return rec, nil
+	})
 	if err != nil {
 		return 0, fmt.Errorf("checkpoint: append record: %w", err)
 	}

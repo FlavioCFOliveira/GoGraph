@@ -83,7 +83,6 @@ type Config struct {
 // owned by one goroutine until closed. A Kernel must not be copied.
 type Kernel struct {
 	vis     *record.Visibility
-	nodes   *record.NodeStore
 	rels    *record.RelStore
 	dense   *record.DenseStore
 	chains  *record.ChainStore
@@ -131,7 +130,6 @@ func New(cfg *Config) (*Kernel, error) {
 	}
 	k := &Kernel{
 		vis:        cfg.Vis,
-		nodes:      cfg.Nodes,
 		rels:       cfg.Rels,
 		dense:      cfg.Dense,
 		chains:     cfg.Chains,

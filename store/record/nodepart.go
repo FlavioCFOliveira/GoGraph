@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
@@ -152,15 +153,16 @@ func (b *NodeBody) parseHead(d NodeDescriptor, body []byte, sec *nodeSections, p
 // run into buf, and stores its view in *v, which aliases buf; types restricts
 // partAdj to the groups of those relationship types, none meaning every type.
 // The run is validated as [NodeStore.Read] validates it, and the part as
-// [ParseNodeBody] validates it. readPart also returns the section the part was
+// [ParseNodeBody] validates it. The page is faulted through ring r when r is not
+// nil. readPart also returns the section the part was
 // copied in, a failed check included, for [NodeStore.runTied].
-func (s *NodeStore) readPart(ctx context.Context, id uint64, sl *NodeSlot, p nodePart, types []uint32, buf *NodeBuffer, v *NodeBody) (copySection, error) {
+func (s *NodeStore) readPart(ctx context.Context, r *pagecache.Ring, id uint64, sl *NodeSlot, p nodePart, types []uint32, buf *NodeBuffer, v *NodeBody) (copySection, error) {
 	first, err := labelPrefixBytes(sl.Desc)
 	if err != nil {
 		return copySection{}, err
 	}
 	n := int(sl.Desc.BodyBytes)
-	_, rc, err := s.readRun(ctx, nil, id, sl.DynRef, n, first, buf)
+	_, rc, err := s.readRun(ctx, r, id, sl.DynRef, n, first, buf)
 	if err != nil {
 		return rc, err
 	}
@@ -169,7 +171,7 @@ func (s *NodeStore) readPart(ctx context.Context, id uint64, sl *NodeSlot, p nod
 	}
 	// The page changed, or the first piece was copied under the shared latch,
 	// which leaves no version to validate the next one against.
-	if _, rc, err = s.readRun(ctx, nil, id, sl.DynRef, n, n, buf); err != nil {
+	if _, rc, err = s.readRun(ctx, r, id, sl.DynRef, n, n, buf); err != nil {
 		return rc, err
 	}
 	return rc, parseNodePart(sl.Desc, buf.runBody(n), s.entryBytes, id, p, v)
@@ -315,10 +317,18 @@ func (s *NodeStore) checkGroup(rc copySection, word int, g AdjGroup, owner uint6
 // It reads and fails as [Visibility.NodeLabels] does, and checks ctx before it
 // reads. The view aliases b and stays valid until b's next use.
 func (v *Visibility) NodeProps(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (*NodeBody, bool, error) {
+	return v.NodePropsVia(ctx, nil, id, s, b)
+}
+
+// NodePropsVia is [Visibility.NodeProps] for a scan: the pages of the newest
+// version, the node page and the page of its run, are faulted through ring r when
+// r is not nil, as [NodeStore.ReadVia] faults them. The walk of the chain and the
+// body of an older version take the pager's default strategy.
+func (v *Visibility) NodePropsVia(ctx context.Context, r *pagecache.Ring, id uint64, s mvcc.Snapshot, b *VisBuffer) (*NodeBody, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	return v.nodePart(ctx, id, s, b, partProps, nil)
+	return v.nodePart(ctx, r, id, s, b, partProps, nil)
 }
 
 // NodeAdjacency returns the labels, the dense types and the inline adjacency of
@@ -336,20 +346,48 @@ func (v *Visibility) NodeAdjacency(ctx context.Context, id uint64, s mvcc.Snapsh
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	return v.nodePart(ctx, id, s, b, partAdj, types)
+	return v.nodePart(ctx, nil, id, s, b, partAdj, types)
+}
+
+// NodeAdjacencyAgain is [Visibility.NodeAdjacency] for a caller that has read
+// another part of node id at s before and needs the relationships of that same
+// version.
+//
+// A snapshot sees one version of a node for as long as its reader is
+// registered: a later write does not change what is visible, and purge and
+// reclamation leave the version and its run alone. So the version read now is
+// the one read before, unless the reader was revoked meanwhile, which this read
+// asks for when it has ended: then it fails with [mvcc.ErrSnapshotTooOld]
+// whatever it found. A node that is not there any more under a reader that was
+// not revoked is reported as [ErrCorrupt].
+//
+// s must not be a snapshot that sees every write of its own transaction
+// ([mvcc.AllOwnWrites]): what that one sees changes with each of them.
+func (v *Visibility) NodeAdjacencyAgain(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer, types []uint32) (*NodeBody, error) {
+	body, ok, err := v.NodeAdjacency(ctx, id, s, b, types)
+	switch {
+	case v.horizon != nil && v.horizon.SnapshotRevoked(s):
+		return nil, mvcc.ErrSnapshotTooOld
+	case err != nil:
+		return nil, err
+	case !ok:
+		return nil, corrupt("node of an earlier read is absent at the same snapshot")
+	}
+	return body, nil
 }
 
 // nodePart returns part p of the version of node id visible to s, in b.body,
 // and true, or false when the node does not exist at s ([Visibility.NodeLabels]
-// states the protocol). types is that of [NodeStore.readPart].
-func (v *Visibility) nodePart(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer, p nodePart, types []uint32) (*NodeBody, bool, error) {
+// states the protocol). r and types are those of [NodeStore.readPart]; the pages
+// of an older version are not read through r.
+func (v *Visibility) nodePart(ctx context.Context, r *pagecache.Ring, id uint64, s mvcc.Snapshot, b *VisBuffer, p nodePart, types []uint32) (*NodeBody, bool, error) {
 	if v.nodes == nil {
 		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
 	buf, eb := b.nodeBuf(), v.nodes.entryBytes
 	var sl NodeSlot
 	for range optimisticAttempts {
-		sc, err := v.nodes.readSlotSection(ctx, id, &b.slot, &sl)
+		sc, err := v.nodes.readSlotSection(ctx, r, id, &b.slot, &sl)
 		if err != nil {
 			return nil, false, err
 		}
@@ -383,11 +421,11 @@ func (v *Visibility) nodePart(ctx context.Context, id uint64, s mvcc.Snapshot, b
 			}
 			return &b.body, true, nil
 		}
-		rc, rerr := v.nodes.readPart(ctx, id, &sl, p, types, buf, &b.body)
+		rc, rerr := v.nodes.readPart(ctx, r, id, &sl, p, types, buf, &b.body)
 		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
 			return nil, false, rerr
 		}
-		tied, err := v.nodes.runTied(ctx, nil, id, sc, rc, &b.slot, &buf.check)
+		tied, err := v.nodes.runTied(ctx, r, id, sc, rc, &b.slot, &buf.check)
 		if err != nil {
 			return nil, false, err
 		}
@@ -401,7 +439,7 @@ func (v *Visibility) nodePart(ctx context.Context, id uint64, s mvcc.Snapshot, b
 	}
 	// The node keeps changing: read its whole body, a read whose attempts are
 	// bounded by the node page's shared latch.
-	view, ok, err := v.Node(ctx, id, s, b)
+	view, ok, err := v.NodeVia(ctx, r, id, s, b)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -426,7 +464,7 @@ func (v *Visibility) olderPart(ctx context.Context, id uint64, ver *Version, b *
 	case img.HasBody:
 		return true, parseNodePart(img.Slot.Desc, img.Body, v.nodes.entryBytes, id, p, &b.body)
 	default:
-		_, err = v.nodes.readPart(ctx, id, &img.Slot, p, types, b.nodeBuf(), &b.body)
+		_, err = v.nodes.readPart(ctx, nil, id, &img.Slot, p, types, b.nodeBuf(), &b.body)
 	}
 	if ver.revertibleBy != 0 && !img.HasBody {
 		stands, serr := v.nodes.headStampedBy(ctx, id, ver.revertibleBy)

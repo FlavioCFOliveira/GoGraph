@@ -518,6 +518,16 @@ func (l *NodeLabels) Count() int { return l.count }
 // Chain returns the label chain reference when the labels are chained.
 func (l *NodeLabels) Chain() (ChainRef, bool) { return l.chain, l.chained }
 
+// Append appends the inline label ids to dst, in ascending order, and returns the
+// extended slice. For chained labels it appends nothing: the caller reads the
+// chain.
+func (l *NodeLabels) Append(dst []uint32) []uint32 {
+	for i := 0; i < len(l.ids); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(l.ids[i:]))
+	}
+	return dst
+}
+
 // Has reports whether label is among the inline labels (binary search). For
 // chained labels it reports false and chained true: the caller reads the chain.
 func (l *NodeLabels) Has(label uint32) (has, chained bool) {

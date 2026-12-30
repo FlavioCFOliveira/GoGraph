@@ -295,7 +295,12 @@ func assembleInMemory(ctx context.Context, weight pagefile.WeightEncoding, codec
 	if err != nil {
 		return nil, fmt.Errorf("paged: in-memory directory: %w", err)
 	}
-	c, err := createAndAssemble(ctx, dir, weight, codecs, opts)
+	var o Options
+	if opts != nil {
+		o = *opts
+	}
+	o.inMemory = true
+	c, err := createAndAssemble(ctx, dir, weight, codecs, &o)
 	if err != nil {
 		err = errors.Join(err, removeTempDir(dir))
 		_ = lock.Close() // releases a lock; nil where there is none

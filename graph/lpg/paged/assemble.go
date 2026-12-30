@@ -172,9 +172,6 @@ type Components struct {
 	router *record.RollbackRouter
 	// tempDir is the in-memory mode's directory, deleted by Close.
 	tempDir string
-	// dropLog makes the log files of a store without fsync drop what is written to them: Close
-	// sets it for an in-memory store, whose files it deletes.
-	dropLog atomic.Bool
 	// tempLock is the lock that says tempDir is in use (memdir.go), nil without one;
 	// Close releases it after it deleted tempDir.
 	tempLock *os.File
@@ -478,6 +475,8 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	if err != nil {
 		return nil, err
 	}
+	// Charged to an in-memory graph too, which has no buffer: the budget that it needs stays as
+	// it is documented (Options.MemoryBudgetBytes).
 	bufBytes := o.WALBufferBytes
 	if err := wacct.Reserve(bufBytes); err != nil {
 		return nil, fmt.Errorf("paged: WAL buffer: %w", err)
@@ -512,7 +511,7 @@ func (c *Components) openWAL(ctx context.Context, o *Options, ctl *wal.Control, 
 	case o.WALFS != nil:
 		c.WAL, err = wal.OpenFSCtx(ctx, o.WALFS, c.WALPath, walOpts)
 	case o.NoSync:
-		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{drop: &c.dropLog}, c.WALPath, walOpts)
+		c.WAL, err = wal.OpenFSCtx(ctx, noSyncWALFS{drops: o.inMemory}, c.WALPath, walOpts)
 	default:
 		c.WAL, err = wal.OpenCtx(ctx, c.WALPath, walOpts)
 	}
@@ -1361,9 +1360,6 @@ func (c *Components) doClose(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("paged: final checkpoint: %w", err))
 		}
 		c.stop()
-	}
-	if c.tempDir != "" {
-		c.dropLog.Store(true) // the close of the log writes what it still holds
 	}
 	errs = append(errs, c.release())
 	if c.Exporter != nil {

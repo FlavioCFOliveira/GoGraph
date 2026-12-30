@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/binary"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -46,6 +47,12 @@ type propertyCursor struct {
 	ent   record.PropEntry
 	err   error
 	owner uint64
+	// labels are those of the node InitNode read, in vb; hasLabels is that there are any
+	// to ask for. chain holds a chained list once it was read (chainRead).
+	labels    record.NodeLabels
+	chain     []byte
+	hasLabels bool
+	chainRead bool
 
 	ready      bool // a block is loaded
 	positioned bool // ent is an entry of the block
@@ -59,6 +66,7 @@ func (c *propertyCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	}
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.ready, c.positioned = false, false
+	c.labels, c.hasLabels, c.chainRead = record.NodeLabels{}, false, false
 	c.ent = record.PropEntry{}
 	c.it = record.NewPropIter(nil)
 }
@@ -153,7 +161,39 @@ func (c *propertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint6
 	if err := c.fromNode(ctx, s, id, body, true); err != nil {
 		return false, err
 	}
+	c.labels, c.hasLabels = body.Labels(), true
 	return true, nil
+}
+
+// Labels appends the labels of the node [PropertyCursor.InitNode] read to dst, in
+// ascending id order, and returns the extended slice: those of the version whose
+// properties the cursor holds. A chained list is read once for each position. It
+// fails with [ErrNoPosition] when the cursor was not positioned by InitNode on a
+// node that exists.
+func (c *propertyCursor) Labels(dst []uint32) ([]uint32, error) {
+	c.inv.live("PropertyCursor.Labels")
+	if !c.hasLabels {
+		return dst, ErrNoPosition
+	}
+	ref, chained := c.labels.Chain()
+	if !chained {
+		return c.labels.Append(dst), nil
+	}
+	if !c.chainRead {
+		if c.snap.Ended() {
+			return dst, graph.ErrViewClosed // nothing keeps the chain any more
+		}
+		b, err := c.k.labelChain(c.ctx, ref, c.owner, c.labels.Count(), c.chain[:0])
+		c.chain = b
+		if err != nil {
+			return dst, err
+		}
+		c.chainRead = true
+	}
+	for i := 0; i < len(c.chain); i += 4 {
+		dst = append(dst, binary.LittleEndian.Uint32(c.chain[i:]))
+	}
+	return dst, nil
 }
 
 // InitRel positions the cursor on the properties of relationship id as
@@ -198,6 +238,18 @@ func (c *propertyCursor) Next() bool {
 	c.ent, c.positioned = c.it.Entry(), true
 	c.inv.set(statePositioned)
 	return true
+}
+
+// Rewind makes Next begin again with the first property of the version the cursor holds,
+// which it does not read again. It does nothing for a cursor that holds none, or whose last
+// positioning or iteration failed: Err still reports that.
+func (c *propertyCursor) Rewind() {
+	c.inv.live("PropertyCursor.Rewind")
+	if !c.ready || c.err != nil {
+		return
+	}
+	c.it, c.ent, c.positioned = record.NewPropIter(c.block), record.PropEntry{}, false
+	c.inv.set(stateInitial)
 }
 
 // Find positions the cursor on the property of key and reports whether the
@@ -318,7 +370,7 @@ func (h *PropertyCursor) Close() {
 	c.reset(context.Background(), mvcc.Snapshot{})
 	c.inv.set(stateClosed) // reset re-armed Initial
 	c.ctx = nil
-	c.own, c.block = trimBuf(c.own, 1), nil
+	c.own, c.block, c.chain = trimBuf(c.own, 1), nil, trimBuf(c.chain, 1)
 	if !invariantsEnabled {
 		h.propertyCursor = closedPropertyCursor
 		c.k.propPool.Put(c)

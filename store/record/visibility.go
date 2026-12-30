@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -488,10 +489,17 @@ func undoOrder(prevSeq uint64, prevOff uint16, seq uint64, off uint16) error {
 // the newest version into b and walks its chain ([Visibility.NodeVersion]).
 // The returned view aliases b.
 func (v *Visibility) Node(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
+	return v.NodeVia(ctx, nil, id, s, b)
+}
+
+// NodeVia is [Visibility.Node] whose newest version is read through ring r when
+// r is not nil ([NodeStore.ReadVia]). The walk of the chain and the body of an
+// older version take the pager's default strategy.
+func (v *Visibility) NodeVia(ctx context.Context, r *pagecache.Ring, id uint64, s mvcc.Snapshot, b *VisBuffer) (*NodeView, bool, error) {
 	if v.nodes == nil {
 		return nil, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
-	rec, err := v.nodes.Read(ctx, id, b.nodeBuf())
+	rec, err := v.nodes.ReadVia(ctx, r, id, b.nodeBuf())
 	if err != nil {
 		return nil, false, err
 	}
@@ -601,7 +609,7 @@ func (v *Visibility) NodeExistsNewest(ctx context.Context, id uint64, s mvcc.Sna
 		return false, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
 	}
 	var sl NodeSlot
-	if _, err := v.nodes.readSlotSection(ctx, id, w, &sl); err != nil {
+	if _, err := v.nodes.readSlotSection(ctx, nil, id, w, &sl); err != nil {
 		return false, false, err
 	}
 	exists, decided = v.newestVisibility(sl.Header, s)
@@ -656,7 +664,7 @@ func (v *Visibility) newestVisibility(h Header, s mvcc.Snapshot) (exists, decide
 // It fails as NodeVersion does, and with [ErrInvalidNode] for an id above
 // [MaxNodeID].
 func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (NodeLabels, bool, error) {
-	body, ok, err := v.nodePart(ctx, id, s, b, partLabels, nil)
+	body, ok, err := v.nodePart(ctx, nil, id, s, b, partLabels, nil)
 	if err != nil || !ok {
 		return NodeLabels{}, false, err
 	}

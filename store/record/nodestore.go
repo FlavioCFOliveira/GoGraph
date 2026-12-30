@@ -338,18 +338,18 @@ func (s *NodeStore) ReadSlot(ctx context.Context, id uint64, w *[NodeSlotWords]u
 // ([decodeNodeSlotTo]). It has no ctx.Err check of its own: the page fault
 // checks ctx before it reads (task 3604).
 func (s *NodeStore) readSlotTo(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) error {
-	_, err := s.readSlotSection(ctx, id, w, sl)
+	_, err := s.readSlotSection(ctx, nil, id, w, sl)
 	return err
 }
 
-// readSlotSection is [NodeStore.readSlotTo] returning the optimistic section
-// of the copy, for [NodeStore.runTied].
-func (s *NodeStore) readSlotSection(ctx context.Context, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
+// readSlotSection is [NodeStore.readSlotTo], through ring r when r is not nil,
+// returning the optimistic section of the copy, for [NodeStore.runTied].
+func (s *NodeStore) readSlotSection(ctx context.Context, r *pagecache.Ring, id uint64, w *[NodeSlotWords]uint64, sl *NodeSlot) (copySection, error) {
 	page, slot, ok := NodeLocation(id)
 	if !ok {
 		return copySection{}, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
-	sc, err := s.io.copyWordsSection(ctx, nil, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
+	sc, err := s.io.copyWordsSection(ctx, r, pagefile.FileKindNodes, page, nil, slotWord(slot), w[:])
 	if err != nil {
 		return copySection{}, err
 	}
