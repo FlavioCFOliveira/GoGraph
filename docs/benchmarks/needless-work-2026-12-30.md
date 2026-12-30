@@ -84,6 +84,7 @@ Linux; a factor is the median of new divided by old, and the figure of a group t
 | Cypher writes on a store, 1 and 4 writers | 0.85 to 0.99 | not run |
 | Constraints and indexes over 1.5 M elements | 0.89 | 0.91 |
 | Bulk build; transactional load | 0.99; 0.98 | 0.99; not run |
+| Open after a transactional load | no difference: 15 to 33 ms, 16 to 34 ms | not run |
 
 The needless work that is gone, counted by tests: one read of a node for the expressions of a row; no existence read for a
 scanned node; no relationship parsed for a property; 48 KB in place of 3.34 MB copied by the purge of 200 transactions; no write of the
