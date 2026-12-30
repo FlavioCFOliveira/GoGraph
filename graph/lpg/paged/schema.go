@@ -76,8 +76,15 @@ func treeDefOf(def *record.SchemaDef) (index.PropDef, bool) {
 // dropped) in the same open of the store is dropped by the next open, before
 // that open returns ([Graph.DropUnacknowledgedSchema], rmp #3752): the store
 // treats it as the definition of a CREATE never acknowledged.
+//
+// A name or a rule that a committed definition has, or one of the transaction itself, is
+// refused with a [*SchemaExistsError]. Two transactions that create the same one at once do
+// not see each other: [Graph.CreateIndex] and [Graph.CreateConstraint] keep those apart too.
 func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ uint32, err error) {
 	defer t.endWrite(&err)
+	if err := t.schemaInUse(ctx, &def); err != nil {
+		return 0, err
+	}
 	if def.TreeID != 0 {
 		return 0, fmt.Errorf("%w: tree id %d: backing trees are allocated by the store", record.ErrInvalidSchema, def.TreeID)
 	}
@@ -105,6 +112,35 @@ func (t *Tx[N, W]) CreateSchema(ctx context.Context, def record.SchemaDef) (_ ui
 	}
 	t.schema = append(t.schema, schemaChange{def: def})
 	return id, nil
+}
+
+// schemaInUse returns the [*SchemaExistsError] for def.
+func (t *Tx[N, W]) schemaInUse(ctx context.Context, def *record.SchemaDef) error {
+	dropped := map[uint32]bool{} // by this transaction
+	for i := range t.schema {
+		dropped[t.schema[i].def.ID] = t.schema[i].drop
+	}
+	for i := range t.schema {
+		if d := &t.schema[i].def; !dropped[d.ID] && sameDefinition(d, def) {
+			return &SchemaExistsError{Name: d.Name, State: d.State}
+		}
+	}
+	for d, err := range t.g.c.Schema.All(ctx) {
+		if err != nil {
+			return err
+		}
+		if !dropped[d.ID] && sameDefinition(&d, def) {
+			return &SchemaExistsError{Name: d.Name, State: d.State}
+		}
+	}
+	return nil
+}
+
+// sameDefinition reports whether a store cannot hold both a and b: they have one name, or are
+// constraints with one rule.
+func sameDefinition(a, b *record.SchemaDef) bool {
+	return a.Kind == b.Kind && (a.Name == b.Name ||
+		a.Kind == record.SchemaConstraint && a.Entity == b.Entity && a.SubKind == b.SubKind && a.TokenID == b.TokenID && a.PropKeyID == b.PropKeyID)
 }
 
 // SchemaTree returns the backing tree id definition id names in the newest

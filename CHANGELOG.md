@@ -764,6 +764,8 @@ deprecated before.
   on relationships has the name, and when the property has a constraint for another type (rmp #4159).
 - A `CREATE` of a constraint or an index that runs out of time no longer takes back a definition that is in force
   already, on which another engine may have relied (rmp #4159).
+- `paged.Tx.CreateSchema` refuses the name or the rule of a definition that exists with `*paged.SchemaExistsError`; it
+  stored a second one (rmp #4163).
   [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
 - A statement over more than 50,000 nodes no longer returns a wrong value without an error when more rows or bytes go
   through its scan than `MaxResultRows` or `MaxResultBytes` admit. The parallel scan stopped at the limit, and an

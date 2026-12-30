@@ -24,6 +24,7 @@ import (
 // reuse4040 is a store that has used up its tree ids, so that the next tree gets the lowest free
 // one, the id of the tree dropped last. Its nodes carry label L, p = 1,000,000 + i and q = i.
 type reuse4040 struct {
+	names int // given so far
 	t     *testing.T
 	ctx   context.Context //nolint:containedctx // the test's, for every call of its goroutine
 	g     *Graph[int, int64]
@@ -97,9 +98,10 @@ func (w *reuse4040) update(f func(tx *Tx[int, int64]) error) {
 	}
 }
 
-// schema is the POPULATING definition of an index on key.
+// schema is the POPULATING definition of an index on key, with a name of its own.
 func (w *reuse4040) schema(key uint32) record.SchemaDef {
-	return record.SchemaDef{Name: fmt.Sprint("on ", key), Kind: record.SchemaIndex, Entity: record.SchemaNodes, SubKind: 2, TokenID: w.label, PropKeyID: key, State: record.SchemaPopulating}
+	w.names++
+	return record.SchemaDef{Name: fmt.Sprint("on ", key, " ", w.names), Kind: record.SchemaIndex, Entity: record.SchemaNodes, SubKind: 2, TokenID: w.label, PropKeyID: key, State: record.SchemaPopulating}
 }
 
 // define creates the POPULATING definition of an index on key and returns its id and tree.
