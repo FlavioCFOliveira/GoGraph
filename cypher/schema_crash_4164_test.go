@@ -15,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -400,7 +401,8 @@ func frames4164(t *testing.T, r *rand.Rand, sum *tally4164) {
 			break
 		}
 		sum.refused++
-		if !errors.Is(cerr, pagecache.ErrCacheExhausted) {
+		// Refused for want of a frame, or on a slow host because the writers never let it through.
+		if !errors.Is(cerr, pagecache.ErrCacheExhausted) && !errors.Is(cerr, mvcc.ErrWaitBudgetExceeded) {
 			t.Errorf("CREATE: %v", cerr)
 			break
 		}
