@@ -137,7 +137,7 @@ func (op *ColumnarFilter) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	for appended < maxRows {
 		if op.scratchPos >= op.scratchLen {
 			if op.scanDone {
-				return appended, nil
+				return appended, op.ctx.Err() // the predicate of the last rows may have failed to read
 			}
 			if err := op.ctx.Err(); err != nil {
 				return appended, err

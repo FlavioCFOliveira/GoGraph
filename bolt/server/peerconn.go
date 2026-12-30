@@ -206,6 +206,9 @@ type messageReader struct {
 	cr    *proto.ChunkedReader // the one reading the current message
 	limit time.Time            // the Options.ConnTimeout deadline of this message; zero for none
 	stall time.Duration
+	// clear reports that no read deadline is set on conn. It is false until the first
+	// message, because the handshake set one.
+	clear bool
 	// skipping reports that the rest of a message over the limit is being read,
 	// which cr knows nothing of.
 	skipping bool
@@ -231,15 +234,22 @@ func (r *messageReader) skipMessage(in *bufio.Reader) error {
 	}
 }
 
-// startMessage installs the deadline of the next message.
+// startMessage installs the deadline of the next message. With no deadline to install and
+// none left by the message before, it does nothing (rmp #4179): only the reader goroutine
+// sets the read deadline once the message loop runs.
 func (r *messageReader) startMessage(connTimeout time.Duration) error {
 	r.limit = readDeadlineAt(connTimeout)
+	if r.limit.IsZero() && r.clear {
+		return nil
+	}
+	r.clear = r.limit.IsZero()
 	return r.conn.SetReadDeadline(r.limit)
 }
 
 // Read implements [io.Reader].
 func (r *messageReader) Read(p []byte) (int, error) {
 	if r.stall > 0 && (r.skipping || r.cr.InMessage()) {
+		r.clear = false
 		if err := r.conn.SetReadDeadline(earlier(r.limit, readDeadlineAt(r.stall))); err != nil {
 			return 0, err
 		}

@@ -69,6 +69,9 @@ func (op *MergeActions) Init(ctx context.Context) error {
 
 // Next gives the next row, after the items of its branch.
 func (op *MergeActions) Next(out *Row) (bool, error) {
+	if err := op.ctx.Err(); err != nil {
+		return false, err
+	}
 	if op.next == len(op.rows) {
 		clear(op.rows)
 		op.rows, op.next = op.rows[:0], 0

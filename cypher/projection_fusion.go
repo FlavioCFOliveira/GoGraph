@@ -627,7 +627,7 @@ func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
 	// The analyses come from the entry's memo, so a stored decision is normally
 	// compared with the very map it was derived from: one pointer test then
 	// answers without walking it (rmp #3338).
-	if reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer() {
+	if sameMap(a, b) {
 		return true
 	}
 	for name, u := range a {
@@ -636,6 +636,12 @@ func sameScalarUses(a, b map[string]*nodeScalarUse) bool {
 		}
 	}
 	return true
+}
+
+// sameMap reports whether a and b are one map, or both nil. It does not look at the
+// entries.
+func sameMap[V any](a, b map[string]V) bool {
+	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
 // projFusableInline is the number of general-path items a projection body

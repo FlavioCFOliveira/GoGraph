@@ -14,9 +14,10 @@ import "context"
 //
 // # Cancellation
 //
-// Every [Next] implementation must check ctx.Done() at the top of the call.
-// For long-running inner loops that produce more than 4096 tuples without
-// returning, check ctx.Done() every 4096 iterations.
+// The context of a statement is looked at once for each row, where the row comes
+// from; the package documentation says which operator does it and which relies on
+// its child ("Cancellation"). For long-running inner loops that produce more than
+// 4096 tuples without returning, check ctx.Err() every 4096 iterations.
 //
 // # Concurrency
 //
@@ -32,8 +33,9 @@ type Operator interface {
 	// or (false, err) on error. After returning (false, _), Next must not be
 	// called again.
 	//
-	// Implementations check ctx.Done() on every call. Long-running loops check
-	// ctx.Done() every 4096 iterations.
+	// Every call looks at ctx.Err(), in the operator or in the child that the
+	// call pulls. Long-running loops check it every 4096 iterations. An end of
+	// stream is reported only after a check that found no error.
 	Next(out *Row) (bool, error)
 
 	// Close releases all resources held by this operator (open file handles,

@@ -90,12 +90,14 @@ type ProjectionItem struct {
 // Project is NOT safe for concurrent use.
 type Project struct {
 	child         Operator
-	ctx           context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx           context.Context //nolint:containedctx // looked at when the child ends
 	estimateValue func(expr.Value) int64
 	// rowBinder, when non-nil, builds one shared evaluation context per input row
 	// for the whole item list. nil leaves every item on its own per-item context.
 	// See [RowBinder] and [Project.WithRowBinder].
 	rowBinder RowBinder
+
+	reads ReadReleaser // nil for none; see [Project.WithReads]
 
 	items    []ProjectionItem
 	outBuf   Row // reusable output backing slice; len = len(items)
@@ -135,6 +137,19 @@ func (op *Project) WithRowByteBudget(maxRowBytes int64, estimateValue func(expr.
 // Returns op for chaining; call before Init.
 func (op *Project) WithRowBinder(b RowBinder) *Project {
 	op.rowBinder = b
+	return op
+}
+
+// ReadReleaser holds what the expressions of a plan keep of the store between two reads.
+// ReleaseReads gives it back; the expressions may read again afterwards.
+type ReadReleaser interface{ ReleaseReads() }
+
+// WithReads makes Close release r, which the expressions of the plan read through. The
+// other operators of the plan may share r: they are closed with this one.
+//
+// Returns op for chaining; call before Init.
+func (op *Project) WithReads(r ReadReleaser) *Project {
+	op.reads = r
 	return op
 }
 
@@ -186,10 +201,6 @@ func (op *Project) Init(ctx context.Context) error {
 // the result into out.  Returns (true, nil) when a projected row is available,
 // (false, nil) at end-of-stream, or (false, err) on evaluation or child error.
 func (op *Project) Next(out *Row) (bool, error) {
-	if err := op.ctx.Err(); err != nil {
-		return false, err
-	}
-
 	// Reuse op.inputRow across calls so &op.inputRow points into the already
 	// heap-allocated Project struct rather than forcing a fresh per-row scratch
 	// header onto the heap (the child's Next takes *Row by pointer through the
@@ -201,7 +212,7 @@ func (op *Project) Next(out *Row) (bool, error) {
 		return false, err
 	}
 	if !ok {
-		return false, nil
+		return false, op.ctx.Err()
 	}
 
 	// One shared binding context for the whole item list (see [RowBinder]); a
@@ -238,7 +249,11 @@ func (op *Project) Next(out *Row) (bool, error) {
 
 // Close releases resources and closes the child operator.
 func (op *Project) Close() error {
-	return op.child.Close()
+	err := op.child.Close()
+	if op.reads != nil {
+		op.reads.ReleaseReads()
+	}
+	return err
 }
 
 // rowCountHint forwards the child's upper-bound row count unchanged. Project is

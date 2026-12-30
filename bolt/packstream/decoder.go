@@ -709,17 +709,12 @@ func (d *Decoder) ReadString() (string, error) {
 	if err := d.reserveShared(int64(n)); err != nil {
 		return "", err
 	}
-	if n > d.r.Size() {
-		return d.readLongString(n)
-	}
-	out := make([]byte, n)
-	_, err = d.readFull(out)
-	return string(out), err
+	return d.readStringBody(n)
 }
 
-// readLongString reads n bytes into a string without a second copy of them: the
-// charge of a long string is what it occupies while it is read, too.
-func (d *Decoder) readLongString(n int) (string, error) {
+// readStringBody reads n bytes into a string without a second copy of them (rmp #4179):
+// the charge of a long string is what it occupies while it is read, too.
+func (d *Decoder) readStringBody(n int) (string, error) {
 	var b strings.Builder
 	b.Grow(n)
 	for b.Len() < n {

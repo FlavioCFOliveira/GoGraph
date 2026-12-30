@@ -59,8 +59,8 @@ package cypher
 // # Concurrency
 //
 // A detached lazy node is immutable after construction, never reset and never
-// drawn from a pooled arena. Its resolver holds only the read view, whose reads
-// are safe for concurrent use, so a list may be shared by the parallel
+// drawn from a pooled arena. Its resolver holds the read view and the node reads of the
+// build ([nodeReads]), which are safe for concurrent use, so a list may be shared by the parallel
 // aggregation workers and the operators that read it.
 
 import (
@@ -70,7 +70,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -119,14 +118,16 @@ func newLazyCollectArgEval(
 	}
 	ref, _ := newAggregationNodeRefEval(v, schemaSnap, g, params, reg, bopts)
 	ps := pagedOf(g)
-	res := pagedListNodeResolver{pagedNodeResolver{ps: ps}}
+	reads := nodeReadsOf(bopts, g)
+	bound := reads.bindsNode(v.Name)
+	var res expr.DetachedNodeResolver = pagedListNodeResolver{pagedNodeResolver{ps: ps, reads: reads}}
 	return func(row exec.Row) (expr.Value, error) {
 		cell, err := ref(row)
 		if err != nil {
 			return nil, err
 		}
 		iv, isID := cell.(expr.IntegerValue)
-		if !isID || iv < 0 || !pagedNodeExists(ps, graph.NodeID(iv)) {
+		if !isID || iv < 0 || !bound && !reads.reader(ps).checkNode(uint64(iv)) {
 			// The identity gate of upgradeNodeIDToValue: a value that names no
 			// node is collected as it is.
 			return cell, nil

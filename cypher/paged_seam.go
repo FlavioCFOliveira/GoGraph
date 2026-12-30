@@ -81,6 +81,8 @@ func pagedOfLabelSrc(src labelResolverIface) exec.PagedSource {
 type pagedRead struct {
 	ps  exec.PagedSource
 	ctx context.Context //nolint:containedctx // a per-call value, never stored beyond the call
+	// reads, when not nil, keeps the node read last for the next read (node_reads.go).
+	reads *nodeReads
 }
 
 // pagedReader returns the read of ps under the context of [pagedReadContext].
@@ -124,34 +126,58 @@ const (
 
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
+//
+// Without labels it is a read of properties, which the kept node can answer; with them it
+// reads the whole node and leaves its properties for the reads that follow.
 func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (expr.NodeValue, bool, error) {
-	k := r.ps.PagedKernel()
-	nc := k.NodeCursor()
+	if !labels && mode == propsNone {
+		ok, err := r.nodeExists(id)
+		if err != nil || !ok {
+			return expr.NodeValue{}, false, err
+		}
+		return expr.NodeValue{ID: id}, true, nil
+	}
+	nv := expr.NodeValue{ID: id}
+	if !labels {
+		pc, k := r.propertyCursor()
+		defer r.doneWith(pc, k)
+		ok, err := r.nodeProperties(pc, k, id, mode != propsKeys)
+		if err != nil || !ok {
+			return expr.NodeValue{}, false, err
+		}
+		if nv.Properties, err = r.propMap(pc, mode, keys); err != nil {
+			k.drop()
+			return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
+		}
+		return nv, true, nil
+	}
+	s := r.ps.PagedSnapshot()
+	nc := r.ps.PagedKernel().NodeCursor()
 	defer nc.Close()
-	ok, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
+	r.countRead(readWholeNode)
+	ok, err := nc.Single(r.ctx, s, id)
 	if err != nil {
 		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
 	if !ok {
 		return expr.NodeValue{}, false, nil
 	}
-	nv := expr.NodeValue{ID: id}
-	if labels {
-		if nv.Labels, err = r.labelNames(nc); err != nil {
-			return expr.NodeValue{}, false, err
-		}
+	if nv.Labels, err = r.labelNames(nc); err != nil {
+		return expr.NodeValue{}, false, err
 	}
 	if mode == propsNone {
 		return nv, true, nil
 	}
-	pc := k.PropertyCursor()
-	defer pc.Close()
+	pc, k := r.propertyCursor()
+	defer r.doneWith(pc, k)
+	k.drop()
 	if err := nc.Properties(pc); err != nil {
 		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
 	}
 	if nv.Properties, err = r.propMap(pc, mode, keys); err != nil {
 		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
 	}
+	k.hold(id, s, true, mode != propsKeys)
 	return nv, true, nil
 }
 
@@ -246,9 +272,9 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 // nodeProperty reads property key of node id. exists reports whether the node
 // exists at the snapshot, found whether it holds the property.
 func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, found, exists bool, err error) {
-	pc := r.ps.PagedKernel().PropertyCursor()
-	defer pc.Close()
-	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
+	pc, k := r.propertyCursor()
+	defer r.doneWith(pc, k)
+	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
 		return pv, false, exists, err
 	}
 	pv, err = pc.Value()
@@ -263,9 +289,9 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 // Date is decoded in place, without the boxed [lpg.PropertyValue] that
 // heap-allocates it (rmp #3596); every other value is read boxed.
 func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
-	pc := r.ps.PagedKernel().PropertyCursor()
-	defer pc.Close()
-	if found, exists, err = r.findNodeProperty(pc, id, key); err != nil || !found {
+	pc, k := r.propertyCursor()
+	defer r.doneWith(pc, k)
+	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
 		return sv, false, exists, err
 	}
 	if sv, ok := inlineScalar(pc.Entry()); ok {
@@ -278,15 +304,11 @@ func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertySca
 	return lpg.ScalarOf(pv), true, true, nil
 }
 
-// findNodeProperty positions pc on property key of node id. exists reports
+// findNodeProperty positions pc, the cursor of k, on property key of node id. exists reports
 // whether the node exists at the snapshot, found whether it holds the
 // property; pc is positioned on it only when found.
-func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, id uint64, key string) (found, exists bool, err error) {
-	exists, err = pc.InitNode(r.ctx, r.ps.PagedSnapshot(), id)
-	if err != nil || !exists {
-		if err != nil {
-			err = fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-		}
+func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string) (found, exists bool, err error) {
+	if exists, err = r.nodeProperties(pc, k, id, false); err != nil || !exists {
 		return false, exists, err
 	}
 	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
@@ -462,7 +484,11 @@ func relPropMode(use *nodeScalarUse) propMode {
 // pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a deleted
 // node when it does not exist at the snapshot.
 func pagedNodeValue(ps exec.PagedSource, id graph.NodeID) expr.NodeValue {
-	r := pagedReader(ps)
+	return pagedReader(ps).nodeValue(id)
+}
+
+// nodeValue is [pagedNodeValue] through r.
+func (r pagedRead) nodeValue(id graph.NodeID) expr.NodeValue {
 	nv, ok, err := r.node(uint64(id), true, propsAll, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
@@ -481,8 +507,12 @@ func pagedUpgradeNodeID(ps exec.PagedSource, v expr.Value) expr.Value {
 	if !ok || iv < 0 {
 		return v
 	}
-	r := pagedReader(ps)
-	nv, exists, err := r.node(uint64(iv), true, propsAll, nil)
+	return pagedReader(ps).upgradeNodeID(iv)
+}
+
+// upgradeNodeID is [pagedUpgradeNodeID] through r, for a value that is not negative.
+func (r pagedRead) upgradeNodeID(v expr.IntegerValue) expr.Value {
+	nv, exists, err := r.node(uint64(v), true, propsAll, nil)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return v
@@ -501,9 +531,10 @@ var (
 	markPartialRel  = exprseam.PartialRel[expr.RelationshipValue]()
 )
 
-// pagedPartialNode is the paged buildPartialNodeValueForFn: a concrete node
-// carrying only what use needs, marked partial unless it holds every key.
-func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (expr.NodeValue, bool) {
+// partialNode is the paged buildPartialNodeValueForFn: a concrete node
+// carrying only what use needs, marked partial unless it holds every key. bound is that v
+// is known to be a node of the snapshot when it is an integer ([nodeReads.bindsNode]).
+func (r pagedRead) partialNode(v expr.Value, use *nodeScalarUse, bound bool) (expr.NodeValue, bool) {
 	iv, ok := v.(expr.IntegerValue)
 	if !ok || iv < 0 {
 		return expr.NodeValue{}, false
@@ -517,8 +548,11 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 	case len(use.prefetchKeys) > 0:
 		mode = propsKeys
 	}
-	r := pagedReader(ps)
-	nv, exists, err := r.node(uint64(iv), use.needsLabelList || use.needsLabels, mode, use.prefetchKeys)
+	labels := use.needsLabelList || use.needsLabels
+	if bound && !labels && mode == propsNone {
+		return markPartialNode(expr.NodeValue{ID: uint64(iv)}), true // the id is all that is asked
+	}
+	nv, exists, err := r.node(uint64(iv), labels, mode, use.prefetchKeys)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		return expr.NodeValue{}, false
@@ -533,28 +567,23 @@ func pagedPartialNode(ps exec.PagedSource, v expr.Value, use *nodeScalarUse) (ex
 }
 
 // pagedNodeExists reports whether id names a node at the view's current
-// snapshot, recording a read failure on the view. It reads the node's slot and
-// version chain only, never its body (task 3580), takes no pooled cursor when
-// the newest version decides (task 3604), and calls the kernel directly, under
-// a context that is never cancelled as every [pagedRead] does: it runs once
-// per row and bound node (task 3610).
+// snapshot, recording a read failure on the view; see [pagedRead.nodeExists].
 func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
-	ok, err := ps.PagedKernel().NodeExists(pagedReadContext(ps), ps.PagedSnapshot(), uint64(id))
-	if err != nil {
-		ps.PagedReadFailed(fmt.Errorf("cypher: paged read of node %d: %w", id, err)) // fails the statement
-		return false
-	}
-	return ok
+	return pagedReader(ps).checkNode(uint64(id))
 }
 
 // pagedFillScalarProperty writes one scalar property of node id, which
 // the caller has not checked: handled is false when id names no node at the
 // snapshot, and the caller then takes its row-at-a-time fallback.
 func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
-	r := pagedReader(ps)
-	pc := ps.PagedKernel().PropertyCursor()
-	defer pc.Close()
-	found, exists, err := r.findNodeProperty(pc, uint64(id), propName)
+	return pagedReader(ps).fillScalarProperty(dst, col, id, propName)
+}
+
+// fillScalarProperty is [pagedFillScalarProperty] through r.
+func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
+	pc, k := r.propertyCursor()
+	defer r.doneWith(pc, k)
+	found, exists, err := r.findNodeProperty(pc, k, uint64(id), propName)
 	if err != nil {
 		return false, r.fail(err)
 	}
@@ -694,12 +723,16 @@ func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredTy
 
 // pagedNodeResolver is the paged [expr.NodeResolver] of lazy node values.
 //
-// It holds only the seam and is safe for concurrent use.
-type pagedNodeResolver struct{ ps exec.PagedSource }
+// It holds only the seam and the node reads of its build, nil for none, and is safe for
+// concurrent use.
+type pagedNodeResolver struct {
+	ps    exec.PagedSource
+	reads *nodeReads
+}
 
 // NodeProperty implements [expr.NodeResolver].
 func (r pagedNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool) {
-	rd := pagedReader(r.ps)
+	rd := r.reads.reader(r.ps)
 	pv, found, _, err := rd.nodeProperty(id, key)
 	if err != nil {
 		_ = rd.fail(err) // recorded on the view, which fails the statement
@@ -713,7 +746,7 @@ func (r pagedNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool
 
 // HasNodeLabel implements [expr.NodeResolver].
 func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
-	rd := pagedReader(r.ps)
+	rd := r.reads.reader(r.ps)
 	ok, err := rd.nodeHasLabel(id, label)
 	if err != nil {
 		_ = rd.fail(err) // recorded on the view, which fails the statement
@@ -725,7 +758,7 @@ func (r pagedNodeResolver) HasNodeLabel(id uint64, label string) bool {
 // HasNodeLabels reports whether node id carries every label of labels, which
 // [expr.LazyNodeValue] asks of a resolver that can tell at once.
 func (r pagedNodeResolver) HasNodeLabels(id uint64, labels []string) bool {
-	rd := pagedReader(r.ps)
+	rd := r.reads.reader(r.ps)
 	ok, err := rd.nodeHasLabels(id, labels)
 	if err != nil {
 		_ = rd.fail(err) // recorded on the view, which fails the statement

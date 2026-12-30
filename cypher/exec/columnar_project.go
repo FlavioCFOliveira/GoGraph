@@ -233,7 +233,7 @@ func (op *ColumnarProject) NewOutputChunk(capacity int) *Chunk {
 // column-major row into dst via the [ColumnFiller] extractors, returning the
 // number of complete rows appended (0 at end-of-stream). dst is the caller-owned
 // sink chunk, filled incrementally across calls; box-at-sink happens later at the
-// API boundary. It honours context cancellation before pulling each row. It ends
+// API boundary. The child looks at the context for each row. It ends
 // early, and marks dst ([Chunk.TakePartial]), once the strings and boxed values it
 // read take [fillPayload]. It implements [ChunkProducer].
 //
@@ -252,15 +252,12 @@ func (op *ColumnarProject) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	}
 	n := 0
 	for n < maxRows {
-		if err := op.ctx.Err(); err != nil {
-			return n, err
-		}
 		ok, err := op.child.Next(&op.inputRow)
 		if err != nil {
 			return n, err
 		}
 		if !ok {
-			break
+			return n, op.ctx.Err()
 		}
 		// The ROW-input arm pulls the child row-at-a-time, so it owes the shared
 		// per-row binding context exactly as [Project.Next] does: a filler that

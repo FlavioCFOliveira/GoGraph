@@ -97,6 +97,10 @@ const (
 // SHOW is recognised by the first letters of its target, so that [parseShow] can say
 // what it expected of a near miss such as SHOW INDEXS.
 func classifyDDL(query string) (kind, rest string) {
+	query = skipBlank(query)
+	if !opensLikeDDL(query) {
+		return "", ""
+	}
 	first, rest := ddlWord(query)
 	second, rest2 := ddlWord(rest)
 	switch {
@@ -128,6 +132,20 @@ func classifyDDL(query string) (kind, rest string) {
 		}
 	}
 	return "", ""
+}
+
+// opensLikeDDL reports whether the first letter of s is one of a word that opens a schema
+// statement. It answers for most statements without reading their first two words, which
+// each request asks for more than once (rmp #4179).
+func opensLikeDDL(s string) bool {
+	if s == "" {
+		return false
+	}
+	switch s[0] {
+	case 'C', 'c', 'D', 'd', 'S', 's':
+		return true
+	}
+	return false
 }
 
 // foldsTo reports whether word is the ASCII keyword kw, ignoring case. The lengths

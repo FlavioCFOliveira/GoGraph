@@ -33,7 +33,7 @@ The figures show that the work is real. They are not targets, and they do not ad
 | A write of one property writes the relationships of the node again | One record version holds everything | Every write on a connected node | 8,175 B of log at 150 relationships, 810 B at none | #4177 (design) |
 | A relabel reads the labels of each neighbour twice | Counters for each pair of label and type, checked at commit | `SET n:L`, `REMOVE n:L` | 23 us without relationships, 16.9 ms at 10,000 | #4178 |
 | The operators of a cached plan are built at each execution | The cache holds the logical plan only | Every short statement | 31 to 36 % of five short lookups | #3381 |
-| Work of the Bolt session around a statement | Not yet attributed | Every request | `RETURN 1`: 58 us in the server's code, 3.8 us in the engine | #4179 (study) |
+| Work of the Bolt session around a statement | Not yet attributed | Every request | `RETURN 1`: 77,000 instructions, of which the engine needs 24,000 | #4179 (study) |
 
 ## Quick and simple
 
@@ -65,6 +65,12 @@ property changes a second with 4 workers.
 * **Garbage collection:** 1.4 % of the CPU of the mix.
 * **Locks between readers:** none seen. Reads scale 3.5 to 4 times on 4 cores.
 * **Count deltas in the log:** 2 %.
+
+## Corrected since
+
+The first version said that a Bolt request spends 58 us in the server's code and 3.8 us in the engine. Both times are right,
+but they do not compare: the engine ran in a loop with warm caches. With a pause of 100 us before each statement, as between
+requests, it takes 97 us. By instructions the session costs about twice the statement, not fifteen times (rmp #4179).
 
 ## Not measured
 

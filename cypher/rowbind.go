@@ -106,7 +106,7 @@ import (
 // fell THROUGH from an entity kind whose reconstruction failed to the scalar
 // kinds below it. Collapsing the ladder to a single "kind" would silently drop
 // that fall-through.
-type bindKind uint8
+type bindKind uint16
 
 const (
 	// bindPathChain — bopts.pathVarChain holds the name.
@@ -129,6 +129,9 @@ const (
 	// bindNodeOfDelete — the statement deletes, and the name holds a node by its
 	// id in this scope ([buildOpts.bindsNodeOfDelete]).
 	bindNodeOfDelete
+	// bindScannedNode — an integer in the column is known to name a node of the
+	// snapshot ([buildOpts.scannedNodes]), so no row asks the store.
+	bindScannedNode
 )
 
 // bindEntityKinds is the subset whose reconstruction can FAIL and fall through to
@@ -216,7 +219,44 @@ type bindProgram struct {
 	// scans once per evaluation site, on its first row, never per row (rmp
 	// #3352).
 	boundScans atomic.Int64
-	gated      bool
+	// use is the analysis the program was resolved with, and sheet the layout it shares
+	// with the programs resolved beside it; nil for a program resolved by a row. See
+	// [bindSheet].
+	use   map[string]*nodeScalarUse
+	sheet *bindSheet
+	gated bool
+}
+
+// bindSheet stands for one resolution of every variable of a layout: the programs that
+// one flush resolved over the same walk have the same sheet, and so the same column,
+// kind and entity metadata for each variable (rmp #3381). They differ in the analysis of
+// their expression alone.
+//
+// A projection has one plan for each item, and another for the items together. Each
+// used to compare every variable of the row with the maps of the build, at every
+// execution: 15 % of a lookup with two hops and five items. Nothing changes the maps
+// during a flush, so when one program of a sheet has been compared in full, the others
+// are what the maps would give, too ([rowBindPlan.stored]).
+//
+// Immutable once a program that holds it is published.
+type bindSheet struct{ walk schemaWalk }
+
+// sameWalk reports whether a and b are the same walk, not merely equal ones. The memo
+// hands every execution the walk that it stored.
+func sameWalk(a, b schemaWalk) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// sheetOf returns the sheet of a program that is resolved now over walk, or nil outside a
+// flush, where nothing ties it to other programs.
+func (b *buildOpts) sheetOf(walk schemaWalk) *bindSheet {
+	if !b.flushing {
+		return nil
+	}
+	if b.bindSheet == nil || !sameWalk(b.bindSheet.walk, walk) {
+		b.bindSheet = &bindSheet{walk: walk}
+	}
+	return b.bindSheet
 }
 
 // boundExprCap bounds how many expressions one program binds. A build site
@@ -426,7 +466,11 @@ func newRowBindPlan(rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, floa
 func newKeyedRowBindPlan(key any, rs rowSchema, bopts *buildOpts, g *lpg.ReadView[string, float64], scalarUse map[string]*nodeScalarUse) *rowBindPlan {
 	p := bopts.allocBindPlan()
 	if scalarUse != nil && len(rs.walk) > pruneColumnsMin && len(scalarUse) < len(rs.walk) {
-		rs = rs.only(scalarUse)
+		if stored := bopts.storedLayout(key, rs, scalarUse); stored != nil {
+			rs = *stored
+		} else {
+			rs = rs.only(scalarUse)
+		}
 	}
 	p.rs, p.bopts, p.g, p.scalarUse, p.gated = rs, bopts, g, scalarUse, scalarUse != nil
 	if bopts != nil {
@@ -453,6 +497,21 @@ func (rs rowSchema) only(use map[string]*nodeScalarUse) rowSchema {
 		return cmp.Or(a.col-b.col, strings.Compare(a.name, b.name))
 	})
 	return rowSchema{cols: rs.cols, walk: walk, width: len(walk)}
+}
+
+// storedLayout returns the layout [rowSchema.only] would make of rs for use, from the
+// program stored for key when that one was narrowed from the same snapshot for the same
+// analysis, or nil. Without it each execution made and sorted the layout of each item
+// again (rmp #3381).
+func (b *buildOpts) storedLayout(key any, rs rowSchema, use map[string]*nodeScalarUse) *rowSchema {
+	if b == nil || b.layoutMemo == nil || key == nil {
+		return nil
+	}
+	prog := b.layoutMemo.program(key)
+	if prog == nil || !sameMap(prog.rs.cols, rs.cols) || !sameMap(prog.use, use) {
+		return nil
+	}
+	return &prog.rs
 }
 
 // allocBindPlan returns a zero [rowBindPlan] for this build (rmp #3345).
@@ -550,6 +609,7 @@ func (b *buildOpts) flushBindPlans() {
 	if b == nil {
 		return
 	}
+	b.flushing = true
 	for p := b.pendingBindPlans; p != nil; {
 		next := p.nextPending
 		p.nextPending = nil
@@ -557,6 +617,7 @@ func (b *buildOpts) flushBindPlans() {
 		p = next
 	}
 	b.pendingBindPlans = nil
+	b.flushing, b.bindSheet = false, nil
 }
 
 // scopeFacts is the name-keyed per-variable state of one scope: the three
@@ -806,7 +867,7 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 		memo = p.bopts.layoutMemo
 	}
 	if memo != nil {
-		if prog := memo.program(p.key); prog != nil && prog.reusableFor(p) {
+		if prog := p.stored(memo); prog != nil {
 			if memo.counting {
 				memo.progHits.Add(1)
 			}
@@ -819,9 +880,35 @@ func (p *rowBindPlan) resolveSlow() *bindProgram {
 	}
 	prog := p.resolve()
 	if memo != nil {
+		prog.use, prog.sheet = p.scalarUse, p.bopts.sheetOf(p.rs.walk)
 		memo.storeProgram(p.key, prog)
 	}
 	p.prog.Store(prog)
+	return prog
+}
+
+// stored returns the program of memo that p would resolve to now, or nil. The proof is
+// [bindProgram.reusableFor], which looks at every variable of the row; it is taken once
+// for each [bindSheet] of a flush.
+func (p *rowBindPlan) stored(memo *layoutMemo) *bindProgram {
+	prog := memo.program(p.key)
+	if prog == nil {
+		return nil
+	}
+	b := p.bopts
+	if b.flushing && prog.sheet != nil && prog.sheet == b.bindSheet && prog.gated == p.gated &&
+		prog.rs.width == p.rs.width && sameWalk(prog.sheet.walk, p.rs.walk) && sameMap(prog.use, p.scalarUse) {
+		return prog
+	}
+	if memo.counting {
+		memo.progProofs.Add(1)
+	}
+	if !prog.reusableFor(p) {
+		return nil
+	}
+	if b.flushing && prog.sheet != nil && sameWalk(prog.sheet.walk, p.rs.walk) {
+		b.bindSheet = prog.sheet
+	}
 	return prog
 }
 
@@ -871,6 +958,9 @@ func resolveBoundVar(w schemaBinding, b *buildOpts, scalarUse map[string]*nodeSc
 		}
 		if b.bindsNodeOfDelete(w.name) {
 			v.kind |= bindNodeOfDelete
+		}
+		if _, ok := b.scannedNodes()[w.name]; ok {
+			v.kind |= bindScannedNode
 		}
 	}
 	if scalarUse != nil {

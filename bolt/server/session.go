@@ -1380,9 +1380,6 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		if impersonationRequested(m.Extra) {
 			return s.failUnsupportedImpersonation(), nil
 		}
-		if impersonationRequested(m.Extra) {
-			return s.failUnsupportedImpersonation(), nil
-		}
 		s.selectDatabaseFrom(m.Extra)
 	}
 

@@ -302,8 +302,8 @@ func (b *buildOpts) beginBody(plan ir.LogicalPlan, schema map[string]int, width 
 	var names map[string]struct{}
 	prune := false
 	if len(schema) > pruneColumnsMin {
-		names = make(map[string]struct{}, 8)
-		prune = planNames(plan, names)
+		facts := b.bodyNamesOf(plan)
+		names, prune = facts.names, facts.all
 	}
 	var body map[string]int
 	if prune {
@@ -367,6 +367,26 @@ func pick[V any](m map[string]V, names map[string]struct{}) map[string]V {
 		}
 	}
 	return out
+}
+
+// bodyNames is the answer of [planNames] for one body: the names it mentions, and whether
+// they are all it can read. Read-only once made.
+type bodyNames struct {
+	names map[string]struct{}
+	all   bool
+}
+
+// bodyNamesOf returns the [bodyNames] of plan, walked once for a cached plan (rmp #3381).
+func (b *buildOpts) bodyNamesOf(plan ir.LogicalPlan) bodyNames {
+	if b == nil || b.layoutMemo == nil {
+		return deriveBodyNames(plan)
+	}
+	return planFact(b.layoutMemo, &b.layoutMemo.bodyNames, plan, deriveBodyNames)
+}
+
+func deriveBodyNames(plan ir.LogicalPlan) bodyNames {
+	names := make(map[string]struct{}, 8)
+	return bodyNames{names: names, all: planNames(plan, names)}
 }
 
 // planNames adds to names every name the build of plan can look up in its column map

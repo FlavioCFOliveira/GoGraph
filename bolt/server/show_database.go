@@ -12,17 +12,26 @@ const showDefaultDatabaseQuery = `RETURN $name AS name, 'standard' AS type, [] A
 	`'read-write' AS access, $address AS address, 'primary' AS role, true AS writer, ` +
 	`'online' AS requestedStatus, 'online' AS currentStatus, '' AS statusMessage, [] AS constituents`
 
+// showDefaultDatabaseWords are the words of the statement.
+var showDefaultDatabaseWords = [...]string{"SHOW", "DEFAULT", "DATABASE"}
+
 // isShowDefaultDatabase reports whether query is SHOW DEFAULT DATABASE, which the
 // official Java driver sends in Driver.verifyAuthentication (InternalDriver.java). It is
 // the only statement about databases that is served: the name and the address of the
 // database belong to the server, and the engine knows neither. No clause may follow it.
 func isShowDefaultDatabase(query string) bool {
-	if len(query) > 64 { // no text of the statement is longer; Fields would copy a long one
+	if len(query) > 64 { // no text of the statement is longer
 		return false
 	}
-	words := strings.Fields(strings.TrimSuffix(strings.TrimSpace(query), ";"))
-	return len(words) == 3 && strings.EqualFold(words[0], "SHOW") &&
-		strings.EqualFold(words[1], "DEFAULT") && strings.EqualFold(words[2], "DATABASE")
+	// Every RUN asks, and the first word answers for nearly all (rmp #4179).
+	n := 0
+	for word := range strings.FieldsSeq(strings.TrimSuffix(strings.TrimSpace(query), ";")) {
+		if n == len(showDefaultDatabaseWords) || !strings.EqualFold(word, showDefaultDatabaseWords[n]) {
+			return false
+		}
+		n++
+	}
+	return n == len(showDefaultDatabaseWords)
 }
 
 // showDefaultDatabaseParams are the parameters of [showDefaultDatabaseQuery].

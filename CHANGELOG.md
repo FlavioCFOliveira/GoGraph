@@ -630,6 +630,19 @@ deprecated before.
 
 ### Changed
 
+- **Less needless work in reads and writes** (sprint 388, `docs/benchmarks/needless-work-2026-12-30.md`):
+  - a read of a property reads neither the relationships of the node nor the values of other properties, and a traversal
+    not its properties. Damage in what is not read is reported by the read that needs it and by `gograph-check`, no longer
+    by every read of the node (rmp #4172, #4174, #4185);
+  - a reading statement reads a node once for the expressions and operators that follow each other on a row, asks no
+    longer whether a node exists that it has just scanned, and looks for a cancellation once per row
+    (rmp #4171, #4180, #4184);
+  - a commit on an in-memory graph does not write the log to its file (rmp #4176); a change that keeps the size of a node's
+    record logs only the words that differ (rmp #4177); a change of labels reads each neighbour once (rmp #4178);
+  - concurrent writers do not meet on the same few locks (rmp #4181), and purge copies undo records in place of whole
+    pages (rmp #4182);
+  - short cached statements build less at each execution (rmp #3381), and the Bolt server does less for each request
+    (rmp #4179).
 - `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
   the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
   `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`

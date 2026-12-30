@@ -169,29 +169,45 @@ func notificationStatusOf(n *cypher.Notification) notificationStatus {
 	return notificationStatus{"03N42", "info: unknown notification. "}
 }
 
-// resultStatus is the status object every finished statement has: whether it returns
-// rows at all, and whether there were any. An EXPLAIN runs nothing and is always an
-// omitted result.
-func resultStatus(columns int, hadRows, explained bool) map[string]packstream.Value {
-	code, description := "00000", "note: successful completion"
+// The status objects of a finished statement, each as the whole list of a statement
+// without notifications. Nearly every reply has one of the three, so they are made once
+// (rmp #4179). Never written after that: every connection encodes the same ones.
+var (
+	statusesSuccess = statusList("00000", "note: successful completion")
+	statusesOmitted = statusList("00001", "note: successful completion - omitted result")
+	statusesNoData  = statusList("02000", "note: no data")
+)
+
+func statusList(code, description string) []packstream.Value {
+	return []packstream.Value{map[string]packstream.Value{"gql_status": code, "status_description": description}}
+}
+
+// resultStatuses returns the list with the status object every finished statement has:
+// whether it returns rows at all, and whether there were any. An EXPLAIN runs nothing
+// and is always an omitted result. The list is shared and read-only.
+func resultStatuses(columns int, hadRows, explained bool) []packstream.Value {
 	switch {
 	case columns == 0 || explained:
-		code, description = "00001", "note: successful completion - omitted result"
+		return statusesOmitted
 	case !hadRows:
-		code, description = "02000", "note: no data"
+		return statusesNoData
 	}
-	return map[string]packstream.Value{"gql_status": code, "status_description": description}
+	return statusesSuccess
 }
 
 // statusValues renders the `statuses` of a finished statement: its result status and
 // one object for each notification, in the order GQL gives them, no data before a
 // warning before a success before information. A diagnostic_record holds only what
 // differs from the defaults of the specification, and is left out when nothing does;
-// the drivers fill in the rest.
-func statusValues(result map[string]packstream.Value, ns []cypher.Notification) []packstream.Value {
+// the drivers fill in the rest. result is one of [resultStatuses], and is what is
+// returned when there are no notifications.
+func statusValues(result []packstream.Value, noData bool, ns []cypher.Notification) []packstream.Value {
+	if len(ns) == 0 {
+		return result
+	}
 	out := make([]packstream.Value, 0, len(ns)+1)
-	if result["gql_status"] == "02000" {
-		out = append(out, result)
+	if noData {
+		out = append(out, result...)
 	}
 	add := func(class string) {
 		for i := range ns {
@@ -214,8 +230,8 @@ func statusValues(result map[string]packstream.Value, ns []cypher.Notification) 
 		}
 	}
 	add("01")
-	if result["gql_status"] != "02000" {
-		out = append(out, result)
+	if !noData {
+		out = append(out, result...)
 	}
 	add("03")
 	return out
@@ -228,7 +244,8 @@ func (s *Session) notificationMeta(meta map[string]packstream.Value) {
 	ns := s.filter.apply(s.result.Notifications())
 	if statusesSupported(s.boltVersion) {
 		explained := s.result.Plan() != nil
-		meta["statuses"] = statusValues(resultStatus(len(s.columns), s.hadRows, explained), ns)
+		result := resultStatuses(len(s.columns), s.hadRows, explained)
+		meta["statuses"] = statusValues(result, &result[0] == &statusesNoData[0], ns)
 		return
 	}
 	if len(ns) > 0 {

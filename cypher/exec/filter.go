@@ -32,7 +32,7 @@ type FilterFn func(row Row) (expr.Value, error)
 type Filter struct {
 	child  Operator
 	predFn FilterFn
-	ctx    context.Context //nolint:containedctx // stored for per-Next ctx check
+	ctx    context.Context //nolint:containedctx // looked at when the child ends
 
 	// removed accumulates the rows this filter pulled from its child and then
 	// dropped, over its whole lifetime including every Init it has been restarted
@@ -61,19 +61,16 @@ func (op *Filter) Init(ctx context.Context) error {
 }
 
 // Next advances to the next row that passes the predicate. It pulls rows from
-// the child until one satisfies the predicate, end-of-stream, or an error.
+// the child until one satisfies the predicate, end-of-stream, or an error. The child
+// looks at the context for each of them.
 func (op *Filter) Next(out *Row) (bool, error) {
 	for {
-		if err := op.ctx.Err(); err != nil {
-			return false, err
-		}
-
 		ok, err := op.child.Next(out)
 		if err != nil {
 			return false, err
 		}
 		if !ok {
-			return false, nil
+			return false, op.ctx.Err()
 		}
 
 		result, err := op.predFn(*out)
