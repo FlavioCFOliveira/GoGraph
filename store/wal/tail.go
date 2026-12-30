@@ -345,13 +345,14 @@ type Damage struct {
 }
 
 // Damage reads the rest of a log whose [Log.TailError] is a [*LogDamageError]; it returns
-// nil for any other log. [Log.Frames] has run.
+// nil for any other log, and for one without a segment, which has no place to cut.
+// [Log.Frames] has run.
 func (l *Log) Damage() (*Damage, error) {
 	var e *LogDamageError
-	if !errors.As(l.tailErr, &e) {
+	segs := l.list.segs
+	if !errors.As(l.tailErr, &e) || len(segs) == 0 {
 		return nil, nil
 	}
-	segs := l.list.segs
 	d := &Damage{LogDamageError: e, Segment: segs[l.stopSeg].no, LastSegment: segs[len(segs)-1].no, Offset: l.stopOff}
 	if e.Cause != nil {
 		// Something was written here, and nobody can say what: a COMMIT, perhaps.
