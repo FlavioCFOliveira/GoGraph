@@ -88,9 +88,10 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 	missing := []string{"pagedRangeCountFn.func1", "pagedPostingCountWithinBudget", "readNodeCount",
 		"pagedNumericIndexCoversScan", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"}
 	seen := func(by string) bool { return decisions[by] > 0 }
-	// A third can miss one of them: seen once, in a make ci, for a cause not found, and not in 97 runs
-	// after it. Then the next third is taken too.
-	for part := 0; part < every && len(missing) > 0; part++ {
+	// A third can miss one of them, and so can all three of a store: a page that is in the cache when
+	// the planner looks at it is not read, and what the small cache holds differs from run to run. Then
+	// the next third is taken too, each in a store of its own, up to three times all of them.
+	for part := 0; part < 3*every && len(missing) > 0; part++ {
 		takePlanReads4096(t, env, part, every, shift+part, decisions)
 		missing = slices.DeleteFunc(missing, seen)
 	}

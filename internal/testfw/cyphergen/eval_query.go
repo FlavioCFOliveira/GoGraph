@@ -1531,30 +1531,34 @@ func sum(nums []any) (any, error) {
 	if len(nums) == 0 {
 		return int64(0), nil
 	}
-	allInt := !slices.ContainsFunc(nums, func(v any) bool { _, f := v.(float64); return f })
+	allInt := true
+	s, mag := new(big.Int), new(big.Int) // of the integers
+	for _, v := range nums {
+		i, isInt := v.(int64)
+		if !isInt {
+			allInt = false
+			continue
+		}
+		x := big.NewInt(i)
+		s.Add(s, x)
+		mag.Add(mag, new(big.Int).Abs(x))
+	}
+	// An intermediate int64 overflow fails GoGraph's SumAgg depending on
+	// the order of the inputs; the evaluator decides only sums no order
+	// can overflow. Integers that come before the first float are summed as
+	// integers too.
+	if !mag.IsInt64() {
+		return nil, fmt.Errorf("%w: integer sum may overflow depending on order", ErrUnsupported)
+	}
 	if allInt {
-		s := new(big.Int)
-		mag := new(big.Int)
-		for _, v := range nums {
-			i, _ := v.(int64)
-			x := big.NewInt(i)
-			s.Add(s, x)
-			mag.Add(mag, new(big.Int).Abs(x))
-		}
-		// An intermediate int64 overflow fails GoGraph's SumAgg depending on
-		// the order of the inputs; the evaluator decides only sums no order
-		// can overflow.
-		if !mag.IsInt64() {
-			return nil, fmt.Errorf("%w: integer sum may overflow depending on order", ErrUnsupported)
-		}
 		return s.Int64(), nil
 	}
 	if f, ok := floatSpecial(nums); ok {
 		return f, nil
 	}
-	s, mag := exactSum(nums)
-	sf, _ := s.Float64()
-	mf, _ := mag.Float64()
+	total, magnitude := exactSum(nums)
+	sf, _ := total.Float64()
+	mf, _ := magnitude.Float64()
 	return Approx{V: sf, Tol: sumTolerance(len(nums), mf)}, nil
 }
 
