@@ -15,6 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -233,6 +234,10 @@ func (a *memAggregator) Step(v expr.Value) error {
 	}
 	return a.Aggregator.Step(v)
 }
+
+// SumErr passes on the error that the wrapped aggregator has after its last Step; see
+// [exactsum.Err].
+func (a *memAggregator) SumErr() error { return exactsum.Err(a.Aggregator) }
 
 // isBufferingAggregate reports whether fn retains every input value of a group.
 func isBufferingAggregate(fn string) bool {

@@ -212,6 +212,11 @@ func (a *CountStarAgg) Result() expr.Value { return expr.IntegerValue(a.n) }
 // produce an integer result; any float input causes the result to be a float.
 // Durations are added component by component.
 //
+// The running total of the integers must fit an int64 after each [SumAgg.Step] until the
+// first float comes, so the order of the values can decide whether a sum fails: MaxInt64, 1
+// and -5 fail in this order, and give a result with -5 before 1. The sum() of the Cypher
+// engine does not use this type and does not depend on the order.
+//
 // SumAgg is NOT safe for concurrent use.
 type SumAgg struct {
 	iSum   int64
@@ -237,9 +242,10 @@ func (a *SumAgg) Init() {
 
 // Step adds v to the running sum, skipping NULLs. Promotes to float on the
 // first FloatValue encountered. Returns [expr.EvalError] with an
-// ArithmeticOverflow message if an integer or duration accumulation would
-// overflow int64, and with an InvalidArgumentType message for a value that is
-// neither a number nor a duration or that mixes the two in the group.
+// ArithmeticOverflow message if the running total of integers or durations
+// would overflow int64 at this step, whatever the values after it are, and
+// with an InvalidArgumentType message for a value that is neither a number nor
+// a duration or that mixes the two in the group.
 func (a *SumAgg) Step(v expr.Value) error {
 	switch val := v.(type) {
 	case expr.IntegerValue:

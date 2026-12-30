@@ -72,7 +72,7 @@
 // returns ErrUnsupported instead of guessing, and the batteries skip the
 // statement: a type error in WHERE (a planner may evaluate a pushed conjunct
 // on rows no full match keeps), a type error a short-circuit can hide
-// (false AND x), an integer sum some order of accumulation overflows, a
+// (false AND x), a
 // comparison of nodes, relationships or maps by <. A statement whose writes
 // depend on row order fails with ErrOrderDependent. Results whose exact form
 // openCypher does not fix are expressed so that every correct answer matches:

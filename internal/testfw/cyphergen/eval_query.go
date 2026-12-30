@@ -1428,7 +1428,9 @@ func aggResult(a *aggItem, vals []any, rows int64) (any, error) {
 	case "min", "max":
 		return minMax(nonNull, a.name == "max")
 	case "sum":
-		return sum(nonNull)
+		// DISTINCT keeps one of 1 and 1.0: a float makes the sum a float also when it is
+		// the one dropped (rmp #4166).
+		return sum(nonNull, slices.ContainsFunc(vals, func(v any) bool { _, ok := v.(float64); return ok }))
 	case "avg":
 		return avg(nonNull)
 	}
@@ -1524,33 +1526,28 @@ func sumTolerance(n int, mag float64) float64 {
 	return float64(n+2) * u * mag
 }
 
-func sum(nums []any) (any, error) {
+// sum returns the sum of nums, the values that DISTINCT keeps: their exact total when float,
+// which reports whether a float was seen, is false, and an error when that total is no Int64.
+// The order of the values decides nothing but the rounding of a float (rmp #4166).
+func sum(nums []any, float bool) (any, error) {
 	if err := onlyNumbers(nums); err != nil {
 		return nil, err
 	}
 	if len(nums) == 0 {
 		return int64(0), nil
 	}
-	allInt := true
-	s, mag := new(big.Int), new(big.Int) // of the integers
-	for _, v := range nums {
-		i, isInt := v.(int64)
-		if !isInt {
-			allInt = false
-			continue
+	if !float {
+		s := new(big.Int)
+		for _, v := range nums {
+			i, ok := v.(int64)
+			if !ok {
+				return nil, fmt.Errorf("%w: a float in a sum without floats", ErrUnsupported)
+			}
+			s.Add(s, big.NewInt(i))
 		}
-		x := big.NewInt(i)
-		s.Add(s, x)
-		mag.Add(mag, new(big.Int).Abs(x))
-	}
-	// An intermediate int64 overflow fails GoGraph's SumAgg depending on
-	// the order of the inputs; the evaluator decides only sums no order
-	// can overflow. Integers that come before the first float are summed as
-	// integers too.
-	if !mag.IsInt64() {
-		return nil, fmt.Errorf("%w: integer sum may overflow depending on order", ErrUnsupported)
-	}
-	if allInt {
+		if !s.IsInt64() {
+			return nil, evalErrorf("ArithmeticError: the sum %v is no Int64", s)
+		}
 		return s.Int64(), nil
 	}
 	if f, ok := floatSpecial(nums); ok {

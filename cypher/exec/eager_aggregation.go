@@ -37,6 +37,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
@@ -336,6 +337,15 @@ func (op *EagerAggregation) consume() error {
 		entry := &groupEntry{keyVals: nil, aggs: aggs}
 		op.order = append(op.order, entry)
 	}
+	// A sum that overflows is known only now. Ask every group before the first row goes
+	// out: with a LIMIT above, the error would otherwise depend on the order of the groups.
+	for _, entry := range op.order {
+		for _, agg := range entry.aggs {
+			if err := exactsum.Err(agg); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -486,6 +496,14 @@ func (op *EagerAggregation) consumeChunk() error {
 			k.grow(1)
 		}
 		op.chunkKeyVals = append(op.chunkKeyVals, nil)
+	}
+	// As in [EagerAggregation.consume]: the errors that only the end of the input shows.
+	for _, k := range op.kernels {
+		if f, ok := k.(finishingKernel); ok {
+			if err := f.finish(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

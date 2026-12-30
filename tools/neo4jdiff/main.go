@@ -245,8 +245,8 @@ func runParent(ctx context.Context, f *flags, pw string, args []string, stdout i
 	if err := os.WriteFile(f.out, append(b, '\n'), 0o600); err != nil { //nolint:gosec // the operator names the report path on the command line
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "sequences=%d statements=%d agreements=%d bothErrors=%d timeouts=%d genAborts=%d divergences=%d elapsed=%s\n",
-		rep.Sequences, rep.Statements, rep.Agreements, rep.BothErrors, rep.Timeouts, rep.GenerationAborts,
+	_, err = fmt.Fprintf(stdout, "sequences=%d statements=%d agreements=%d bothErrors=%d sumOverflows=%d timeouts=%d genAborts=%d divergences=%d elapsed=%s\n",
+		rep.Sequences, rep.Statements, rep.Agreements, rep.BothErrors, rep.SumOverflows, rep.Timeouts, rep.GenerationAborts,
 		len(rep.Divergences), rep.Elapsed.Round(time.Millisecond))
 	return err
 }

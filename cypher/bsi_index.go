@@ -336,7 +336,9 @@ type bsiAggSource struct {
 //
 //   - a candidate holds a non-integer value and an aggregate other than a lone
 //     count would see it, or a range predicate could admit it;
-//   - a SUM whose partial sums could overflow int64 in some scan order;
+//   - a SUM whose partial sums could overflow int64 in some scan order. The row path
+//     adds without overflow at a step, so it gives the same total, or the overflow of
+//     the total (rmp #4166);
 //   - an AVG whose float64 partial sums could be inexact.
 func (s *bsiAggSource) Aggregate(ctx context.Context) (exec.Row, bool, error) {
 	if err := ctx.Err(); err != nil {

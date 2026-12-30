@@ -128,6 +128,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/stats"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memlimit"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -13559,6 +13560,13 @@ func (d *distinctAggregator) Step(v expr.Value) error {
 	h := expr.EquivalentHash(v)
 	for _, prev := range d.seen[h] {
 		if expr.Equivalent(prev, v) {
+			// 1 and 1.0 are one value. sum() is a Float when a float was seen, whichever
+			// of the two came first (rmp #4166).
+			if _, ok := v.(expr.FloatValue); ok {
+				if s, ok := d.inner.(*exactsum.Agg); ok {
+					s.SeeFloat()
+				}
+			}
 			return nil
 		}
 	}
@@ -13597,6 +13605,10 @@ func (d *distinctAggregator) Step(v expr.Value) error {
 }
 
 func (d *distinctAggregator) Result() expr.Value { return d.inner.Result() }
+
+// SumErr passes on the error that the inner aggregator has after its last Step; see
+// [exactsum.Err].
+func (d *distinctAggregator) SumErr() error { return exactsum.Err(d.inner) }
 
 // newAggregationEval returns a row-evaluator function suitable for an
 // EagerAggregation pre-projection slot. The evaluator's resolution order is:
@@ -13726,7 +13738,7 @@ func aggregateFactory(fn, argument string, secondArg expr.Value, maxItems int) (
 		}
 		return funcs.NewCountAgg(), nil
 	case "sum":
-		return funcs.NewSumAgg(), nil
+		return exactsum.New, nil
 	case "avg":
 		return funcs.NewAvgAgg(), nil
 	case "min":

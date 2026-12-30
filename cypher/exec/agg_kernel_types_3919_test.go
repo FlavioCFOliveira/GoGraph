@@ -1,10 +1,12 @@
 package exec_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/funcs"
+	"github.com/FlavioCFOliveira/GoGraph/internal/exactsum"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -20,17 +22,18 @@ func TestColumnarAgg_Types_3919(t *testing.T) {
 		{fv(0.5), nv()},
 		{day, nv()},
 		{iv(3), fv(0.5)},
+		{iv(math.MaxInt64), iv(math.MinInt64), iv(905), nv()},
 		{iv(3), day},
 		{fv(0.5), day},
 		{sv("a"), nv()},
 	}
-	for name, f := range map[string]funcs.AggregatorFactory{"sum": funcs.NewSumAgg(), "avg": funcs.NewAvgAgg()} {
+	for name, f := range map[string]funcs.AggregatorFactory{"sum": exactsum.New, "avg": funcs.NewAvgAgg()} {
 		failed, passed := 0, 0
 		for range 200 {
 			// Each group draws from its own pool; most groups hold one type.
 			groups := make([][]expr.Value, 1+rng.IntN(3))
 			for i := range groups {
-				groups[i] = pools[[]int{0, 0, 1, 2, 2, 2, 3, 4, 5, 6}[rng.IntN(10)]]
+				groups[i] = pools[[]int{0, 0, 1, 2, 2, 2, 3, 4, 5, 6, 7}[rng.IntN(11)]]
 			}
 			rows := make([][]expr.Value, 1+rng.IntN(2500))
 			for i := range rows {
