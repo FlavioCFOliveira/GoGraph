@@ -1,7 +1,7 @@
 # Engine profile of 30 December 2026
 
 Where GoGraph does work that its results do not need, found by a profile from a clean slate (rmp #4192, sprint 388, commit `57894eb7`).
-No code was changed. Earlier reports were not a starting point.
+No code was changed.
 
 **In short.** Four habits of the design cause most of the needless work, and many operations share them:
 
@@ -20,6 +20,9 @@ The percentages below show that the work is real. They are upper bounds from exp
   into `madvise`, while the times of the operations did not change.
 * For each cause the work was counted. Then it was taken out in an experimental build and compared with the base in turns, 5 or 6 pairs, each run in a new process.
   Exceptions are marked. Results were compared by row counts and digests. Hosts: x86-64 with 8, 6 and 4 threads, and arm64 with an NVMe disk.
+* **Independence.** The four investigations opened no earlier report, script or task of this kind; their tool calls were checked for that. The author of this page had
+  read the [earlier report](needless-work-2026-12-30.md) before the round. The workloads were written new, and every cause rests on counts and experiments of this round. One tool,
+  which sums CPU profiles, came from the earlier round.
 
 ## Critical and shared
 
