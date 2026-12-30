@@ -333,7 +333,7 @@ suite whose graph data must **not** be on the RAM drive. It proves that the page
 engine serves a store at least sixteen times its page cache while the process's
 memory stays within the store's budget plus a fixed overhead. A store on the RAM
 drive occupies the RAM the test must exceed, so the result would prove nothing.
-Its data therefore lives on the real disk `/Volumes/DataAUX`.
+Its data therefore lives on the real disk `/Volumes/BKUP`.
 
 * **Layer:** soak. `TestLargerThanRAM` calls `testlayers.RequireSoak`, so the
   short layer skips it.
@@ -341,11 +341,11 @@ Its data therefore lives on the real disk `/Volumes/DataAUX`.
   630 MiB of data files (about 19.5 times the 32 MiB serving cache), plus up to
   15 MiB of WAL, under `t.TempDir()`. The test removes it when it ends.
 * **Invocation:** `TMPDIR` and `GOTMPDIR` of the test process both point to a
-  real-disk directory, while the build artefacts stay on `/Volumes/DataAUX` as
+  real-disk directory, while the build artefacts stay on `/Volumes/BKUP` as
   usual. Run at most 8 workers (`GOMAXPROCS=8`) and one package at a time (`-p 1`):
 
   ```sh
-  D=/Volumes/DataAUX/<run>/data; mkdir -p "$D"
+  D=/Volumes/BKUP/<run>/data; mkdir -p "$D"
   SOAK_FULL=1 GOMAXPROCS=8 go test -p 1 -count=1 -timeout 15m \
     -exec "env TMPDIR=$D GOTMPDIR=$D" ./internal/largerthanram/...
   ```
@@ -1390,21 +1390,21 @@ drawn from a run on it. Such conclusions require a real disk.
   segments, snapshots, checkpoints, control and marker files) and the
   `t.TempDir()` / `os.MkdirTemp` directories created for them. The graph runs the
   real persistence path at RAM speed.
-* **`/Volumes/DataAUX` — everything else:** module cache, build cache, build
+* **`/Volumes/BKUP` — everything else:** module cache, build cache, build
   temporaries, test binaries (`go test -c` output), `internal/testbin` child
   binaries, profiles, traces, logs, benchmark and `benchstat` output, scratch
   scripts. Never the internal disk, never the RAM drive.
 
 Machine-wide settings (`go env -w`):
 
-* `GOCACHE=/Volumes/DataAUX/go/cache`
-* `GOMODCACHE=/Volumes/DataAUX/go/mod`
-* `GOTMPDIR=/Volumes/DataAUX/go/tmp`
-* `~/Library/Caches/gograph-testbin` links to `/Volumes/DataAUX/cache/gograph-testbin`.
+* `GOCACHE=/Volumes/BKUP/go/cache`
+* `GOMODCACHE=/Volumes/BKUP/go/mod`
+* `GOTMPDIR=/Volumes/BKUP/go/tmp`
+* `~/Library/Caches/gograph-testbin` links to `/Volumes/BKUP/cache/gograph-testbin`.
 * `~/.cache/gograph-campaign` (profiles and logs) links to
-  `/Volumes/DataAUX/cache/gograph-campaign`.
+  `/Volumes/BKUP/cache/gograph-campaign`.
 
-When `/Volumes/DataAUX` is not mounted, Go commands fail by design
+When `/Volumes/BKUP` is not mounted, Go commands fail by design
 (`failed to initialize build cache`). Mount the disk; never repoint these variables
 or links to the internal disk.
 
@@ -1440,7 +1440,7 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
   follows `GOTMPDIR` when it is set in the test process's environment, and `TMPDIR`
   otherwise (measured). The value set with `go env -w GOTMPDIR` is not exported to
   the test process. Therefore:
-  * `go`'s own environment keeps `GOTMPDIR` on `/Volumes/DataAUX`, so build
+  * `go`'s own environment keeps `GOTMPDIR` on `/Volumes/BKUP`, so build
     temporaries and test binaries stay there;
   * the test process gets the RAM drive for both variables through `-exec`:
 
@@ -1448,10 +1448,10 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
     go test -exec "env TMPDIR=<ram>/<sub> GOTMPDIR=<ram>/<sub>" ./pkg/...
     ```
 
-  * a binary built with `go test -c -o /Volumes/DataAUX/<path>` runs the same way,
+  * a binary built with `go test -c -o /Volumes/BKUP/<path>` runs the same way,
     with both variables on the RAM drive in its own environment only;
   * `internal/testbin` builds child binaries under
-    `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/DataAUX`), never under
+    `os.UserCacheDir()/gograph-testbin` (linked to `/Volumes/BKUP`), never under
     `TMPDIR` or `GOTMPDIR`.
 * **Clean up:** delete the subdirectory; eject the drive (`diskutil eject $dev`)
   only if this run created it.

@@ -34,7 +34,7 @@ testfw_seed || exit 2
 echo "gograph test seed=$GOGRAPH_TEST_SEED"
 ram="$(testfw_ram_dir)" || exit 2
 
-logdir="${TESTFW_LOG_DIR:-/Volumes/DataAUX/cache/gograph-campaign}"
+logdir="${TESTFW_LOG_DIR:-/Volumes/BKUP/cache/gograph-campaign}"
 mkdir -p "$logdir"
 log="$logdir/$name-${GOGRAPH_TEST_SEED%%:*}-$$.log"
 data="$ram/$name-$$"

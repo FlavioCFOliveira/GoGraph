@@ -54,7 +54,7 @@ const (
 	// refused), so no budget ceiling applies.
 	PropPageCache = "portalbase.pagecache"
 	// DefaultCache is PropCache's default.
-	DefaultCache = "/Volumes/DataAUX/datasets/portalbase/raw"
+	DefaultCache = "/Volumes/BKUP/datasets/portalbase/raw"
 )
 
 // Ingestion paths of PortalBaseIngest.

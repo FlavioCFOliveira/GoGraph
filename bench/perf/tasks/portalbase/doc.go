@@ -63,7 +63,7 @@
 // # Data never enters the repository
 //
 // The real files live in portalbase.cache (default
-// /Volumes/DataAUX/datasets/portalbase/raw); the synthetic sample and every
+// /Volumes/BKUP/datasets/portalbase/raw); the synthetic sample and every
 // store live under data.dir. Test fixtures are generated, never copied from
 // the real data.
 //

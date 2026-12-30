@@ -461,7 +461,7 @@ test-crashinject: ## Run crash-injection battery (requires gograph_crashinject b
 # them print one master seed first and need TESTFW_RAM, a directory on a mounted
 # RAM volume, for graph data; scripts/testfw-run.sh holds the mechanics.
 TESTFW_RAM     ?=
-TESTFW_LOG_DIR ?= /Volumes/DataAUX/cache/gograph-campaign
+TESTFW_LOG_DIR ?= /Volumes/BKUP/cache/gograph-campaign
 TESTFW_P       ?= 4
 export TESTFW_RAM TESTFW_LOG_DIR TESTFW_P
 

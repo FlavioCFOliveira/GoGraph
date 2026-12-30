@@ -31,7 +31,7 @@
 //     default os.UserCacheDir()/gograph-testfw-datasets.
 //   - The download caches stay where their loaders keep them:
 //     GOGRAPH_GRAPHALYTICS_DIR, GOGRAPH_SNAP_DIR (shapegen), and
-//     /Volumes/DataAUX/datasets/portalbase/raw for Portal BASE.
+//     /Volumes/BKUP/datasets/portalbase/raw for Portal BASE.
 //
 // # Caching
 //
