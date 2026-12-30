@@ -50,8 +50,9 @@ func removeAll(t *testing.T, paths ...string) {
 }
 
 // frameEnds returns the offsets in segment 1 of the store in dir at which a frame ends, and
-// whether that frame is a commit record.
-func frameEnds(t *testing.T, dir string) (ends []int64, commits []bool) {
+// whether that frame is a commit record, and whether a log that ends there is whole: behind a
+// commit record, or the id records that follow one.
+func frameEnds(t *testing.T, dir string) (ends []int64, commits, whole []bool) {
 	t.Helper()
 	log, err := wal.OpenLog(filepath.Join(dir, "wal"))
 	if err != nil {
@@ -61,12 +62,15 @@ func frameEnds(t *testing.T, dir string) (ends []int64, commits []bool) {
 	for f := range log.Frames() {
 		off += int64(wal.FrameSize(f))
 		ends = append(ends, off)
-		commits = append(commits, f.Payload[0] == txn.OpRecordV3 && txn.OpKind(f.Payload[1]) == txn.OpCommit)
+		commit := f.Payload[0] == txn.OpRecordV3 && txn.OpKind(f.Payload[1]) == txn.OpCommit
+		control := f.Payload[0] == wal.ControlRecordTag
+		commits = append(commits, commit)
+		whole = append(whole, commit || control && len(whole) > 0 && whole[len(whole)-1])
 	}
 	if fi, err := os.Stat(segPath(dir, 1)); err != nil || log.TailError() != nil || fi.Size() != off {
 		t.Fatalf("the fixture's log does not end with its last frame: %v, %v, %d", err, log.TailError(), off)
 	}
-	return ends, commits
+	return ends, commits, whole
 }
 
 func cut(t *testing.T, path string, size int64) {
@@ -312,7 +316,7 @@ func TestMigrateTornTail(t *testing.T) {
 			testfw.Begin(t)
 			dir := filepath.Join(t.TempDir(), "store")
 			m := writeLegacy(t, dir, withTail)
-			ends, commits := frameEnds(t, dir)
+			ends, commits, _ := frameEnds(t, dir)
 			last := len(commits) - 1
 			for !commits[last] { // a clean close writes an id record behind it
 				last--
@@ -420,13 +424,13 @@ func TestMigrateMissingFile(t *testing.T) {
 	t.Logf("%d files: refused without %d, whole without %d", refused+whole, refused, whole)
 }
 
-// TestMigrateCutLog cuts the log at places all over it. Only a cut right behind a commit
-// record cannot be seen: the log is then one that ended there.
+// TestMigrateCutLog cuts the log at places all over it. Only a cut right behind a commit record,
+// or behind the id records that follow it, cannot be seen: the log is then one that ended there.
 func TestMigrateCutLog(t *testing.T) {
 	env := testfw.Begin(t)
 	template := filepath.Join(t.TempDir(), "template")
 	writeLegacy(t, template, withTail)
-	ends, commits := frameEnds(t, template)
+	ends, _, whole := frameEnds(t, template)
 	m, err := snapshot.ReadManifestFile(filepath.Join(template, "snapshot", "manifest.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -434,7 +438,7 @@ func TestMigrateCutLog(t *testing.T) {
 	last := ends[len(ends)-1]
 	at := []int64{32, 33, last - 1}
 	for i := range ends[:len(ends)-1] {
-		if i%4 == 0 || commits[i] {
+		if i%4 == 0 || whole[i] {
 			at = append(at, ends[i])
 		}
 	}
@@ -450,9 +454,9 @@ func TestMigrateCutLog(t *testing.T) {
 			source := treeDigest(t, dir)
 			_, err := migrateDir(t.Context(), dir)
 			// Segment 1 begins at position 0, behind its header.
-			if i := slices.Index(ends, size); i >= 0 && commits[i] && size-32 >= int64(m.WALRedoPos) {
+			if i := slices.Index(ends, size); i >= 0 && whole[i] && size-32 >= int64(m.WALRedoPos) {
 				if err != nil {
-					t.Errorf("a log that ends with a commit record is refused: %v", err)
+					t.Errorf("a log that ended there is refused: %v", err)
 				}
 				return
 			}

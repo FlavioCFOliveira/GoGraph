@@ -19,7 +19,7 @@ import (
 )
 
 // publish.go: how the migrated store gets the name of the old one, and what a later run does
-// with an interrupted publication (rmp #4081, #4093). The states are in doc.go.
+// with an interrupted publication (rmp #4081, #4093, #4162). The states are in doc.go.
 
 // The marks in the staging store, directories without content. One rename leads from each to
 // the next. When there are several, the last of this list counts: a run that renews them makes
@@ -323,7 +323,7 @@ func (p *publisher) resume(dir string, lock func(dir string) (release func() err
 	case actBoth:
 		err = p.publish(dir)
 	case actLast:
-		err = p.last(dir)
+		err = p.goOn(dir)
 	default:
 		err = p.renew(dir)
 	}
@@ -390,7 +390,8 @@ func (p *publisher) complete(dir string) error {
 
 // renewMarks makes the marks of a complete staging store anew and durable. The run that made them
 // may have ended in the fsync, which may then have lost them: a power failure would bring
-// markBuilding back, on a store in use by then. At every moment a mark says that the store is complete.
+// markBuilding back, on a store in use by then. The new mark is there before the old ones are
+// removed, on the disk too: without any mark nobody knows what the store is (rmp #4162).
 func (p *publisher) renewMarks(staging string) error {
 	s, err := p.look(staging)
 	if err != nil {
@@ -401,18 +402,6 @@ func (p *publisher) renewMarks(staging string) error {
 		markComplete + s.of: markComplete2 + s.of, markComplete2 + s.of: markComplete + s.of,
 		markPublished + s.of: markPublished2 + s.of, markPublished2 + s.of: markPublished + s.of,
 	}[s.mark]
-	for _, m := range marks {
-		name := m.name
-		if m.stage != stageBuilding {
-			name += s.of
-		}
-		// A stronger mark must not be there, not even for a moment.
-		if path := filepath.Join(staging, name); name != s.mark && name != next && m.stage <= s.stage {
-			if err := errors.Join(p.fsys.MkdirAll(path), p.fsys.Remove(path)); err != nil {
-				return fmt.Errorf("migrate: renew the marks of the migrated store: %w", err)
-			}
-		}
-	}
 	// One that a run left which ended here is in the way of the rename on some systems.
 	if err := p.dirs.RemoveAll(filepath.Join(staging, next)); err != nil {
 		return fmt.Errorf("migrate: renew the marks of the migrated store: %w", err)
@@ -420,31 +409,76 @@ func (p *publisher) renewMarks(staging string) error {
 	if err := p.fsys.Rename(filepath.Join(staging, s.mark), filepath.Join(staging, next)); err != nil {
 		return fmt.Errorf("migrate: renew the marks of the migrated store: %w", err)
 	}
+	for _, m := range marks {
+		name := m.name
+		if m.stage != stageBuilding {
+			name += s.of
+		}
+		// Made and removed, because the disk can have one that no listing shows. A stronger mark must
+		// not be there, not even for a moment.
+		if path := filepath.Join(staging, name); name != s.mark && name != next && m.stage <= s.stage {
+			if err := errors.Join(p.fsys.MkdirAll(path), p.fsys.Remove(path)); err != nil {
+				return fmt.Errorf("migrate: renew the marks of the migrated store: %w", err)
+			}
+		}
+	}
 	if err := p.fsys.SyncDir(staging); err != nil {
 		return fmt.Errorf("migrate: renew the marks of the migrated store (run the migration again): %w", err)
 	}
 	return nil
 }
 
-// publish gives the complete staging store the name dir, and the original that of the backup.
+// publish gives the original in dir the name of the backup, and the complete staging store the name
+// dir. The first is durable before the second is begun: until then the name dir can be the only one
+// that the original has on the disk, whatever a listing shows, and whoever puts something else
+// there loses the original in a power failure (rmp #4162).
 func (p *publisher) publish(dir string) error {
 	if err := p.fsys.Rename(dir, dir+BackupSuffix); err != nil {
 		return fmt.Errorf("migrate: rename the source to the backup: %w", err)
 	}
 	crashpoint.Breakpoint(CrashpointRenamed)
+	if err := p.fsys.SyncDir(filepath.Dir(dir)); err != nil {
+		return fmt.Errorf("migrate: the name of the backup may not be on the disk (run the migration again to complete it): %w", err)
+	}
 	return p.last(dir)
 }
 
-// last does the second rename, and what follows it.
-func (p *publisher) last(dir string) error {
-	d, err := p.look(dir)
+// goOn completes a publication that ended between its renames. While the store has never had the
+// name dir (stageComplete), nobody knows whether the name of the backup is on the disk. So the
+// original gets its name back, which writes that one anew, and both renames follow.
+func (p *publisher) goOn(dir string) error {
+	s, err := p.look(dir + StagingSuffix)
 	if err != nil {
 		return err
 	}
-	if d.stage == stageEmpty {
-		if err := p.fsys.Remove(dir); err != nil { // it fails when somebody has put something in
-			return fmt.Errorf("migrate: remove the empty directory: %w", err)
-		}
+	if s.stage != stageComplete {
+		return p.last(dir)
+	}
+	if err := p.removeEmpty(dir); err != nil {
+		return err
+	}
+	if err := p.fsys.Rename(dir+BackupSuffix, dir); err != nil {
+		return fmt.Errorf("migrate: rename the backup (run the migration again to complete it): %w", err)
+	}
+	return p.publish(dir)
+}
+
+// removeEmpty removes dir when it is an empty directory.
+func (p *publisher) removeEmpty(dir string) error {
+	d, err := p.look(dir)
+	if err != nil || d.stage != stageEmpty {
+		return err
+	}
+	if err := p.fsys.Remove(dir); err != nil { // it fails when somebody has put something in
+		return fmt.Errorf("migrate: remove the empty directory: %w", err)
+	}
+	return nil
+}
+
+// last does the second rename, and what follows it. The name of the backup is durable.
+func (p *publisher) last(dir string) error {
+	if err := p.removeEmpty(dir); err != nil {
+		return err
 	}
 	if err := p.fsys.Rename(dir+StagingSuffix, dir); err != nil {
 		return fmt.Errorf("migrate: rename the staging store into place (run the migration again to complete it): %w", err)
@@ -453,11 +487,12 @@ func (p *publisher) last(dir string) error {
 	// name that a power failure can take away. When this fsync fails, or the process ends in it, the
 	// mark stays, and the next run makes the names anew: another fsync alone could write nothing.
 	if err := p.fsys.SyncDir(filepath.Dir(dir)); err != nil {
-		return fmt.Errorf("migrate: the names of the store and its backup may not be on the disk (run the migration again, before anything opens the store): %w", err)
+		return fmt.Errorf("migrate: the name of the store may not be on the disk (run the migration again, before anything opens the store): %w", err)
 	}
 	// Not synced: a mark that comes back after a power failure costs one more run, no data. The one
 	// that counts goes last.
-	if d, err = p.look(dir); err == nil && d.mark != "" {
+	d, err := p.look(dir)
+	if err == nil && d.mark != "" {
 		err = p.removeMarks(dir, d.mark)
 	}
 	if err != nil {
@@ -482,12 +517,12 @@ func (p *publisher) removeMarks(dir, last string) error {
 	return p.fsys.Remove(filepath.Join(dir, last))
 }
 
-// renew makes the names of the store, of its backup and of the staging directory anew, by the
-// renames of a publication backwards and forwards, and then durable. The mark says first that the
-// store was published, so a run that finds it under the staging name puts it back, also when the
-// backup has been deleted.
+// renew makes the names of the store and of the staging directory anew, by renaming the store away
+// and back, and then durable. It does not touch the backup: its name was durable before the store
+// got the name dir (publish). The mark says first that the store was published, so a run that finds
+// it under the staging name puts it back, also when the backup has been deleted.
 func (p *publisher) renew(dir string) error {
-	staging, backup := dir+StagingSuffix, dir+BackupSuffix
+	staging := dir + StagingSuffix
 	if err := p.discard(staging); err != nil {
 		return err
 	}
@@ -500,26 +535,8 @@ func (p *publisher) renew(dir string) error {
 			return fmt.Errorf("migrate: mark the store as published: %w", err)
 		}
 	}
-	b, err := p.look(backup)
-	if err != nil {
-		return err
-	}
-	same := false
-	if b.stage == stageOther {
-		of, err := p.print(backup)
-		if err != nil {
-			return err
-		}
-		same = of == d.of
-	}
 	if err := p.fsys.Rename(dir, staging); err != nil {
 		return fmt.Errorf("migrate: rename the store: %w", err)
 	}
-	if !same { // no backup, or not the one of this migration: its name is not ours
-		return p.last(dir)
-	}
-	if err := p.fsys.Rename(backup, dir); err != nil {
-		return fmt.Errorf("migrate: rename the backup (run the migration again to complete it): %w", err)
-	}
-	return p.publish(dir)
+	return p.last(dir)
 }

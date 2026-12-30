@@ -32,19 +32,24 @@
 // (backup). An empty directory in the staging store marks it: building until the end of the old
 // log is in it; then complete, with a print of the original (names, sizes and times of its files),
 // durable before the first rename; then published, when a rerun has found it at <dir> and makes the
-// names anew. The mark goes away after the fsync that makes the names of the store and the backup
-// durable.
+// names anew. The mark goes away after the fsync that makes the name of the store durable.
+//
+// The name of the backup is durable before the store gets the name <dir>. So the original never
+// loses the only name that it has on the disk, and a run that finds the store at <dir> need not
+// touch the backup (rmp #4162).
 //
 //	<dir>              staging    backup     state, and what a run does
 //	old store          -          -          nothing begun: migrates
 //	old store          building   -          interrupted: discards the staging store, migrates
 //	old store          complete   -          interrupted before the renames: does both, when the
 //	                                         print is that of <dir>
-//	absent or empty    complete   old store  interrupted between them: does the second, when the
+//	absent or empty    complete   old store  interrupted between them, and the name of the backup
+//	                                         may not be durable: gives the original its name back
+//	                                         and does both, when the print is that of the backup
+//	absent or empty    published  old store  a rerun was interrupted: does the second, when the
 //	                                         print is that of the backup
-//	absent or empty    published  old store  a rerun was interrupted: the same
 //	absent or empty    published  -          the same, and the backup had been deleted: the second
-//	marked store       -          old store  the names may not be durable: makes them anew, when the
+//	marked store       -          old store  the name may not be durable: makes it anew, when the
 //	                                         print is that of the backup
 //	marked store       -          -          the same, and the backup has been deleted
 //	store, no mark     -          any        done: ErrAlreadyMigrated
