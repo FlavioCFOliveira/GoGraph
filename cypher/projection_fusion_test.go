@@ -921,16 +921,16 @@ func TestNewProjRowBinderDeclinesBelowTwoItems(t *testing.T) {
 	itemA := fusableProjItem{idx: 0, use: map[string]*nodeScalarUse{"r": fusionUse([]string{"a"}, nil)}}
 	itemB := fusableProjItem{idx: 1, use: map[string]*nodeScalarUse{"r": fusionUse([]string{"b"}, nil)}}
 
-	if b, fns := newProjRowBinder(nil, []fusableProjItem{itemA}, rs, nil, nil, nil, nil); b != nil || fns != nil {
-		t.Fatalf("a single-item body was fused (binder=%v, fns=%d)", b != nil, len(fns))
+	if b := newProjRowBinder(nil, []fusableProjItem{itemA}, rs, nil, nil, nil, nil); b != nil {
+		t.Fatalf("a single-item body was fused (%d items)", len(b.items))
 	}
-	if b, fns := newProjRowBinder(nil, nil, rs, nil, nil, nil, nil); b != nil || fns != nil {
-		t.Fatalf("an empty body was fused (binder=%v, fns=%d)", b != nil, len(fns))
+	if b := newProjRowBinder(nil, nil, rs, nil, nil, nil, nil); b != nil {
+		t.Fatalf("an empty body was fused (%d items)", len(b.items))
 	}
-	b, fns := newProjRowBinder(nil, []fusableProjItem{itemA, itemB}, rs, nil, nil, nil, nil)
-	if b == nil || len(fns) != 2 {
-		t.Fatalf("two mergeable items were NOT fused (binder=%v, fns=%d): the decline above would "+
-			"then prove nothing, because nothing fuses", b != nil, len(fns))
+	b := newProjRowBinder(nil, []fusableProjItem{itemA, itemB}, rs, nil, nil, nil, nil)
+	if b == nil || len(b.items) != 2 {
+		t.Fatalf("two mergeable items were NOT fused (binder=%v): the decline above would "+
+			"then prove nothing, because nothing fuses", b != nil)
 	}
 }
 

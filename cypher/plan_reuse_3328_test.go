@@ -279,8 +279,8 @@ func TestProjRowBinder_ReusesFusedProgramAcrossExecutions(t *testing.T) {
 	build := func() *bindProgram {
 		t.Helper()
 		items := []fusableProjItem{{idx: 0, use: useA}, {idx: 1, use: useB}}
-		b, fns := newProjRowBinder(site, items, rs, nil, nil, nil, bopts)
-		if b == nil || len(fns) != 2 {
+		b := newProjRowBinder(site, items, rs, nil, nil, nil, bopts)
+		if b == nil || len(b.items) != 2 {
 			t.Fatal("two mergeable items were not fused")
 		}
 		bopts.flushBindPlans()
@@ -297,7 +297,7 @@ func TestProjRowBinder_ReusesFusedProgramAcrossExecutions(t *testing.T) {
 	// Different analyses at the same site must not be served the stored union.
 	useC := map[string]*nodeScalarUse{"r": fusionUse([]string{"c"}, nil)}
 	items := []fusableProjItem{{idx: 0, use: useA}, {idx: 1, use: useC}}
-	b, _ := newProjRowBinder(site, items, rs, nil, nil, nil, bopts)
+	b := newProjRowBinder(site, items, rs, nil, nil, nil, bopts)
 	if b == nil {
 		t.Fatal("two mergeable items were not fused")
 	}

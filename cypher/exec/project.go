@@ -73,6 +73,13 @@ type RowBinder interface {
 	ReleaseRow()
 }
 
+// itemEvaluator is what a [RowBinder] implements to evaluate the items of its projection
+// that have no [ProjectionItem.Eval]: i is the position of the item. One value then stands
+// for the closures that a build would make for each item at each execution (rmp #4191).
+type itemEvaluator interface {
+	EvalItem(i int, row Row) (expr.Value, error)
+}
+
 // ProjectionItem describes a single column in a projection.  Eval is evaluated
 // against the input row; Alias names the resulting output column.
 type ProjectionItem struct {
@@ -96,6 +103,8 @@ type Project struct {
 	// for the whole item list. nil leaves every item on its own per-item context.
 	// See [RowBinder] and [Project.WithRowBinder].
 	rowBinder RowBinder
+	// itemEval is rowBinder when it evaluates items too, nil otherwise.
+	itemEval itemEvaluator
 
 	reads ReadReleaser // nil for none; see [Project.WithReads]
 
@@ -137,6 +146,7 @@ func (op *Project) WithRowByteBudget(maxRowBytes int64, estimateValue func(expr.
 // Returns op for chaining; call before Init.
 func (op *Project) WithRowBinder(b RowBinder) *Project {
 	op.rowBinder = b
+	op.itemEval, _ = b.(itemEvaluator)
 	return op
 }
 
@@ -222,7 +232,12 @@ func (op *Project) Next(out *Row) (bool, error) {
 
 	var rowBytes int64
 	for i, item := range op.items {
-		v, err := item.Eval(op.inputRow)
+		var v expr.Value
+		if item.Eval != nil {
+			v, err = item.Eval(op.inputRow)
+		} else {
+			v, err = op.itemEval.EvalItem(i, op.inputRow)
+		}
 		if err != nil {
 			op.releaseRow()
 			return false, fmt.Errorf("exec: Project item %q eval: %w", item.Alias, err)

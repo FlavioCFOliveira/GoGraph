@@ -209,6 +209,10 @@ type messageReader struct {
 	// clear reports that no read deadline is set on conn. It is false until the first
 	// message, because the handshake set one.
 	clear bool
+	// interrupted, when set, reports that nobody waits for a message any more. It is
+	// asked after each deadline that is set, which may have replaced the one that was to
+	// end the read.
+	interrupted func() bool
 	// skipping reports that the rest of a message over the limit is being read,
 	// which cr knows nothing of.
 	skipping bool
@@ -243,14 +247,41 @@ func (r *messageReader) startMessage(connTimeout time.Duration) error {
 		return nil
 	}
 	r.clear = r.limit.IsZero()
-	return r.conn.SetReadDeadline(r.limit)
+	return r.setDeadline(r.limit)
+}
+
+// errInterrupted ends a read that the end of the server interrupted.
+var errInterrupted = errors.New("bolt: the read was interrupted by the end of the server")
+
+func (r *messageReader) setDeadline(t time.Time) error {
+	if err := r.conn.SetReadDeadline(t); err != nil {
+		return err
+	}
+	if r.interrupted != nil && r.interrupted() {
+		return errInterrupted
+	}
+	return nil
+}
+
+// await waits until in, the buffer cr reads through, holds a whole message, for at most d.
+func (r *messageReader) await(in *bufio.Reader, d time.Duration) bool {
+	r.clear = false
+	if r.conn.SetReadDeadline(time.Now().Add(d)) != nil {
+		return false
+	}
+	for !messageBuffered(in) {
+		if _, err := in.Peek(in.Buffered() + 1); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // Read implements [io.Reader].
 func (r *messageReader) Read(p []byte) (int, error) {
 	if r.stall > 0 && (r.skipping || r.cr.InMessage()) {
 		r.clear = false
-		if err := r.conn.SetReadDeadline(earlier(r.limit, readDeadlineAt(r.stall))); err != nil {
+		if err := r.setDeadline(earlier(r.limit, readDeadlineAt(r.stall))); err != nil {
 			return 0, err
 		}
 	}
@@ -260,6 +291,8 @@ func (r *messageReader) Read(p []byte) (int, error) {
 // closeReasonOf classifies the error that ended reading.
 func (r *messageReader) closeReasonOf(err error) closeReason {
 	switch {
+	case r.interrupted != nil && r.interrupted():
+		return closeShutdown
 	case errors.Is(err, io.EOF):
 		return closeClient
 	case isDeadline(err):

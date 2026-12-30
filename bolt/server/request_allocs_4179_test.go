@@ -30,13 +30,11 @@ func TestRequestAllocations_4179(t *testing.T) {
 	eng := newTestEngine(t)
 	s := newSession(eng, NoAuthHandler{}, "")
 	s.setBoltVersion(proto.Version{Major: 5, Minor: 8})
-	cw := proto.NewChunkedWriter(io.Discard)
-	cw.SetAutoFlush(false)
-	rb, dec := newRespBuf(), newReqDecoder()
+	rb, dec := newRespBuf(io.Discard), newReqDecoder()
 	var records [][]packstream.Value
 	s.setRecordSink(func(rec *proto.Record) error {
 		records = append(records[:0], append([]packstream.Value(nil), rec.Data...))
-		return sendResponse(cw, rb, rec)
+		return sendResponse(rb, rec)
 	})
 	defer s.Close()
 	raw := func(m any) []byte {
@@ -66,7 +64,7 @@ func TestRequestAllocations_4179(t *testing.T) {
 				t.Fatalf("%T answered with %#v", msg, m)
 			}
 			last = success
-			if err := sendResponse(cw, rb, m); err != nil {
+			if err := sendResponse(rb, m); err != nil {
 				t.Fatal(err)
 			}
 		}

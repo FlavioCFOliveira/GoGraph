@@ -178,7 +178,7 @@ type fusableProjItem struct {
 	// built on fresh slots ([rowBindPlan.fresh]).
 	fresh bool
 	// plan is the item's own bind plan, the one its unfused closure reads. The
-	// fused closure's unbracketed fallback reads the same plan rather than making
+	// fused item's unbracketed fallback reads the same plan rather than making
 	// a second one from the same inputs, which cost an allocation and a fresh
 	// resolution per item per execution (rmp #3329).
 	plan *rowBindPlan
@@ -229,17 +229,64 @@ type projRowBinder struct {
 	// owned and fresh are the OR of the fused items' flags (rmp #3326): an owned
 	// item forbids the lazy arena, a fresh one the pooled slots.
 	owned, fresh bool
-	// fnsBuf backs the item closures [newProjRowBinder] returns for a body of at
-	// most [projFusedFnsInline] items, so the slice costs no allocation of its own
-	// (rmp #3345). Written only by newProjRowBinder.
-	fnsBuf [projFusedFnsInline]func(exec.Row) (expr.Value, error)
-	// exprs holds each fused item's direct reference to its expression bound
-	// to bp's slots, nil until the item's first bracketed row (rmp #3352): the
-	// items share bp, so bp's single site reference serves one of them, and
-	// each item resolves its own once instead of scanning bp's program per row.
-	// Backed by exprsBuf for a body of at most [projFusedFnsInline] items.
-	exprs    []ast.Expression
-	exprsBuf [projFusedFnsInline]ast.Expression
+	// bopts, params and reg are the execution the items are evaluated for.
+	bopts  *buildOpts
+	params map[string]expr.Value
+	reg    expr.FunctionRegistry
+	// items holds what one fused item adds to them, in the order of the body. It is
+	// backed by itemsBuf for a body of at most [projFusedItemsInline] items. The
+	// projection asks the binder for item i ([projRowBinder.EvalItem]) in place of a
+	// closure of its own for each item and execution (rmp #4191).
+	items    []fusedItem
+	itemsBuf [projFusedItemsInline]fusedItem
+}
+
+// fusedItem is one general-path item of a fused projection body.
+type fusedItem struct {
+	expr ast.Expression
+	// bound is the item's direct reference to expr bound to the slots of the shared
+	// plan, nil until the item's first bracketed row (rmp #3352): the items share the
+	// plan, so its single site reference serves one of them, and each item resolves
+	// its own once instead of scanning the plan's program per row.
+	bound ast.Expression
+	// plan is the item's OWN plan, for a row that no driver bracketed: it carries the
+	// item's own analysis, not the fusion union (rmp #3329).
+	plan  *rowBindPlan
+	idx   int // in the projection
+	owned bool
+}
+
+// EvalItem evaluates the item at position i of the projection for row. The projection
+// operators call it for an item without an evaluator of its own.
+func (b *projRowBinder) EvalItem(i int, row exec.Row) (expr.Value, error) {
+	// The items are in the order of the projection, so item i is at i or, behind items
+	// that are not fused, before it.
+	pos := min(i, len(b.items)-1)
+	for b.items[pos].idx != i {
+		pos--
+	}
+	return b.evalAt(pos, row)
+}
+
+// evalAt evaluates the fused item at pos for row.
+func (b *projRowBinder) evalAt(pos int, row exec.Row) (expr.Value, error) {
+	it := &b.items[pos]
+	if b.bound {
+		ctx := b.contextFor(row)
+		if it.bound == nil {
+			it.bound = b.bp.boundExpr(it.expr)
+		}
+		return evalRow(b.bopts, it.bound, ctx, b.params, b.reg)
+	}
+	// No bound context: a driver did not bracket this row. Correct, and
+	// counted, because the correctness is exactly what would hide the lost
+	// optimisation. See [projFusedItemUnboundCount].
+	projFusedItemUnboundCount.Add(1)
+	countProjRowCtxBuild()
+	if it.owned {
+		return evalRowPooledOwned(it.expr, row, it.plan, b.params, b.reg)
+	}
+	return evalRowPooled(it.expr, row, it.plan, b.params, b.reg)
 }
 
 // BindRow opens the shared-context window for row. The context itself is built by
@@ -444,9 +491,8 @@ func fusionPreservesEveryItem(union map[string]*nodeScalarUse, items []fusablePr
 }
 
 // newProjRowBinder decides whether the general-path items of one projection body
-// can share a context and, when they can, returns the binder and the replacement
-// eval closures to install. It returns (nil, nil) to leave the body exactly as the
-// single pass built it.
+// can share a context and, when they can, returns the binder that evaluates them. It
+// returns nil to leave the body exactly as the single pass built it.
 //
 // rs is the shared schema snapshot the per-item closures were built against; every
 // general-path item in one body resolves against the same input layout, because
@@ -459,13 +505,13 @@ func newProjRowBinder(
 	params map[string]expr.Value,
 	reg expr.FunctionRegistry,
 	bopts *buildOpts,
-) (*projRowBinder, []func(exec.Row) (expr.Value, error)) {
+) *projRowBinder {
 	if len(items) < projFusionMinItems || projFusionDisabled.Load() {
-		return nil, nil
+		return nil
 	}
 	union, ok := bopts.fusionUnion(siteKey, items)
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	// Keyed, so an execution of a cached plan reuses the binding program an
 	// earlier one resolved (rmp #3329). The key is distinct from every item's own
@@ -474,57 +520,28 @@ func newProjRowBinder(
 	if siteKey != nil {
 		bindKey = projFusionKey{site: siteKey}
 	}
-	b := &projRowBinder{bp: newKeyedRowBindPlan(bindKey, rs, bopts, g, union)}
+	b := &projRowBinder{bp: newKeyedRowBindPlan(bindKey, rs, bopts, g, union), bopts: bopts, params: params, reg: reg}
+	b.items = b.itemsBuf[:0]
+	if len(items) > len(b.itemsBuf) {
+		b.items = make([]fusedItem, 0, len(items))
+	}
 	for i := range items {
-		b.owned = b.owned || items[i].owned
-		b.fresh = b.fresh || items[i].fresh
-	}
-	var fns []func(exec.Row) (expr.Value, error)
-	if len(items) <= len(b.fnsBuf) {
-		fns = b.fnsBuf[:len(items)]
-		b.exprs = b.exprsBuf[:len(items)]
-	} else {
-		fns = make([]func(exec.Row) (expr.Value, error), len(items))
-		b.exprs = make([]ast.Expression, len(items))
-	}
-	for i, it := range items {
-		capturedExpr := it.expr
-		// The item's OWN plan, for the unbracketed fallback below: it carries the
-		// item's own analysis, not the fusion union, exactly as the fallback used
-		// to pass items[i].use to evalRowPooled. It is the plan the item's unfused
-		// closure was built with — the same schema snapshot, analysis and freshness
-		// — so it is shared rather than made again (rmp #3329).
-		itemPlan := it.plan
-		if itemPlan == nil {
+		it := &items[i]
+		b.owned = b.owned || it.owned
+		b.fresh = b.fresh || it.fresh
+		// The plan of the item is the one it was given in the pass, with the same
+		// schema snapshot, analysis and freshness (rmp #3329).
+		plan := it.plan
+		if plan == nil {
 			if it.fresh {
-				itemPlan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
+				plan = newRefsRowBindPlan(nil, rs, bopts, g, it.use)
 			} else {
-				itemPlan = newRowBindPlan(rs, bopts, g, it.use)
+				plan = newRowBindPlan(rs, bopts, g, it.use)
 			}
 		}
-		owned := it.owned
-		fns[i] = func(row exec.Row) (expr.Value, error) {
-			if b.bound {
-				ctx := b.contextFor(row)
-				e := b.exprs[i]
-				if e == nil {
-					e = b.bp.boundExpr(capturedExpr)
-					b.exprs[i] = e
-				}
-				return evalRow(bopts, e, ctx, params, reg)
-			}
-			// No bound context: a driver did not bracket this row. Correct, and
-			// counted, because the correctness is exactly what would hide the lost
-			// optimisation. See [projFusedItemUnboundCount].
-			projFusedItemUnboundCount.Add(1)
-			countProjRowCtxBuild()
-			if owned {
-				return evalRowPooledOwned(capturedExpr, row, itemPlan, params, reg)
-			}
-			return evalRowPooled(capturedExpr, row, itemPlan, params, reg)
-		}
+		b.items = append(b.items, fusedItem{expr: it.expr, plan: plan, idx: it.idx, owned: it.owned})
 	}
-	return b, fns
+	return b
 }
 
 // projFusionKey names a projection body's fused bind plan in the plan-cache
@@ -648,8 +665,6 @@ func sameMap[V any](a, b map[string]V) bool {
 // collects for the fusion decision without allocating (rmp #3338).
 const projFusableInline = 8
 
-// projFusedFnsInline is the number of fused item closures a [projRowBinder]
-// holds without a slice allocation of their own (rmp #3345). Six keeps the
-// binder in the 128-byte size class: a body of six items costs exactly the bytes
-// the separate slice cost, in one allocation fewer.
-const projFusedFnsInline = 6
+// projFusedItemsInline is the number of fused items a [projRowBinder] holds without an
+// allocation of their own (rmp #3345).
+const projFusedItemsInline = 6

@@ -26,12 +26,12 @@ func TestSendResponse_UnencodableLeavesTheWireClean(t *testing.T) {
 		"success, too deep":        &proto.Success{Metadata: map[string]packstream.Value{"plan": deep}},
 	} {
 		var wire bytes.Buffer
-		cw, rb := proto.NewChunkedWriter(&wire), newRespBuf()
+		rb := newRespBuf(&wire)
 		var enc *encodeError
-		if err := sendResponse(cw, rb, msg); !errors.As(err, &enc) {
+		if err := sendResponse(rb, msg); !errors.As(err, &enc) {
 			t.Errorf("%s: %v, want an encodeError", name, err)
 		}
-		if err := sendResponse(cw, rb, &proto.Success{}); err != nil {
+		if err := errors.Join(sendResponse(rb, &proto.Success{}), rb.flush()); err != nil {
 			t.Fatal(err)
 		}
 		raw, err := proto.NewChunkedReader(&wire).ReadMessage()

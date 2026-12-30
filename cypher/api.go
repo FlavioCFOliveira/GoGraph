@@ -17166,11 +17166,9 @@ func buildIRProjection(
 	// general-path items, and whenever the shared materialisation level would
 	// demote any single item; see projection_fusion.go.
 	var projBinder exec.RowBinder
-	if binder, fns := newProjRowBinder(layoutKey, fusable, generalSnap, g, params, reg, bopts); binder != nil {
-		for k := range fusable {
-			projItems[fusable[k].idx].Eval = fns[k]
-		}
-		projBinder = binder
+	fused := newProjRowBinder(layoutKey, fusable, generalSnap, g, params, reg, bopts)
+	if fused != nil {
+		projBinder = fused // the operator asks it for the items, which have no Eval
 	} else {
 		for k := range fusable {
 			projItems[fusable[k].idx].Eval = unfusedProjEval(&fusable[k], params, reg)
@@ -17188,7 +17186,7 @@ func buildIRProjection(
 	// ([applyProjectionRowBudget], #1852, which only guards the range()-style
 	// multi-column function-call blow-up that this property-access-only path never
 	// takes) — a configured budget does not disable this path.
-	if columnarProj, ok, cErr := tryBuildColumnarProjection(items, projItems, child, inputSchema, g, bopts); cErr != nil {
+	if columnarProj, ok, cErr := tryBuildColumnarProjection(items, projItems, fused, child, inputSchema, g, bopts); cErr != nil {
 		return nil, cErr
 	} else if ok {
 		return attachProjRowBinder(columnarProj, projBinder), nil
@@ -17973,11 +17971,13 @@ func tryBuildColumnarAggSource(
 }
 
 // projItems are the already-built row-at-a-time items; each item's Eval is reused
-// as the columnar filler's byte-identical fallback. inputSchema is the pre-loop
+// as the columnar filler's byte-identical fallback, and fused for an item without one.
+// inputSchema is the pre-loop
 // input-column layout the fillers resolve receiver variables against.
 func tryBuildColumnarProjection(
 	items []ir.ProjectionItem,
 	projItems []exec.ProjectionItem,
+	fused *projRowBinder,
 	child exec.Operator,
 	inputSchema map[string]int,
 	g *lpg.ReadView[string, float64],
@@ -17992,7 +17992,7 @@ func tryBuildColumnarProjection(
 		if !ok {
 			return nil, false, nil
 		}
-		set[i] = scalarPropFillItem{g: g, reads: nodeReadsOf(bopts, g), fallback: projItems[i].Eval, propName: propName, nodeCol: nodeCol}
+		set[i] = scalarPropFillItem{g: g, reads: nodeReadsOf(bopts, g), eval: projItems[i].Eval, fused: fused, propName: propName, nodeCol: nodeCol}
 	}
 	cp, err := exec.NewColumnarProject(child, projItems, set.rowFillers())
 	if err != nil {
@@ -18056,7 +18056,7 @@ func tryBuildColumnarScalarPassthrough(
 	fillers := make([]exec.ColumnFiller, len(items))
 	for i := range items {
 		srcCol, ok := scalarPassthroughItem(items[i], inputSchema, bopts)
-		if !ok {
+		if !ok || projItems[i].Eval == nil {
 			return nil, false, nil
 		}
 		srcCols[i] = srcCol
@@ -18527,10 +18527,19 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 // [buildScalarPropertyFiller] closure used to capture.
 type scalarPropFillItem struct {
 	g        *lpg.ReadView[string, float64]
-	reads    *nodeReads // of the build; nil for none
-	fallback func(exec.Row) (expr.Value, error)
+	reads    *nodeReads                         // of the build; nil for none
+	eval     func(exec.Row) (expr.Value, error) // of the item; nil when fused has it
+	fused    *projRowBinder
 	propName string
 	nodeCol  int
+}
+
+// fallback evaluates the item, which is at position i of the projection, row-at-a-time.
+func (it *scalarPropFillItem) fallback(i int, row exec.Row) (expr.Value, error) {
+	if it.eval != nil {
+		return it.eval(row)
+	}
+	return it.fused.EvalItem(i, row)
 }
 
 // scalarPropFills is the columnar fillers of one [tryBuildColumnarProjection] as
@@ -18592,7 +18601,7 @@ func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
 		}
 	}
 	// Not a resolvable bare NodeID: use the row-at-a-time eval (byte-identical).
-	v, err := it.fallback(row)
+	v, err := it.fallback(col, row)
 	if err != nil {
 		return err
 	}
@@ -18628,7 +18637,7 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 	// Not a resolvable bare NodeID: box the source row and use the row-at-a-time
 	// eval (byte-identical to the row-input path's fallback).
 	c.boxScratch = src.BoxRow(srcRow, c.boxScratch)
-	v, err := it.fallback(c.boxScratch)
+	v, err := it.fallback(dstCol, c.boxScratch)
 	if err != nil {
 		return err
 	}

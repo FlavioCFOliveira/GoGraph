@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -117,6 +118,14 @@ func TestOneReadForEachRow_4171(t *testing.T) {
 		{"rows of one node", "MATCH (n:L)-[:R]->() RETURN n.a + n.b AS v", 3 * nodes4171, nodes4171},
 		{"id and property", "MATCH (n:L) RETURN id(n) >= 0 AND n.a + n.b > 0 AS v", nodes4171, nodes4171},
 		{"whole node, then a property", "MATCH (n:L) RETURN n, n.a + n.b AS v", nodes4171, nodes4171},
+		// The labels come with the properties (rmp #4190).
+		{"filter, then the whole node", "MATCH (n) WHERE n.b + 0 > 1 RETURN n", nodes4171, nodes4171 + 3},
+		{"filter and page of whole nodes", "MATCH (n:L) WHERE n.a + n.b > 0 RETURN n, n.s SKIP 0", nodes4171, nodes4171},
+		{"property, then the labels", "MATCH (n:L) WHERE n.a + 0 > 0 RETURN labels(n) AS v, n.b + 0 AS w", nodes4171, nodes4171},
+		{"property, then a label", "MATCH (n:L) RETURN n.a + 0 > 0 AND n:L AND NOT n:M AS v", nodes4171, nodes4171},
+		{"expansion, then the whole node", "MATCH (n:L)-[:R]->() WHERE n.a + 0 > 0 RETURN n, properties(n) AS p", 3 * nodes4171, nodes4171},
+		// The grouping ends before the first group goes out, when another node is kept.
+		{"filter and grouping, then the whole node", "MATCH (n:L)-[:R]->() WHERE n.a + 0 > 0 WITH n, count(*) AS k RETURN n, k", nodes4171, 2 * nodes4171},
 	} {
 		c.whole.Store(0)
 		c.existence.Store(0)
@@ -134,7 +143,7 @@ func TestOneReadForEachRow_4171(t *testing.T) {
 }
 
 // TestStreamedEntityReadOnce_4171: a caller that reads the properties and the labels of a
-// streamed node directly costs one read of it.
+// streamed node directly costs one read of it, in the order in which the Bolt server asks.
 func TestStreamedEntityReadOnce_4171(t *testing.T) {
 	testfw.Begin(t)
 	e := NewEngine(lpgtest.StringFloat64(t))
@@ -176,8 +185,12 @@ func TestStreamedEntityReadOnce_4171(t *testing.T) {
 		if err := errors.Join(res.Err(), res.Close()); err != nil || n != nodes4171 {
 			t.Fatalf("%d rows, %v", n, err)
 		}
-		// The second question for the labels, above, reads again.
-		if want := 2 * n; !labelsFirst && c.whole.Load() != want {
+		// Labels alone are read without the properties, and not kept.
+		want := n
+		if labelsFirst {
+			want = 2 * n
+		}
+		if c.whole.Load() != want {
 			t.Errorf("%d whole-node reads, want %d", c.whole.Load(), want)
 		}
 		if c.existence.Load() != 0 {
@@ -442,5 +455,66 @@ func TestScannedNodesNeedNoTest_4180(t *testing.T) {
 				t.Errorf("%s: asked %d times whether a node exists, want %d", q, got, want)
 			}
 		}
+	}
+}
+
+// TestLabelsFollowSnapshot_4190: the kept node gives the labels, one by one and as a list,
+// of the snapshot that is asked for, and with them no read. A node with more labels than its
+// record holds keeps them in a chain.
+func TestLabelsFollowSnapshot_4190(t *testing.T) {
+	testfw.Begin(t)
+	e := NewEngine(lpgtest.StringFloat64(t))
+	for _, q := range []string{"CREATE (:A {a: 1})", "CREATE (:Other)"} {
+		if _, err := rows4171(t.Context(), e, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	many := make([]string, 300)
+	for i := range many {
+		many[i] = fmt.Sprintf("L%d", i)
+	}
+	changes := []string{"", "MATCH (n:A) SET n:B REMOVE n:A", "MATCH (n:B) SET n:" + strings.Join(many, ":")}
+	snaps := make([]mvcc.Snapshot, 0, len(changes))
+	src := new(movingSource)
+	for _, q := range changes {
+		if q != "" {
+			if _, err := rows4171(t.Context(), e, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s := e.g.BeginRead()
+		t.Cleanup(func() { e.g.EndRead(s) })
+		src.PagedSource = pagedOf(e.g.ReadAt(s))
+		snaps = append(snaps, src.PagedSource.PagedSnapshot())
+	}
+	var id uint64
+	src.snap = snaps[0]
+	pagedWalkLabel(src, "A", func(n graph.NodeID) bool { id = uint64(n); return false })
+	c := countNodeReads(t, e)
+	reads := newNodeReads(src, true)
+	for i, want := range [][]string{{"A"}, {"B"}, append([]string{"B"}, many...)} {
+		src.snap = snaps[i]
+		c.whole.Store(0)
+		if v, ok := reads.NodeProperty(id, "a"); !ok || v.String() != "1" {
+			t.Fatalf("snapshot %d: a is %v, %v", i, v, ok)
+		}
+		got, exists, err := reads.reader(src).nodeLabels(id)
+		slices.Sort(got)
+		slices.Sort(want)
+		if err != nil || !exists || !slices.Equal(got, want) {
+			t.Errorf("snapshot %d: %d labels, want %d (%v)", i, len(got), len(want), err)
+		}
+		for _, l := range []string{"A", "B", "L299", "Other", "NoSuchLabel"} {
+			if has := reads.HasNodeLabel(id, l); has != slices.Contains(want, l) {
+				t.Errorf("snapshot %d: label %s: %v", i, l, has)
+			}
+		}
+		if n := c.whole.Load(); n != 1 {
+			t.Errorf("snapshot %d: %d reads for a property and the labels", i, n)
+		}
+	}
+	reads.ReleaseReads()
+	if got, _, err := reads.reader(src).nodeLabels(id); err != nil || len(got) != 301 {
+		t.Errorf("without a kept node: %d labels, %v", len(got), err)
 	}
 }

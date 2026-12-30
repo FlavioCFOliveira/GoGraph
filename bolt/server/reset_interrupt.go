@@ -27,8 +27,9 @@ var resetBytes = [2]byte{0xB0, proto.TagReset}
 // connection is authenticated (ResetMessageHandler, AtomicSchedulingConnection
 // #interrupt).
 //
-// The reader goroutine calls [resetInterrupt.observe] on every framed message
-// before handing it to the message loop. A RESET on an authenticated
+// Whoever reads the connection ([readTurn]) calls [resetInterrupt.observe] on every
+// framed message before the message loop gets it. While the loop runs a message that is
+// the reader goroutine, from [watchAfter] on; a RESET that comes earlier interrupts then. A RESET on an authenticated
 // connection increments pending and, when the loop is executing a message,
 // cancels the loop's work context, which every running statement and open
 // transaction derives from; the RESET itself is still delivered in its place.
@@ -37,9 +38,11 @@ var resetBytes = [2]byte{0xB0, proto.TagReset}
 // pending when it takes each RESET that observe counted.
 //
 // The reader can be at most two messages ahead of the loop (one in msgCh, one
-// in hand), so a RESET is seen early only when at most one message sits
+// in hand), so it sees a RESET early only when at most one message sits
 // between it and the one executing — the shape drivers send (RUN, PULL, then
-// RESET). A RESET further back is processed in order, as before.
+// RESET). A RESET further back is processed in order. A loop that reads for itself
+// counts the RESETs that wait in the read buffer behind the message it has read
+// ([resetsBuffered]); [resetInterrupt.observe] is not asked about those again.
 //
 // Ordering: the reader does pending.Add, then busy.Load, then cancel.Load;
 // the loop stores cancel, then busy, then reads pending. With Go's
@@ -53,13 +56,18 @@ type resetInterrupt struct {
 	// cancel cancels the message loop's current work context.
 	cancel atomic.Pointer[context.CancelFunc]
 	// pending counts the RESETs observe counted that the loop has not yet
-	// taken. It is at most 2 (see above).
+	// taken: at most 2, and those that one read buffer holds (see above).
 	pending atomic.Int32
 	// armed reports that the connection is authenticated, so RESET jumps the
 	// queue. Before authentication RESET is processed in order (rmp #3713).
 	armed atomic.Bool
 	// busy reports that the message loop is executing a message.
 	busy atomic.Bool
+}
+
+// isReset reports whether raw is a RESET request.
+func isReset(raw []byte) bool {
+	return len(raw) == len(resetBytes) && raw[0] == resetBytes[0] && raw[1] == resetBytes[1]
 }
 
 // setCancel installs the cancel function of the loop's current work context.
@@ -70,7 +78,7 @@ func (ri *resetInterrupt) setCancel(c context.CancelFunc) { ri.cancel.Store(&c) 
 // work, and returns true; the caller tags the message so the loop decrements
 // the count when it takes it. Any other message returns false.
 func (ri *resetInterrupt) observe(raw []byte) bool {
-	if len(raw) != len(resetBytes) || raw[0] != resetBytes[0] || raw[1] != resetBytes[1] || !ri.armed.Load() {
+	if !isReset(raw) || !ri.armed.Load() {
 		return false
 	}
 	ri.pending.Add(1)

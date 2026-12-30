@@ -27,7 +27,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -55,11 +54,6 @@ type entityCell struct {
 	// in which case it has no properties, as in the eager projection.
 	propSrc, propDst string
 	resolved         bool
-	// labels are those of node id at labelSnap, read together with its properties by
-	// [entityCell.visitNode] and not yet given out; labelled is that they are there.
-	labels    []string
-	labelSnap mvcc.Snapshot
-	labelled  bool
 	// bytes, when non-nil, accumulates the estimated size of what a direct
 	// reader read, for the Result's byte cap ([Result.CheckRow]).
 	bytes *int64
@@ -77,7 +71,7 @@ func (c *entityCell) setNode(v expr.Value) expr.Value {
 	if iv < 0 || !c.bound && !c.reads.reader(pagedOf(c.g)).checkNode(uint64(iv)) {
 		return v
 	}
-	c.rel, c.id, c.labels, c.labelled = false, uint64(iv), nil, false
+	c.rel, c.id = false, uint64(iv)
 	return c
 }
 
@@ -180,18 +174,11 @@ func (e Entity) Labels() []string {
 	if e.c.rel {
 		return nil
 	}
-	ps := pagedOf(e.c.g)
-	labels := e.c.labels
-	if e.c.labelled && e.c.labelSnap == ps.PagedSnapshot() {
-		e.c.labels, e.c.labelled = nil, false // the caller owns them now
-	} else {
-		r := e.c.reads.reader(ps)
-		nv, _, err := r.node(e.c.id, true, propsNone, nil)
-		if err != nil {
-			_ = r.fail(err) // recorded on the view, which fails the statement
-			return nil
-		}
-		labels = nv.Labels
+	r := e.c.reads.reader(pagedOf(e.c.g))
+	labels, _, err := r.nodeLabels(e.c.id)
+	if err != nil {
+		_ = r.fail(err) // recorded on the view, which fails the statement
+		return nil
 	}
 	for _, l := range labels {
 		e.c.charge(int64(len(l)))
@@ -269,40 +256,16 @@ func (c *entityCell) visitRel(ps exec.PagedSource, visit func(string, lpg.Proper
 	return pagedVisitCursor(ctx, ps.PagedTokens(), pc, c.id, visit)
 }
 
-// visitNode is [entityCell.visitRel] for a node. Whoever reads the properties of a node
-// directly asks for its labels too, so unless the properties are at hand ([nodeReads]) one
-// read serves both.
+// visitNode is [entityCell.visitRel] for a node, whose labels are then at hand for
+// [Entity.Labels] ([nodeReads]).
 func (c *entityCell) visitNode(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
 	r := c.reads.reader(ps)
 	pc, k := r.propertyCursor()
 	defer r.doneWith(pc, k)
-	s := ps.PagedSnapshot()
-	if r.answers(k, c.id, s) && !k.walked {
-		k.walked = true
-		if !k.exists {
-			return nil
-		}
-		return pagedVisitCursor(r.ctx, ps.PagedTokens(), pc, c.id, visit)
-	}
-	k.drop()
-	nc := ps.PagedKernel().NodeCursor()
-	defer nc.Close()
-	r.countRead(readWholeNode)
-	exists, err := nc.Single(r.ctx, s, c.id)
-	if err != nil {
-		return fmt.Errorf("cypher: paged properties of entity %d: %w", c.id, err)
-	}
-	if !exists {
-		return nil
-	}
-	if c.labels, err = r.labelNames(nc); err != nil {
+	exists, err := r.nodeProperties(pc, k, c.id)
+	if err != nil || !exists {
 		return err
 	}
-	c.labelled, c.labelSnap = true, s
-	if err := nc.Properties(pc); err != nil {
-		return fmt.Errorf("cypher: paged properties of entity %d: %w", c.id, err)
-	}
-	k.hold(c.id, s, true, true)
 	return pagedVisitCursor(r.ctx, ps.PagedTokens(), pc, c.id, visit)
 }
 

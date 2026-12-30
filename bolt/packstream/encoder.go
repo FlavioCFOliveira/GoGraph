@@ -14,6 +14,7 @@ package packstream
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -62,31 +63,54 @@ const (
 // Encoder writes PackStream-encoded values to an underlying buffered writer.
 // It is NOT safe for concurrent use.
 type Encoder struct {
-	w   *bufio.Writer
-	buf [8]byte // scratch buffer for numeric encoding; avoids heap allocation
+	w   sink
+	own *bufio.Writer // w, unless the encoder writes to a bytes.Buffer
+	buf [8]byte       // scratch buffer for numeric encoding; avoids heap allocation
+}
+
+// sink is what an Encoder writes to.
+type sink interface {
+	io.Writer
+	io.ByteWriter
+	io.StringWriter
 }
 
 // NewEncoder returns a new Encoder that writes to w.
-// The caller retains ownership of w.
+// The caller retains ownership of w. A [bytes.Buffer] is written to at once; for any
+// other w the values are buffered until [Encoder.Flush].
 func NewEncoder(w io.Writer) *Encoder {
-	return &Encoder{w: bufio.NewWriter(w)}
+	e := &Encoder{}
+	e.Reset(w)
+	return e
 }
 
 // newEncoderFromBufio creates an Encoder wrapping an existing bufio.Writer.
 // Used by pool helpers to reuse the underlying writer.
 func newEncoderFromBufio(w *bufio.Writer) *Encoder {
-	return &Encoder{w: w}
+	return &Encoder{w: w, own: w}
 }
 
 // Flush flushes the underlying bufio.Writer to the wire.
 func (e *Encoder) Flush() error {
-	return e.w.Flush()
+	if e.w != sink(e.own) {
+		return nil // a bytes.Buffer, which has everything
+	}
+	return e.own.Flush()
 }
 
 // Reset points the encoder at a new underlying writer.
 // Used by pool helpers to reuse Encoder objects.
 func (e *Encoder) Reset(w io.Writer) {
-	e.w.Reset(w)
+	if b, ok := w.(*bytes.Buffer); ok {
+		e.w = b // a buffer in front of it would only copy every byte again (rmp #4189)
+		return
+	}
+	if e.own == nil {
+		e.own = bufio.NewWriter(w)
+	} else {
+		e.own.Reset(w)
+	}
+	e.w = e.own
 }
 
 // writeByte writes a single marker byte.

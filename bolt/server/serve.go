@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1631,14 +1632,12 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	inbound := s.inbound.ForConnection(s.opts.MaxConnections)
 	unauthenticated.SetInboundBudget(inbound)
 	loggedIn.SetInboundBudget(inbound)
-	cw := proto.NewChunkedWriter(conn)
-	// The connection's own response encoder; see respBuf for why it is not
-	// drawn from a shared pool (#3171).
-	rb := newRespBuf()
-	// Every response frame accumulates in the writer's buffer instead of costing
-	// a write syscall of its own. Delivery is this function's responsibility from
-	// here on; see "The flush obligation" at the message loop below.
-	cw.SetAutoFlush(false)
+	// The connection's own response encoder and send buffer; see respBuf for why it
+	// is not drawn from a shared pool (#3171). Every response accumulates in it
+	// instead of costing a write syscall of its own. Delivery is this function's
+	// responsibility from here on; see "The flush obligation" at the message loop
+	// below.
+	rb := newRespBuf(conn)
 	// Pass the listener address so ROUTE responses can populate the routing table.
 	localAddr := ""
 	s.mu.Lock()
@@ -1677,7 +1676,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// and the message loop below tear the connection down. A row that PackStream
 	// cannot carry (*encodeError) ends the stream with FAILURE instead.
 	sess.setRecordSink(func(rec *proto.Record) error {
-		return s.respond(cw, rb, peer, rec, remote)
+		return s.respond(rb, peer, rec, remote)
 	})
 
 	// Per-connection cancellable context. Cancelling it stops any in-flight
@@ -1697,9 +1696,9 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	workCtx, workCancel := context.WithCancel(connCtx)
 	sess.interrupt.setCancel(workCancel)
 
-	// The reader goroutine owns the connection read side and reports each framed
-	// message (or the terminal read error) to the message loop; readerDone is
-	// closed when it exits.
+	// The reader goroutine reads the connection when the message loop cannot
+	// (readTurn) and reports each framed message (or the terminal read error) to it;
+	// readerDone is closed when it exits.
 	//
 	// msgCh holds ONE message, which is what lets the message loop tell "the
 	// client has already sent more" from "the client is waiting for me" without
@@ -1743,7 +1742,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// The second half of the flush obligation: drain the buffer before the
 	// connection is torn down. A FAILURE written on a path that then returns —
 	// a decode error that defuncts the session, a handler error, a terminal
-	// state transition — is still in the writer's buffer when the loop exits,
+	// state transition — is still in the send buffer when the loop exits,
 	// and this is the only thing that delivers it. Registered AFTER the teardown
 	// defer above so it runs BEFORE it, while the socket is still open.
 	//
@@ -1752,97 +1751,131 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// a teardown path where delivery is already best effort. A failure here
 	// is not actionable — the connection is going away either way — so it is
 	// logged at Debug and nowhere else.
-	defer s.flushOnTeardown(cw, peer, remote)
+	defer s.flushOnTeardown(rb, peer, remote)
 
-	read := func() {
+	// turn says which of the two goroutines reads. waiting is set while the loop waits in
+	// a read of its own, which only the end of the context may interrupt.
+	turn := newReadTurn()
+	defer turn.stop()
+	var waiting atomic.Bool
+	mr.interrupted = func() bool { return waiting.Load() && connCtx.Err() != nil }
+	// Both belong to the holder of the turn: whether the message read last is a LOGOFF,
+	// and how many RESETs the loop has counted that are still in the buffer.
+	loggedOff, early := false, 0
+
+	// read reads one message, for whoever holds the turn, and puts it into msgCh. It
+	// reports whether there can be another, and what was delivered.
+	read := func(byReader bool) (res readResultT, more bool) {
+		// Test-only seam: a nil-by-default hook the reader-panic-boundary
+		// regression installs to inject a recoverable panic into THIS
+		// goroutine (production-reachable panics on the read/framing path do
+		// not exist today; #1491 is defence-in-depth). The nil check is a
+		// single branch per read iteration and is inert in production.
+		if h := readerPanicHookForTest; h != nil {
+			h()
+		}
+		// Idle ConnTimeout bound on the read. The transaction-timeout reaper
+		// is handled by the message loop's timer below, so the reader only
+		// enforces the idle bound here.
+		//
+		// readDeadlineAt returns the ZERO time when the bound is disabled,
+		// which CLEARS the deadline. Passing time.Now().Add(0) instead would
+		// arm an IMMEDIATE deadline — a deadline in the past by the time the
+		// read starts — and every read on every connection would fail at
+		// once. That distinction is the whole hazard of defaulting this bound
+		// to zero, so it is expressed once, in one function, and asserted by
+		// TestReadDeadlineAt_DisabledClearsRatherThanArms.
+		// Once the message has begun, StallTimeout applies too (messageReader).
+		if err := mr.startMessage(s.opts.ConnTimeout); err != nil {
+			peer.note(mr.closeReasonOf(err))
+			cancelConn()
+			sendRead(connCtx, msgCh, readResultT{err: err})
+			return res, false
+		}
+		// armed is the authentication state the loop published after the last
+		// message it handled. A LOGOFF read just before ends it, handled or not.
+		authenticated := sess.interrupt.armed.Load() && !loggedOff
+		cr := unauthenticated
+		if authenticated {
+			cr = loggedIn
+		}
+		mr.cr = cr
+		raw, err := cr.ReadMessage()
+		// A message refused for its size or for lack of memory, and read to its
+		// end, is answered like any other; it does not end a login.
+		var refused error
+		switch {
+		case errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage():
+			refused = err
+		case authenticated && errors.Is(err, proto.ErrMessageTooLarge) && !isDeadline(err):
+			if err = mr.skipMessage(in); err == nil {
+				refused = proto.ErrMessageTooLarge
+			}
+		}
+		if err != nil && refused == nil {
+			peer.note(mr.closeReasonOf(err))
+			if !authenticated && errors.Is(err, proto.ErrMessageTooLarge) &&
+				s.opts.MaxUnauthenticatedMessageBytes < s.opts.MaxMessageBytes {
+				// The loop tells the client before it ends the connection, so
+				// its context must live. Only behind a LOGOFF can a statement
+				// still run.
+				sess.interrupt.stop()
+				sendRead(connCtx, msgCh, readResultT{err: errUnauthenticatedTooLarge})
+				return res, false
+			}
+			// Cancel the connection context so an in-flight statement in the
+			// message loop stops promptly, then report the error.
+			cancelConn()
+			sendRead(connCtx, msgCh, readResultT{err: err})
+			return res, false
+		}
+		// A RESET on an authenticated connection jumps the queue: it is
+		// counted and interrupts the running work here, before the
+		// hand-off can block behind the message executing (rmp #3718).
+		jumped := early > 0 && isReset(raw)
+		if jumped {
+			early-- // the loop has counted it
+		} else {
+			jumped = sess.interrupt.observe(raw)
+		}
+		res = readResultT{refused: refused}
+		if refused == nil {
+			res = chargeWaiting(inbound, raw)
+		}
+		res.jumpedReset = jumped
+		// While the client is not logged in, whether the next message may be
+		// large depends on what the server makes of this one. Drivers send
+		// LOGON and the first RUN together, so the reader waits for the answer
+		// instead of judging the next message by the state before it. It does
+		// not wait for a LOGOFF: a RESET behind it still jumps the queue.
+		res.awaited = !authenticated
+		loggedOff = isLogoff(raw)
+		// The loop takes the turn with a message that finds it idle.
+		res.turn = byReader && turn.unsettled.Load() == 0 && turn.wanted
+		turn.unsettled.Add(1)
+		if !sendRead(connCtx, msgCh, res) {
+			inbound.Release(res.charged)
+			return res, false // connection torn down; stop reading
+		}
+		return res, true
+	}
+	// readOn is the reader goroutine: it reads while it holds the turn.
+	readOn := func() {
 		pprof.SetGoroutineLabels(
 			pprof.WithLabels(connCtx,
 				pprof.Labels("component", "bolt-server-reader", "remote", remote)),
 		)
-		loggedOff := false // the message read last is a LOGOFF
 		for {
-			// Test-only seam: a nil-by-default hook the reader-panic-boundary
-			// regression installs to inject a recoverable panic into THIS
-			// goroutine (production-reachable panics on the read/framing path do
-			// not exist today; #1491 is defence-in-depth). The nil check is a
-			// single branch per read iteration and is inert in production.
-			if h := readerPanicHookForTest; h != nil {
-				h()
-			}
-			// Idle ConnTimeout bound on the read. The transaction-timeout reaper
-			// is handled by the message loop's timer below, so the reader only
-			// enforces the idle bound here.
-			//
-			// readDeadlineAt returns the ZERO time when the bound is disabled,
-			// which CLEARS the deadline. Passing time.Now().Add(0) instead would
-			// arm an IMMEDIATE deadline — a deadline in the past by the time the
-			// read starts — and every read on every connection would fail at
-			// once. That distinction is the whole hazard of defaulting this bound
-			// to zero, so it is expressed once, in one function, and asserted by
-			// TestReadDeadlineAt_DisabledClearsRatherThanArms.
-			// Once the message has begun, StallTimeout applies too (messageReader).
-			if err := mr.startMessage(s.opts.ConnTimeout); err != nil {
-				peer.note(closeIOError)
-				cancelConn()
-				sendRead(connCtx, msgCh, readResultT{err: err})
+			res, more := read(true)
+			if !more {
 				return
 			}
-			// armed is the authentication state the loop published after the last
-			// message it handled. A LOGOFF read just before ends it, handled or not.
-			authenticated := sess.interrupt.armed.Load() && !loggedOff
-			cr := unauthenticated
-			if authenticated {
-				cr = loggedIn
-			}
-			mr.cr = cr
-			raw, err := cr.ReadMessage()
-			// A message refused for its size or for lack of memory, and read to its
-			// end, is answered like any other; it does not end a login.
-			var refused error
-			switch {
-			case errors.Is(err, packstream.ErrInboundBudgetExceeded) && !cr.InMessage():
-				refused = err
-			case authenticated && errors.Is(err, proto.ErrMessageTooLarge) && !isDeadline(err):
-				if err = mr.skipMessage(in); err == nil {
-					refused = proto.ErrMessageTooLarge
-				}
-			}
-			if err != nil && refused == nil {
-				peer.note(mr.closeReasonOf(err))
-				if !authenticated && errors.Is(err, proto.ErrMessageTooLarge) &&
-					s.opts.MaxUnauthenticatedMessageBytes < s.opts.MaxMessageBytes {
-					// The loop tells the client before it ends the connection, so
-					// its context must live. Only behind a LOGOFF can a statement
-					// still run.
-					sess.interrupt.stop()
-					sendRead(connCtx, msgCh, readResultT{err: errUnauthenticatedTooLarge})
+			if res.turn {
+				select {
+				case <-turn.toReader:
+				case <-connCtx.Done():
 					return
 				}
-				// Cancel the connection context so an in-flight statement in the
-				// message loop stops promptly, then report the error.
-				cancelConn()
-				sendRead(connCtx, msgCh, readResultT{err: err})
-				return
-			}
-			// A RESET on an authenticated connection jumps the queue: it is
-			// counted and interrupts the running work here, before the
-			// hand-off can block behind the message executing (rmp #3718).
-			jumped := sess.interrupt.observe(raw)
-			res := readResultT{refused: refused}
-			if refused == nil {
-				res = chargeWaiting(inbound, raw)
-			}
-			res.jumpedReset = jumped
-			// While the client is not logged in, whether the next message may be
-			// large depends on what the server makes of this one. Drivers send
-			// LOGON and the first RUN together, so the reader waits for the answer
-			// instead of judging the next message by the state before it. It does
-			// not wait for a LOGOFF: a RESET behind it still jumps the queue.
-			res.awaited = !authenticated
-			loggedOff = isLogoff(raw)
-			if !sendRead(connCtx, msgCh, res) {
-				inbound.Release(res.charged)
-				return // connection torn down; stop reading
 			}
 			if res.awaited {
 				select {
@@ -1853,6 +1886,19 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			}
 		}
 	}
+	// A loop that waits in a read of its own does not see the end of the server.
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(connCtx, func() {
+		defer close(interrupted)
+		if waiting.Load() {
+			_ = conn.SetReadDeadline(time.Unix(1, 0)) // of a connection that ends now
+		}
+	})
+	defer func() { // before the teardown, which ends the context
+		if !stopInterrupt() {
+			<-interrupted
+		}
+	}()
 	go func() {
 		// close(readerDone) is the FIRST deferred call so it ALWAYS runs — even
 		// on a recovered panic below — and the teardown's `<-readerDone` join can
@@ -1876,7 +1922,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				cancelConn()
 			}
 		}()
-		read()
+		readOn()
 		returned = true
 	}()
 
@@ -1946,7 +1992,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 
 	// ── The flush obligation ─────────────────────────────────────────────
 	//
-	// cw has auto-flush disabled, so a response reaches the client only when
+	// sendResponse only encodes, so a response reaches the client only when
 	// this loop flushes. That buys one write(2) per exchange instead of one per
 	// message, and it places one obligation on this goroutine, which is
 	// absolute:
@@ -1959,11 +2005,12 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// server waits for a request the client will not send until it has them.
 	// Neither side times out, because neither side is idle by its own reckoning.
 	//
-	// The obligation is discharged in exactly two places and nowhere else:
-	// flushUnlessRequestPending, called immediately below and guarding the ONLY
-	// point in this loop that can block on the client, and flushOnTeardown,
-	// deferred above, which covers every return. Both are named, both are next
-	// to writeResponse, and nothing else in the server flushes this writer.
+	// The obligation is discharged by two functions and nowhere else:
+	// flushUnlessRequestPending, called immediately below in front of the ONLY two
+	// points in this loop that can block on the client (its own read and the
+	// select), and flushOnTeardown, deferred above, which covers every return.
+	// Both are named, both are next to writeResponse, and nothing else in the
+	// server flushes this buffer, but for one that is full.
 	//
 	// This is Memgraph's rule, reimplemented for a design that reads on a
 	// separate goroutine. Memgraph drains every decodable inbound chunk, then
@@ -1976,13 +2023,48 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 	// coalescing until the client's Sync (postgres.c:5140 at 04c4c1c3), has no
 	// counterpart in Bolt, which defines no such landmark.
 	awaited := false // the reader waits for the message handled last
+	handled := false // a message was handled since the loop came by here
 	done := connCtx.Done()
 	for {
+		if handled {
+			handled = false
+			// Outside a transaction and its bounds only the client has a word for the loop.
+			turn.end(sess.authenticated && !sess.txActive && txTimer == nil)
+		}
 		if awaited {
 			awaited = false
 			answered <- struct{}{}
 		}
-		if !s.flushUnlessRequestPending(cw, peer, msgCh, remote) {
+		switch {
+		case len(msgCh) > 0 || !turn.held():
+		case !turn.wanted:
+			turn.give()
+		default:
+			// The loop reads the next message itself, and finds it in msgCh below.
+			whole := messageBuffered(in)
+			if !whole {
+				if !s.flushUnlessRequestPending(rb, peer, msgCh, remote) {
+					return
+				}
+				if sess.stored && connCtx.Err() != nil {
+					whole = mr.await(in, storedGrace)
+				}
+			}
+			// Set before the look at the context, which the interruption does the other
+			// way round. A read that cannot wait needs none, and is not refused.
+			waiting.Store(!whole)
+			if whole || connCtx.Err() == nil {
+				read(false)
+				// A RESET that came together with the message jumps ahead of it, but not of a
+				// LOGOFF: it belongs to the login that follows.
+				if n := resetsBuffered(in); n > early && !loggedOff && sess.interrupt.armed.Load() {
+					sess.interrupt.pending.Add(int32(n - early)) //nolint:gosec // G115: the messages of one buffer
+					early = n
+				}
+			}
+			waiting.Store(false)
+		}
+		if !s.flushUnlessRequestPending(rb, peer, msgCh, remote) {
 			return
 		}
 		select {
@@ -2066,7 +2148,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				if errors.Is(res.err, errUnauthenticatedTooLarge) {
 					// The answer of Neo4j (Status.Request.Invalid, then the
 					// connection ends). A client still sending may see only the end.
-					s.writeResponse(cw, rb, peer, &proto.Failure{
+					s.writeResponse(rb, peer, &proto.Failure{
 						Code:    "Neo.ClientError.Request.Invalid",
 						Message: fmt.Sprintf("message exceeds the limit of %d bytes before authentication", s.opts.MaxUnauthenticatedMessageBytes),
 					}, remote)
@@ -2083,6 +2165,8 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			if res.jumpedReset {
 				sess.interrupt.pending.Add(-1)
 			}
+			turn.begin(res.turn)
+			handled = true
 
 			// Decode request from PackStream bytes through the connection's own
 			// reqDecoder (#1517, #3173). DecodeRequest fully materialises msg —
@@ -2101,7 +2185,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// The request was refused before the session saw it. The client
 				// learns a fixed text: the decode error names framing internals
 				// (task #1435).
-				if !s.writeResponse(cw, rb, peer, sess.refuse(s.refusal(decErr, remote)), remote) {
+				if !s.writeResponse(rb, peer, sess.refuse(s.refusal(decErr, remote)), remote) {
 					return
 				}
 				// Before the login the state allows HELLO or LOGON alone, and any
@@ -2158,7 +2242,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				s.log.Error("bolt: handler error",
 					slog.String("remote", remote),
 					slog.String("err", handlerErr.Error()))
-				if !s.writeResponse(cw, rb, peer, &proto.Failure{
+				if !s.writeResponse(rb, peer, &proto.Failure{
 					Code: "Neo.DatabaseError.General.UnknownError",
 					// Route through sanitiseErr so this branch upholds the same
 					// no-internal-leak invariant as every other FAILURE path: a
@@ -2174,7 +2258,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 			// Send all response messages.
 			over := false
 			for _, resp := range responses {
-				err := s.respond(cw, rb, peer, resp, remote)
+				err := s.respond(rb, peer, resp, remote)
 				if err == nil {
 					continue
 				}
@@ -2182,7 +2266,7 @@ func (s *Server) handleConn(ctx context.Context, accepted net.Conn) {
 				// plan nested too deep, fail the request; nothing of the message was
 				// sent (rmp #4067).
 				var enc *encodeError
-				over = !errors.As(err, &enc) || !s.writeResponse(cw, rb, peer, sess.unencodable(enc.err), remote)
+				over = !errors.As(err, &enc) || !s.writeResponse(rb, peer, sess.unencodable(enc.err), remote)
 				break
 			}
 			if over {
@@ -2229,7 +2313,7 @@ var errTelemetryBeforeV54 = errors.New("bolt: TELEMETRY (tag 0x54) is not define
 // charged is what raw holds of the inbound budget until it is decoded. refused is
 // why a message was dropped before it was decoded: the loop answers it in its
 // place. awaited asks the loop to signal the reader once it has dealt with the
-// message.
+// message. turn says that the reader reads no more until it is told to (readTurn).
 type readResultT struct {
 	err         error
 	refused     error
@@ -2237,6 +2321,7 @@ type readResultT struct {
 	charged     int64
 	jumpedReset bool
 	awaited     bool
+	turn        bool
 }
 
 // refusal logs why a request was refused before the session saw it and returns the
@@ -2364,11 +2449,11 @@ func readDeadlineAt(d time.Duration) time.Time {
 // response was written during this iteration, and every response goes through
 // writeResponse. On the iterations that wrote nothing the buffer
 // is empty and Flush is a no-op.
-func (s *Server) flushUnlessRequestPending(cw *proto.ChunkedWriter, peer *peerConn, msgCh <-chan readResultT, remote string) bool {
+func (s *Server) flushUnlessRequestPending(rb *respBuf, peer *peerConn, msgCh <-chan readResultT, remote string) bool {
 	if len(msgCh) > 0 {
 		return true
 	}
-	if err := cw.Flush(); err != nil {
+	if err := rb.flush(); err != nil {
 		peer.noteWriteError(err)
 		s.events.write(recordWrite, slog.LevelWarn, "bolt: write error", err, slog.String("remote", remote))
 		return false
@@ -2387,9 +2472,9 @@ func (s *Server) flushUnlessRequestPending(cw *proto.ChunkedWriter, peer *peerCo
 // slot, on a
 // path where delivery is already best effort. A failure here is not actionable —
 // the connection is going away either way — so it is logged at Debug.
-func (s *Server) flushOnTeardown(cw *proto.ChunkedWriter, peer *peerConn, remote string) {
+func (s *Server) flushOnTeardown(rb *respBuf, peer *peerConn, remote string) {
 	_ = peer.SetWriteDeadline(time.Now().Add(teardownFlushTimeout))
-	if err := cw.Flush(); err != nil && !isConnClosed(err) {
+	if err := rb.flush(); err != nil && !isConnClosed(err) {
 		s.log.Debug("bolt: final response flush failed on teardown",
 			slog.String("remote", remote),
 			slog.String("err", err.Error()))
@@ -2398,8 +2483,8 @@ func (s *Server) flushOnTeardown(cw *proto.ChunkedWriter, peer *peerConn, remote
 
 // writeResponse is [Server.respond] for a message that always encodes, a FAILURE. It
 // returns false when the caller must tear the connection down.
-func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, peer *peerConn, msg any, remote string) bool {
-	err := s.respond(cw, rb, peer, msg, remote)
+func (s *Server) writeResponse(rb *respBuf, peer *peerConn, msg any, remote string) bool {
+	err := s.respond(rb, peer, msg, remote)
 	var enc *encodeError
 	if errors.As(err, &enc) {
 		s.events.write(recordEncode, slog.LevelError, "bolt: response not encodable", err, slog.String("remote", remote))
@@ -2415,14 +2500,14 @@ func (s *Server) writeResponse(cw *proto.ChunkedWriter, rb *respBuf, peer *peerC
 // written, the framing is intact, and the caller answers with FAILURE. Every other
 // error is a failed write, logged here, after which the caller tears the connection
 // down.
-func (s *Server) respond(cw *proto.ChunkedWriter, rb *respBuf, peer *peerConn, msg any, remote string) error {
+func (s *Server) respond(rb *respBuf, peer *peerConn, msg any, remote string) error {
 	// Zero ConnTimeout CLEARS the write deadline rather than arming an immediate
 	// one; see readDeadlineAt.
 	_ = peer.SetWriteDeadline(readDeadlineAt(s.opts.ConnTimeout)) // a write error below tears the conn down anyway
 	if f, ok := msg.(*proto.Failure); ok {
 		noteFailure(f.Code)
 	}
-	err := sendResponse(cw, rb, msg)
+	err := sendResponse(rb, msg)
 	if err == nil {
 		return nil
 	}
@@ -2504,12 +2589,10 @@ func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.Inbou
 	return proto.DecodeRequest(rq.dec)
 }
 
-// respBuf bundles a reusable encode buffer with the packstream Encoder
-// permanently bound to it, so the per-message sendResponse path does not
-// allocate a fresh bytes.Buffer, Encoder, and internal bufio.Writer for every
-// Bolt response frame — every SUCCESS / RECORD / FAILURE goes through
-// sendResponse, so under a streaming PULL that is one allocation set per row
-// (#1518).
+// respBuf is the send buffer of a connection with the packstream Encoder bound to
+// it (#1518). A message is encoded where it is sent from: behind room for its chunk
+// header, which is filled in once the length is known (rmp #4189). It used to go
+// through a buffer of the encoder, one of the message and one of the connection.
 //
 // Ownership: each connection owns exactly one respBuf, created by handleConn
 // and dropped with the connection; there is no shared pool. A package-level
@@ -2524,20 +2607,21 @@ func (rq *reqDecoder) decodeRequestBudgeted(raw []byte, budget *packstream.Inbou
 // ChunkFrameEncoder).
 //
 // Bound: one respBuf per live connection, so at most MaxConnections in total;
-// each retains its Encoder (with a 4 KiB bufio.Writer) and a byte buffer whose
-// capacity never exceeds maxRetainedRespBufCap after a message completes.
+// each holds at most respFlushAt bytes and one message, and keeps no more than
+// maxRetainedRespBufCap once they are sent.
 //
 // Concurrency: a respBuf is NOT safe for concurrent use. It is used only by its
-// connection's single message-handling goroutine — the same goroutine that owns
-// the connection's ChunkedWriter, which is not concurrency-safe either.
+// connection's single message-handling goroutine.
 type respBuf struct {
-	enc *packstream.Encoder
-	buf bytes.Buffer
+	w   io.Writer
+	enc *packstream.Encoder // writes into buf
+	err error               // of the first failed write: nothing is sent after it
+	buf bytes.Buffer        // whole messages in their chunks, not yet sent
 }
 
-// newRespBuf returns a respBuf whose Encoder writes into its own buffer.
-func newRespBuf() *respBuf {
-	rb := &respBuf{}
+// newRespBuf returns a respBuf that sends to w.
+func newRespBuf(w io.Writer) *respBuf {
+	rb := &respBuf{w: w}
 	rb.enc = packstream.NewEncoder(&rb.buf)
 	return rb
 }
@@ -2545,59 +2629,114 @@ func newRespBuf() *respBuf {
 // maxRetainedRespBufCap bounds the backing array a respBuf may retain between
 // messages: a single oversized RECORD (a large string/list property) must not
 // pin a big buffer for the rest of the connection's life. A buffer that grew
-// past this is released once its message is written, and the next message
-// starts from an empty buffer.
+// past this is released once it is sent, and the next message starts from an
+// empty buffer.
 const maxRetainedRespBufCap = 64 << 10 // 64 KiB
 
-// sendResponse encodes a single proto response message into rb and writes it
-// as a chunked Bolt message to cw. rb must be the calling connection's own
-// respBuf (#1518, #3171). It returns an [*encodeError] when msg cannot be encoded;
-// cw was then not touched.
-func sendResponse(cw *proto.ChunkedWriter, rb *respBuf, msg any) error {
-	// Reset the encoder's internal bufio.Writer (discards any bytes left
-	// buffered by a prior mid-encode error) and clear the byte buffer.
-	rb.enc.Reset(&rb.buf)
-	rb.buf.Reset()
-	defer func() {
-		// WriteMessage below consumes buf.Bytes() synchronously, so the buffer
-		// is free the moment sendResponse returns. Release an oversized backing
-		// array instead of retaining it to bound per-connection memory.
-		if rb.buf.Cap() > maxRetainedRespBufCap {
-			rb.buf = bytes.Buffer{}
+// respFlushAt is the number of waiting bytes from which a respBuf sends them on its own.
+const respFlushAt = 4 << 10
+
+// maxChunkBytes is the most that the two bytes of a chunk header can announce.
+const maxChunkBytes = math.MaxUint16
+
+// sendResponse encodes one response message, in its chunks, behind those that wait in
+// rb, which must be the calling connection's own (#1518, #3171). It returns an
+// [*encodeError] when msg cannot be encoded: nothing of it is then left in rb. Any
+// other error is a failed write.
+//
+// It ENCODES; it does not deliver. The message loop sends what waits at the one point
+// where its goroutine could otherwise block waiting for the client. See "The flush
+// obligation" in handleConn for the invariant and the argument that it holds.
+//
+// That division is what makes both savings possible at once. A K-row result
+// costs O(bytes/respFlushAt) writes instead of K — flushing per RECORD measured
+// 70% of all server CPU in write(2) under a row-returning query
+// (docs/cpu-vs-neo4j-memgraph-2026-08-11.md §4) — and a pipelined RUN+PULL,
+// which the client delivers in ONE write, is answered in one write instead of
+// two (rmp #2834). respFlushAt remains the ceiling underneath both.
+func sendResponse(rb *respBuf, msg any) error {
+	if rb.err != nil {
+		return fmt.Errorf("bolt: write response %T: %w", msg, rb.err)
+	}
+	start := rb.buf.Len()
+	rb.buf.Write([]byte{0, 0}) // the header of the first chunk; a bytes.Buffer does not fail
+	if err := encodeResponse(rb.enc, msg); err != nil {
+		rb.buf.Truncate(start)
+		return &encodeError{msg: msg, err: err}
+	}
+	rb.buf.Write([]byte{0, 0}) // the end of the message
+	n := rb.buf.Len() - start - 4
+	var err error
+	switch {
+	case n > maxChunkBytes:
+		err = rb.sendChunks(start, n)
+	default:
+		binary.BigEndian.PutUint16(rb.buf.Bytes()[start:], uint16(n)) //nolint:gosec // G115: n is at most maxChunkBytes here
+		if rb.buf.Len() >= respFlushAt {
+			err = rb.flush()
 		}
-	}()
+	}
+	if err != nil {
+		return fmt.Errorf("bolt: write response %T: %w", msg, err)
+	}
+	return nil
+}
+
+// encodeResponse writes msg to enc, which writes into the buffer of a respBuf and has
+// nothing to flush.
+func encodeResponse(enc *packstream.Encoder, msg any) error {
 	if rec, ok := msg.(*proto.Record); ok {
 		// RECORD rows take the typed-scalar fast path, which skips the per-cell
 		// any-box on an all-scalar row and is byte-identical to EncodeResponse
 		// otherwise (#1838). Every other message type uses the generic encoder.
-		if err := encodeRecordFast(rb.enc, rec.Data); err != nil {
-			return &encodeError{msg: msg, err: err}
+		return encodeRecordFast(enc, rec.Data)
+	}
+	return proto.EncodeResponse(enc, msg)
+}
+
+// flush sends what waits in rb. After a failed write it returns that error and sends
+// nothing more: the client may have a part of a message.
+func (rb *respBuf) flush() error {
+	if rb.err != nil {
+		return rb.err
+	}
+	if rb.buf.Len() == 0 {
+		return nil
+	}
+	_, rb.err = rb.w.Write(rb.buf.Bytes())
+	rb.sent()
+	return rb.err
+}
+
+// sendChunks sends everything in rb, whose last message has n bytes, too many for one
+// chunk, behind the room for a header at start. The header of each later chunk goes over the
+// two bytes in front of it, which are sent by then, so that nothing is moved.
+func (rb *respBuf) sendChunks(start, n int) error {
+	b := rb.buf.Bytes()
+	from, header := 0, start // what waits in front goes with the first chunk
+	for n > 0 && rb.err == nil {
+		size := min(n, maxChunkBytes)
+		n -= size
+		binary.BigEndian.PutUint16(b[header:], uint16(size))
+		to := header + 2 + size
+		if n == 0 {
+			to += 2 // the end of the message
 		}
-	} else if err := proto.EncodeResponse(rb.enc, msg); err != nil {
-		return &encodeError{msg: msg, err: err}
+		_, rb.err = rb.w.Write(b[from:to])
+		header = to - 2
+		from = header
 	}
-	// Encoder uses an internal bufio.Writer; flush to buf before reading bytes.
-	if err := rb.enc.Flush(); err != nil {
-		return &encodeError{msg: msg, err: err}
+	rb.sent()
+	return rb.err
+}
+
+// sent empties the buffer, and lets go of a large one.
+func (rb *respBuf) sent() {
+	if rb.buf.Cap() > maxRetainedRespBufCap {
+		rb.buf = bytes.Buffer{}
+		return
 	}
-	if err := cw.WriteMessage(rb.buf.Bytes()); err != nil {
-		return fmt.Errorf("bolt: write response %T: %w", msg, err)
-	}
-	// sendResponse ENCODES; it does not deliver. The connection's writer has
-	// auto-flush disabled (see handleConn), so every message — RECORD or summary
-	// — accumulates in the writer's buffer, and the message loop drains it at the
-	// one point where this goroutine could otherwise block waiting for the
-	// client. See "The flush obligation" in handleConn for the invariant and the
-	// argument that it holds.
-	//
-	// That division is what makes both savings possible at once. A K-row result
-	// costs O(bytes/bufsize) writes instead of K — flushing per RECORD measured
-	// 70% of all server CPU in write(2) under a row-returning query
-	// (docs/cpu-vs-neo4j-memgraph-2026-08-11.md §4) — and a pipelined RUN+PULL,
-	// which the client delivers in ONE write, is answered in one write instead of
-	// two (rmp #2834). bufio's own full-buffer flush remains the hard ceiling
-	// underneath both, exactly as it was.
-	return nil
+	rb.buf.Reset()
 }
 
 // isTimeout reports whether err is an I/O deadline (timeout) error, e.g. the

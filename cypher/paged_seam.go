@@ -34,6 +34,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -127,71 +128,71 @@ const (
 // node reads node id: its labels when labels is set, and its properties as mode
 // and keys select. ok is false when the node does not exist at the snapshot.
 //
-// Without labels it is a read of properties, which the kept node can answer; with them it
-// reads the whole node and leaves its properties for the reads that follow.
+// One read gives the labels and the properties, and the kept node answers for both
+// (node_reads.go). Labels alone are read without the properties when nothing is kept: a
+// property block in a chain is not read for them.
 func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (expr.NodeValue, bool, error) {
-	if !labels && mode == propsNone {
-		ok, err := r.nodeExists(id)
-		if err != nil || !ok {
-			return expr.NodeValue{}, false, err
-		}
-		return expr.NodeValue{ID: id}, true, nil
-	}
 	nv := expr.NodeValue{ID: id}
-	if !labels {
-		pc, k := r.propertyCursor()
-		defer r.doneWith(pc, k)
-		ok, err := r.nodeProperties(pc, k, id, mode != propsKeys)
-		if err != nil || !ok {
-			return expr.NodeValue{}, false, err
-		}
-		if nv.Properties, err = r.propMap(pc, mode, keys); err != nil {
-			k.drop()
-			return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
-		}
-		return nv, true, nil
-	}
-	s := r.ps.PagedSnapshot()
-	nc := r.ps.PagedKernel().NodeCursor()
-	defer nc.Close()
-	r.countRead(readWholeNode)
-	ok, err := nc.Single(r.ctx, s, id)
-	if err != nil {
-		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
-	}
-	if !ok {
-		return expr.NodeValue{}, false, nil
-	}
-	if nv.Labels, err = r.labelNames(nc); err != nil {
-		return expr.NodeValue{}, false, err
-	}
 	if mode == propsNone {
-		return nv, true, nil
+		if labels {
+			names, ok, err := r.nodeLabels(id)
+			nv.Labels = names
+			return nv, ok, err
+		}
+		ok, err := r.nodeExists(id)
+		return nv, ok, err
 	}
 	pc, k := r.propertyCursor()
 	defer r.doneWith(pc, k)
-	k.drop()
-	if err := nc.Properties(pc); err != nil {
-		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
+	ok, err := r.nodeProperties(pc, k, id)
+	if err != nil || !ok {
+		return expr.NodeValue{}, false, err
+	}
+	if labels {
+		var inline [8]uint32
+		toks, lerr := pc.Labels(inline[:0])
+		if nv.Labels, err = r.labelNames(id, toks, lerr); err != nil {
+			return expr.NodeValue{}, false, err
+		}
 	}
 	if nv.Properties, err = r.propMap(pc, mode, keys); err != nil {
+		k.drop()
 		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
 	}
-	k.hold(id, s, true, mode != propsKeys)
 	return nv, true, nil
 }
 
-// labelNames returns the label names of the node nc is positioned on, in
-// ascending token order.
-func (r pagedRead) labelNames(nc *kernel.NodeCursor) ([]string, error) {
-	n := nc.LabelCount()
-	if n == 0 {
-		return nil, nil
-	}
+// nodeLabels returns the label names of node id, in ascending token order, and whether the
+// node exists at the snapshot: from the kept node when it is that one, else from a read of
+// the node that keeps nothing.
+func (r pagedRead) nodeLabels(id uint64) ([]string, bool, error) {
 	var inline [8]uint32
-	toks, err := nc.Labels(inline[:0])
+	if toks, exists, known, err := r.keptLabels(id, inline[:0]); known {
+		names, err := r.labelNames(id, toks, err)
+		return names, exists && err == nil, err
+	}
+	nc := r.ps.PagedKernel().NodeCursor()
+	defer nc.Close()
+	r.countRead(readWholeNode)
+	ok, err := nc.Single(r.ctx, r.ps.PagedSnapshot(), id)
 	if err != nil {
-		return nil, fmt.Errorf("cypher: paged labels of node %d: %w", nc.ID(), err)
+		return nil, false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	toks, err := nc.Labels(inline[:0])
+	names, err := r.labelNames(id, toks, err)
+	return names, err == nil, err
+}
+
+// labelNames returns the names of toks, the label tokens of node id, whose read returned err.
+func (r pagedRead) labelNames(id uint64, toks []uint32, err error) ([]string, error) {
+	if err != nil {
+		return nil, fmt.Errorf("cypher: paged labels of node %d: %w", id, err)
+	}
+	if len(toks) == 0 {
+		return nil, nil
 	}
 	names := make([]string, 0, len(toks))
 	ts := r.ps.PagedTokens()
@@ -308,7 +309,7 @@ func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertySca
 // whether the node exists at the snapshot, found whether it holds the
 // property; pc is positioned on it only when found.
 func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string) (found, exists bool, err error) {
-	if exists, err = r.nodeProperties(pc, k, id, false); err != nil || !exists {
+	if exists, err = r.nodeProperties(pc, k, id); err != nil || !exists {
 		return false, exists, err
 	}
 	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
@@ -357,7 +358,8 @@ func inlineScalar(e record.PropEntry) (sv lpg.PropertyScalar, ok bool) {
 }
 
 // nodeHasLabel reports whether node id exists and carries label. It reads the
-// node's slot and the label section of its body only (task 3600).
+// node's slot and the label section of its body only (task 3600), and nothing when it is
+// the kept node.
 func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenLabel, label)
 	if err != nil {
@@ -365,6 +367,13 @@ func (r pagedRead) nodeHasLabel(id uint64, label string) (bool, error) {
 	}
 	if !ok {
 		return false, nil
+	}
+	var inline [8]uint32
+	if toks, exists, known, err := r.keptLabels(id, inline[:0]); known {
+		if err != nil {
+			return false, fmt.Errorf("cypher: paged labels of node %d: %w", id, err)
+		}
+		return exists && slices.Contains(toks, tok), nil
 	}
 	nc := r.ps.PagedKernel().NodeCursor()
 	defer nc.Close()

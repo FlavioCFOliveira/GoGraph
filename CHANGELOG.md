@@ -635,14 +635,17 @@ deprecated before.
     not its properties. Damage in what is not read is reported by the read that needs it and by `gograph-check`, no longer
     by every read of the node (rmp #4172, #4174, #4185);
   - a reading statement reads a node once for the expressions and operators that follow each other on a row, asks no
-    longer whether a node exists that it has just scanned, and looks for a cancellation once per row
-    (rmp #4171, #4180, #4184);
-  - a commit on an in-memory graph does not write the log to its file (rmp #4176); a change that keeps the size of a node's
+    longer whether a node exists that it has just scanned, and looks for a cancellation once per row. A query that filters
+    nodes and returns them reads each once, and a scan copies no relationships (rmp #4171, #4180, #4184, #4190);
+  - an in-memory graph keeps no write-ahead log. A full temporary disk fails the write with `pagefile.ErrDiskFull`, and the
+    graph goes on when there is room; it stopped the graph before (rmp #4176, #4188). A change that keeps the size of a node's
     record logs only the words that differ (rmp #4177); a change of labels reads each neighbour once (rmp #4178);
   - concurrent writers do not meet on the same few locks (rmp #4181), and purge copies undo records in place of whole
     pages (rmp #4182);
-  - short cached statements build less at each execution (rmp #3381), and the Bolt server does less for each request
-    (rmp #4179).
+  - short cached statements build less at each execution (rmp #3381, #4191), and the Bolt server does less for each request:
+    it answers short ones with fewer thread switches and copies no reply (rmp #4179, #4189). A `RESET` that a client sends
+    together with earlier requests always cancels them; before, that depended on the scheduler. It stops a statement
+    that runs up to 2 ms later than before.
 - `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
   the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
   `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`

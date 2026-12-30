@@ -13,10 +13,10 @@ package cypher
 // # Where the node lives
 //
 // [nodeReads] belongs to one build of a statement ([buildOpts.nodeResolver]) and keeps the
-// property cursor of the node read last. Every expression and every operator of the build
-// asks it, so consecutive operators over one row share the read, and so do the rows of one
-// node that follow each other, as an expansion gives them. It is one node and not a cache:
-// 1,024 nodes made two workloads slower.
+// property cursor of the node read last, which has its labels too (rmp #4190). Every
+// expression and every operator of the build asks it, so consecutive operators over one row
+// share the read, and so do the rows of one node that follow each other, as an expansion
+// gives them. It is one node and not a cache: 1,024 nodes made two workloads slower.
 //
 // # When the kept node answers
 //
@@ -29,8 +29,9 @@ package cypher
 //
 // # What is kept
 //
-// A private copy of the property block: no page stays pinned, and every value handed out
-// is copied from it. [exec.Project] gives the cursor back when it is closed.
+// A private copy of the labels and the property block, of one version: no page stays
+// pinned, and every value handed out is copied from it. [exec.Project] gives the cursor back
+// when it is closed.
 
 import (
 	"fmt"
@@ -74,8 +75,8 @@ type keptNode struct {
 	snap mvcc.Snapshot
 	id   uint64
 	// held is that the fields describe the node id at snap: exists, and when it does pc
-	// is on its properties. walked is that their iteration was used.
-	held, exists, walked bool
+	// is on its properties.
+	held, exists bool
 }
 
 // newNodeReads returns the node reads of a build over ps, which keep the last node when
@@ -178,9 +179,9 @@ func (r pagedRead) answers(k *keptNode, id uint64, s mvcc.Snapshot) bool {
 }
 
 // hold records in k, which may be nil, what a read of node id at s found.
-func (k *keptNode) hold(id uint64, s mvcc.Snapshot, exists, walked bool) {
+func (k *keptNode) hold(id uint64, s mvcc.Snapshot, exists bool) {
 	if k != nil {
-		k.id, k.snap, k.held, k.exists, k.walked = id, s, true, exists, walked
+		k.id, k.snap, k.held, k.exists = id, s, true, exists
 	}
 }
 
@@ -193,11 +194,11 @@ func (k *keptNode) drop() {
 }
 
 // nodeProperties puts pc, the cursor of k, on the properties of node id and reports whether
-// the node exists at the snapshot. walk is that the caller iterates over them.
-func (r pagedRead) nodeProperties(pc *kernel.PropertyCursor, k *keptNode, id uint64, walk bool) (exists bool, err error) {
+// the node exists at the snapshot. An iteration over them begins with the first.
+func (r pagedRead) nodeProperties(pc *kernel.PropertyCursor, k *keptNode, id uint64) (exists bool, err error) {
 	s := r.ps.PagedSnapshot()
-	if r.answers(k, id, s) && (!walk || !k.walked) {
-		k.walked = k.walked || walk
+	if r.answers(k, id, s) {
+		pc.Rewind()
 		return k.exists, nil
 	}
 	k.drop()
@@ -206,8 +207,28 @@ func (r pagedRead) nodeProperties(pc *kernel.PropertyCursor, k *keptNode, id uin
 	if err != nil {
 		return false, fmt.Errorf("cypher: paged read of node %d: %w", id, err)
 	}
-	k.hold(id, s, exists, walk)
+	k.hold(id, s, exists)
 	return exists, nil
+}
+
+// keptLabels appends the label tokens of node id to dst when the kept node is id at the
+// snapshot; known is false when it is another, and exists whether the node exists.
+func (r pagedRead) keptLabels(id uint64, dst []uint32) (toks []uint32, exists, known bool, err error) {
+	if r.reads == nil {
+		return dst, false, false, nil
+	}
+	k := r.reads.idle.Swap(nil)
+	if k == nil {
+		return dst, false, false, nil
+	}
+	defer r.reads.idle.Store(k)
+	if !r.answers(k, id, r.ps.PagedSnapshot()) {
+		return dst, false, false, nil
+	}
+	if k.exists {
+		dst, err = k.pc.Labels(dst)
+	}
+	return dst, k.exists, true, err
 }
 
 // nodeExists reports whether id names a node at the snapshot. It reads the node's slot and
@@ -247,7 +268,8 @@ func (r pagedRead) checkNode(id uint64) bool {
 type nodeReadKind uint8
 
 const (
-	// readWholeNode is a read of the record of a node (record.Visibility.Node).
+	// readWholeNode is a read of the labels, the properties or both of a node
+	// (record.Visibility.NodeProps).
 	readWholeNode nodeReadKind = iota
 	// readNodeExistence asks only whether a node exists.
 	readNodeExistence

@@ -21,9 +21,7 @@ import (
 // TestSendResponse_SteadyStateAllocatesNothing does NOT call t.Parallel:
 // testing.AllocsPerRun panics in a parallel test.
 func TestSendResponse_SteadyStateAllocatesNothing(t *testing.T) {
-	cw := proto.NewChunkedWriter(io.Discard)
-	cw.SetAutoFlush(false) // as handleConn configures the connection's writer
-	rb := newRespBuf()
+	rb := newRespBuf(io.Discard)
 
 	cases := []struct {
 		name string
@@ -40,15 +38,15 @@ func TestSendResponse_SteadyStateAllocatesNothing(t *testing.T) {
 	}
 	for _, tc := range cases {
 		// Warm the buffers so only the per-message steady state is counted.
-		if err := sendResponse(cw, rb, tc.msg); err != nil {
+		if err := sendResponse(rb, tc.msg); err != nil {
 			t.Fatal(err)
 		}
 		var sendErr error
 		got := testing.AllocsPerRun(1000, func() {
-			if err := sendResponse(cw, rb, tc.msg); err != nil {
+			if err := sendResponse(rb, tc.msg); err != nil {
 				sendErr = err
 			}
-			if err := cw.Flush(); err != nil {
+			if err := rb.flush(); err != nil {
 				sendErr = err
 			}
 		})

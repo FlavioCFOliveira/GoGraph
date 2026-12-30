@@ -97,7 +97,6 @@ package cypher
 // pre-change answer.
 
 import (
-	"slices"
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -155,8 +154,9 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 // resolve to — see the file comment. That is what makes the gate and the
 // Selection answer-identical rather than merely intended to be.
 //
-// labels is copied: it may be the label list of the cached plan's own predicate
-// ([expandDstLabels] returns the AST slice).
+// labels is only read. It may be the label list of the cached plan's own predicate
+// ([expandDstLabels] returns the AST slice), which nothing changes; a copy of it for each
+// hop and execution was work without a use (rmp #4191).
 func makeExpandDstLabelAdmit(
 	labels []string, g *lpg.ReadView[string, float64],
 ) exec.DstAdmit {
@@ -167,7 +167,7 @@ func makeExpandDstLabelAdmit(
 	// Paged engine (task 3456): each destination's labels are read through a
 	// node cursor at the statement's snapshot, once when there are many. A read failure is recorded on
 	// the view, which fails the statement, and rejects the slot.
-	m := &nodeLabelMemo{ps: ps, labels: slices.Clone(labels)}
+	m := &nodeLabelMemo{ps: ps, labels: labels}
 	return func(dst graph.NodeID) bool { return m.holds(uint64(dst)) }
 }
 

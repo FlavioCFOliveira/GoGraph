@@ -53,7 +53,8 @@ func TestBoundSite_FusedItemsScanOncePerItem(t *testing.T) {
 	for i, s := range texts {
 		items[i] = fusableProjItem{expr: boundExprParse(t, s), idx: i}
 	}
-	b, fns := newProjRowBinder(nil, items, rs, nil, nil, funcs.DefaultRegistry, bopts)
+	b := newProjRowBinder(nil, items, rs, nil, nil, funcs.DefaultRegistry, bopts)
+	fns := fusedItemFuncs(b)
 	if b == nil || len(fns) != len(items) {
 		t.Fatal("the items were not fused")
 	}

@@ -444,7 +444,7 @@ func TestScalarPropFills_MatchPerItemFillers(t *testing.T) {
 	props := []string{"s", "i", "f", "missing"}
 	set := make(scalarPropFills, len(props))
 	for c, p := range props {
-		set[c] = scalarPropFillItem{g: rv, fallback: fallback(c), propName: p, nodeCol: 0}
+		set[c] = scalarPropFillItem{g: rv, eval: fallback(c), propName: p, nodeCol: 0}
 	}
 	rows := []exec.Row{
 		{expr.IntegerValue(ids[0])},
