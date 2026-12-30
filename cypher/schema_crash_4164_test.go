@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,8 +18,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/commithold"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storecheck"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/simdisk"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 )
 
 // absent4164 is the value of a node that is not there.
@@ -82,7 +86,7 @@ func (w *writer4164) run(ctx context.Context, r *rand.Rand, e *cypher.Engine, un
 				w.may[id] = append(w.may[id], v)
 			}
 		}
-		if fate == "unknown" || err != nil && (fate == "committed" || w.acks > 0 && r.IntN(4) == 0) {
+		if fate == "unknown" || err != nil && (fate == "committed" || w.acks > 0 && r.IntN(4) == 0 && !errors.Is(err, pagecache.ErrCacheExhausted)) {
 			w.err = err
 			return
 		}
@@ -116,7 +120,7 @@ func ints4164(t *testing.T, e *cypher.Engine, q string, params map[string]expr.V
 }
 
 // tally4164 says what the rounds have met.
-type tally4164 struct{ rounds, acked, refused, online, dropped, full, during int }
+type tally4164 struct{ rounds, acked, refused, online, dropped, full, during, noFrame int }
 
 // round4164 creates an index or a UNIQUE constraint beside writers. At a drawn moment the host loses power, or
 // the disk is full, and with some draws the page cache is too small for the work. The store opens again, and has
@@ -239,6 +243,23 @@ func round4164(t *testing.T, r *rand.Rand, sum *tally4164) {
 	case cerr != nil && st == "":
 		sum.dropped++
 	}
+	byValue := nodes4164(t, e, ws, sum, what)
+	if st == sfOnline {
+		sum.online++
+		complete4164(t, e, byValue, unique, what)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := storecheck.Check(ctx, storecheck.Input{FS: d.PageFS(), WALFS: d.WALFS(), Dir: dir}, storecheck.LevelCrossRef)
+	if err != nil || !rep.OK() {
+		t.Errorf("the check of the files: %v, %v: %s", rep, err, what)
+	}
+}
+
+// nodes4164 compares the nodes with what the writers were answered, and returns the number of nodes with each value.
+func nodes4164(t *testing.T, e *cypher.Engine, ws []*writer4164, sum *tally4164, what string) map[int64]int64 {
+	t.Helper()
 	have, byValue := map[int64]int64{}, map[int64]int64{}
 	for _, row := range ints4164(t, e, "MATCH (n:R) RETURN n.id AS id, n.p AS p", nil) {
 		if _, twice := have[row[0]]; twice {
@@ -262,17 +283,7 @@ func round4164(t *testing.T, r *rand.Rand, sum *tally4164) {
 			}
 		}
 	}
-	if st == sfOnline {
-		sum.online++
-		complete4164(t, e, byValue, unique, what)
-	}
-	if err := o.Close(); err != nil {
-		t.Fatal(err)
-	}
-	rep, err := storecheck.Check(ctx, storecheck.Input{FS: d.PageFS(), WALFS: d.WALFS(), Dir: dir}, storecheck.LevelCrossRef)
-	if err != nil || !rep.OK() {
-		t.Errorf("the check of the files: %v, %v: %s", rep, err, what)
-	}
+	return byValue
 }
 
 // complete4164 compares the index in force with the scan byValue, the number of nodes with each value, and tries
@@ -309,4 +320,148 @@ func TestSchemaBuildCutBesideWriters_4164(t *testing.T) {
 		}
 	}
 	t.Logf("%+v", sum)
+}
+
+// frames4164 creates an index or a UNIQUE constraint beside writers over data some six times as large as the page
+// cache, while the data files take no writes for some milliseconds at a time: no frame can be freed, and the build and
+// the writers are refused one. A CREATE that is refused leaves nothing, and is tried again; in the end every answer is
+// true, in the running store and in the one that opens after a power failure.
+func frames4164(t *testing.T, r *rand.Rand, sum *tally4164) {
+	const dir, n = "/r/store", 1500
+	ctx := t.Context()
+	d := simdisk.NewDisk(r.Uint64(), 0)
+	if err := errors.Join(d.MkdirAll("/r", 0), d.DirSync("/")); err != nil {
+		t.Fatal(err)
+	}
+	var noSpace atomic.Bool
+	data := faultfs.NewController(faultfs.Config{Rand: rand.New(rand.NewPCG(r.Uint64(), r.Uint64()))}) //nolint:gosec // G404: drawn from the seed of the test
+	data.FailOn(func(op faultfs.Op) error {
+		if noSpace.Load() && op.Kind == faultfs.KindWrite {
+			return &os.PathError{Op: "write", Path: op.Path, Err: syscall.ENOSPC}
+		}
+		return nil
+	})
+	opts := portDOptions()
+	opts.PageCacheBytes = paged.MinPageCacheBytes
+	open := func() (*store.Opened[string, float64], *cypher.Engine) {
+		o, err := store.OpenPagedCtx(ctx, dir, opts, &paged.Options{FS: data.PageFS(d.PageFS()), WALFS: d.WALFS()})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		return o, cypher.NewEngineWithOpened(o)
+	}
+	o, e := open()
+	for from := 0; from < n; from += 100 { // in parts, for one transaction needs frames too
+		if err := sfRun(ctx, e, fmt.Sprintf("UNWIND range(%d, %d) AS i CREATE (:R {id: i, p: i, s: reduce(s = 'text', x IN range(1, 9) | s + s)})", from, from+99)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sfRun(ctx, e, "CREATE INDEX id FOR (n:R) ON (n.id)"); err != nil {
+		t.Fatal(err)
+	}
+	ws := make([]*writer4164, 3)
+	for i := range ws {
+		ws[i] = &writer4164{may: map[int64][]int64{}, next: 1_000_000 + int64(i), step: int64(len(ws))}
+	}
+	for id := range int64(n) {
+		w := ws[id%int64(len(ws))]
+		w.ids = append(w.ids, id)
+		w.may[id] = []int64{id}
+	}
+	unique := r.IntN(2) == 0
+	var stop, crashed atomic.Bool
+	var wg sync.WaitGroup
+	for _, w := range ws {
+		wr := rand.New(rand.NewPCG(r.Uint64(), r.Uint64())) //nolint:gosec // G404: drawn from the seed of the test
+		wg.Go(func() { w.run(ctx, wr, e, unique, &stop, &crashed) })
+	}
+	exhausted := func() uint64 { return o.Paged().Components().Evictor.Stats().Exhausted }
+	fr := rand.New(rand.NewPCG(r.Uint64(), r.Uint64())) //nolint:gosec // G404: drawn from the seed of the test
+	wg.Go(func() {
+		for range 8 { // then the space stays: the store recovers
+			before := exhausted()
+			noSpace.Store(true)
+			for end := time.Now().Add(300 * time.Millisecond); exhausted() == before && time.Now().Before(end); {
+				time.Sleep(50 * time.Microsecond)
+			}
+			time.Sleep(time.Duration(fr.IntN(3000)) * time.Microsecond)
+			noSpace.Store(false)
+			time.Sleep(time.Duration(fr.IntN(60_000)) * time.Microsecond)
+		}
+	})
+	time.Sleep(time.Duration(r.IntN(300)) * time.Millisecond)
+	stmt := "CREATE INDEX x FOR (n:R) ON (n.p)"
+	if unique {
+		stmt = "CREATE CONSTRAINT x FOR (n:R) REQUIRE n.p IS UNIQUE"
+	}
+	var cerr error
+	for try := 0; try < 200; try++ {
+		if cerr = sfRun(ctx, e, stmt); cerr == nil {
+			break
+		}
+		sum.refused++
+		if !errors.Is(cerr, pagecache.ErrCacheExhausted) {
+			t.Errorf("CREATE: %v", cerr)
+			break
+		}
+	}
+	time.Sleep(20 * time.Millisecond) // writes beside the definition in force
+	stop.Store(true)
+	wg.Wait()
+	noSpace.Store(false)
+	sum.rounds++
+	sum.noFrame += int(exhausted())
+	what := fmt.Sprintf("unique %t, CREATE: %v", unique, cerr)
+	for _, w := range ws {
+		if w.err != nil {
+			t.Errorf("a writer ended: %v", w.err)
+		}
+	}
+	for _, w := range ws {
+		sum.acked += w.acks
+	}
+	verify := func(when string) {
+		st := sfState(t, o, "x")
+		if (cerr == nil) != (st == sfOnline) || cerr != nil && st != "" {
+			t.Errorf("%s: state %q: %s", when, st, what)
+		}
+		byValue := nodes4164(t, e, ws, new(tally4164), when+": "+what)
+		if st == sfOnline {
+			sum.online++
+			complete4164(t, e, byValue, unique, when+": "+what)
+		}
+	}
+	verify("running")
+	d.CrashHost()
+	_ = o.Close()
+	o, e = open()
+	verify("after a power failure")
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := storecheck.Check(ctx, storecheck.Input{FS: d.PageFS(), WALFS: d.WALFS(), Dir: dir}, storecheck.LevelCrossRef)
+	if err != nil || !rep.OK() {
+		t.Errorf("the check of the files: %v, %v: %s", rep, err, what)
+	}
+}
+
+// TestSchemaBuildWithoutFrames_4164: see frames4164.
+func TestSchemaBuildWithoutFrames_4164(t *testing.T) {
+	quietLogs(t)
+	env := testfw.Begin(t)
+	n := 3
+	if testfw.Layer() >= testfw.Soak {
+		n = 100
+	}
+	var sum tally4164
+	for range n {
+		frames4164(t, env.Fork(), &sum)
+		if t.Failed() {
+			break
+		}
+	}
+	t.Logf("%+v", sum)
+	if sum.noFrame == 0 && !t.Failed() {
+		t.Error("no frame was ever wanted: the test shows nothing")
+	}
 }

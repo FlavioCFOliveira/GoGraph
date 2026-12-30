@@ -764,6 +764,8 @@ deprecated before.
   on relationships has the name, and when the property has a constraint for another type (rmp #4159).
 - A `CREATE` of a constraint or an index that runs out of time no longer takes back a definition that is in force
   already, on which another engine may have relied (rmp #4159).
+- A read of a data page that failed once in the purge, or a want of page frames there because the data device was full
+  for a moment, no longer stops the store until it is opened again; the purge tries the version again (rmp #4167).
 - `paged.Tx.CreateSchema` refuses the name or the rule of a definition that exists with `*paged.SchemaExistsError`; it
   stored a second one (rmp #4163).
   [docs/bolt.md](docs/bolt.md#what-a-client-may-conclude-about-a-write) says what each answer means (rmp #4147).
