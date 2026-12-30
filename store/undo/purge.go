@@ -291,9 +291,10 @@ type ReleasedID struct {
 // purge cursor in its KEY_BY_ID entry) may fail after some of them are
 // durable. Purge retries the record from the start, so implementations must
 // be idempotent and resumable: a retry finds the progress already logged and
-// completes the rest. ctx's error and pagecache.ErrWouldBlock (a busy page
-// latch; purge runs under pagecache.TryOnly, format §15.1) make purge retry
-// the record at its next pass; any other error fail-stops purge.
+// completes the rest. ctx's error, pagecache.ErrWouldBlock (a busy page
+// latch; purge runs under pagecache.TryOnly, format §15.1) and an error that
+// may pass ([pagecache.Transient]: no page frame, a full device, a failed read)
+// make purge retry the record at its next pass; any other error fail-stops purge.
 //
 // An id that this call freed is returned also with an error: the retry finds it free.
 //
@@ -2075,7 +2076,7 @@ func (p *Purger) visit(ctx context.Context, i int, tx PurgeTx, page uint64, off,
 		}
 	}
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, pagecache.ErrWouldBlock) {
+		if ctx.Err() != nil || errors.Is(err, pagecache.ErrWouldBlock) || pagecache.Transient(err) {
 			return err // retried at the next pass, from this record
 		}
 		if tx.Earlier && tx.State == TxCommitted && errors.Is(err, ErrDeadLink) {

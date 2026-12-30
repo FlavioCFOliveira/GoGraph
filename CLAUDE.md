@@ -177,6 +177,17 @@ fewest iterations.
   committed or released while one is known to be open in it.
 * **Production standard.** Every change is production-grade, never a prototype.
 
+### Defect resolution policy
+
+This policy applies to every kind of error, defect, bug, or problem, and to any behaviour
+that is unwanted, inappropriate, or unforeseen.
+
+* **No correction without a known cause.** When something is found that needs correcting,
+  never apply a correction before its cause is known and understood: the correction may
+  cause even more problems.
+* **Find the cause objectively and empirically.** Always seek the cause of a defect through
+  evidence, so that its resolution is surgical and, above all, definitive.
+
 ### Testing
 
 * **Correctness evidence comes only from tests:** the GoGraph test framework
