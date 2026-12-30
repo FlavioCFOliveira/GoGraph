@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"iter"
 	"log/slog"
+	"math"
 	"path/filepath"
 	"slices"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/crashpoint"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
@@ -501,9 +503,11 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 		c.sample = DefaultStatsSampleNodes
 	}
 	// Three sorts may hold their buffers at once (adjacency, index streams,
-	// triple counts); a quarter of the shared memory stays for the
-	// dictionaries, the count aggregation and the page-cache metadata.
-	chunk := (c.memory - c.cache) * 3 / 4 / 3
+	// triple counts). Of the shared memory without the frame table, whose size is
+	// known, a quarter stays for the dictionaries, the count aggregation and the rest
+	// of the page-cache metadata.
+	frames := uint32(min(c.cache/pagefile.PageSize, math.MaxUint32))
+	chunk := (c.memory - c.cache - pagecache.FrameTableBytes(frames)) * 3 / 4 / 3
 	if chunk < minFanIn*readerBufBytes {
 		return nil, fmt.Errorf("%w: %d bytes outside the page cache leave sort buffers of %d bytes", ErrBuildBudget, c.memory-c.cache, chunk)
 	}

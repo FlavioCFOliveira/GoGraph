@@ -1199,7 +1199,7 @@ Then the open makes `.unfinished-copy/log-<end of the log>`, removes `.unsynced-
 | Binding word (u64) | bits 0–47 page number; 48–55 file kind; 56–63 reserved; all ones = unbound |
 | recLSN | separate `[]uint64`, valid iff DIRTY |
 | Page-table entry | `uint32` frame index; `0xFFFFFFFF` unmapped |
-| Metadata cost | 16 B per frame dense (state + binding), + 8 B recLSN; pointer-free arrays (3392 R5); + 24 B per frame of write-back ordering (mutex, ticket, written ticket) in the Pager, charged with the I/O buffers |
+| Metadata cost | 16 B per frame dense (state + binding), + 8 B recLSN, + 32 B of check marks (four per frame, `pagecache.FrameTable.MarkChecked`, rmp #4175); pointer-free arrays (3392 R5); + 24 B per frame of write-back ordering (mutex, ticket, written ticket) in the Pager, charged with the I/O buffers |
 | Arena | anonymous `mmap` of exactly `PageCacheBytes`; validated: multiple of `PageSize`, ≥ 1 frame, ≤ `MaxUint32` frames, overflow-checked (3392 R4) |
 | Frame release | `mmap(MAP_FIXED)` over VM-page-aligned extents only; at 16 KiB one frame = one Darwin arm64 VM page (3384 DECISION 4206) |
 | Rings | scan 16 frames, bulk write 1 024, purge 128 |

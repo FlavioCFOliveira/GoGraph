@@ -112,18 +112,15 @@ func propEnc(ctx context.Context, chains *record.ChainStore, block []byte, owner
 	return true, nil
 }
 
-// visibleNode returns the body of the version of node id visible to s, or
+// visibleNode returns the labels and properties of the version of node id visible to s
+// ([record.Visibility.NodeProps]: the relationships are not read), or
 // false when the node does not exist at s.
 func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (record.NodeBody, bool, error) {
-	view, ok, err := x.vis.Node(ctx, id, s, &l.vb)
+	body, ok, err := x.vis.NodeProps(ctx, id, s, &l.vb)
 	if err != nil || !ok {
 		return record.NodeBody{}, false, err
 	}
-	body, err := view.Parse(x.nodes.EntryBytes())
-	if err != nil {
-		return record.NodeBody{}, false, err
-	}
-	return body, true, nil
+	return *body, true, nil
 }
 
 // hasToken reports whether the version of entity id of kind e visible to s

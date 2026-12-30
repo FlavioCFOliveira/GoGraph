@@ -239,7 +239,7 @@ func (c *relCursor) Properties(pc *PropertyCursor) error {
 	if c.rec == nil {
 		return ErrNoPosition
 	}
-	return pc.fromRel(c.ctx, c.snap, c.rec)
+	return pc.fromRel(c.ctx, c.snap, c.rec, false)
 }
 
 // Close ends any iteration and returns its state to the kernel's pool. Close is idempotent

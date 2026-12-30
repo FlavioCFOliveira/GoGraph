@@ -169,6 +169,18 @@ func groupHeaderFromWord(w uint64) (GroupHeader, error) {
 	}, nil
 }
 
+// checkNext validates g as group gi of a section, which follows a group of type
+// prev when gi > 0: types strictly ascending, and one to T(t) entries.
+func (g GroupHeader) checkNext(gi int, prev uint32, entryBytes int) error {
+	if gi > 0 && g.Type <= prev {
+		return corrupt("adjacency groups not in type order")
+	}
+	if n := g.Count(); n == 0 || n > Threshold(entryBytes) {
+		return corrupt("adjacency group entry count out of range")
+	}
+	return nil
+}
+
 // AdjEntry is one inline adjacency entry.
 //
 // AdjEntry is a plain value and safe for concurrent use.
@@ -219,8 +231,7 @@ func (a AdjBlock) EntryBytes() int { return a.entryBytes }
 // entry's nbr equal to owner. The loop is bounded by the length of b. It does
 // not allocate; a failed check returns an error wrapping [ErrCorrupt].
 func ParseAdjBlock(b []byte, groups, entryBytes int, owner uint64) (AdjBlock, error) {
-	t := Threshold(entryBytes)
-	if t == 0 {
+	if Threshold(entryBytes) == 0 {
 		return AdjBlock{}, fmt.Errorf("%w: inline entry width %d", ErrInvalidNode, entryBytes)
 	}
 	off := 0
@@ -233,14 +244,11 @@ func ParseAdjBlock(b []byte, groups, entryBytes int, owner uint64) (AdjBlock, er
 		if err != nil {
 			return AdjBlock{}, err
 		}
-		if gi > 0 && g.Type <= prevType {
-			return AdjBlock{}, corrupt("adjacency groups not in type order")
+		if err := g.checkNext(gi, prevType, entryBytes); err != nil {
+			return AdjBlock{}, err
 		}
 		prevType = g.Type
 		n := g.Count()
-		if n == 0 || n > t {
-			return AdjBlock{}, corrupt("adjacency group entry count out of range")
-		}
 		off += GroupHeaderBytes
 		if n*entryBytes > len(b)-off {
 			return AdjBlock{}, corrupt("adjacency group entries beyond the body")

@@ -15,8 +15,8 @@ import (
 // [RelCursor] or [RelTraversalCursor] (their Properties methods), or directly
 // with [PropertyCursor.InitNode] and [PropertyCursor.InitRel].
 //
-// The cursor holds its own copy of the property block, so it stays valid
-// after the cursor it was positioned from moves. Inline values are read
+// The cursor holds its own copy of the property block, or the version it read
+// itself, so it stays valid after the cursor it was positioned from moves. Inline values are read
 // without allocating ([PropertyCursor.Int64], [PropertyCursor.Text], …);
 // [PropertyCursor.Value] builds the value, reading an out-of-line one from
 // its overflow chain.
@@ -40,7 +40,8 @@ type propertyCursor struct {
 	ctx   context.Context
 	snap  mvcc.Snapshot // the version was read at it; an out-of-line value is read under it too
 	vb    record.VisBuffer
-	block []byte
+	own   []byte // the cursor's copy of a block
+	block []byte // the block: own, or the version InitNode or InitRel read into vb
 	it    record.PropIter
 	ent   record.PropEntry
 	err   error
@@ -80,37 +81,50 @@ func (c *propertyCursor) load(owner uint64) {
 	c.it = record.NewPropIter(c.block)
 }
 
+// keep makes block, not in a chain, the cursor's block. It is copied unless it is
+// held in c.vb, which nothing changes before the next positioning. A build with
+// invariants copies it always, because reset overwrites what the cursor lent, and
+// c.vb may remember a version for the next read.
+func (c *propertyCursor) keep(block []byte, held bool) {
+	if held && !invariantsEnabled {
+		c.block = block
+		return
+	}
+	c.own = append(c.own[:0], block...)
+	c.block = c.own
+}
+
 // fromNode positions the cursor on the property block of body, the body of the
-// version of node id that s sees.
-func (c *propertyCursor) fromNode(ctx context.Context, s mvcc.Snapshot, id uint64, body *record.NodeBody) error {
+// version of node id that s sees; held reports that body is in c.vb.
+func (c *propertyCursor) fromNode(ctx context.Context, s mvcc.Snapshot, id uint64, body *record.NodeBody, held bool) error {
 	if err := c.restart(ctx, s); err != nil {
 		return err
 	}
 	if ref, chained := body.PropsChain(); chained {
-		b, err := c.k.chains.ReadChain(ctx, ref, id, c.block[:0])
-		c.block = b
+		b, err := c.k.chains.ReadChain(ctx, ref, id, c.own[:0])
+		c.own, c.block = b, b
 		if err != nil {
 			c.err = err
 			return err
 		}
 	} else {
-		c.block = append(c.block[:0], body.PropBlock()...)
+		c.keep(body.PropBlock(), held)
 	}
 	c.load(id)
 	return nil
 }
 
 // fromRel positions the cursor on the property block of the relationship
-// version rec, which s sees.
-func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *record.RelRecord) error {
+// version rec, which s sees; held reports that rec is in c.vb.
+func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *record.RelRecord, held bool) error {
 	if err := c.restart(ctx, s); err != nil {
 		return err
 	}
 	if rec.PropsChain.Ptr.IsNull() {
-		c.block = append(c.block[:0], rec.Props...)
+		c.keep(rec.Props, held)
 	} else {
-		b, err := rec.PropBlock(ctx, c.k.chains, c.block[:0])
-		c.block = b
+		b, err := rec.PropBlock(ctx, c.k.chains, c.own[:0])
+		c.own, c.block = b, b
 		if err != nil {
 			c.err = err
 			return err
@@ -121,7 +135,8 @@ func (c *propertyCursor) fromRel(ctx context.Context, s mvcc.Snapshot, rec *reco
 }
 
 // InitNode positions the cursor on the properties of node id as snapshot s
-// sees it and reports whether the node exists at s.
+// sees it and reports whether the node exists at s. The relationships of the
+// node are neither read nor validated ([record.Visibility.NodeProps]).
 func (c *propertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint64) (bool, error) {
 	c.inv.live("PropertyCursor.InitNode")
 	if err := c.restart(ctx, s); err != nil {
@@ -130,17 +145,12 @@ func (c *propertyCursor) InitNode(ctx context.Context, s mvcc.Snapshot, id uint6
 	if _, _, ok := record.NodeLocation(id); !ok {
 		return false, nil
 	}
-	view, ok, err := c.k.vis.Node(ctx, id, s, &c.vb)
+	body, ok, err := c.k.vis.NodeProps(ctx, id, s, &c.vb)
 	if err != nil || !ok {
 		c.err = err
 		return false, err
 	}
-	body, err := view.Parse(c.k.entryBytes)
-	if err != nil {
-		c.err = err
-		return false, err
-	}
-	if err := c.fromNode(ctx, s, id, &body); err != nil {
+	if err := c.fromNode(ctx, s, id, body, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -161,7 +171,7 @@ func (c *propertyCursor) InitRel(ctx context.Context, s mvcc.Snapshot, id uint64
 		c.err = err
 		return false, err
 	}
-	if err := c.fromRel(ctx, s, rec); err != nil {
+	if err := c.fromRel(ctx, s, rec, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -308,7 +318,7 @@ func (h *PropertyCursor) Close() {
 	c.reset(context.Background(), mvcc.Snapshot{})
 	c.inv.set(stateClosed) // reset re-armed Initial
 	c.ctx = nil
-	c.block = trimBuf(c.block, 1)
+	c.own, c.block = trimBuf(c.own, 1), nil
 	if !invariantsEnabled {
 		h.propertyCursor = closedPropertyCursor
 		c.k.propPool.Put(c)

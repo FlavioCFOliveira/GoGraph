@@ -254,20 +254,100 @@ func parseEntry(b []byte) (PropEntry, int, error) {
 	return e, end, nil
 }
 
+// skipValue returns the length of the value that starts at the kind byte b[0]
+// and is passed over. It reads what gives the length and checks that the value
+// ends within b; it decodes nothing else.
+func skipValue(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, corrupt("property entry without a value")
+	}
+	n := 1
+	if b[0]&outOfLine != 0 {
+		n += ChainRefBytes
+		if n > len(b) {
+			return 0, corrupt("chain reference beyond the property block")
+		}
+		return n, nil
+	}
+	switch Kind(b[0]) {
+	case KindString, KindBytes, KindTemporal, KindPoint:
+		_, l, err := lengthPrefixed(b[1:])
+		return n + l, err
+	case KindInt64, KindTime:
+		_, l := binary.Uvarint(b[1:]) // a varint has the length of a uvarint
+		if l <= 0 {
+			return 0, corrupt("malformed integer")
+		}
+		return n + l, nil
+	case KindFloat64:
+		n += 8
+	case KindBool:
+		n++
+	case KindList:
+		return skipList(b)
+	default:
+		return 0, corrupt("unknown value kind")
+	}
+	if n > len(b) {
+		return 0, corrupt("property value beyond its block")
+	}
+	return n, nil
+}
+
+// skipList is [skipValue] for the list at b: it reads the count and the length
+// of each element.
+func skipList(b []byte) (int, error) {
+	count, l := binary.Uvarint(b[1:])
+	if l <= 0 {
+		return 0, corrupt("malformed list count")
+	}
+	n := 1 + l
+	if count > uint64(len(b[n:]))/minListElemBytes {
+		return 0, corrupt("list count overruns its buffer")
+	}
+	for range count {
+		if n >= len(b) {
+			return 0, corrupt("list element overruns its buffer")
+		}
+		_, l, err := lengthPrefixed(b[n+1:])
+		if err != nil {
+			return 0, err
+		}
+		n += 1 + l
+	}
+	return n, nil
+}
+
 // FindProp returns the entry of key in block. Entries are sorted, so the scan
 // stops at the first larger key. It allocates nothing.
+//
+// Only the entry of key is decoded. Of the entries before it FindProp reads the
+// key, whose order it checks, and the length, which must stay within the block:
+// a malformed one is an error wrapping [ErrCorrupt]. Damage inside a value it
+// passes over is not seen here, but by a read of that property, by [PropIter]
+// and by the store check.
 func FindProp(block []byte, key uint32) (PropEntry, bool, error) {
-	it := NewPropIter(block)
-	for it.Next() {
-		e := it.Entry()
-		if e.Key == key {
-			return e, true, nil
-		}
-		if e.Key > key {
+	var prev uint64
+	for off := 0; off < len(block); {
+		k, n := binary.Uvarint(block[off:])
+		switch {
+		case n <= 0 || k > math.MaxUint32:
+			return PropEntry{}, false, corrupt("malformed property key")
+		case off > 0 && k <= prev:
+			return PropEntry{}, false, corrupt("property keys out of order")
+		case k > uint64(key):
 			return PropEntry{}, false, nil
+		case k == uint64(key):
+			e, _, err := parseEntry(block[off:])
+			return e, err == nil, err
 		}
+		l, err := skipValue(block[off+n:])
+		if err != nil {
+			return PropEntry{}, false, err
+		}
+		off, prev = off+n+l, k
 	}
-	return PropEntry{}, false, it.Err()
+	return PropEntry{}, false, nil
 }
 
 // DecodeProps decodes every property of block and appends it to dst, in key

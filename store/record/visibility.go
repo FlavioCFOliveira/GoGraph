@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -167,6 +166,7 @@ type VisBuffer struct {
 	node  *NodeBuffer
 	rel   *RelBuffer
 	view  NodeView
+	body  NodeBody // the part [Visibility.nodePart] read
 	props []byte
 	slot  [NodeSlotWords]uint64 // the slot copy of [Visibility.NodeExists] and [Visibility.NodeLabels]
 	rslot [RelSlotWords]uint64  // the slot copy of [Visibility.RelType]
@@ -266,6 +266,17 @@ type NodeView struct {
 // ([NodeStore.EntryBytes]).
 func (n *NodeView) Parse(entryBytes int) (NodeBody, error) {
 	return ParseNodeBody(n.Slot.Desc, n.Body, entryBytes, n.ID)
+}
+
+// ParseProps is [NodeView.Parse] without the adjacency section, which it does
+// not validate: [NodeBody.Adjacency] of the view it returns is empty, whatever
+// the node holds.
+func (n *NodeView) ParseProps(entryBytes int) (NodeBody, error) {
+	var v NodeBody
+	if err := parseNodePart(n.Slot.Desc, n.Body, entryBytes, n.ID, partProps, &v); err != nil {
+		return NodeBody{}, err
+	}
+	return v, nil
 }
 
 // Sees reports whether the version with header h is visible to s by its
@@ -645,80 +656,11 @@ func (v *Visibility) newestVisibility(h Header, s mvcc.Snapshot) (exists, decide
 // It fails as NodeVersion does, and with [ErrInvalidNode] for an id above
 // [MaxNodeID].
 func (v *Visibility) NodeLabels(ctx context.Context, id uint64, s mvcc.Snapshot, b *VisBuffer) (NodeLabels, bool, error) {
-	if v.nodes == nil {
-		return NodeLabels{}, false, fmt.Errorf("%w: visibility has no node store", ErrInvalidConfig)
-	}
-	buf := b.nodeBuf()
-	var sl NodeSlot
-	for range optimisticAttempts {
-		sc, err := v.nodes.readSlotSection(ctx, id, &b.slot, &sl)
-		if err != nil {
-			return NodeLabels{}, false, err
-		}
-		exists, decided := v.newestVisibility(sl.Header, s)
-		if !decided {
-			ver, err := v.Resolve(ctx, sl.Header, Target{Kind: undo.TargetNode, ID: id}, s, b)
-			if err != nil || !ver.Exists {
-				return NodeLabels{}, false, err
-			}
-			if ver.Older {
-				img, err := DecodeNodeImage(ver.Header, ver.Image)
-				if err != nil {
-					return NodeLabels{}, false, err
-				}
-				l, _, lerr := v.nodes.versionLabels(ctx, id, img.Slot, img.Body, !img.HasBody, buf)
-				if ver.revertibleBy != 0 && !img.HasBody {
-					stands, err := v.nodes.headStampedBy(ctx, id, ver.revertibleBy)
-					if err != nil {
-						return NodeLabels{}, false, err
-					}
-					if !stands {
-						continue // the replacing write may have been rolled back
-					}
-				}
-				if lerr != nil {
-					return NodeLabels{}, false, lerr
-				}
-				return l, true, nil
-			}
-		} else if !exists {
-			return NodeLabels{}, false, nil
-		}
-		if noLabels(sl.Desc) {
-			return NodeLabels{}, true, nil // an empty inline list: the slot says so
-		}
-		if sl.Header.Flags&FlagHasDyn == 0 {
-			body := wordsToBytes(buf.body[:0], b.slot[nodeBodyWord:], int(sl.Desc.BodyBytes))
-			l, _, err := v.nodes.versionLabels(ctx, id, sl, body, false, buf)
-			if err != nil {
-				return NodeLabels{}, false, err
-			}
-			return l, true, nil
-		}
-		l, rc, rerr := v.nodes.versionLabels(ctx, id, sl, nil, true, buf)
-		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
-			return NodeLabels{}, false, rerr
-		}
-		tied, err := v.nodes.runTied(ctx, nil, id, sc, rc, &b.slot, &buf.check)
-		if err != nil {
-			return NodeLabels{}, false, err
-		}
-		if !tied {
-			continue // the node, or the page of its run, changed meanwhile
-		}
-		if rerr != nil {
-			return NodeLabels{}, false, rerr
-		}
-		return l, true, nil
-	}
-	// The node keeps changing: read its whole body, a read whose attempts are
-	// bounded by the node page's shared latch.
-	view, ok, err := v.Node(ctx, id, s, b)
+	body, ok, err := v.nodePart(ctx, id, s, b, partLabels, nil)
 	if err != nil || !ok {
 		return NodeLabels{}, false, err
 	}
-	l, _, err := labelSection(view.Slot.Desc, view.Body)
-	return l, err == nil, err
+	return body.Labels(), true, nil
 }
 
 // RelType returns the type of the version of relationship id visible to s and
@@ -839,12 +781,8 @@ func (v *Visibility) DenseVersion(ctx context.Context, node uint64, e DenseEntry
 // out-of-line value is read with [PropEntry.Value] through the chain store).
 // A chained property block is read into b; the entry aliases b.
 func (v *Visibility) RecheckNodeProp(ctx context.Context, id uint64, key uint32, s mvcc.Snapshot, b *VisBuffer) (PropEntry, bool, error) {
-	view, ok, err := v.Node(ctx, id, s, b)
+	body, ok, err := v.NodeProps(ctx, id, s, b)
 	if err != nil || !ok {
-		return PropEntry{}, false, err
-	}
-	body, err := view.Parse(v.nodes.EntryBytes())
-	if err != nil {
 		return PropEntry{}, false, err
 	}
 	block := body.PropBlock()

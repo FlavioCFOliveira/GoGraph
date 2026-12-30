@@ -106,8 +106,8 @@ func (s *NodeStore) fail(cause error) error {
 }
 
 // NodeRecord is the newest version of a node as [NodeStore.Read] copied it:
-// its slot and its body. Body aliases the [NodeBuffer] it was read into and
-// stays valid until that buffer's next use. Visibility at a snapshot is
+// its slot and its body. Body aliases the [NodeBuffer] it was read into, its slot
+// words or its run copy, and stays valid until that buffer's next use. Visibility at a snapshot is
 // resolved by the caller through the header and the undo chain (§7.2).
 //
 // A NodeRecord is a read-only view; it is safe for concurrent reads while its
@@ -134,8 +134,8 @@ func (r *NodeRecord) Parse(entryBytes int) (NodeBody, error) {
 }
 
 // NodeBuffer is the goroutine-local memory a node is read into: the slot
-// words, the run copy and the decoded body. It is about 32 KiB; callers pool
-// it (sync.Pool) and reuse it across reads.
+// words and the run copy, which the body aliases. It is about 16 KiB; callers
+// pool it (sync.Pool) and reuse it across reads.
 //
 // A NodeBuffer is owned by one goroutine at a time; it is not safe for
 // concurrent use. The zero value is ready to use.
@@ -144,7 +144,29 @@ type NodeBuffer struct {
 	check [NodeSlotWords]uint64
 	head  [dynHeadWords]uint64
 	run   [maxRunWords]uint64
-	body  [MaxNodeBodyBytes]byte
+}
+
+// slotBody returns the inline body of n bytes that the slot words w hold. It
+// aliases w, or b on a big-endian host, where w must keep its values.
+func (b *NodeBuffer) slotBody(w *[NodeSlotWords]uint64, n int) []byte {
+	body := w[nodeBodyWord:]
+	if !hostLittleEndian {
+		body = b.run[:copy(b.run[:], body)]
+		toLittleEndian(body)
+	}
+	return bytesOfWords(body, n)
+}
+
+// runBody returns the body of n bytes of the run copied into b. It is called
+// once for each copy ([toLittleEndian]).
+func (b *NodeBuffer) runBody(n int) []byte { return runPayload(b.run[:], n) }
+
+// runPayload returns the payload of n bytes of the run copied into run, aliasing
+// it. It is called once for each copy ([toLittleEndian]).
+func runPayload(run []uint64, n int) []byte {
+	w := run[DynRunHeaderBytes/8 : (DynRunHeaderBytes+n+7)/8]
+	toLittleEndian(w)
+	return bytesOfWords(w, n)
 }
 
 // slotWord returns the index of the first word of slot.
@@ -243,7 +265,7 @@ func (s *NodeStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page
 	}
 	n := int(sl.Desc.BodyBytes)
 	if sl.Header.Flags&FlagHasDyn == 0 {
-		rec.Body = wordsToBytes(buf.body[:0], rec.words[nodeBodyWord:], n)
+		rec.Body = buf.slotBody(&rec.words, n)
 		return sc, rc, nil, nil
 	}
 	units, rc, err := s.readRun(ctx, r, id, sl.DynRef, n, n, buf)
@@ -254,7 +276,7 @@ func (s *NodeStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page
 		return sc, rc, nil, err
 	}
 	rec.RunUnits = units
-	rec.Body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
+	rec.Body = buf.runBody(n)
 	return sc, rc, nil, nil
 }
 
@@ -374,36 +396,6 @@ func noLabels(d NodeDescriptor) bool {
 	return d.LabelCount == 0 && d.Flags&BodyLabelsChain == 0
 }
 
-// versionLabels returns the label list of the version of node id whose slot is
-// sl. When inRun is false, body is the version's whole body (an inline body, an
-// undo image's copy); when inRun is true the body is in the run sl.DynRef
-// names, and only its label prefix — the body header and the label section,
-// never the dense types, properties or adjacency — is copied into buf, with
-// the run validated as [NodeStore.Read] validates it. The labels alias body or
-// buf. A version without labels reads nothing beyond its slot or image. It also
-// returns the section the run was copied in, which the caller needs to
-// establish that the run belongs to the version ([NodeStore.runTied]).
-func (s *NodeStore) versionLabels(ctx context.Context, id uint64, sl NodeSlot, body []byte, inRun bool, buf *NodeBuffer) (NodeLabels, copySection, error) {
-	var rc copySection
-	n, err := labelPrefixBytes(sl.Desc)
-	if err != nil {
-		return NodeLabels{}, rc, err
-	}
-	if noLabels(sl.Desc) {
-		return NodeLabels{}, rc, nil // an empty inline list: nothing to read
-	}
-	if inRun {
-		if _, rc, err = s.readRun(ctx, nil, id, sl.DynRef, int(sl.Desc.BodyBytes), n, buf); err != nil {
-			return NodeLabels{}, rc, err
-		}
-		body = wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n)
-	} else if len(body) != int(sl.Desc.BodyBytes) {
-		return NodeLabels{}, rc, corrupt("node body length does not match its descriptor")
-	}
-	l, _, err := labelSection(sl.Desc, body[:n])
-	return l, rc, err
-}
-
 // VersionBody returns the body of the older node version described by the
 // before-image img (an UPDATE record's image decoded with [DecodeNodeImage])
 // of node id: the image's own copy when it carries one, else the run its
@@ -426,7 +418,7 @@ func (s *NodeStore) VersionBody(ctx context.Context, id uint64, img *NodeImage, 
 	if _, _, err := s.readRun(ctx, nil, id, img.Slot.DynRef, n, n, buf); err != nil {
 		return nil, err
 	}
-	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], n), nil
+	return buf.runBody(n), nil
 }
 
 // NodeUpdate is the new version of a node that a [NodePlan] describes. The

@@ -188,7 +188,7 @@ func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, 
 	if !c.begin(ctx, s, node, dir, into, nbr) {
 		return
 	}
-	view, found, err := c.k.vis.Node(ctx, node, s, &c.nodeVB)
+	body, found, err := c.k.vis.NodeAdjacency(ctx, node, s, &c.nodeVB, types)
 	if err != nil {
 		c.err = err
 		return
@@ -196,12 +196,7 @@ func (c *relTraversal) start(ctx context.Context, s mvcc.Snapshot, node uint64, 
 	if !found {
 		return
 	}
-	body, err := view.Parse(c.k.entryBytes)
-	if err != nil {
-		c.err = err
-		return
-	}
-	c.plan(&body, types)
+	c.plan(body, types)
 }
 
 // plan sets the iteration over body, the visible version of the node, after begin.

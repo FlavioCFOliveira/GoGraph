@@ -42,7 +42,8 @@ type nodeCursor struct {
 	snap  mvcc.Snapshot
 	nb    record.NodeBuffer // newest version, read through the scan's ring
 	vb    record.VisBuffer  // version walk and older bodies
-	body  record.NodeBody
+	view  *record.NodeView  // the visible version, in nb or vb
+	body  record.NodeBody   // its labels, dense types and properties
 	scan  idScan
 	err   error
 	chain []byte // chained label list of the current node, when loaded
@@ -58,7 +59,7 @@ func (c *nodeCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	c.scan.stop()
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.scanning, c.positioned, c.chainRead = false, false, false
-	c.body = record.NodeBody{}
+	c.view, c.body = nil, record.NodeBody{}
 }
 
 // restart is reset for a call that reads at s; it fails, which Err then reports, for a
@@ -271,7 +272,8 @@ func (c *nodeCursor) fail(err error) bool {
 // positions the cursor on it when it exists. The newest version is read
 // through the scan's ring while a scan runs (nil for Single: the default
 // strategy); the version walk reads undo records and older bodies through
-// the default strategy.
+// the default strategy. The relationships of the version are validated by the
+// call that reads them ([NodeCursor.Relationships]), not here.
 func (c *nodeCursor) load(id uint64) (bool, error) {
 	c.positioned, c.chainRead = false, false
 	rec, err := c.k.nodes.ReadVia(c.ctx, c.scan.ring, id, &c.nb)
@@ -282,11 +284,11 @@ func (c *nodeCursor) load(id uint64) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	body, err := view.Parse(c.k.entryBytes)
+	body, err := view.ParseProps(c.k.entryBytes)
 	if err != nil {
 		return false, err
 	}
-	c.id, c.body, c.positioned = id, body, true
+	c.id, c.view, c.body, c.positioned = id, view, body, true
 	return true, nil
 }
 
@@ -393,7 +395,7 @@ func (c *nodeCursor) Properties(pc *PropertyCursor) error {
 	if !c.positioned {
 		return ErrNoPosition
 	}
-	return pc.fromNode(c.ctx, c.snap, c.id, &c.body)
+	return pc.fromNode(c.ctx, c.snap, c.id, &c.body, false)
 }
 
 // Relationships starts tc on the relationships of the current node, as
@@ -408,7 +410,10 @@ func (c *nodeCursor) Relationships(tc *RelTraversalCursor, dir record.Direction,
 	tc.inv.live("RelTraversalCursor.Init")
 	tc.inv.set(stateInitial)
 	if tc.begin(c.ctx, c.snap, c.id, dir, false, 0) {
-		tc.plan(&c.body, types)
+		body, err := c.view.Parse(c.k.entryBytes)
+		if tc.err = err; tc.err == nil {
+			tc.plan(&body, types)
+		}
 	}
 	return nil
 }

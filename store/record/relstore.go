@@ -159,9 +159,9 @@ func (r *RelRecord) PropBlock(ctx context.Context, cl ChainLoader, dst []byte) (
 func (r *RelRecord) Deleted() bool { return r.Slot.Header.Flags&FlagDeleted != 0 }
 
 // RelBuffer is the goroutine-local memory a relationship is read into: the
-// slot words, the run copy and the body. It is about 32 KiB; callers pool it
-// (sync.Pool) and reuse it across reads. A record held in its slot uses only
-// the record part.
+// slot words and the run copy, which the body aliases. It is about 16 KiB;
+// callers pool it (sync.Pool) and reuse it across reads. A record held in its
+// slot uses only the record part.
 //
 // A RelBuffer is owned by one goroutine at a time; it is not safe for
 // concurrent use. The zero value is ready to use.
@@ -170,7 +170,6 @@ type RelBuffer struct {
 	check [RelSlotWords]uint64
 	head  [dynHeadWords]uint64
 	run   [maxRunWords]uint64
-	body  [MaxRelBodyBytes]byte
 }
 
 // ReadSlot copies the newest slot of relationship id into w and returns it
@@ -200,14 +199,15 @@ func (s *RelStore) ReadSlot(ctx context.Context, id uint64, w *[RelSlotWords]uin
 // Read copies the newest version of relationship id into buf and returns it.
 // The slot is copied in an optimistic section (shared latch after bounded
 // retries, §1.3, 3390 C4); a body in a dynamic run is copied the same way from
-// its page, and the slot is copied again afterwards: the body belongs to the
-// slot version only when the slot is unchanged, else Read starts again. A free
-// slot is returned with InUse false. Read waits only on latches and page I/O,
-// honouring ctx.
+// its page, and accepted only when it is proven to be the body of that slot
+// version ([RelStore.runTied]), else Read starts again; after
+// optimisticAttempts attempts it copies both under the relationship page's
+// shared latch. A free slot is returned with InUse false. Read waits only on
+// latches and page I/O, honouring ctx.
 //
 // It fails with [ErrInvalidRel] for an id above [MaxRelID], an error wrapping
-// [ErrCorrupt] for a slot or run that fails a decoder check while the slot is
-// unchanged, ctx's error, and the page cache's errors.
+// [ErrCorrupt] for a slot that fails a decoder check or a run of that slot
+// version that does, ctx's error, and the page cache's errors.
 func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRecord, error) {
 	return s.ReadVia(ctx, nil, id, buf)
 }
@@ -230,74 +230,105 @@ func (s *RelStore) ReadVia(ctx context.Context, r *pagecache.Ring, id uint64, bu
 	if !ok {
 		return nil, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
 	}
-	rec := &buf.rec
-	for {
+	for range optimisticAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), rec.words[:]); err != nil {
-			return nil, err
-		}
-		sl, err := DecodeRelSlot(&rec.words, s.weight)
+		sc, rc, rerr, err := s.copyVersion(ctx, r, id, page, slot, buf)
 		if err != nil {
 			return nil, err
 		}
-		*rec = RelRecord{ID: id, Slot: sl, words: rec.words}
-		if !sl.Header.InUse() {
-			return rec, nil
+		if buf.rec.Slot.Header.Flags&FlagHasDyn == 0 {
+			return &buf.rec, nil
 		}
-		if sl.Header.Flags&FlagHasDyn == 0 {
-			rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, nil, s.weight)
-			return rec, err
-		}
-		body, units, rerr := s.readBody(ctx, r, sl.DynRef, id, buf)
-		if rerr != nil && !errors.Is(rerr, ErrCorrupt) && !errors.Is(rerr, pagefile.ErrCorrupt) {
-			return nil, rerr
-		}
-		if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), buf.check[:]); err != nil {
+		tied, err := s.runTied(ctx, r, page, slot, sc, rc, buf)
+		if err != nil {
 			return nil, err
 		}
-		if buf.check != rec.words {
-			continue // the relationship changed while its run was read
+		if !tied {
+			continue // the relationship, or the page of its run, changed meanwhile
 		}
 		if rerr != nil {
 			return nil, rerr
 		}
+		return &buf.rec, nil
+	}
+	// The relationship or its run's page keeps changing. The run of a newest
+	// version is written, and freed by a rollback, under its relationship page's
+	// exclusive latch, so the shared latch holds the slot and the run still. The
+	// run's page is latched after it, the order of every writer (§15.1).
+	f, err := s.io.latchS(ctx, r, pagefile.FileKindRels, page)
+	if err != nil {
+		return nil, err
+	}
+	defer s.io.frames.SharedRelease(f)
+	if _, _, rerr, err := s.copyVersion(ctx, r, id, page, slot, buf); err != nil || rerr != nil {
+		return nil, errors.Join(err, rerr)
+	}
+	return &buf.rec, nil
+}
+
+// copyVersion copies the slot of relationship id, then the body its version
+// names, into buf.rec, and returns the sections of the two copies (rc is zero
+// for a record held in its slot). Nothing ties a body in a run to the slot yet:
+// a run or body that fails a check is returned as rerr, which means corruption
+// only when the caller establishes that the run belongs to the slot
+// ([RelStore.runTied]).
+func (s *RelStore) copyVersion(ctx context.Context, r *pagecache.Ring, id, page uint64, slot int, buf *RelBuffer) (sc, rc copySection, rerr, err error) {
+	rec := &buf.rec
+	sc, err = s.io.copyWordsSection(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), rec.words[:])
+	if err != nil {
+		return sc, rc, nil, err
+	}
+	sl, err := DecodeRelSlot(&rec.words, s.weight)
+	if err != nil {
+		return sc, rc, nil, err
+	}
+	*rec = RelRecord{ID: id, Slot: sl, words: rec.words}
+	if !sl.Header.InUse() {
+		return sc, rc, nil, nil
+	}
+	if sl.Header.Flags&FlagHasDyn == 0 {
+		rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, nil, s.weight)
+		return sc, rc, nil, err
+	}
+	body, units, rc, err := s.readBody(ctx, r, sl.DynRef, id, buf)
+	if err == nil {
 		rec.RunUnits = units
 		rec.Weight, rec.Props, rec.PropsChain, err = relSplit(&rec.Slot, body, s.weight)
-		return rec, err
 	}
+	if err != nil && !errors.Is(err, ErrCorrupt) && !errors.Is(err, pagefile.ErrCorrupt) {
+		return sc, rc, nil, err
+	}
+	return sc, rc, err, nil
+}
+
+// runTied reports whether the run copied in section rc, after the slot words
+// buf.rec.words were copied in section sc, is the body of that slot version: the
+// rule of [NodeStore.runTied], which holds here for the same reason, although no
+// write rewrites a relationship's run in place. The slot is slot slot of page.
+func (s *RelStore) runTied(ctx context.Context, r *pagecache.Ring, page uint64, slot int, sc, rc copySection, buf *RelBuffer) (bool, error) {
+	if s.io.unchangedSince(sc) {
+		return true, nil
+	}
+	if err := s.io.copyWordsVia(ctx, r, pagefile.FileKindRels, page, nil, relSlotWord(slot), buf.check[:]); err != nil {
+		return false, err
+	}
+	return buf.check == buf.rec.words && s.io.unchangedSince(rc), nil
 }
 
 // readBody copies the body run ref of relationship id into buf and returns the
-// body bytes and the run's unit count. The run's payload length is read from
-// its header first (the slot does not record it), then the run is copied and
-// validated as one image. Both copies fault through ring r when r is not nil.
-func (s *RelStore) readBody(ctx context.Context, r *pagecache.Ring, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, error) {
+// body, which aliases buf, the run's unit count and the section the run was
+// copied in ([DynStore.readRunUnsized]: the slot does not record the length).
+// The page is faulted through ring r when r is not nil.
+func (s *RelStore) readBody(ctx context.Context, r *pagecache.Ring, ref PagePtr, id uint64, buf *RelBuffer) ([]byte, int, copySection, error) {
 	s.dyn.at(stepRelRun, id)
-	page, unit, ok := runLocation(ref)
-	if !ok {
-		return nil, 0, corrupt("run reference malformed")
-	}
-	if err := s.dyn.checkRunPage(page); err != nil {
-		return nil, 0, err
-	}
-	var rw [2]uint64
-	if err := s.dyn.io.copyWordsVia(ctx, r, pagefile.FileKindProps, page, buf.head[:], runWord(unit), rw[:]); err != nil {
-		return nil, 0, err
-	}
-	_, h, err := checkRun(&buf.head, page, unit, rw[0], rw[1])
+	h, rc, err := s.dyn.readRunUnsized(ctx, r, ref, id, OwnerRel, &buf.head, &buf.run)
+	s.dyn.at(stepRelRunCopied, id)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, rc, err
 	}
-	if h.owner != id || h.kind != OwnerRel {
-		return nil, 0, dynCorrupt(page, "run does not belong to the record that references it")
-	}
-	units, err := s.dyn.readRun(ctx, r, ref, id, OwnerRel, h.payload, &buf.head, buf.run[:])
-	if err != nil {
-		return nil, 0, err
-	}
-	return wordsToBytes(buf.body[:0], buf.run[DynRunHeaderBytes/8:], h.payload), units, nil
+	return runPayload(buf.run[:], h.payload), h.units, rc, nil
 }
 
 // ReadVersion returns the older version of relationship id described by the
@@ -318,7 +349,7 @@ func (s *RelStore) ReadVersion(ctx context.Context, id uint64, prev Header, img 
 	}
 	var body []byte
 	if prev.Flags&FlagHasDyn != 0 {
-		if body, rec.RunUnits, err = s.readBody(ctx, nil, im.Slot.DynRef, id, buf); err != nil {
+		if body, rec.RunUnits, _, err = s.readBody(ctx, nil, im.Slot.DynRef, id, buf); err != nil {
 			return nil, err
 		}
 	}

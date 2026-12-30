@@ -30,7 +30,7 @@ func TestRevokedReaderBodyRead(t *testing.T) {
 		read func(ctx context.Context, v view, id uint64) error
 		rel  bool
 		// at is the read before which the reader is revoked; a node's run has a
-		// hook of its own (run), whose first call is for the newest version.
+		// hook of its own (run), whose first call is before the visible version.
 		at  record.Step
 		run bool
 	}{
@@ -110,8 +110,8 @@ func TestRevokedReaderBodyRead(t *testing.T) {
 					return
 				}
 				seen++
-				if seen == 1 && tc.at != record.StepChain {
-					return // the newest version's run
+				if seen == 1 && tc.at == record.StepRelRun {
+					return // the newest version's run; a node's is not read when the reader does not see it
 				}
 				fired = true
 				record.SetOnRunCopy(c.Nodes, nil) // purge reads the entity too
