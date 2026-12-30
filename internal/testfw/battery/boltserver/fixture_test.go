@@ -55,6 +55,7 @@ const (
 // Failure codes docs/bolt.md documents and the battery asserts.
 const (
 	codeInvalid       = "Neo.ClientError.Request.Invalid"
+	codeAccessMode    = "Neo.ClientError.Statement.AccessMode"
 	codeSyntax        = "Neo.ClientError.Statement.SyntaxError"
 	codeArithmetic    = "Neo.ClientError.Statement.ArithmeticError"
 	codeArgument      = "Neo.ClientError.Statement.ArgumentError"

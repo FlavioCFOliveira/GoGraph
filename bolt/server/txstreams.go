@@ -20,13 +20,14 @@ type txStream struct {
 	peeked  *[]packstream.Value
 	columns []string
 	qid     int64
+	hadRows bool  // whether a row of it was sent or discarded
 	charge  int64 // what its parameters hold of the inbound budget
 }
 
 // parkActive moves the active stream into s.parked, leaving no active stream.
 func (s *Session) parkActive() {
-	s.parked = append(s.parked, txStream{result: s.result, peeked: s.peeked, columns: s.columns, qid: s.resultQID, charge: s.resultCharge})
-	s.result, s.peeked, s.columns, s.resultCharge = nil, nil, nil, 0
+	s.parked = append(s.parked, txStream{result: s.result, peeked: s.peeked, columns: s.columns, qid: s.resultQID, hadRows: s.hadRows, charge: s.resultCharge})
+	s.result, s.peeked, s.columns, s.hadRows, s.resultCharge = nil, nil, nil, false, 0
 }
 
 // selectStream makes the stream qid names the active one and reports whether
@@ -61,7 +62,7 @@ func (s *Session) selectStream(qid int64) bool {
 		if s.result != nil {
 			s.parkActive()
 		}
-		s.result, s.peeked, s.columns, s.resultQID, s.resultCharge = st.result, st.peeked, st.columns, st.qid, st.charge
+		s.result, s.peeked, s.columns, s.resultQID, s.hadRows, s.resultCharge = st.result, st.peeked, st.columns, st.qid, st.hadRows, st.charge
 		return true
 	}
 	return false

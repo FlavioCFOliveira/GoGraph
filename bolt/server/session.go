@@ -20,8 +20,17 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
 
-// serverAgent is the agent string advertised in SUCCESS metadata after HELLO.
-const serverAgent = "GoGraph/1.0"
+// DefaultServerAgent is the agent of a server whose [Options.ServerAgent] is empty.
+//
+// The official Java driver ends the connection with an UntrustedServerException unless
+// the agent begins with "Neo4j/", and cypher-shell uses that driver. The first part
+// therefore names the release of Neo4j whose clients this server is compatible with,
+// and the suffix the server that answers; the whole has the form of a Neo4j version,
+// which older drivers parse. Memgraph does the same.
+const DefaultServerAgent = "Neo4j/5.26.0-GoGraph"
+
+// serverProduct is the product in the bolt_agent of the SUCCESS of HELLO.
+const serverProduct = "GoGraph/1.0"
 
 // Session holds all per-connection state for a single Bolt v5 client
 // connection.
@@ -178,8 +187,20 @@ type Session struct {
 	stored bool
 
 	// localAddr is the listener address of the server that accepted this
-	// connection; used to populate the routing table in ROUTE responses.
-	localAddr string
+	// connection, connAddr the local address of the connection itself, and
+	// routingAddr the address the client gave in HELLO, "" without a usable one.
+	// [Session.advertisedAddr] chooses among them for ROUTE.
+	localAddr, connAddr, routingAddr string
+
+	// agent is the server agent of the SUCCESS of HELLO.
+	agent string
+
+	// connFilter is the notification filter of HELLO, and filter the one of the
+	// transaction or autocommit statement in progress.
+	connFilter, filter notificationFilter
+
+	// hadRows records that a row of the active stream was sent or discarded.
+	hadRows bool
 
 	// bookmarks mints the bookmarks this session sends: its Server's sequence
 	// (setBookmarkSeq), or a sequence of its own when constructed directly.
@@ -351,6 +372,7 @@ func newSession(eng *cypher.Engine, auth AuthHandler, localAddr string) *Session
 		defaultStmtTimeout: DefaultStatementTimeout,
 		clk:                clock.Real(),
 		serverDatabase:     DefaultDatabaseName,
+		agent:              DefaultServerAgent,
 		bookmarks:          &bookmarkSeq{},
 		lineage:            eng.StoreLineage(),
 	}
@@ -1054,6 +1076,17 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 		return s.failTransition(&proto.Hello{})
 	}
 
+	// What the client says of the connection, whoever logs in on it.
+	filter, err := notificationFilterOf(s.boltVersion, m.Extra, notificationFilter{})
+	if err != nil {
+		refused := s.failWith("Neo.ClientError.Request.Invalid", err.Error())
+		s.state = StateDefunct // as after a failed login: HELLO is not repeated
+		return refused, nil
+	}
+	s.connFilter = filter
+	routing, _ := m.Extra["routing"].(map[string]packstream.Value)
+	s.routingAddr = clientAddr(routing)
+
 	// Bolt >= 5.1 split authentication out of HELLO into a dedicated LOGON
 	// message: a 5.1+ driver sends a credential-less HELLO carrying only driver
 	// metadata, then a LOGON carrying scheme/principal/credentials. Authenticating
@@ -1110,10 +1143,10 @@ func (s *Session) handleHello(m *proto.Hello) ([]any, error) {
 // HELLO, identical for the inline-auth (<= 5.0) and deferred-auth (>= 5.1) paths.
 func (s *Session) helloSuccessMetadata() map[string]packstream.Value {
 	return map[string]packstream.Value{
-		"server":        serverAgent,
+		"server":        s.agent,
 		"connection_id": s.id,
 		"hints":         map[string]packstream.Value{},
-		"bolt_agent":    map[string]packstream.Value{"product": serverAgent},
+		"bolt_agent":    map[string]packstream.Value{"product": serverProduct},
 	}
 }
 
@@ -1325,10 +1358,21 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	// runCtx).
 	effective := resolveStmtTimeout(runClientTimeout(m.Extra), s.defaultStmtTimeout, s.maxStmtTimeout)
 
-	// Record the client's database selection for this statement. Inside an
-	// explicit transaction BEGIN already recorded it and RUN carries no `db`
-	// extra, so only an autocommit RUN sets it here (rmp #2172).
+	// The access mode, the notification filter and the database of an autocommit
+	// statement. Inside an explicit transaction BEGIN already recorded them, and
+	// what a RUN says of them counts for nothing (rmp #2172, #4161).
+	readOnly := false
 	if !s.txActive {
+		mode, err := accessModeOf(m.Extra)
+		if err != nil {
+			return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
+		}
+		readOnly = mode == boltAccessModeRead
+		filter, err := notificationFilterOf(s.boltVersion, m.Extra, s.connFilter)
+		if err != nil {
+			return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
+		}
+		s.filter = filter
 		if impersonationRequested(m.Extra) {
 			return s.failUnsupportedImpersonation(), nil
 		}
@@ -1370,6 +1414,9 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		return s.failWith(f.Code, f.Message), nil
 	}
 	defer func() { s.inbound.Release(charge) }() // 0 once the open result has it
+	if isShowDefaultDatabase(m.Query) {
+		m.Query, m.Parameters = showDefaultDatabaseQuery, s.showDefaultDatabaseParams()
+	}
 	params := map[string]any(m.Parameters)
 	// Temporal parameters arrive as PackStream Structs, which BindParams does not
 	// know; convert them to expr temporals first (rmp #2200). In place, for the
@@ -1402,7 +1449,13 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 		// statement's snapshot and operator tree open across PULL round trips and
 		// produces rows as they are pulled, so a large result is never held in
 		// memory whole. A writing statement is materialised as before.
-		result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
+		// In access mode "r" a statement that writes is refused before it runs
+		// (rmp #4161).
+		if readOnly {
+			result, runErr = s.csess.RunAnyReadStreamed(runCtx, m.Query, params)
+		} else {
+			result, runErr = s.csess.RunAnyStreamed(runCtx, m.Query, params)
+		}
 		if runErr == nil {
 			// Encode nodes and relationships straight from the statement's
 			// snapshot instead of boxing them per row (rmp #1825); every row is
@@ -1469,6 +1522,7 @@ func (s *Session) handleRun(ctx context.Context, m *proto.Run) ([]any, error) {
 	s.resultCharge, charge = charge, 0
 	s.resultStreamed = streamed
 	s.columns = result.Columns()
+	s.hadRows = false
 	// A statement with counters is a write, or a schema change, and has ended.
 	s.stored = s.autocommitStmt && result.Counters() != nil
 	// Hand the deadline's cancel to the session so it stays armed across the
@@ -1645,14 +1699,18 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		}
 	}
 
+	s.hadRows = s.hadRows || fetched > 0
+
 	// Capture any plan-time notifications (e.g. a Cartesian-product warning,
 	// #1483) before draining the cursor; they are reported in the terminal PULL
 	// SUCCESS metadata, as Neo4j does.
-	var notifications []packstream.Value
+	meta := map[string]packstream.Value{
+		"has_more": hasMore,
+	}
 	var stats map[string]packstream.Value
 	var planMeta, profileMeta map[string]packstream.Value
 	if !hasMore && s.result != nil {
-		notifications = notificationsToValues(s.result.Notifications())
+		s.notificationMeta(meta)
 		// Capture the write statistics BEFORE drainResult nils the cursor (#2190).
 		// This is the SUCCESS the driver turns into the ResultSummary, so it is the
 		// only place the counters can reach the client.
@@ -1676,9 +1734,6 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 	}
 	s.state = next
 
-	meta := map[string]packstream.Value{
-		"has_more": hasMore,
-	}
 	if !hasMore {
 		// The bookmark is minted HERE for an autocommit statement, and OMITTED
 		// inside an explicit transaction (rmp #2563).
@@ -1703,9 +1758,6 @@ func (s *Session) handlePull(ctx context.Context, m *proto.Pull) ([]any, error) 
 		// must be here or ResultSummary.Database() hands back a nil
 		// DatabaseInfo and summary.Database().Name() panics (rmp #2172).
 		meta["db"] = s.databaseName()
-		if len(notifications) > 0 {
-			meta["notifications"] = notifications
-		}
 		// Omit stats entirely when the statement changed nothing, as Neo4j does: the
 		// driver's successStats returns nil for an empty map, so a read-only query's
 		// SUCCESS is unchanged by #2190.
@@ -1796,17 +1848,24 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 		}
 	}
 
+	s.hadRows = s.hadRows || discarded > 0
+
 	next, transErr := StreamingTransition(s.state, hasMore)
 	if transErr != nil {
 		return s.failTransition(m)
 	}
 	next = s.afterStreamEnd(next)
+	meta := map[string]packstream.Value{"has_more": hasMore}
 	// Capture the write statistics BEFORE drainResult nils the cursor (#2190). A
 	// DISCARD still applied the statement's writes — it only discards the ROWS — so its
 	// terminal SUCCESS must report them, exactly as a PULL's does.
 	var stats map[string]packstream.Value
 	var planMeta, profileMeta map[string]packstream.Value
 	if !hasMore && s.result != nil {
+		// A DISCARD before Bolt 5.6 never carried `notifications`.
+		if statusesSupported(s.boltVersion) {
+			s.notificationMeta(meta)
+		}
 		stats = resultStats(s.result.Counters())
 		// A DISCARD terminates the stream, so the driver builds its ResultSummary
 		// from this SUCCESS: the captured plan must reach it here too, or a client
@@ -1820,7 +1879,6 @@ func (s *Session) handleDiscard(m *proto.Discard) ([]any, error) {
 	}
 	s.state = next
 
-	meta := map[string]packstream.Value{"has_more": hasMore}
 	if !hasMore {
 		// Same contract as the PULL terminal SUCCESS; see the note there (rmp #2563).
 		if s.autocommitStmt {
@@ -1918,18 +1976,15 @@ func (s *Session) handleBegin(ctx context.Context, m *proto.Begin) ([]any, error
 	// Compatibility risk is low by construction: the official drivers send
 	// exactly "r" or "w", so a refusal can only reach a client that is today
 	// receiving write authority it did not ask for.
-	mode := "w"
-	if v, ok := m.Extra["mode"]; ok {
-		modeStr, isStr := v.(string)
-		switch {
-		case isStr && modeStr == boltAccessModeRead:
-			mode = boltAccessModeRead
-		case isStr && modeStr == boltAccessModeWrite:
-			mode = boltAccessModeWrite
-		default:
-			return s.failWith("Neo.ClientError.Request.Invalid", unsupportedAccessModeMessage(v)), nil
-		}
+	mode, err := accessModeOf(m.Extra)
+	if err != nil {
+		return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
 	}
+	filter, err := notificationFilterOf(s.boltVersion, m.Extra, s.connFilter)
+	if err != nil {
+		return s.failWith("Neo.ClientError.Request.Invalid", err.Error()), nil
+	}
+	s.filter = filter
 
 	// Record the client's database selection for the whole transaction: inside an
 	// explicit transaction the driver sends `db` on BEGIN only, never on the
@@ -2167,8 +2222,11 @@ func (s *Session) handleRoute(m *proto.Route) ([]any, error) {
 	if s.state != StateReady {
 		return s.failTransition(m)
 	}
-	rt := RoutingTable(s.localAddr)
-	return []any{&proto.Success{Metadata: rt}}, nil
+	meta := RoutingTable(s.advertisedAddr(m.Routing))
+	if rt, ok := meta["rt"].(map[string]packstream.Value); ok {
+		rt["db"] = s.routedDatabase(m.DB)
+	}
+	return []any{&proto.Success{Metadata: meta}}, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2867,7 +2925,7 @@ func dateTimeToPackstream(x expr.DateTimeValue, boltMajor uint8) packstream.Valu
 	return packstream.Struct{Tag: 0x46, Fields: []packstream.Value{localEpochSec, nano, int64(offsetSec)}}
 }
 
-// The two access-mode tokens the Bolt BEGIN `mode` extra accepts. They are named
+// The two access-mode tokens the `mode` extra of a Bolt BEGIN or RUN accepts. They are named
 // rather than spelled inline so the accepted spelling lives in one place; rmp
 // #2564 was reachable partly because the comparison and the default were written
 // as separate literals.
@@ -2876,7 +2934,20 @@ const (
 	boltAccessModeWrite = "w"
 )
 
-// unsupportedAccessModeMessage renders the refusal for a BEGIN whose `mode` extra
+// accessModeOf returns the access mode in the extras of a BEGIN or an autocommit RUN,
+// "w" when there is none, or an error for a value that is neither mode.
+func accessModeOf(extra map[string]packstream.Value) (string, error) {
+	v, ok := extra["mode"]
+	if !ok {
+		return boltAccessModeWrite, nil
+	}
+	if mode, _ := v.(string); mode == boltAccessModeRead || mode == boltAccessModeWrite {
+		return mode, nil
+	}
+	return "", errors.New(unsupportedAccessModeMessage(v))
+}
+
+// unsupportedAccessModeMessage renders the refusal for a BEGIN or RUN whose `mode` extra
 // the server does not recognise.
 //
 // It NAMES the offending value, so a client can fix its own request without
@@ -2885,9 +2956,9 @@ const (
 // The value is the client's own input, so echoing it discloses nothing internal.
 func unsupportedAccessModeMessage(v any) string {
 	if s, ok := v.(string); ok {
-		return fmt.Sprintf("unsupported access mode %q: the BEGIN `mode` extra accepts only %q or %q",
+		return fmt.Sprintf("unsupported access mode %q: the `mode` extra accepts only %q or %q",
 			s, boltAccessModeRead, boltAccessModeWrite)
 	}
-	return fmt.Sprintf("unsupported access mode of type %T: the BEGIN `mode` extra accepts only "+
+	return fmt.Sprintf("unsupported access mode of type %T: the `mode` extra accepts only "+
 		"the strings %q or %q", v, boltAccessModeRead, boltAccessModeWrite)
 }

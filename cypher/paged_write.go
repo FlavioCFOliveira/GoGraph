@@ -53,7 +53,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/admitseam"
@@ -389,12 +388,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 		return nil, err
 	}
 	r := at.r
-	if len(at.notes) > 0 {
-		r.notifications = at.notes
-	}
-	if entry.planMode == parser.PlanModeProfile {
-		r.notifications = withHintNotes(entry.notifications, r.notifications)
-	}
+	r.notifications = withHintNotes(entry.notifications, at.notes)
 	return r, nil
 }
 
@@ -490,12 +484,7 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 		tx.failed = true
 		return nil, &ErrStatementPipeline{Err: serr}
 	}
-	if len(notes) > 0 {
-		r.notifications = notes
-	}
-	if prof != nil {
-		r.notifications = withHintNotes(entry.notifications, r.notifications)
-	}
+	r.notifications = withHintNotes(entry.notifications, notes)
 	return r, nil
 }
 

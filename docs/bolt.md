@@ -1,6 +1,7 @@
 # Bolt v5 Server
 
-GoGraph includes a Bolt v5 server compatible with `neo4j-go-driver` v5 and `cypher-shell`.
+GoGraph includes a Bolt v5 server compatible with the official Neo4j drivers
+and `cypher-shell`; see [Driver compatibility](#driver-compatibility).
 
 ## Quick start
 
@@ -125,6 +126,7 @@ any other negative value is refused with the same error.
 | `ConnTimeout` | `DefaultConnTimeout` (**0 — disabled**) | Per-connection read deadline, reset before each message read when set. It is off by default because it also runs while the server executes the client's own statement, and so closes busy connections. Liveness against a peer that has vanished comes from TCP keep-alive instead (see [Liveness: TCP keep-alive](#liveness-tcp-keep-alive)). Set it to reclaim a connection that is alive but silent; note that it also bounds a single long statement, so size it above the slowest statement expected, not merely above think-time. It is not needed against clients that do not authenticate or stop half-way: `AuthTimeout` and `StallTimeout` bound those by default. |
 | `AuthTimeout` | `DefaultAuthTimeout` (30 s) | Time from the accept of a connection to its successful `LOGON` (`HELLO` before Bolt 5.1), TLS handshake and version negotiation included, and from a `LOGOFF` to the next `LOGON`. One deadline for the whole phase: no message renews it. The connection is closed without a message. The time the `AuthHandler` takes counts, so a handler that asks a slow remote service needs a larger value. Neo4j applies the same 30 s (`internal.server.bolt.unauth_connection_timeout`). |
 | `StallTimeout` | `DefaultStallTimeout` (15 min) | How long the server waits, in the middle of a transfer, for a client that neither reads nor sends one more byte: while it writes a response, and while it reads a message that has begun. Each byte that moves starts it again, so a slow client is not closed; a stalled one is closed between one and two times the value after the last byte. A connection idle between messages, or waiting for a long statement, is not subject to it. Neo4j applies the same 15 min to a client that does not read (`internal.dbms.bolt.outbound_buffer_throttle.max_duration`). The kernel reports progress only when a good part of the socket buffers (several MiB) is free again, so a much lower value closes slow clients that do read. |
+| `ServerAgent` | `DefaultServerAgent` (`Neo4j/5.26.0-GoGraph`) | The `server` agent in the `SUCCESS` of `HELLO`. The official Java driver, and `cypher-shell` with it, refuses a server whose agent does not begin with `Neo4j/`. The default therefore names the Neo4j release whose clients the server is compatible with, and GoGraph behind it. It does not promise every feature of that release. Another beginning keeps those clients out. |
 | `DatabaseName` | `DefaultDatabaseName` (`neo4j`) | The name reported in result metadata for a client that selects no database. A client that names one has its own name echoed back. See the `db` note under [Protocol conformance notes](#protocol-conformance-notes). |
 | `MaxTxIdleTime` | `DefaultMaxTxIdleTime` (**0 — disabled**) | How long an **open** explicit transaction, or an open autocommit result stream (see [Streamed results](#streamed-results)), may go without the client sending a message, after which the transaction is rolled back or the stream closed. Distinct from `DefaultTxTimeout`, which caps total lifetime however busy the transaction is. **Disabled by default since rmp #2807** — 5 s until rmp #2806, then 30 minutes — matching PostgreSQL's `idle_in_transaction_session_timeout`. Set it to reclaim an abandoned transaction; see [Abandoned transactions](#abandoned-transactions) for what leaving it disabled costs. |
 | `MaxOpenTxPerPrincipal` | `DefaultMaxOpenTxPerPrincipal` (2048) | How many explicit transactions one authenticated principal may hold **open** at once, across all its connections. Exceeding it fails the `BEGIN` with `Neo.TransientError.Transaction.MaximumTransactionLimitReached` — Neo4j's own TRANSIENT code, so a driver retries — and the session enters **FAILED**, like every refused `BEGIN`, so a `RUN` pipelined behind it is `IGNORED`; the retry follows a `RESET` (rmp #3187, superseding the READY of rmp #2561). A negative value disables it. Under the default configuration the quota cannot bind: a connection holds at most one open transaction and `MaxConnections` defaults to 1024, so the connection ceiling is reached first. It binds again for an operator who raises `MaxConnections` above 2048, and it is what isolates one principal from another (rmp #2419). |
@@ -400,7 +402,7 @@ A request the state table does not define in the current state is a protocol
 error (bolt/message.adoc, "Protocol errors"): the server answers `FAILURE`
 (`Neo.ClientError.Request.Invalid`), rolls back any open transaction, and closes
 the connection (DEFUNCT), as Neo4j does. A legal request that fails on its own
-terms (a query error, an unsupported `BEGIN` mode or `imp_user`, the
+terms (a query error, an unsupported access `mode`, notification filter or `imp_user`, the
 open-transaction quota, an unknown `qid`, an invalid `TELEMETRY` `api`) answers
 `FAILURE` and enters `FAILED`, which `RESET` recovers. So
 does a message that is refused before it is a request: larger than
@@ -517,8 +519,35 @@ single-stream.
   the `Server`, starting at 1 (rmp #3772), the store and the instant,
   `FB:k0000002a:<store>:<instant>`. Treat it as opaque. See
   [what a statement sees](#every-statement-sees-what-was-acknowledged-before-it).
-- **`notifications`** — sent when the statement produced any, in Neo4j's
-  notification shape.
+- **`mode`** — the access mode of a `BEGIN` or of an auto-commit `RUN`. With `"r"` a
+  statement that would change data or the schema is refused with
+  `Neo.ClientError.Statement.AccessMode` before any of it runs; reads, `SHOW` and
+  `EXPLAIN` go on. A procedure counts as a read: none of the built-in ones changes data or
+  the schema, and the server cannot tell what one that the host registered does. Any value
+  but `"r"` and `"w"` answers `Neo.ClientError.Request.Invalid`.
+- **`notifications`** — up to Bolt 5.5, on the terminal `PULL` `SUCCESS` when the statement
+  produced any, in Neo4j's notification shape, in a transaction as in auto-commit.
+- **`statuses`** — from Bolt 5.6 on, in the place of `notifications`, on the terminal
+  `SUCCESS` of every `PULL` and `DISCARD`. One object is the result: `00000` when there
+  were rows (sent or discarded), `02000` when there were none, `00001` for a statement
+  without columns and for an `EXPLAIN`. Each notification adds one with `gql_status`
+  (`03N90` cartesian product, `01N31` missing hinted index, `01N30` join hint not
+  followed), `status_description`, `neo4j_code`, `title`, `description` and a
+  `diagnostic_record` with `_classification` and `_severity`. The fields of the
+  `diagnostic_record` that have their default value are left out, as the specification
+  allows. `_position` is not sent. A `FAILURE` keeps the form of Bolt 5.6: `code` and
+  `message`.
+- **`notifications_minimum_severity`**, **`notifications_disabled_classifications`**
+  (before Bolt 5.6 `notifications_disabled_categories`; both names are read) — from Bolt
+  5.2 on, in `HELLO` for the connection and in `BEGIN` or an auto-commit `RUN` for that
+  transaction or statement, where a field that is absent keeps the value of `HELLO`. A
+  severity other than `OFF`, `WARNING` and `INFORMATION`, or a value of the wrong type,
+  answers `Neo.ClientError.Request.Invalid`; in `HELLO` it also closes the connection. An
+  unknown classification is ignored.
+- **`SHOW DEFAULT DATABASE`** — answered with one row that names `Options.DatabaseName`
+  and the address of the server, in Neo4j's columns: the Java driver sends it in
+  `verifyAuthentication`. No clause may follow it, and no other statement about databases
+  is supported.
 - **`plan`** / **`profile`** — sent when the statement carried an `EXPLAIN` or a
   `PROFILE` prefix, never both, so `ResultSummary.Plan()` and `Profile()` are
   populated (rmp #2721). Alongside the operator tree, `args` carries `Details`,
@@ -632,9 +661,23 @@ open is rejected with `Neo.ClientError.Statement.SemanticError`.
 ## Routing
 
 The server responds to `ROUTE` with a single-host routing table pointing all
-roles (WRITE, READ, ROUTE) at its own listener address, with a TTL of 300
+roles (WRITE, READ, ROUTE) at one address, with a TTL of 300
 seconds. This satisfies drivers that require a routing table before sending
 queries.
+
+The table's `db` is the database that the `ROUTE` names, or that of the server
+(`Options.DatabaseName`) when it names none. A driver looks a table up by that name.
+
+The address is the one of the listener, when the host chose one
+(`ListenAndServe(ctx, "10.0.0.5:7687")`). A listener on every interface (`":7687"`,
+`"0.0.0.0:7687"`, `"[::]:7687"`) has none that a client could use. Then it is the first of
+these that names a host and a port:
+
+1. the `address` in the routing map of `ROUTE`, which drivers fill with the address the
+   application gave them;
+2. the `address` in the routing map of `HELLO`;
+3. the local address of the connection. Behind address translation a client may not reach
+   it.
 
 `ROUTE` is gated on authentication and on session state: an unauthenticated
 connection is answered with `Neo.ClientError.Request.Invalid` and receives no
@@ -988,7 +1031,7 @@ The rules are tested in the order below; the first match wins.
 | `*sema.ParamTypeError` | `Neo.ClientError.Statement.TypeError` |
 | `cypher.ErrUnsupportedParamType` | `Neo.ClientError.Statement.TypeError` |
 | `lpg.ErrInvalidTemporal` (a stored date or time outside the supported years) | `Neo.ClientError.Statement.ArgumentError` |
-| `cypher.ErrWriteInReadOnlyTx` | `Neo.ClientError.Request.Invalid` |
+| `cypher.ErrWriteInReadOnlyTx` | `Neo.ClientError.Statement.AccessMode` |
 | `txn.ErrTransactionTooLarge`, `paged.ErrTxTooLarge` | `Neo.ClientError.General.TransactionOutOfMemoryError` |
 | `txn.ErrTokenTooLong` (a label, relationship type, property key or schema identifier over 65535 bytes) | `Neo.ClientError.Schema.TokenLengthError` |
 | `txn.ErrFieldTooLong` of any other kind: `txn.ErrValueTooLong` (a property value over a durable format's cap), or a per-edge-handle label or property count over the snapshot's per-record cap; `lpg.ErrTooManyLabels` (more than 65,535 labels on one node) | `Neo.ClientError.Data.DataUnsupportedByStoreFormat` |
@@ -1142,6 +1185,7 @@ ends before the `PULL` is there, the connection ends without an answer to it.
 | Driver | Supported versions |
 |---|---|
 | `neo4j-go-driver` | v5.x (pinned at v5.28.4 in `go.mod`) |
+| Neo4j drivers for Python, JavaScript, .NET and Java | those that offer Bolt 4.4 to 5.6 |
 | `cypher-shell` | 5.x (ships with Neo4j 5) |
 | Bolt 4.4 clients | Supported via the Bolt 4.4 fallback handshake |
 
@@ -1183,4 +1227,4 @@ cause:
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `da50eb08`: the refusal of messages that never fit was compared with the code; at `b146f72d` the text was read again, and what changed since `67091c9b` (visibility, bookmarks, the answers to a write, the inbound memory, the log, the codes) was compared with `bolt/server`; the driver suite was run again. The programs were compiled, and last run at `67091c9b`. The other statements were last compared at `e11ab547`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
+*Last reviewed: 2026-12-29 against commit `90faacfd`: the server agent, the routing address, the access mode, `statuses`, the notification filters and `SHOW DEFAULT DATABASE` were compared with the code and with the sources of the drivers (rmp #4161); at `da50eb08` the refusal of messages that never fit was compared with the code; at `b146f72d` the text was read again, and what changed since `67091c9b` (visibility, bookmarks, the answers to a write, the inbound memory, the log, the codes) was compared with `bolt/server`; the driver suite was run again. The programs were compiled, and last run at `67091c9b`. The other statements were last compared at `e11ab547`. If you edit code referenced by this document and do not update this footer, the doc-staleness lint will flag the PR.*
