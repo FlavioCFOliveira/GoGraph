@@ -68,37 +68,45 @@ property changes a second with 4 workers.
 
 ## What came of it
 
-The causes were corrected in one pass (rmp #4171 to #4187 and #3381), commits `41ee0321` to `1d671960`. The old side is
-`b04d9901`. Both sides did the same work, checked by counts and digests. They ran in turns, each in a new process, 3 to 5 pairs, on
-Linux; a factor is the median of new divided by old, and the figure of a group the geometric mean of its factors.
+The causes were corrected in two passes: rmp #4171 to #4187 and #3381 (commits `41ee0321` to `1d671960`), then what they had left,
+#4188 to #4191 (`fefb0cb5`, `e086fd56`). The old side is `b04d9901`, for both columns. Both sides did the same work, checked by counts
+and digests. They ran in turns, each in a new process, 3 to 5 pairs, on Linux; a factor is the median of new divided by old, and the
+figure of a group the geometric mean of its factors. The second build lacks two late corrections of `e086fd56`, in how a `RESET` behind a `LOGOFF` is
+counted and in the gauge of connection slots.
 
-| Work | arm64 | x86-64 |
+| Work | After the first pass | After both |
 |---|---:|---:|
-| 96 Portal BASE questions, one worker | 0.75 | 0.74 |
-| ... the best of them | 0.43 | 0.39 |
-| Six short lookups, 1,500 times each | 0.66 to 0.88 | not run |
-| 14 LDBC reads, 1 and 4 workers | 0.75, 0.76 | not run |
-| Bolt round trips, 1 and 4 connections | not run | 0.74, 0.80 |
-| Go API, in memory, one writer: node, relationship, property, label | 0.92, 0.94, 0.85, 0.65 | not run |
-| ... four writers | 0.61, 0.62, 0.48, 0.65 | not run |
-| Cypher writes on a store, 1 and 4 writers | 0.85 to 0.99 | not run |
-| Constraints and indexes over 1.5 M elements | 0.89 | 0.91 |
-| Bulk build; transactional load | 0.99; 0.98 | 0.99; not run |
-| Open after a transactional load | no difference: 15 to 33 ms, 16 to 34 ms | not run |
+| 96 Portal BASE questions, one worker: arm64, x86-64 | 0.75, 0.74 | 0.76, 0.75 |
+| ... the best of them | 0.43, 0.39 | 0.43, 0.40 |
+| Six short lookups, 1,500 times each (arm64) | 0.66 to 0.88 | 0.67 to 0.88 |
+| 14 LDBC reads, 1 and 4 workers (arm64) | 0.75, 0.76 | 0.71, 0.71 |
+| Bolt round trips, 1 and 4 connections (x86-64) | 0.74, 0.80 | 0.75, 0.78 |
+| Go API, in memory, one writer: node, relationship, property, label (arm64) | 0.92, 0.94, 0.85, 0.65 | 0.78, 0.78, 0.70, 0.62 |
+| ... four writers | 0.61, 0.62, 0.48, 0.65 | 0.50, 0.49, 0.32, 0.63 |
+| Cypher writes on a store, 1 and 4 writers (arm64) | 0.85 to 0.99 | 0.71 (`MERGE`) to 1.01 |
+| Constraints and indexes over 1.5 M elements: arm64, x86-64 | 0.89, 0.91 | 0.89, not run |
+| Bulk build: arm64, x86-64 | 0.99, 0.99 | 1.00 to 1.01, 0.99 |
+| Transactional load (arm64) | 0.98 | not run |
+| Open after a transactional load (arm64) | no difference: 15 to 33 ms, 16 to 34 ms | not run |
+
+The second pass made in-memory writes, LDBC reads and `MERGE` faster. It brought nothing that can be told from noise to the questions, the
+short lookups and the time of a Bolt round trip, though the server uses less CPU and fewer thread switches for a request.
+Q093 (PageRank, about 1 ms a run) is 1.17 on arm64 and 0.91 on x86-64. The code of the algorithm and of its matrix (`search`,
+`graph/csr`) did not change in the sprint. The cause was not looked for.
 
 The needless work that is gone, counted by tests: one read of a node for the expressions of a row; no existence read for a
 scanned node; no relationship parsed for a property; 48 KB in place of 3.34 MB copied by the purge of 200 transactions; no write of the
 log at the commits of an in-memory graph; one read of each neighbour at a relabel in place of two; 3,149 bytes of log in place of
-5,664 for a number changed on a node with 150 relationships.
+5,664 for a number changed on a node with 150 relationships; no log record for an in-memory graph, where 11 MB were built for 20,000; one
+read of a node that is filtered and returned; no change of goroutine for a short Bolt request, and no copy of its reply.
 
 **What is left:**
 
-* the operators of a cached plan are still built at each execution, because they hold its state (rmp #3381)
-* an in-memory graph still builds its log records (rmp #4176)
+* the operators of a cached plan are still built at each execution, because they hold its state (rmp #3381, #4191)
 * the undo record still holds the whole node; the cure changes the format, and it was decided not to do it: the gain does
   not pay for the complexity ([design](../design-node-write-log.md), rmp #4177)
-* the hand-over from the reader to the message loop of a Bolt session, and three copies of each reply (rmp #4179)
-* a filter and `RETURN n` read the node twice, once for its properties and once for its labels (rmp #4171)
+* a Bolt session still hands messages over during the login, inside a transaction, and behind a statement that runs longer than 1 to 2 ms, so
+  that a `RESET` or the end of the client is seen (rmp #4189)
 
 ## Corrected since
 
