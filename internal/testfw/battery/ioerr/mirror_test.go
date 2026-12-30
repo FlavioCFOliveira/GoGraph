@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/model"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/randgen"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // outcome is the result of one mirrored workload step.
@@ -360,7 +362,7 @@ func (mi *mirror) resolve(ctx context.Context, tb testing.TB, when string) bool 
 	snap := g.BeginRead()
 	defer g.EndRead(snap)
 	c := &captureTB{TB: tb}
-	if model.AssertEqual(ctx, c, mi.m, mi.acked, g, snap) {
+	if model.AssertEqual(ctx, c, mi.m, mi.acked, g, snap) && mi.sameSchema(ctx, c, mi.acked) {
 		if p := mi.pend; p != nil {
 			mi.pend = nil
 			p.drop()
@@ -371,7 +373,7 @@ func (mi *mirror) resolve(ctx context.Context, tb testing.TB, when string) bool 
 		mi.pend = nil
 		if v, ok := p.commit(); ok {
 			c2 := &captureTB{TB: tb}
-			if model.AssertEqual(ctx, c2, mi.m, v, g, snap) {
+			if model.AssertEqual(ctx, c2, mi.m, v, g, snap) && mi.sameSchema(ctx, c2, v) {
 				mi.acked = v
 				return true
 			}
@@ -382,6 +384,43 @@ func (mi *mirror) resolve(ctx context.Context, tb testing.TB, when string) bool 
 	tb.Errorf("%s: the store equals neither the acknowledged model version %d (Durability) nor that version plus the change in flight (Atomicity):\n%s",
 		when, mi.acked, strings.Join(c.msgs, "\n"))
 	return false
+}
+
+// sameSchema reports whether the store has the indexes and constraints of model version v, all of them
+// ONLINE, and no other; model.AssertEqual looks at those of the model alone. A CREATE whose answer the
+// crash took away may be in the store.
+func (mi *mirror) sameSchema(ctx context.Context, tb testing.TB, v uint64) bool {
+	tb.Helper()
+	view, ok := mi.m.At(v)
+	if !ok {
+		tb.Errorf("the model has no version %d", v)
+		return false
+	}
+	var want, got []string
+	for _, x := range view.Indexes() {
+		want = append(want, fmt.Sprintf("index %s state %d", x.Name, record.SchemaOnline))
+	}
+	for _, x := range view.Constraints() {
+		want = append(want, fmt.Sprintf("constraint %s state %d", x.Name, record.SchemaOnline))
+	}
+	for def, err := range mi.g.Components().Schema.All(ctx) {
+		if err != nil {
+			tb.Errorf("read the schema: %v", err)
+			return false
+		}
+		kind := "index"
+		if def.Kind == record.SchemaConstraint {
+			kind = "constraint"
+		}
+		got = append(got, fmt.Sprintf("%s %s state %d", kind, def.Name, def.State))
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(want, got) {
+		tb.Errorf("the store has the definitions %q, the model version %d %q", got, v, want)
+		return false
+	}
+	return true
 }
 
 // captureTB records the errors model.AssertEqual reports instead of failing

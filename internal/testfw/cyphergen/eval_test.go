@@ -198,6 +198,9 @@ func TestEvaluateOutcomes(t *testing.T) {
 		{"MATCH (n) WHERE n.s AND true RETURN n", func(err error) bool { return errors.Is(err, ErrUnsupported) }},
 		// Two rows writing different values leave an order-dependent state.
 		{"MATCH (a:A), (b:A) SET a.k = id(b)", func(err error) bool { return errors.Is(err, ErrOrderDependent) }},
+		// So does a row that writes both, when another one writes the first of them.
+		{"MATCH (a:A), (b:A) WHERE id(a) = 0 SET a.k = 1, b.k = 2", func(err error) bool { return errors.Is(err, ErrOrderDependent) }},
+		{"MATCH (a:A), (b:A) WHERE id(a) = 1 SET a.k = 1, b.k = 2", func(err error) bool { return errors.Is(err, ErrOrderDependent) }},
 		// DELETE of a node that keeps a relationship (DeleteConnectedNode).
 		{"MATCH (n:B) DELETE n", func(err error) bool { var e *EvalError; return errors.As(err, &e) }},
 		{"MATCH (n) WITH n RETURN n", func(err error) bool { return errors.Is(err, ErrUnsupported) }},

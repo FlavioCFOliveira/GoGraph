@@ -30,8 +30,9 @@ type evaluator struct {
 }
 
 type writeRec struct {
-	val any
-	row int
+	val    any
+	row    int
+	before *any // the value the rows before row left, nil when none wrote
 }
 
 // typeErrVal is a type error carried as a value through the logical
@@ -659,10 +660,18 @@ func (e *evaluator) noteWrite(k string, v any, i int) error {
 	if e.written == nil {
 		e.written = map[string]writeRec{}
 	}
-	if prev, ok := e.written[k]; ok && prev.row != i && Render(prev.val) != Render(v) {
-		return ErrOrderDependent
+	rec := writeRec{val: v, row: i}
+	if prev, ok := e.written[k]; ok {
+		// What the rows before row i left: row i may write k more than once, when two variables of it
+		// are one node.
+		if rec.before = prev.before; prev.row != i {
+			rec.before = &prev.val
+		}
+		if rec.before != nil && Render(*rec.before) != Render(v) {
+			return ErrOrderDependent
+		}
 	}
-	e.written[k] = writeRec{val: v, row: i}
+	e.written[k] = rec
 	return nil
 }
 
