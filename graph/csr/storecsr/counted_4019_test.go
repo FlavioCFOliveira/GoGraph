@@ -179,8 +179,9 @@ func TestBuildReadsEachNodeOnce_4019(t *testing.T) {
 		t.Fatal(err)
 	}
 	pager := g.Components().Pager
-	src := pin[int64](t, g, nil) // a weight that is no copy is a read of its relationship
-	fewest := ^uint64(0)         // purge and the checkpointer read pages too
+	g.Components().Purger.Drain(ctx) // it reads a page for each version of the load
+	src := pin[int64](t, g, nil)     // a weight that is no copy is a read of its relationship
+	fewest := ^uint64(0)             // purge and the checkpointer read pages too
 	for range 5 {
 		before := pager.Stats()
 		buildOK(t, src, storecsr.Filter{}).Release()

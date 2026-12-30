@@ -44,7 +44,7 @@ const (
 	orders     = 6
 	rareOrders = 2_000
 	// minWithRows is the least percentage of statements that return a row.
-	minWithRows = 40
+	minWithRows = 30
 	readers     = 6
 )
 

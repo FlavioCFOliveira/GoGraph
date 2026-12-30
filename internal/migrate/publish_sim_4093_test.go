@@ -49,10 +49,27 @@ type fault4093 struct {
 	n     int64
 	after int64
 	fsync bool
+	// inPublication counts the changes from the first of the publication on. How many come before it
+	// differs from run to run, for the store writes in the background as well.
+	inPublication bool
+}
+
+// startsPublication reports whether op is the first change of the publication.
+func startsPublication(op faultfs.Op) bool {
+	return op.Kind == faultfs.KindRename && strings.HasPrefix(op.Path, dir4093+StagingSuffix+"/"+pagefile.MigrationMark)
+}
+
+// fromPublication returns f, whose n counts all changes, with n counted from change first on, the first
+// of the publication, unless it is before that.
+func (f fault4093) fromPublication(first int64) fault4093 {
+	if first > 0 && f.n >= first {
+		f.n, f.inPublication = f.n-first+1, true
+	}
+	return f
 }
 
 func (f fault4093) String() string {
-	return fmt.Sprintf("change %d (fsync fails %t), death after %d", f.n, f.fsync, f.after)
+	return fmt.Sprintf("change %d (of the publication %t, fsync fails %t), death after %d", f.n, f.inPublication, f.fsync, f.after)
 }
 
 // proc4093 is one process on the disk.
@@ -75,10 +92,13 @@ func start4093(r *rand.Rand, d *simdisk.Disk, f fault4093) *proc4093 {
 		if p.dead.Load() {
 			return errDied4093
 		}
-		n := p.count.Add(1)
 		if p.log != nil {
 			p.log(op)
 		}
+		if f.inPublication && p.count.Load() == 0 && !startsPublication(op) {
+			return nil
+		}
+		n := p.count.Add(1)
 		if f.n == 0 || n < f.n {
 			return nil
 		}
@@ -398,7 +418,7 @@ func changes4093(t *testing.T, env *testfw.Env) (ops []faultfs.Op, publication i
 	p := start4093(env.Fork(), h.d, fault4093{})
 	p.log = func(op faultfs.Op) {
 		ops = append(ops, op)
-		if publication == 0 && op.Kind == faultfs.KindRename && strings.HasPrefix(op.Path, dir4093+StagingSuffix+"/"+pagefile.MigrationMark) {
+		if publication == 0 && startsPublication(op) {
 			publication = int64(len(ops))
 		}
 	}
@@ -413,7 +433,8 @@ func changes4093(t *testing.T, env *testfw.Env) (ops []faultfs.Op, publication i
 // each of its fsyncs fail, seen or not; in the soak layer also every change before it.
 func TestPublicationWithOneFault(t *testing.T) {
 	env := testfw.Begin(t)
-	ops, from := changes4093(t, env)
+	ops, first := changes4093(t, env)
+	from := first
 	// An fsync after the mark, and one after each rename: the name of the backup is durable before the
 	// store takes the one of the original.
 	kinds := make([]faultfs.Kind, 0, len(ops))
@@ -431,12 +452,14 @@ func TestPublicationWithOneFault(t *testing.T) {
 	for n := from; n <= int64(len(ops)); n++ {
 		faults := []fault4093{{n: n}}
 		if k := ops[n-1].Kind; k == faultfs.KindSync || k == faultfs.KindSyncDir {
-			faults = append(faults, fault4093{n, 0, true}, fault4093{n, 1, true}, fault4093{n, 2, true}, fault4093{n, -1, true})
+			for _, after := range []int64{0, 1, 2, -1} {
+				faults = append(faults, fault4093{n: n, after: after, fsync: true})
+			}
 		}
 		for _, f := range faults {
 			for _, power := range []bool{false, true} {
 				h := newHost4093(t, env)
-				_ = h.migrate(f)
+				_ = h.migrate(f.fromPublication(first))
 				h.serve()
 				if power {
 					h.powerFails()
@@ -470,7 +493,7 @@ func TestRerunAfterALostFsync_4162(t *testing.T) {
 		for k, reached := int64(1), true; reached && !t.Failed(); k++ {
 			h := newHost4093(t, env)
 			h.d.ForbidOutcomes() // the changes of names happen in their order, and whole
-			if err := h.migrate(fault4093{n: n, after: -1, fsync: true}); err == nil {
+			if err := h.migrate(fault4093{n: n, after: -1, fsync: true}.fromPublication(from)); err == nil {
 				t.Fatalf("no failure of the fsync %d\n%s", n, strings.Join(h.history, "\n"))
 			}
 			reached = errors.Is(h.migrate(fault4093{n: k}), errDied4093)

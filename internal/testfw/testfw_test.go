@@ -873,3 +873,22 @@ func raceFlag() string {
 	}
 	return ""
 }
+
+// TestTempDirsOfOneTest: a test that takes many directories gets a new one each time, and holds two of them in
+// os.TempDir(). internal/tmphygiene took 813 of a running test for stranded ones.
+func TestTempDirsOfOneTest(t *testing.T) {
+	env := testfw.Begin(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	seen := map[string]bool{}
+	for range 200 {
+		dir := env.TempDir()
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 || seen[dir] {
+			t.Fatalf("%s: %d entries, %v, given before: %t; want a new empty directory", dir, len(entries), err, seen[dir])
+		}
+		seen[dir] = true
+	}
+	if n := len(testfwDirs(t, os.TempDir())); n > 2 {
+		t.Errorf("%d directories in os.TempDir(), want 2 at most", n)
+	}
+}

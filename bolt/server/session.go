@@ -703,8 +703,12 @@ func (s *Session) HandleMessage(ctx context.Context, msg any) ([]any, error) {
 	// Propagate context cancellation before doing any work. failWith routes
 	// through enterFailed, which reclaims any open explicit transaction even on
 	// this early-return path that never reaches dispatch (#1312). A request for the
-	// result of a write that is committed is served all the same (stored.go).
-	if err := ctx.Err(); err != nil && (!s.stored || s.state != StateStreaming) {
+	// result of a write that is committed is served all the same (stored.go). So is a
+	// RESET while another one waits: it needs no context, and the later one cancelled
+	// this one (rmp #4157).
+	_, isReset := msg.(*proto.Reset)
+	overtaken := isReset && s.interrupt.pending.Load() > 0
+	if err := ctx.Err(); err != nil && !overtaken && (!s.stored || s.state != StateStreaming) {
 		return s.failWith("Neo.TransientError.General.RequestInterrupted", err.Error()), nil
 	}
 

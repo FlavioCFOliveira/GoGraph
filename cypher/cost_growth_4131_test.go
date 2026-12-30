@@ -188,21 +188,29 @@ func TestCarriedLabels_4131(t *testing.T) {
 }
 
 // checkGrowth compares what short, with a list of n parts, and long, with 4n, allocate.
+//
+// The store works in the background too, and what it allocates counts with the statement it falls into: the
+// purge of the versions of 7,556 labels as much as the statement itself. So growth that is too large is
+// measured again. That of the statement is there every time.
 func checkGrowth(t *testing.T, e *cypher.Engine, name string, n int, short, long string) {
 	t.Helper()
-	few, err := statementCost(e, short)
-	if err != nil {
-		t.Errorf("%s: %d parts: %v", name, n, err)
-		return
+	var few, many uint64
+	var growth float64
+	for range 4 {
+		var err error
+		if few, err = statementCost(e, short); err != nil {
+			t.Errorf("%s: %d parts: %v", name, n, err)
+			return
+		}
+		if many, err = statementCost(e, long); err != nil {
+			t.Errorf("%s: %d parts: %v", name, 4*n, err)
+			return
+		}
+		if growth = float64(many) / float64(max(few, 1)); growth <= 7 || many <= 8<<20 {
+			return
+		}
 	}
-	many, err := statementCost(e, long)
-	if err != nil {
-		t.Errorf("%s: %d parts: %v", name, 4*n, err)
-		return
-	}
-	if growth := float64(many) / float64(max(few, 1)); growth > 7 && many > 8<<20 {
-		t.Errorf("%s: %d parts allocate %d KB and %d parts %d KB: %.1f times as much", name, n, few>>10, 4*n, many>>10, growth)
-	}
+	t.Errorf("%s: %d parts allocate %d KB and %d parts %d KB: %.1f times as much", name, n, few>>10, 4*n, many>>10, growth)
 }
 
 func growthEngine(t *testing.T) (*cypher.Engine, error) {

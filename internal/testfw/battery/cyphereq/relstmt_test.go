@@ -282,8 +282,9 @@ var errUnbound = errors.New("cyphereq: variable out of scope")
 
 // errAmbiguous: in RETURN b.k AS x, x AS b ORDER BY b.k the key is spelled as the
 // first column and also reads the alias b. No TCK scenario says which it is, and
-// Neo4j 5.26 takes the column for a property and the alias for a function call.
-var errAmbiguous = errors.New("cyphereq: ORDER BY repeats a column whose variable an alias hides")
+// Neo4j 5.26 takes the column for a property and the alias for a function call. So it is
+// with a WHERE that repeats a column: Neo4j 5.26 and GoGraph read the column (rmp #4165).
+var errAmbiguous = errors.New("cyphereq: ORDER BY or WHERE repeats a column whose variable an alias hides")
 
 var namePool = []string{"a", "b", "c", "x"}
 
@@ -447,13 +448,21 @@ func (p *printer) projection(c *clause) string {
 	p.env = old
 	var b strings.Builder
 	b.WriteString(kw + strings.Join(cols, ", "))
-	for i, k := range c.order {
-		key := p.ex(k.e)
+	// repeats panics when e is spelled as a column, and reads other variables.
+	repeats := func(e *ex) {
+		text := p.ex(e)
 		for j, it := range c.items {
-			if it.e.op != "var" && exprs[j] == key && !maps.Equal(refs(it.e), refs(k.e)) {
+			if it.e.op != "var" && exprs[j] == text && !maps.Equal(refs(it.e), refs(e)) {
 				panic(errAmbiguous)
 			}
 		}
+	}
+	if c.where != nil {
+		repeats(c.where)
+	}
+	for i, k := range c.order {
+		key := p.ex(k.e)
+		repeats(k.e)
 		b.WriteString([]string{" ORDER BY ", ", "}[min(i, 1)] + key)
 		if k.desc {
 			b.WriteString(" DESC")

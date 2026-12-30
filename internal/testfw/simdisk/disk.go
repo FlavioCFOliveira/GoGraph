@@ -875,6 +875,13 @@ func (d *Disk) SetCapacity(capacityBytes int64, enospcOnSync bool) {
 	d.enospcOnSync = enospcOnSync
 }
 
+// Bytes returns the space that the files take now, what [Disk.SetCapacity] bounds.
+func (d *Disk) Bytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.totalBytesLocked()
+}
+
 // ArmSyncFaultAt schedules a ONE-SHOT durability fault: the at-th
 // [FileHandle.Sync] call on this disk (counting from the current
 // [Disk.SyncCount]+1) returns [ErrFault], then the arm clears so no

@@ -1146,8 +1146,7 @@ func (g *Graph[N, W]) define(ctx context.Context, def *record.SchemaDef, made *u
 		if err != nil {
 			return 0, err
 		}
-		sameRule := def.Kind == record.SchemaConstraint && d.Entity == def.Entity && d.SubKind == def.SubKind && d.TokenID == def.TokenID && d.PropKeyID == def.PropKeyID
-		if d.Kind == def.Kind && (d.Name == def.Name || sameRule) {
+		if sameDefinition(&d, def) {
 			return 0, &SchemaExistsError{Name: d.Name, State: d.State}
 		}
 	}

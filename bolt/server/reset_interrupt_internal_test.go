@@ -118,3 +118,24 @@ func TestErrFailure_InterruptCode(t *testing.T) {
 		t.Fatalf("deadline with a RESET pending: code %q, want TransactionTimedOut", f.Code)
 	}
 }
+
+// TestResetBehindReset_4157: the reader sees the second of two RESETs when the loop has taken the first and
+// has not looked at its context yet. The first one succeeds all the same. When no RESET waits, the context
+// ended because the connection or the server does, and the RESET is refused.
+func TestResetBehindReset_4157(t *testing.T) {
+	testfw.Begin(t)
+	for _, waiting := range []int32{1, 0} {
+		sess := newSession(newTestEngine(t), NoAuthHandler{}, "")
+		sess.authenticated, sess.state = true, StateReady
+		sess.interrupt.pending.Store(waiting)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		resp, err := sess.HandleMessage(ctx, &proto.Reset{})
+		if err != nil || len(resp) != 1 {
+			t.Fatalf("%d waiting: %v, %v", waiting, resp, err)
+		}
+		if _, ok := resp[0].(*proto.Success); ok != (waiting > 0) || ok && sess.state != StateReady {
+			t.Errorf("%d waiting: %#v in state %v", waiting, resp[0], sess.state)
+		}
+	}
+}

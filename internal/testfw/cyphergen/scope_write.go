@@ -486,8 +486,10 @@ type (
 		key    string
 	}
 	scopeWrite struct {
-		row int
-		v   any
+		before any  // what the rows before row left, when shared
+		shared bool // a row before row set the cell too
+		row    int
+		v      any
 	}
 )
 
@@ -518,10 +520,17 @@ func (e *scopeEval) set(s *cSet, r row) error {
 // wins, and openCypher does not order the rows.
 func (e *scopeEval) noteWrite(entity any, key string, v any) error {
 	cell := scopeCell{entity: entity, key: key}
-	if w, ok := e.wrote[cell]; ok && w.row != e.row && w.v != v {
-		return ErrOrderDependent
+	now := scopeWrite{row: e.row, v: v}
+	if w, ok := e.wrote[cell]; ok {
+		// The row may set the cell more than once, when two variables of it are one entity.
+		if now.before, now.shared = w.before, w.shared; w.row != e.row {
+			now.before, now.shared = w.v, true
+		}
+		if now.shared && now.before != v {
+			return ErrOrderDependent
+		}
 	}
-	e.wrote[cell] = scopeWrite{row: e.row, v: v}
+	e.wrote[cell] = now
 	return nil
 }
 

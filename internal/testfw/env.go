@@ -27,10 +27,11 @@ type Env struct {
 	rnd       *rand.Rand
 	notes     []string
 
-	parallel bool
-	globals  []func()      // restore functions, in call order
-	tracked  []trackedItem // CloseAfter and RequireClosed, in call order
-	temps    []string      // TempDir directories, in call order
+	parallel  bool
+	globals   []func()      // restore functions, in call order
+	tracked   []trackedItem // CloseAfter and RequireClosed, in call order
+	temps     []string      // the directories of TempDir in os.TempDir(), at most two
+	tempCalls int           // of TempDir
 }
 
 // Begin starts the framework's lifecycle for t and returns its Env. It must
