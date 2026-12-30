@@ -288,11 +288,14 @@ func nodes4164(t *testing.T, e *cypher.Engine, ws []*writer4164, sum *tally4164,
 }
 
 // complete4164 compares the index in force with the scan byValue, the number of nodes with each value, and tries
-// some values again when it is of a UNIQUE constraint.
+// some values again when it is of a UNIQUE constraint. It takes 60 values, in the order of a map.
 func complete4164(t *testing.T, e *cypher.Engine, byValue map[int64]int64, unique bool, what string) {
 	t.Helper()
 	again := 0
 	for v, c := range byValue {
+		if again >= 60 {
+			break // the check of the files compares every entry
+		}
 		if got := ints4164(t, e, "MATCH (n:R) WHERE n.p = $v RETURN count(n) AS c", map[string]expr.Value{"v": expr.IntegerValue(v)})[0][0]; got != c {
 			t.Errorf("LOST entry: the index finds %d nodes with %d, a scan %d: %s", got, v, c, what)
 		}
