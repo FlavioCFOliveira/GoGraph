@@ -90,6 +90,12 @@ under the exclusive latch. It stores and logs each stretch of words that differ.
    `store/record`, with a test that counts log bytes and compares a recovered page with the one in memory.
 2. **Do not do C or D.** C makes every older version depend on the newer ones, for bytes only. D slows traversal.
 3. **Keep E for the next change of the format of nodes,** if there is one for other reasons. It is the only option that removes the cause. By itself it does not
-   justify a migration of every store. That is a decision of the user.
+   justify a migration of every store.
+
+**Decision (2026-12-30): the format of nodes stays as it is.** B is done; C, D and E are not. E would save about three quarters of
+the log of a property write at 150 relationships (3,149 to an estimated 760 bytes), and cost a few bytes more at 0 and 1,000. For that it adds
+a second run to undo, purge, recovery and the checker, one more page read for readers that want both parts, and a conversion of the
+stores that exist. What it saves in time was not measured. Look at it again if a real workload changes many nodes with tens to
+hundreds of relationships, or if the format of nodes has to change for another reason.
 
 Not looked at: how much faster B makes a write on a real disk, and stores whose nodes hold mostly long strings.

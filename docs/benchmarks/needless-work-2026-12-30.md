@@ -95,7 +95,8 @@ log at the commits of an in-memory graph; one read of each neighbour at a relabe
 
 * the operators of a cached plan are still built at each execution, because they hold its state (rmp #3381)
 * an in-memory graph still builds its log records (rmp #4176)
-* the undo record still holds the whole node; the cure changes the format ([design](../design-node-write-log.md), rmp #4177)
+* the undo record still holds the whole node; the cure changes the format, and it was decided not to do it: the gain does
+  not pay for the complexity ([design](../design-node-write-log.md), rmp #4177)
 * the hand-over from the reader to the message loop of a Bolt session, and three copies of each reply (rmp #4179)
 * a filter and `RETURN n` read the node twice, once for its properties and once for its labels (rmp #4171)
 
