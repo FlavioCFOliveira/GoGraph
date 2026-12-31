@@ -93,13 +93,10 @@ type stream struct {
 	tailPage  uint64        // 0 = the stream has no page yet
 	tailSeq   uint64
 	lastTxHdr Ptr // newest TXHDR of the stream; 0 = none
-	// gen counts TXHDR state changes (COMMIT, END) of the stream; purge
-	// re-reads a stream's history only when it moved (purge.go).
-	gen      atomic.Uint64
-	lower    uint16
-	loaded   bool
-	hasTxHdr bool // the tail page's firstTxHdrOff is set
-	_        [streamStateBytes - 8 - 8 - 8 - 8 - 8 - 2 - 1 - 1]byte
+	lower     uint16
+	loaded    bool
+	hasTxHdr  bool // the tail page's firstTxHdrOff is set
+	_         [streamStateBytes - 8 - 8 - 8 - 8 - 2 - 1 - 1]byte
 }
 
 // Stats is a point-in-time view of the store's utilisation. It is a plain
@@ -153,9 +150,12 @@ type Store struct {
 	livePages  atomic.Int64
 	floorPages atomic.Int64
 	purger     atomic.Pointer[Purger]
-	admitWait  atomic.Uint64
-	admitFail  atomic.Uint64
-	paceWait   atomic.Uint64
+	// ended marks the streams in which a transaction ended (COMMIT or END logged) since purge
+	// last took the marks: it reads the history of those only (wake.go).
+	ended     streamMarks
+	admitWait atomic.Uint64
+	admitFail atomic.Uint64
+	paceWait  atomic.Uint64
 
 	txPool   sync.Pool // *Tx
 	pagePool sync.Pool // *[pagefile.PageSize / 8]uint64, stream loading
@@ -291,6 +291,7 @@ func (s *Store) Err() error {
 func (s *Store) fail(cause error) error {
 	e := fmt.Errorf("%w: %w", ErrFailed, cause)
 	s.failed.CompareAndSwap(nil, &e)
+	s.wakePurge() // a purge that waits for work would not see the failure
 	return s.Err()
 }
 

@@ -71,6 +71,9 @@ type Tx[N comparable, W any] struct {
 	// fate is what [Tx.CommitState] returns, and commitTS the timestamp of the commit.
 	fate     error
 	commitTS uint64
+	// readTS is, for a transaction that ended without a change ([Tx.endEmpty]), the newest
+	// commit it may have read.
+	readTS uint64
 }
 
 // txWork is the state and the working memory of one transaction at a time.
@@ -125,6 +128,13 @@ type txWork[N comparable, W any] struct {
 	schema     []schemaChange
 	createdIDs []uint64
 	written    writtenSet
+	// tokens reports that the transaction asked for a token that did not exist. Its record is
+	// in the log without an undo record, so [undo.Tx.Writes] does not count it ([Tx.empty]).
+	tokens bool
+	// lastKey is the user key resolved last, encoded, and lastNode its node ([Tx.cachedNode]).
+	lastKey  []byte
+	lastNode uint64
+	keyKnown bool
 }
 
 // newTxWork returns the working memory of a transaction of g.
@@ -146,6 +156,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.claims.Reset(&t.claimant)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared, t.pastLimit = nil, nil, false, false
+	t.tokens, t.keyKnown = false, false
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
 	t.g.c.Counts.Bind(t.deltas)
@@ -189,6 +200,7 @@ func (t *Tx[N, W]) AdvanceSnapshot() (bool, error) {
 		return false, nil
 	}
 	t.startTS = ts
+	t.keyKnown = false // another transaction may have deleted the node
 	t.claimant.Advance(ts)
 	return true, nil
 }
@@ -547,8 +559,9 @@ func (t *Tx[N, W]) leaveRefused(txid uint64) {
 // the deltas, wait for it to be durable (group commit), then publish —
 // COMMITTED in the commit-status table, the deltas in the count store, the
 // frontier — and release the stream. A transaction that wrote nothing only
-// releases its snapshot. A store that has fail-stopped refuses the commit
-// with its fail-stop error and rolls the transaction back. A transaction with
+// releases its snapshot, and one that began to write and changed nothing ends
+// without a COMMIT record and without a wait for the disk ([Tx.empty]). A store
+// that has fail-stopped refuses the commit with its fail-stop error and rolls the transaction back. A transaction with
 // a write that failed half-way is rolled back and refused with
 // [ErrWriteFailed], and one whose final state violates a schema constraint in
 // force with an *index.ConstraintError. A durability
@@ -603,7 +616,7 @@ func (t *Tx[N, W]) MarkCommitting() error {
 
 // CommitTS is [Tx.Commit] returning the transaction's commit timestamp: the
 // instant a session records (lpg.Session). It is 0 when the
-// transaction wrote nothing (it published no instant) and when the commit
+// transaction changed nothing (it published no instant) and when the commit
 // failed. Once the commit is published the timestamp is non-zero, even when
 // a schema change the transaction carried then fails to apply: that error is
 // returned with the timestamp, because the commit stands.
@@ -645,14 +658,19 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 }
 
 // awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one,
-// and notes it as acknowledged.
+// and notes it as acknowledged. For a transaction that ended without a change it does the same with
+// the newest commit it may have read: a bookmark taken next is then as new as what it read.
 func (t *Tx[N, W]) awaitVisible(ctx context.Context) {
-	if t.fate != ErrCommitted { //nolint:errorlint // fate is one of two values
+	ts := t.readTS
+	if t.fate == ErrCommitted { //nolint:errorlint // fate is one of two values
+		ts = t.commitTS
+	}
+	if ts == 0 {
 		return
 	}
 	c := t.g.c.Clock
-	_ = c.AwaitVisible(context.WithoutCancel(ctx), t.commitTS) // it fails only with its context
-	t.g.acknowledged(t.commitTS)
+	_ = c.AwaitVisible(context.WithoutCancel(ctx), ts) // it fails only with its context
+	t.g.acknowledged(ts)
 }
 
 // commit is [Tx.CommitTS] without the wait, for [Graph.UpdateTS], which first retires the hand-off
@@ -698,6 +716,9 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	// page write-back failed, rmp #3742) acknowledges no further commit.
 	if err := t.g.failStopCause(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
+	}
+	if t.empty() {
+		return 0, t.endEmpty(ctx)
 	}
 	if err := t.MarkCommitting(); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
@@ -768,6 +789,58 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	return ts, t.ended(ErrCommitted, t.applySchema(ctx, ts))
 }
 
+// empty reports whether the transaction, which has begun to write, changed nothing that outlives
+// it. What a transaction can change is:
+//
+//   - records, user keys, index entries, schema definitions, value chains and the pages and trees
+//     they name: each has an undo record, or rewrites a version of the same statement, and
+//     [undo.Tx.Writes] counts both;
+//   - tokens (labels, relationship types, property keys): a system record without undo, which is
+//     never taken back and which nothing forces to the disk before the next commit;
+//   - counters: they follow the record writes;
+//   - registries of indexes and constraints: they follow the schema definitions.
+//
+// The counters and the definitions are asked for all the same. An id that was allocated and not used
+// is not a change: an open finds it free, whether the transaction commits or not.
+func (t *Tx[N, W]) empty() bool {
+	return t.utx.Writes() == 0 && !t.tokens && t.deltas.Empty() && len(t.schema) == 0
+}
+
+// endEmpty ends a transaction that is [Tx.empty] as a commit that has nothing to say: an END record
+// closes its undo header, which nobody waits for. A crash that loses it leaves a transaction without
+// writes, which the next open rolls back.
+//
+// Nothing the transaction read needs a wait either. A commit is published only after its record is
+// durable ([Tx.commit]), so all that a snapshot shows is on the disk already.
+func (t *Tx[N, W]) endEmpty(ctx context.Context) error {
+	g, txid, utx := t.g, t.txid.Load(), t.utx
+	t.utx = nil
+	ended := false
+	// Deferred for the reason given in rollback. For its counters and its waiters a
+	// transaction that ends here has committed.
+	defer func() {
+		if ended {
+			t.leaveWaits(txid)
+			g.counters.Commit(txid)
+		} else {
+			t.leaveRefused(txid)
+			g.counters.Abort(txid)
+		}
+		g.counters.EndWriter(txid)
+	}()
+	if err := g.c.Rollback.Rollback(context.WithoutCancel(ctx), utx); err != nil {
+		if errors.Is(err, undo.ErrTxState) {
+			utx.Release() // as in rollback
+			return g.failStop(err)
+		}
+		return g.stopIfFatal(err)
+	}
+	ended = true
+	// Every commit that the snapshot shows was noted here before it was published.
+	t.readTS = g.committed.Load()
+	return nil
+}
+
 // logDurable makes the log durable up to lsn, the end of a COMMIT record. In the in-memory mode
 // ([Graph.InMemory]) nothing can read the log after a crash, so it waits for nothing (rmp #4176). There
 // is no log then (rmp #4188), unless a test gave a filesystem for it ([Options.WALFS]): that one goes to
@@ -817,6 +890,7 @@ func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	}
 	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
 	t.prepared = false
+	raise(&g.committed, ts) // before the publication ([Tx.endEmpty])
 	g.c.Clock.PublishCommit(t.info, ts)
 	t.utx.Release()
 	t.utx = nil
@@ -824,7 +898,6 @@ func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	t.leaveWaits(txid)
 	g.counters.Commit(txid)
 	g.counters.EndWriter(txid)
-	g.c.Purger.Notify()
 	if rerr != nil {
 		return g.failStop(fmt.Errorf("release stream: %w", rerr))
 	}
@@ -934,7 +1007,6 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 		t.leaveRefused(txid)
 		g.counters.Abort(txid)
 		g.counters.EndWriter(txid)
-		g.c.Purger.Notify()
 	}()
 	err := g.c.Rollback.Rollback(ctx, utx)
 	if errors.Is(err, undo.ErrTxState) {
@@ -994,6 +1066,9 @@ func (t *Tx[N, W]) finish() {
 		t.g.admit.release()
 	}
 	t.scratch.trim()
+	if cap(t.lastKey) > maxRetainedScratch {
+		t.lastKey = nil
+	}
 	t.written.release()
 	t.deltas.Reset()
 	if t.deltasLent.Load() {

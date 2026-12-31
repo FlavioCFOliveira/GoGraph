@@ -147,6 +147,7 @@ func ffAwaitPurged(t *testing.T, g *ffGraph) {
 	p := g.Components().Purger
 	start := p.Stats().Passes
 	for deadline := time.Now().Add(ffWait); ; time.Sleep(time.Millisecond) {
+		p.Notify() // a purge at rest makes no pass by itself
 		if err := p.Err(); err != nil {
 			t.Fatalf("purge failed: %v", err)
 		}

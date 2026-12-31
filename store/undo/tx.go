@@ -852,7 +852,7 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
 	}
-	tx.st.gen.Add(1)
+	s.ended.set(int(tx.stream)) // before the end is published: a pass that sees it finds the mark
 	return lsn, nil
 }
 
@@ -901,7 +901,7 @@ func (tx *Tx) Release() {
 	tx.dropCredits()
 	tx.st.owner.CompareAndSwap(tx.txid, 0)
 	if tx.committed {
-		s.wakePurge()
+		s.txEnded()
 	}
 	clear(tx.changes)
 	tx.changes = tx.changes[:0]
@@ -1169,6 +1169,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 	st.tailPage, st.tailSeq, st.lower, st.hasTxHdr = al.Page, seq, PageHeaderBytes, false
 	s.pagesInit.Add(1)
 	s.livePages.Add(1)
+	s.pageLinked()
 	return nil
 }
 

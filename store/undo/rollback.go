@@ -28,7 +28,7 @@ import (
 // removes the active-transaction entry, so recovery never undoes the
 // transaction again. Then the undo stream is released and the commit-status
 // entry becomes ABORTED(freeTS) — writers waiting on the txid are released —
-// and purge is woken: it frees the undo and returns the ids of rolled-back
+// and purge is told: it frees the undo and returns the ids of rolled-back
 // inserts to their free sets (format §15.6).
 //
 // Each step copies its undo record out ([Store.Read]) and holds no undo latch
@@ -688,7 +688,7 @@ func (p *RollbackPool) step(ctx context.Context, j *rollbackJob, lg *CLRLogger, 
 
 // end logs END — the TXHDR set ROLLED_BACK, the active-transaction entry
 // removed — then releases the stream in the undo store, records ABORTED(freeTS)
-// in the commit-status table with freeTS read after END (3390 C10), and wakes
+// in the commit-status table with freeTS read after END (3390 C10), and tells
 // purge. Any failure after END is logged fail-stops the store (j.ended).
 func (p *RollbackPool) end(ctx context.Context, j *rollbackJob) error {
 	s, tx := p.s, j.tx
@@ -706,7 +706,7 @@ func (p *RollbackPool) end(ctx context.Context, j *rollbackJob) error {
 	// Readers that begin from here on start above freeTS and do not pin the
 	// entry (mvcc.Clock.Tick).
 	p.clock.Tick()
-	s.wakePurge()
+	s.txEnded()
 	p.completed.Add(1)
 	metrics.IncCounter("undo.rollback.completed", 1)
 	return nil

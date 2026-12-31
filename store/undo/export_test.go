@@ -2,6 +2,7 @@ package undo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -163,3 +164,6 @@ func ComparePurgeImage(p *Purger) (words int, err error) {
 	}
 	return words, nil
 }
+
+// FailStore makes s fail.
+func FailStore(s *Store) { _ = s.fail(errors.New("a failure for a test")) }

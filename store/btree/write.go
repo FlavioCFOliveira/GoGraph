@@ -239,8 +239,8 @@ const maxEditStack = bodyBytes / 4
 // is larger. Key buffers are sized by it, not by MaxKeyBytes.
 const maxKeyBuf = bodyBytes/4 - childBytes
 
-// lockLeaf returns the exclusively latched, loaded leaf covering key,
-// creating the root leaf of an empty tree first.
+// lockLeaf returns the exclusively latched leaf covering key, as an edit of one entry
+// ([env.editLeaf]), creating the root leaf of an empty tree first.
 func (t *Tree) lockLeaf(ctx context.Context, key []byte) (*pageEdit, error) {
 	return t.lockLeafIn(ctx, key, true)
 }
@@ -277,7 +277,7 @@ func (t *Tree) lockLeafIn(ctx context.Context, key []byte, grow bool) (*pageEdit
 			leaf.r.latch = latchNone
 			e.releasePath(&p)
 			if err = e.upgrade(ctx, &r); err == nil {
-				pe := e.edit(r)
+				pe := e.editLeaf(r)
 				n := pe.node()
 				if reason, ok := n.conforms(t.desc, t.owner, 0); !ok {
 					e.close(&pe.r)
@@ -357,7 +357,7 @@ func fitsInsert(pe *pageEdit, n *node, size int) (bool, error) {
 	if newLower <= int(n.upper)-size {
 		return true, nil
 	}
-	live, err := slottedLive(&pe.img, count, int(n.upper))
+	live, err := slottedLive(pe.view, count, int(n.upper))
 	if err != nil {
 		return false, err
 	}
@@ -370,11 +370,20 @@ func used(pe *pageEdit, n *node) (int, error) {
 	if n.layout == LayoutFixed {
 		return int(n.count) * int(n.entryWidth), nil
 	}
-	live, err := slottedLive(&pe.img, int(n.count), int(n.upper))
+	live, err := slottedLive(pe.view, int(n.count), int(n.upper))
 	if err != nil {
 		return 0, err
 	}
 	return live + 2*int(n.count), nil
+}
+
+// entryUse returns the bytes of the page body that entry i uses, as [used] counts them.
+func entryUse(pe *pageEdit, n *node, i int) (int, error) {
+	if n.layout == LayoutFixed {
+		return int(n.entryWidth), nil
+	}
+	size, err := imgEntrySize(pe.view, slotAt(pe.view, i), int(n.upper))
+	return size + 2, err
 }
 
 // underfull reports whether a page uses at most a quarter of its body
@@ -415,7 +424,7 @@ func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
 		}
 		pe = leaf
 		n := pe.node()
-		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
+		idx, found, ok := t.imgSearch(pe.view, &n, e.Key, false)
 		if !ok {
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
@@ -471,7 +480,7 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 		}
 		pe = leaf
 		n := pe.node()
-		idx, found, ok := t.imgSearch(&pe.img, &n, e.Key, false)
+		idx, found, ok := t.imgSearch(pe.view, &n, e.Key, false)
 		if !ok {
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
@@ -489,14 +498,14 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 			pe = nil // commitLeaf releases it
 			return t.commitLeaf(leaf, lg)
 		}
-		off, klen, vlen, _, ok := imgSlotted(&pe.img, &n, idx)
+		off, klen, vlen, _, ok := imgSlotted(pe.view, &n, idx)
 		if !ok {
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 		}
 		_ = off
 		old := slottedEntrySize(klen, vlen)
 		if len(ent) != old {
-			live, err := slottedLive(&pe.img, int(n.count), int(n.upper))
+			live, err := slottedLive(pe.view, int(n.count), int(n.upper))
 			if err != nil {
 				return corrupt(t.env.kind, pe.r.page, err.Error())
 			}
@@ -569,12 +578,21 @@ func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, u
 		}
 	}()
 	n := pe.node()
-	idx, found, ok := t.imgSearch(&pe.img, &n, key, false)
+	idx, found, ok := t.imgSearch(pe.view, &n, key, false)
 	if !ok {
 		return false, false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
 	}
 	if !found {
 		return false, false, nil
+	}
+	// What the page holds after the delete, computed before it: the edit shows the change
+	// only once it is published.
+	u, uerr := used(pe, &n)
+	if uerr == nil {
+		var gone int
+		if gone, uerr = entryUse(pe, &n, idx); uerr == nil {
+			u -= gone
+		}
 	}
 	if n.layout == LayoutFixed {
 		err = pe.fixedDelete(idx)
@@ -584,9 +602,7 @@ func (t *Tree) deleteEntry(ctx context.Context, key []byte, lg Logger) (found, u
 	if err != nil {
 		return false, false, err
 	}
-	after := pe.node()
-	u, uerr := used(pe, &after)
-	root := after.isRoot()
+	root := n.isRoot()
 	pe = nil // commitLeaf releases it
 	if err := t.commitLeaf(leaf, lg); err != nil {
 		return false, false, err
@@ -663,7 +679,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 	}
 	defer t.abandonIfHeld(first)
 	n := first.node()
-	idx, _, ok := t.imgSearch(&first.img, &n, low, false)
+	idx, _, ok := t.imgSearch(first.view, &n, low, false)
 	if !ok {
 		return 0, corrupt(env.kind, first.r.page, "B+tree leaf entry invalid")
 	}
@@ -697,7 +713,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 		if err := env.upgrade(ctx, &r); err != nil {
 			return 0, err
 		}
-		target = env.edit(r)
+		target = env.editLeaf(r)
 		defer t.abandonIfHeld(target)
 	} else {
 		env.releasePath(&p)
@@ -706,7 +722,7 @@ func (t *Tree) insertUniqueOnce(ctx context.Context, e Entry, ent, prefix, low [
 	if reason, ok := tn.conforms(t.desc, t.owner, 0); !ok {
 		return 0, corrupt(env.kind, target.r.page, reason)
 	}
-	ti, found, ok := t.imgSearch(&target.img, &tn, e.Key, false)
+	ti, found, ok := t.imgSearch(target.view, &tn, e.Key, false)
 	if !ok {
 		return 0, corrupt(env.kind, target.r.page, "B+tree leaf entry invalid")
 	}
@@ -748,7 +764,7 @@ func (t *Tree) abandonIfHeld(pe *pageEdit) {
 // non-OK verdict.
 func (t *Tree) checkRun(ctx context.Context, first *pageEdit, n *node, idx int, prefix []byte, check UniqueCheck) (UniqueVerdict, error) {
 	env := t.env
-	img, cur, page := &first.img, *n, first.r.page
+	img, cur, page := first.view, *n, first.r.page
 	var copyBuf *pageEdit
 	defer func() {
 		if copyBuf != nil {

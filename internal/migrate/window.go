@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/keyident"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
@@ -66,10 +67,10 @@ func valueSize(v lpg.PropertyValue) int {
 
 // orderer brings together the property operations of each entity in a window.
 type orderer[N comparable, W any] struct {
-	constrained map[string]struct{} // the property keys with a constraint
-	nodes       map[N]int           // the first operation of the open group of a node
-	rels        map[uint64]int      // and of a relationship, by the handle of its operations
-	links       []link              // one per operation
+	constrained map[string]struct{}   // the property keys with a constraint
+	nodes       *keyident.Map[N, int] // the first operation of the open group of a node
+	rels        map[uint64]int        // and of a relationship, by the handle of its operations
+	links       []link                // one per operation
 }
 
 // link places an operation in a group: a list that starts with its first operation.
@@ -79,10 +80,10 @@ type link struct {
 }
 
 // newOrderer returns the orderer of a store with the constraints of sets.
-func newOrderer[N comparable, W any](sets ...[]legacylog.ConstraintRecord) *orderer[N, W] {
+func newOrderer[N comparable, W any](keys *keyident.Keys[N], sets ...[]legacylog.ConstraintRecord) *orderer[N, W] {
 	o := &orderer[N, W]{
 		constrained: make(map[string]struct{}),
-		nodes:       make(map[N]int), rels: make(map[uint64]int),
+		nodes:       keyident.NewMap[N, int](keys), rels: make(map[uint64]int),
 	}
 	for _, set := range sets {
 		for _, c := range set {
@@ -103,10 +104,10 @@ func (o *orderer[N, W]) order(dst, ops []txn.Op[N, W]) []txn.Op[N, W] {
 		case txn.OpSetNodeProperty, txn.OpDelNodeProperty:
 			if _, ok := o.constrained[op.Key]; ok {
 				o.closeAll()
-			} else if first, ok := o.nodes[op.Src]; ok {
+			} else if first, ok := o.nodes.Get(op.Src); ok {
 				o.join(first, i)
 			} else {
-				o.nodes[op.Src] = i
+				o.nodes.Set(op.Src, i)
 			}
 		case txn.OpSetEdgePropertyByHandle, txn.OpDelEdgePropertyByHandle:
 			if first, ok := o.rels[op.Handle]; ok {
@@ -115,7 +116,7 @@ func (o *orderer[N, W]) order(dst, ops []txn.Op[N, W]) []txn.Op[N, W] {
 				o.rels[op.Handle] = i
 			}
 		case txn.OpRemoveNode:
-			delete(o.nodes, op.Src)
+			o.nodes.Delete(op.Src)
 		case txn.OpAddNode, txn.OpSetNodeLabel, txn.OpRemoveNodeLabel,
 			txn.OpAddEdgeH, txn.OpSetEdgeLabelByHandle, txn.OpRemoveEdgeByHandle:
 			// Property operations may pass these.
@@ -143,6 +144,6 @@ func (o *orderer[N, W]) join(first, i int) {
 
 // closeAll ends every group.
 func (o *orderer[N, W]) closeAll() {
-	clear(o.nodes)
+	o.nodes.Clear()
 	clear(o.rels)
 }

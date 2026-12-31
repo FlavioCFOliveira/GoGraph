@@ -46,7 +46,7 @@ func TestFlush_CarriedEndpointDeletedMeanwhile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &applier[string, int64]{g: g}
+	a := b.newApplier()
 	var stale uint64
 	if err := g.Update(ctx, func(tx *paged.Tx[string, int64]) error {
 		a.reset(tx)
@@ -61,7 +61,7 @@ func TestFlush_CarriedEndpointDeletedMeanwhile(t *testing.T) {
 		if err != nil || !moved {
 			t.Errorf("AdvanceSnapshot = %v, %v; want true, nil", moved, err)
 		}
-		clear(a.ids) // as apply does when the snapshot moved
+		a.ids.Clear() // as apply does when the snapshot moved
 		return a.flush(ctx)
 	}); err != nil {
 		t.Fatalf("the attempt with a carried endpoint deleted meanwhile: %v", err)

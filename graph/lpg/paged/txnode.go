@@ -45,6 +45,7 @@ type scratch struct {
 	lprops []Property
 	rels   []uint64
 	weight []byte
+	key    []byte // a user key, encoded ([Tx.cachedNode])
 	srcLbl []uint32
 	dstLbl []uint32
 }
@@ -62,6 +63,9 @@ func (s *scratch) trim() {
 	}
 	if cap(s.chain) > maxRetainedScratch {
 		s.chain = nil
+	}
+	if cap(s.key) > maxRetainedScratch {
+		s.key = nil
 	}
 	if cap(s.rels)*8 > maxRetainedScratch {
 		s.rels = nil
@@ -222,7 +226,8 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if err != nil {
 		return false, err
 	}
-	if e.op != opDelete && e.removeLabel == 0 && e.removeLabels == nil { // those violate nothing
+	labelsGo := (e.removeLabel != 0 || e.removeLabels != nil) && e.addLabels == nil && e.list == nil
+	if e.op != opDelete && !labelsGo { // those violate nothing
 		t.written.nodes.add(id)
 	}
 	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
@@ -568,6 +573,10 @@ func (t *Tx[N, W]) writeBlockChain(ctx context.Context, owner uint64, block []by
 
 // token returns the token of name of kind, creating it (D22: never undone).
 func (t *Tx[N, W]) token(ctx context.Context, kind record.TokenKind, name string) (uint32, error) {
+	if id, ok, err := t.g.c.Tokens.Lookup(ctx, kind, name); err == nil && ok {
+		return id, nil
+	}
+	t.tokens = true // before the call: an error may leave a part of the record in the log
 	return t.g.c.Tokens.Create(ctx, kind, name)
 }
 
@@ -630,6 +639,10 @@ func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, 
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, false, err
 	}
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, false, nil
+	}
 	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
 	if err != nil {
 		return 0, false, err
@@ -640,13 +653,18 @@ func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, 
 	case record.InternRevived:
 		op = opRevive
 	default:
+		t.cacheNode(enc, id)
 		return id, false, nil
 	}
 	lbl, err := t.labelTokens(ctx, labels)
 	if err != nil {
 		return 0, false, err
 	}
-	return id, true, t.createNode(ctx, id, op, lbl, props)
+	if err := t.createNode(ctx, id, op, lbl, props); err != nil {
+		return id, true, err
+	}
+	t.cacheNode(enc, id)
+	return id, true, nil
 }
 
 // createNode writes a created or revived node record carrying labels and
@@ -691,18 +709,24 @@ func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created boo
 	if err := t.ensureWriter(ctx); err != nil {
 		return 0, false, err
 	}
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, false, nil
+	}
 	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
 	if err != nil {
 		return 0, false, err
 	}
 	switch out {
 	case record.InternCreated:
-		return id, true, t.createNode(ctx, id, opCreate, nil, nil)
+		created, err = true, t.createNode(ctx, id, opCreate, nil, nil)
 	case record.InternRevived:
-		return id, true, t.createNode(ctx, id, opRevive, nil, nil)
-	default:
-		return id, false, nil
+		created, err = true, t.createNode(ctx, id, opRevive, nil, nil)
 	}
+	if err == nil {
+		t.cacheNode(enc, id)
+	}
+	return id, created, err
 }
 
 // NodeID returns the id of the node keyed key as the transaction sees it.
@@ -710,10 +734,50 @@ func (t *Tx[N, W]) NodeID(ctx context.Context, key N) (uint64, bool, error) {
 	if t.done.Load() {
 		return 0, false, ErrTxDone
 	}
+	id, enc, ok := t.cachedNode(key)
+	if ok {
+		return id, true, nil
+	}
 	vb, charged := t.g.work.visBufs.get()
 	defer t.g.work.visBufs.put(vb, charged)
 	id, ok, err := t.g.keys.Resolve(ctx, key, t.Snapshot(), vb)
+	if err == nil && ok {
+		t.cacheNode(enc, id)
+	}
 	return id, ok, storeerr.Map(err)
+}
+
+// cachedNode returns the node of key when key is the one resolved last ([txWork.lastKey]), and
+// the encoded key for [Tx.cacheNode] otherwise. Callers name one node in several calls in a
+// row, and each call would look the key up in the tree.
+//
+// The answer is the one the tree would give: the node was there for the transaction, whose
+// snapshot stays, and only the transaction itself can take it away. The key is forgotten when
+// it deletes a node ([Tx.deleteNode]) and when its snapshot moves ([Tx.AdvanceSnapshot]).
+// What another transaction does to the node meanwhile is met where the caller writes to it.
+//
+// Keys are compared by their encoded form, as the tree does: two keys that are equal in Go may
+// have two forms, such as 0.0 and -0.0.
+func (t *Tx[N, W]) cachedNode(key N) (id uint64, enc []byte, ok bool) {
+	enc, err := t.g.kcodec.Encode(t.scratch.key[:0], key)
+	if err != nil {
+		return 0, nil, false // the lookup reports it
+	}
+	t.scratch.key = enc
+	if t.keyKnown && bytes.Equal(enc, t.lastKey) {
+		return t.lastNode, nil, true
+	}
+	return 0, enc, false
+}
+
+// cacheNode notes that the key encoded as enc, which [Tx.cachedNode] returned, is that of the
+// live node id.
+func (t *Tx[N, W]) cacheNode(enc []byte, id uint64) {
+	if enc == nil {
+		return
+	}
+	t.lastKey = append(t.lastKey[:0], enc...)
+	t.lastNode, t.keyKnown = id, true
 }
 
 // NodeKey returns the user key of node id, or false for a node without one.
@@ -966,6 +1030,7 @@ func (t *Tx[N, W]) deleteNode(ctx context.Context, id uint64) error {
 	if has {
 		return fmt.Errorf("%w: node %d", ErrNodeHasRelationships, id)
 	}
+	t.keyKnown = false // its key may be the one resolved last
 	if _, err := t.g.c.UserKeys.Delete(ctx, &t.ukw, id); err != nil {
 		return err
 	}
@@ -1034,15 +1099,19 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 
 // relabelCounts moves the counters of node id from its old label set to its new
 // one (t.scratch.oldLbl → newLbl): the node's own, and the D and T counters of
-// each of its relationships, retracted under the old labels and added under the
-// new ones (§12.7). It reads the node's relationships at the transaction's
-// snapshot: O(degree). A node that was and stays wide has no part in D and T, so
-// its relationships are not read.
+// each of its relationships (§12.7). A relationship changes the counters that name a label
+// the node lost or gained and no others: those of the labels it keeps, and those that name
+// only the other end, are the same before and after. It reads the node's relationships
+// at the transaction's snapshot: O(degree). A node that was and stays wide has no part in
+// D and T, so its relationships are not read.
 func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 	oldL := append([]uint32(nil), t.scratch.oldLbl...)
 	newL := append([]uint32(nil), t.scratch.newLbl...)
 	t.deltas.AddRelabel(oldL, newL)
-	if len(count.Narrow(oldL))+len(count.Narrow(newL)) == 0 {
+	// A wide node counts as one without labels, so one that becomes wide loses them all here.
+	from, to := count.Narrow(oldL), count.Narrow(newL)
+	lost, gained := labelsOnlyIn(from, to), labelsOnlyIn(to, from)
+	if len(from)+len(to) == 0 {
 		return nil
 	}
 	cur := t.g.c.Kernel.RelTraversalCursor()
@@ -1051,9 +1120,9 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 	var other []uint32
 	for cur.Next() {
 		src, dst, rt := cur.Source(), cur.Target(), cur.Type()
-		var srcOld, srcNew, dstOld, dstNew []uint32
 		if src == dst {
-			srcOld, srcNew, dstOld, dstNew = oldL, newL, oldL, newL
+			t.addRelabelledLoop(lost, from, rt, -1)
+			t.addRelabelledLoop(gained, to, rt, 1)
 		} else {
 			var ok bool
 			var err error
@@ -1066,17 +1135,8 @@ func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
 			} else if !ok {
 				return fmt.Errorf("%w: endpoint %d of relationship %d", ErrNodeNotFound, nb, cur.RelID())
 			}
-			if src == id {
-				srcOld, srcNew, dstOld, dstNew = oldL, newL, other, other
-			} else {
-				srcOld, srcNew, dstOld, dstNew = other, other, oldL, newL
-			}
-		}
-		for k := range count.RelKeys(srcOld, rt, dstOld, false) {
-			t.deltas.Add(k, -1)
-		}
-		for k := range count.RelKeys(srcNew, rt, dstNew, false) {
-			t.deltas.Add(k, 1)
+			t.addRelabelledEnd(lost, count.Narrow(other), rt, src == id, -1)
+			t.addRelabelledEnd(gained, count.Narrow(other), rt, src == id, 1)
 		}
 		if err := t.deltasErr(); err != nil {
 			return err

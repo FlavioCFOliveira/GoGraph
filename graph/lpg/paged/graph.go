@@ -106,6 +106,7 @@ type Graph[N comparable, W any] struct {
 	keys *record.UserKeys[N]
 	// validator is the installed schema validator (validate.go), nil when none.
 	validator atomic.Pointer[validatorHolder]
+	kcodec    codec.Codec[N]
 	wcodec    codec.WeightCodec[W]
 	weight    pagefile.WeightEncoding
 
@@ -120,6 +121,9 @@ type Graph[N comparable, W any] struct {
 	failed atomic.Pointer[error]
 	// acked is what [Graph.LastAcknowledged] returns.
 	acked atomic.Uint64
+	// committed is the newest commit of this open that is durable, noted before it is
+	// published: a snapshot that shows a commit finds it, or a newer one, here.
+	committed atomic.Uint64
 
 	// building lists the property indexes whose build has begun and that
 	// are not yet registered (indexbuild.go): an immutable slice replaced
@@ -215,6 +219,7 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g := &Graph[N, W]{
 		c:        c,
 		keys:     keys,
+		kcodec:   cfg.Codec,
 		wcodec:   cfg.WeightCodec,
 		weight:   weight,
 		counters: c.Writes,
@@ -931,6 +936,9 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 	}()
 	ts, err := tx.commit(ctx)
 	settled = true
+	if ts == 0 && err == nil {
+		tx.awaitVisible(ctx) // it changed nothing: for what it read
+	}
 	return ts, err
 }
 
@@ -947,16 +955,20 @@ func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
 }
 
 // acknowledged notes the commit at ts, which is visible, for [Graph.LastAcknowledged].
-func (g *Graph[N, W]) acknowledged(ts uint64) {
+func (g *Graph[N, W]) acknowledged(ts uint64) { raise(&g.acked, ts) }
+
+// raise makes a at least ts.
+func raise(a *atomic.Uint64, ts uint64) {
 	for {
-		cur := g.acked.Load()
-		if ts <= cur || g.acked.CompareAndSwap(cur, ts) {
+		cur := a.Load()
+		if ts <= cur || a.CompareAndSwap(cur, ts) {
 			return
 		}
 	}
 }
 
-// LastAcknowledged returns the timestamp of the newest commit whose caller was told of it, or of the
-// newest one that the open found. It names a commit and no abandoned timestamp, so a later open of a
-// durable store finds one at least as new. Safe for concurrent use.
+// LastAcknowledged returns the timestamp of the newest commit whose caller was told of it, that a
+// transaction which changed nothing may have read before it ended, or that the open found. It
+// names a commit and no abandoned timestamp, so a later open of a durable store finds one at
+// least as new. Safe for concurrent use.
 func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.acked.Load() }

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/internal/keyident"
 	"github.com/FlavioCFOliveira/GoGraph/internal/migrate/legacylog"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeeditseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn/pagedcommit"
 )
@@ -18,7 +20,8 @@ func ReplayOps[N comparable, W any](ctx context.Context, g *paged.Graph[N, W], c
 	if err != nil {
 		return err
 	}
-	r := newReplayer(b, 0, cons)
+	c, _ := nodeeditseam.KeyCodec(g).(txn.Codec[N])
+	r := newReplayer(b, keyident.New(c), 0, cons)
 	for _, ops := range txns {
 		for i := range ops {
 			switch ops[i].Kind {
