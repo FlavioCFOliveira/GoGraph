@@ -33,20 +33,34 @@ var noNodeUses = &nodeUses{places: someKeptNodes}
 // nodeUses returns the uses of the cached plan being built. The plan is walked once for each
 // cache entry. A build of anything else, a subquery for example, knows none.
 func (b *buildOpts) nodeUses() *nodeUses {
+	if b.writeUses != nil {
+		return b.writeUses
+	}
 	if b.unreadRelRoot == nil || b.scalarUseMemo == nil {
 		return noNodeUses
 	}
-	v, ok := b.scalarUseMemo.refs.Load(nodeUsesKey{})
+	return b.scalarUseMemo.nodeUses(b.unreadRelRoot)
+}
+
+// nodeUses returns the uses of plan, the plan of the cache entry that m belongs to.
+func (m *nodeScalarUseMemo) nodeUses(plan ir.LogicalPlan) *nodeUses {
+	v, ok := m.refs.Load(nodeUsesKey{})
 	if !ok {
-		v, _ = b.scalarUseMemo.refs.LoadOrStore(nodeUsesKey{}, nodeUsesOf(b.unreadRelRoot))
+		v, _ = m.refs.LoadOrStore(nodeUsesKey{}, nodeUsesOf(plan))
 	}
 	u, _ := v.(*nodeUses)
 	return u
 }
 
+// keepsNodes reports whether the build keeps nodes: that of a statement that reads at a pinned
+// snapshot, and that of a cached statement that writes (rmp #4231).
+func (b *buildOpts) keepsNodes() bool {
+	return (b.pinnedRead || b.writeUses != nil) && !b.keptNodesDisabled
+}
+
 // keptPlaces returns the number of nodes the build keeps, 0 for one that may keep none.
 func (b *buildOpts) keptPlaces() int {
-	if !b.pinnedRead || b.keptNodesDisabled {
+	if !b.keepsNodes() {
 		return 0
 	}
 	return b.nodeUses().places
@@ -103,7 +117,9 @@ func scannedBelow(p ir.LogicalPlan) string {
 	}
 }
 
-// nodeUseWalk collects the uses of a plan.
+// nodeUseWalk collects the uses of a plan. It looks at the expressions of the reading clauses
+// only: what an updating clause reads of a node it reads after the writes of the row before,
+// and a kept node does not outlive a write.
 type nodeUseWalk struct {
 	read  map[string]struct{}
 	alias map[string][]string // a name, and the variables that it renames

@@ -729,9 +729,13 @@ type buildOpts struct {
 	// the whole-node answer for the same statement.
 	lazyNodeListsDisabled bool
 	// keptNodesDisabled makes every expression read its nodes itself, without the nodes that
-	// a scan, a seek or another expression has read (node_reads.go). It is set only from
+	// a scan, a seek or another expression has read (node_reads.go), and leaves every node to
+	// the filter over its scan ([testInScan]). It is set only from
 	// [Engine.disableKeptNodesForTest].
 	keptNodesDisabled bool
+	// writeUses are the uses of the nodes of a cached statement that writes, which then keeps
+	// nodes too (node_reads.go); nil for every other build, the body of a subquery included.
+	writeUses *nodeUses
 	// pinnedRead is true when the statement is read-only and reads a pinned
 	// snapshot, so every read of a node id within the statement observes the same
 	// state. It is set by [readBuildScaffold.init] and carried into subqueries by
@@ -7296,6 +7300,12 @@ type planGates struct {
 	// memStmt is the statement's memory account (rmp #3378), copied onto the
 	// build options; nil when the statement is not accounted.
 	memStmt *memtrack.Stmt
+	// nodeUses and keptNodesDisabled are copied onto buildOpts.writeUses and
+	// buildOpts.keptNodesDisabled.
+	nodeUses          *nodeUses
+	keptNodesDisabled bool
+	// noIndexNestedLoop carries [Engine.disableIndexNestedLoopForTest].
+	noIndexNestedLoop bool
 }
 
 // buildPlanWithMutatorFull is the engine-internal variant of
@@ -7367,7 +7377,7 @@ func buildPlanWithMutatorFull(
 	// The read path has since been brought to the same footing (rmp #2234), so both
 	// paths now gate on this one flag and neither runs a per-query order scan.
 	bopts.hashJoinEnabled = gates.hashJoin
-	bopts.indexNestedLoopEnabled = gates.hashJoin
+	bopts.indexNestedLoopEnabled = gates.hashJoin && !gates.noIndexNestedLoop
 	// Equality / key-set seek gating and the pending-index-delta decline (rmp
 	// #2814). BOTH must be threaded here, and this is the ONLY place the write
 	// path can thread them: the equality seek's sole gate used to be
@@ -7377,6 +7387,7 @@ func buildPlanWithMutatorFull(
 	// transaction started.
 	bopts.indexSeekEnabled = gates.indexSeek
 	bopts.deleteNodeVars = gates.deleteNodeVars
+	bopts.writeUses, bopts.keptNodesDisabled = gates.nodeUses, gates.keptNodesDisabled
 	bopts.hints = gates.hints
 	if gates.inTx != nil {
 		// One hint state spans the statement's builds; its outcome is judged once,
@@ -10223,7 +10234,7 @@ func buildOperatorRec(
 		// below, at Θ(B·log N) instead of Θ(N+B). Tried first because it is admitted
 		// only in the regime where it is the cheaper of the two (see
 		// indexNestedLoopWins), so the hash join is the right fallback for everything
-		// it declines — including every shape with no covering numeric index, which is
+		// it declines — including every shape with no covering index, which is
 		// the majority.
 		if op, ok, err := tryBuildIndexNestedLoopJoin(p, walker, labelSrc, reg, params, schema, idxMgr, procReg, argByTag, bopts); err != nil {
 			return nil, err
@@ -10377,7 +10388,9 @@ func buildOperatorRec(
 				selG = lw.g
 			}
 			if selG != nil {
-				return exec.NewFilter(child, newRowPredicate(p.PredicateExpr, schema, selG, params, reg, bopts)), nil
+				pred, typed := newFilterPredicate(p.PredicateExpr, schema, selG, params, reg, bopts)
+				testInScan(child, typed, bopts)
+				return exec.NewFilter(child, pred), nil
 			}
 		}
 		// Fallback: no AST or no graph available — pass-through filter.
@@ -14708,18 +14721,6 @@ type hashStringLookup interface {
 	LookupAppend(value string, dst []uint64) []uint64
 }
 
-// hashStringCardinality is satisfied by hash.Index[string] and exposes the EXACT
-// posting count for one key without materialising its ids.
-//
-// It is separate from [hashStringLookup] so a key-set seek can be cost-gated
-// before any posting list is built: the counts of distinct keys on ONE property
-// are disjoint — a property holds a single value, so a node matches at most one
-// key — which makes their sum the exact cardinality of the merged result. See
-// seek_set_plan.go.
-type hashStringCardinality interface {
-	Cardinality(value string) uint64
-}
-
 // hashInt64Lookup is satisfied by hash.Index[int64].
 type hashInt64Lookup interface {
 	LookupAppend(value int64, dst []uint64) []uint64
@@ -15070,7 +15071,8 @@ type nodeScalarUse struct {
 	//                the row as an IntegerValue, but fnID/fnElementId type-switch on
 	//                a Node/Relationship value, so a minimal entity (ID only, no
 	//                labels, no properties) must be boxed. A bare variable that is
-	//                an operand of `=` / `<>` sets it too (rmp #3319): node,
+	//                an operand of `=` / `<>` sets it too (rmp #3319), and so does one
+	//                at the left of IN or in its list literal (rmp #4233): node,
 	//                relationship and path equality compare IDs only, so the boxed
 	//                minimal entity answers exactly as the complete one, while a
 	//                raw id would not (IntegerValue equals a FloatValue of the
@@ -15086,7 +15088,7 @@ type nodeScalarUse struct {
 	//                the key-only placeholder map is built and value boxing skipped.
 	needsIDOnly bool
 	// identityCmp and idExtract record which use set needsIDOnly: a bare
-	// operand of `=` / `<>` (identityCmp) or the argument of id() /
+	// operand of `=` / `<>` or IN (identityCmp) or the argument of id() /
 	// elementId() (idExtract), which type-switch on a concrete entity. A node
 	// read only through identityCmp is bound, on the pooled predicate path, to
 	// a lazy node from the row arena instead of a boxed minimal NodeValue
@@ -15145,7 +15147,7 @@ func (u *nodeScalarUse) hasScalarFnNeed() bool {
 }
 
 // identityOnly reports whether the expression reads the variable only as a bare
-// operand of `=` / `<>` (rmp #3319). Such an operand is read only through
+// operand of `=` / `<>` (rmp #3319) or IN (rmp #4233). Such an operand is read only through
 // Equal, and [expr.LazyNodeValue.Equal] answers exactly as [expr.NodeValue.Equal]
 // for every operand kind (node, lazy node, integer id, anything else, null), so
 // a lazy node drawn from the pooled row arena replaces the boxed minimal
@@ -15179,7 +15181,7 @@ func (u *nodeScalarUse) identityOnly() bool {
 //
 // A pattern predicate (`WHERE (a)-[:K]->(b)`) and a node/relationship identity
 // comparison (`a = b`, the Selection every expand-into hop carries) are on it
-// since rmp #3319; see [analysePatternPredicateUse] and the `=` / `<>` case
+// since rmp #3319; see [analysePatternPredicateUse] and the `=` / `<>` and IN cases
 // below. Before, the first bailed and the second marked both operands
 // needsWholeNode, so either one materialised every property of the row's nodes.
 //
@@ -15218,6 +15220,15 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 	}
 
 	var walk func(x ast.Expression)
+	// walkCompared walks an operand that is read only through Equal.
+	walkCompared := func(x ast.Expression) {
+		if rv, ok := x.(*ast.Variable); ok && !bailout {
+			u := get(rv.Name)
+			u.needsIDOnly, u.identityCmp = true, true
+			return
+		}
+		walk(x)
+	}
 	walk = func(x ast.Expression) {
 		if bailout {
 			return
@@ -15271,14 +15282,21 @@ func analyseNodeScalarUse(e ast.Expression) (uses map[string]*nodeScalarUse, bai
 				// Identity comparison (rmp #3319): a bare operand is read only
 				// through Equal, which compares entities by ID. needsIDOnly binds
 				// it as a minimal boxed entity, never as a raw id: see the field.
-				for _, op := range [2]ast.Expression{v.Left, v.Right} {
-					if rv, ok := op.(*ast.Variable); ok {
-						u := get(rv.Name)
-						u.needsIDOnly, u.identityCmp = true, true
-						continue
+				walkCompared(v.Left)
+				walkCompared(v.Right)
+				return
+			}
+			if v.Operator == "IN" {
+				// The same comparison, once for each element of the list. A variable that
+				// is the list itself is read whole.
+				walkCompared(v.Left)
+				if list, ok := v.Right.(*ast.ListLiteral); ok {
+					for _, el := range list.Elements {
+						walkCompared(el)
 					}
-					walk(op)
+					return
 				}
+				walk(v.Right)
 				return
 			}
 			walk(v.Left)
@@ -18749,6 +18767,13 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 // analyseNodeScalarUse runs once at build time; a bailout (complex expression kind)
 // disables the lazy path and restores full eager materialisation.
 func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.ReadView[string, float64], params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts) exec.FilterFn {
+	pred, _ := newFilterPredicate(predExpr, schema, g, params, reg, bopts)
+	return pred
+}
+
+// newFilterPredicate is [newRowPredicate] with the typed form of the predicate, nil for one that
+// has none.
+func newFilterPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.ReadView[string, float64], params map[string]expr.Value, reg expr.FunctionRegistry, bopts *buildOpts) (exec.FilterFn, *rowTypedPredicate) {
 	// Derived ONCE per execution: the predicate closure runs per row, and the
 	// row layout is a pure function of the schema.
 	// From the plan-cache entry's layout memo when the build carries one (rmp
@@ -18773,26 +18798,32 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// the boxed path below. See [rowTypedPredicate] for why the two are result-identical.
 	rp, ok := newRowTypedPredicate(predExpr, bp, params, reg)
 	if h := rowFilterHook.Load(); h != nil {
-		return hookedRowPredicate(*h, rp, predExpr, bp, params, reg)
+		if hooked := hookedRowPredicate(*h, rp, predExpr, bp, params, reg); hooked != nil {
+			return hooked, nil // the test sees each row: none is left out below
+		}
 	}
 	if ok {
 		rp.expr = predExpr
-		return rp.filter
+		return rp.filter, rp
 	}
 	return func(row exec.Row) (expr.Value, error) {
 		return evalRowPooled(predExpr, row, bp, params, reg)
-	}
+	}, nil
 }
 
-// hookedRowPredicate is the end of [newRowPredicate] under h. rp is nil without a typed form.
+// hookedRowPredicate is the end of [newFilterPredicate] under h, or nil for a predicate that h
+// does not watch. rp is nil without a typed form.
 func hookedRowPredicate(h rowFilterHookFn, rp *rowTypedPredicate, predExpr ast.Expression, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) exec.FilterFn {
 	typed := func(exec.Row) (expr.Value, bool, error) { return nil, false, nil }
 	if rp != nil {
 		typed = rp.eval
 	}
-	boxed, typed := h(pagedOf(bp.g), func(row exec.Row) (expr.Value, error) {
+	boxed, typed, watched := h(pagedOf(bp.g), func(row exec.Row) (expr.Value, error) {
 		return evalRowPooled(predExpr, row, bp, params, reg)
 	}, typed)
+	if !watched {
+		return nil
+	}
 	return func(row exec.Row) (expr.Value, error) {
 		if v, decided, err := typed(row); decided {
 			return v, err
@@ -18802,13 +18833,14 @@ func hookedRowPredicate(h rowFilterHookFn, rp *rowTypedPredicate, predExpr ast.E
 }
 
 // rowFilterHook, when set, is given the boxed and the typed form of each row predicate that is
-// built, and returns the forms to use. Only tests set it, to count the evaluations.
+// built, and returns the forms to use and whether it watches the predicate at all. Only tests
+// set it, to count the evaluations.
 var rowFilterHook atomic.Pointer[rowFilterHookFn]
 
 type (
 	boxedRowFilter  = func(exec.Row) (expr.Value, error)
 	typedRowFilter  = func(exec.Row) (v expr.Value, decided bool, err error)
-	rowFilterHookFn = func(exec.PagedSource, boxedRowFilter, typedRowFilter) (boxedRowFilter, typedRowFilter)
+	rowFilterHookFn = func(exec.PagedSource, boxedRowFilter, typedRowFilter) (boxed boxedRowFilter, typed typedRowFilter, watched bool)
 )
 
 // buildColumnarPredicate recognises the WHERE-predicate shapes the columnar filter
@@ -19185,25 +19217,6 @@ func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64], reads *nod
 	}
 }
 
-// readChunkScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns
-// for the leaf's key of node id, the node of row row of src: from the scan that
-// filled src when it handed the property on ([keptScalar]), through reads otherwise.
-func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, reads *nodeReads, id graph.NodeID) (lpg.PropertyScalar, bool) {
-	if ps != nil {
-		if sv, st := keptScalar(ps, src, row, tp.col, tp.prop); st != exec.KeptUnknown {
-			return sv, st == exec.KeptValue
-		}
-		rd := reads.reader(ps)
-		sv, found, _, err := rd.nodePropertyScalar(uint64(id), tp.prop)
-		if err != nil {
-			_ = rd.fail(err) // recorded on the view, which fails the statement
-			return lpg.PropertyScalar{}, false
-		}
-		return sv, found
-	}
-	return g.NodePropertyScalarByID(id, tp.prop)
-}
-
 // evalChunk decides tp for row of src: keep and decided as an
 // [exec.ChunkPredicate] returns them.
 //
@@ -19279,34 +19292,11 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 			}
 		}
 		return true, true
-	case typedPredIn:
-		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id)
-		if !present {
-			return false, true // NULL IN [non-empty list] is NULL → drop
-		}
-		allDecided := true
-		for _, c := range tp.vals {
-			k, d := compareStoredScalar("=", pv, c)
-			if !d {
-				allDecided = false
-				continue
-			}
-			if k {
-				return true, true // some element compares equal → IN is TRUE
-			}
-		}
-		if !allDecided {
-			return false, false
-		}
-		return false, true // every element decided not-equal → FALSE or NULL → drop
-	default: // typedPredCompare
-		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id)
-		if !present {
-			// Absent property → NULL comparison → row dropped (three-valued logic),
-			// for every comparison operator.
-			return false, true
-		}
-		return compareStoredScalar(tp.op, pv, tp.cv)
+	default: // typedPredCompare, typedPredIn
+		// An absent property is NULL, and so is each comparison with it and its IN over a
+		// list that is not empty: the row is dropped, as for FALSE (three-valued logic).
+		verdict := tp.testChunk(src, row, g, ps, reads, id)
+		return verdict == triTrue, verdict != triUndecided
 	}
 }
 
@@ -19551,23 +19541,6 @@ func (tp *typedPred) evalRow(c *rowEval) triState {
 			return triFalse
 		}
 		return triTrue
-	case typedPredIn:
-		pv, present := c.property(id, tp.prop)
-		if !present {
-			return triNull // NULL IN [non-empty list] is NULL
-		}
-		verdict := triFalse
-		for _, want := range tp.vals {
-			keep, decided := compareStoredScalar("=", pv, want)
-			if !decided {
-				verdict = triUndecided
-				continue
-			}
-			if keep {
-				return triTrue
-			}
-		}
-		return verdict
 	case typedPredRowDate:
 		// The operand first, as the boxed path evaluates it before it reads the
 		// property: an operand it cannot decide leaves the row to the boxed
@@ -19600,27 +19573,9 @@ func (tp *typedPred) evalRow(c *rowEval) triState {
 		if !present || !opPresent {
 			return triNull // a comparison with NULL is NULL, for every operator
 		}
-		keep, decided := compareStoredScalars(tp.op, pv, ov)
-		if !decided {
-			return triUndecided
-		}
-		if keep {
-			return triTrue
-		}
-		return triFalse
-	default: // typedPredCompare
-		pv, present := c.property(id, tp.prop)
-		if !present {
-			return triNull
-		}
-		keep, decided := compareStoredScalar(tp.op, pv, tp.cv)
-		if !decided {
-			return triUndecided
-		}
-		if keep {
-			return triTrue
-		}
-		return triFalse
+		return verdictOf(compareStoredScalars(tp.op, pv, ov))
+	default: // typedPredCompare, typedPredIn
+		return c.test(id, tp)
 	}
 }
 
@@ -19825,9 +19780,9 @@ func columnarConstValue(e ast.Expression, params map[string]expr.Value, reg expr
 // native operators; every other pairing — cross-type numeric included, which the
 // boxed path resolves with lossy promotion, and a temporal stored as a SOH-tagged
 // string — is reported undecided. It is the single comparison core of the chunk
-// ([typedPred.evalChunk]) and row ([typedPred.evalRow]) evaluators; it
-// is generic so the chunk evaluator can pass the unboxed [lpg.PropertyScalar]
-// and the row evaluator its boxed [lpg.PropertyValue] through one body.
+// ([typedPred.evalChunk]) and row ([typedPred.evalRow]) evaluators and of the test in a scan
+// ([scanTest]), which reach it through [storedOperand.compare]. There a string is compared by
+// its stored bytes ([cmpKeepText]), under the same order and the same rule for a prefix.
 func compareStoredScalar[P storedScalar](op string, pv P, cv expr.Value) (keep, decided bool) {
 	switch c := cv.(type) {
 	case expr.IntegerValue:

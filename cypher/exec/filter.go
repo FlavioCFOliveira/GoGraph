@@ -107,7 +107,10 @@ func (op *Filter) Next(out *Row) (bool, error) {
 // same counter, so the columnar and boxed paths of one operator report into one
 // figure — as they must, since a ColumnarFilter driven row-at-a-time by a
 // non-columnar parent runs exactly the loop above.
-func (op *Filter) rowsRemovedByFilter() int64 { return op.removed }
+//
+// The nodes that the scan below left out by the filter's own test are among them
+// ([rejectedByTest]).
+func (op *Filter) rowsRemovedByFilter() int64 { return op.removed + rejectedByTest(op.child) }
 
 // Close releases resources and closes the child operator.
 func (op *Filter) Close() error {

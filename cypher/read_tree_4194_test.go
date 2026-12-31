@@ -852,7 +852,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"read while building only": `writesOf writes built widthHanded planIndex width widthOf edgeVarMeta pathVarMeta
 				pathVarChain vleRelMeta scalarCols pendingBindPlans flushing bindSheet bindPlanSlab bindPlanHint bindPlansMade
 				seekProbe projAliasScalarCols aggKeyScalarCols expandTripletSeq relCols bsiAggSkip`,
-			"nil in every admitted plan": `inTx profiler estimates relResolver writeFallback writeSchema writeDeferred fresh
+			"nil in every admitted plan": `writeUses inTx profiler estimates relResolver writeFallback writeSchema writeDeferred fresh
 				scanMem reorderSwap anchorSwap hints seekDeclined`,
 		}},
 	} {

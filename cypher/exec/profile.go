@@ -464,7 +464,7 @@ func (p *profiledOp) planUnwrap() Operator { return p.inner }
 // only a PROFILE run allocates.
 func (p *profiledOp) planStats() (int64, time.Duration, int64, bool) {
 	hits, known := p.dbHits()
-	return p.rows, p.elapsed, hits, known
+	return p.rows + rejectedByTest(p.inner), p.elapsed, hits, known
 }
 
 // dbHits returns the storage accesses attributable to the wrapped operator, and

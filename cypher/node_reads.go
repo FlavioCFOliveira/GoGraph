@@ -32,10 +32,18 @@ package cypher
 //
 // For the same id at the same [mvcc.Snapshot], which is compared whole: start, transaction
 // and command. What a snapshot sees never changes, so the answer is the one a new read
-// would give. Nodes are kept only by a statement that reads at a pinned snapshot
-// ([buildOpts.pinnedRead]), never by one that writes. The snapshot is asked of the view for
+// would give. The snapshot is asked of the view for
 // each read, as before, so a revoked or ended reader is found out at the same place, and
 // once a read of the statement has failed nothing is kept.
+//
+// That holds for a statement that writes too (rmp #4231). Its writes carry the command id that
+// its snapshot has at that time, and a snapshot sees only what its transaction wrote under a
+// lower one, so no write of the statement changes what an earlier snapshot sees. To see it, a
+// read must ask with a higher command id, which [pagedStmtSource] hands out after each write;
+// the ids only grow, as no transaction goes back to an earlier point of its own. The one
+// snapshot whose view does change is that of [mvcc.AllOwnWrites], and at that nothing is kept.
+// The nodes of a scan that began before a write therefore answer until the write, and are read
+// again after it.
 //
 // # What is kept
 //
@@ -53,6 +61,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // maxKeptNodes is the largest number of nodes a build keeps, and someKeptNodes the number for a
@@ -92,6 +101,49 @@ type keptNodes struct {
 	sought *soughtNodes                // nil until a seek hands a node on
 	clock  uint32                      // counts the uses; it only chooses the place that is given up
 	places uint8                       // in use, at least one
+	// names are the tokens of the property names that the build has read, at most maxKeyNames.
+	// A name keeps its token for the life of the store. They begin in someNames.
+	names     []keyName
+	someNames [4]keyName
+}
+
+// keyName is a property name and its token.
+type keyName struct {
+	name string
+	tok  uint32
+}
+
+// maxKeyNames bounds the names that a build keeps. A plan that reads more asks the token store
+// for the others each time.
+const maxKeyNames = 16
+
+// propKey returns the token of the property name key, or false when no property has had that
+// name. The holder of k, which may be nil, holds the kept nodes and the names beside them, so
+// the token store is asked for a name once and not for each row. That a name has no token is
+// not kept: the statement itself may make one.
+func (r pagedRead) propKey(k *keptNode, key string) (uint32, bool, error) {
+	if k != nil {
+		for _, n := range r.reads.own.names {
+			if n.name == key {
+				return n.tok, true, nil
+			}
+		}
+	}
+	r.countRead(readKeyName)
+	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	if k != nil {
+		own := &r.reads.own
+		if own.names == nil {
+			own.names = own.someNames[:0]
+		}
+		if len(own.names) < maxKeyNames {
+			own.names = append(own.names, keyName{key, tok})
+		}
+	}
+	return tok, true, nil
 }
 
 // keptNode is a node and the cursor on its properties.
@@ -266,7 +318,7 @@ func (r pagedRead) answers(k *keptNode, id uint64, s mvcc.Snapshot) bool {
 
 // hold records in k, which may be nil, what a read of node id at s found.
 func (k *keptNode) hold(id uint64, s mvcc.Snapshot, exists bool) {
-	if k != nil {
+	if k != nil && s.CID != mvcc.AllOwnWrites {
 		k.id, k.snap, k.held, k.exists = id, s, true, exists
 	}
 }
@@ -380,15 +432,22 @@ const (
 	readNodeHandedOn
 	// readNodeLabels reads only the labels of a node at the end of a relationship.
 	readNodeLabels
+	// readNodeRejected is a read of a scan that left the node out at once, by the filter above
+	// it ([scanTest]).
+	readNodeRejected
+	// readKeyName asks the token store for the token of a property name.
+	readKeyName
 )
 
 // nodeReadHook, when set, is told of each node read of this package's row readers. Only
 // tests set it; they tell their own store by its kernel.
 var nodeReadHook atomic.Pointer[func(*kernel.Kernel, nodeReadKind)]
 
-func (r pagedRead) countRead(kind nodeReadKind) {
+func (r pagedRead) countRead(kind nodeReadKind) { countNodeRead(r.ps, kind) }
+
+func countNodeRead(ps exec.PagedSource, kind nodeReadKind) {
 	if h := nodeReadHook.Load(); h != nil {
-		(*h)(r.ps.PagedKernel(), kind)
+		(*h)(ps.PagedKernel(), kind)
 	}
 }
 

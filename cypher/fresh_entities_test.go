@@ -31,7 +31,7 @@ func TestWrittenEntities_Recorded(t *testing.T) {
 		at, err := e.runPagedAttempts(t.Context(), pagedGraphOf(e.g), nil, time.Now(), "test",
 			func(a *pagedMutatorAdapter, reg expr.FunctionRegistry) (*Result, []Notification, error) {
 				reader = newFreshReader(a)
-				res, notes, err := e.execPagedStatement(t.Context(), a, entry.plan, reg, mergeAutoParams(nil, hoisted), nil, nil, nodeVarsOfDelete(entry.plan), nil, 0, 0)
+				res, notes, err := e.execPagedStatement(t.Context(), a, entry.plan, reg, mergeAutoParams(nil, hoisted), nil, nil, nodeVarsOfDelete(entry.plan), entry.scalarUse.nodeUses(entry.plan), nil, 0, 0)
 				if err == nil {
 					checkNotModified(t, reader)
 				}

@@ -119,6 +119,9 @@ func (b *soughtNodes) release() {
 
 // add copies the version v of node id at s, and reports whether it did.
 func (b *soughtNodes) add(id uint64, s mvcc.Snapshot, v *nodeseam.Version) bool {
+	if s.CID == mvcc.AllOwnWrites {
+		return false // what it sees changes with each write
+	}
 	if b.snap != s {
 		b.reset()
 		b.snap = s
@@ -179,7 +182,7 @@ func (b *soughtNodes) get(id uint64, s mvcc.Snapshot) (labels []uint32, props []
 // handNodes makes op, a scan or a seek of the variable name, hand its nodes to the reads of the
 // build, when an expression of the plan reads the variable.
 func (b *buildOpts) handNodes(op any, name string, g *lpg.ReadView[string, float64]) {
-	if b == nil || !b.pinnedRead || b.keptNodesDisabled || g == nil {
+	if b == nil || g == nil || !b.keepsNodes() {
 		return
 	}
 	if _, read := b.nodeUses().read[name]; read {
@@ -190,7 +193,7 @@ func (b *buildOpts) handNodes(op any, name string, g *lpg.ReadView[string, float
 // handSought is [buildOpts.handNodes] for the seek of an equality, which stands for the first
 // filter over the scan too: what only that filter reads, nobody reads any more.
 func (b *buildOpts) handSought(op any, name string, g *lpg.ReadView[string, float64]) {
-	if b == nil || !b.pinnedRead || b.keptNodesDisabled || g == nil {
+	if b == nil || g == nil || !b.keepsNodes() {
 		return
 	}
 	if _, read := b.nodeUses().sought[name]; read {

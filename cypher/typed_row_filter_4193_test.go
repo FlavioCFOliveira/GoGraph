@@ -37,13 +37,13 @@ var (
 
 func watchRowFilters(t *testing.T, e *Engine) *rowFilters {
 	t.Helper()
-	hook := func(ps exec.PagedSource, boxed boxedRowFilter, typed typedRowFilter) (boxedRowFilter, typedRowFilter) {
+	hook := func(ps exec.PagedSource, boxed boxedRowFilter, typed typedRowFilter) (boxedRowFilter, typedRowFilter, bool) {
 		if ps == nil {
-			return boxed, typed
+			return boxed, typed, false
 		}
 		v, ok := rowFiltersOf.Load(ps.PagedKernel())
 		if !ok {
-			return boxed, typed
+			return boxed, typed, false
 		}
 		c, _ := v.(*rowFilters)
 		return func(row exec.Row) (expr.Value, error) {
@@ -61,7 +61,7 @@ func watchRowFilters(t *testing.T, e *Engine) *rowFilters {
 					c.typed.Add(1)
 				}
 				return v, decided, err
-			}
+			}, true
 	}
 	rowFilterHook.CompareAndSwap(nil, &hook)
 	snap := e.g.BeginRead()

@@ -462,8 +462,7 @@ func passesVarsOn(p ir.LogicalPlan) bool {
 // leaf shape (index seek, expand-only subtree, …). The leading scan is itself an
 // UPPER bound on the rows the arm builds — subsequent Expands and Selections only
 // reduce the count — so an upper bound on it is equally safe for the hash join's
-// size floor and the index nested-loop join's cost comparison. A decision whose
-// correctness rests on the number uses [exactLeadingScanRows].
+// size floor.
 func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool) {
 	p := arm
 	for p != nil {
@@ -491,9 +490,8 @@ func estimateLeadingScanRows(arm ir.LogicalPlan, labelSrc labelResolverIface) (i
 	return 0, false
 }
 
-// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count,
-// for a decision whose correctness rests on it — the index nested-loop join's
-// coverage proof ([numericIndexCoversScan]). The count is resolved through
+// exactLeadingScanRows is [estimateLeadingScanRows] with the EXACT label count, which the
+// index nested-loop join compares its seeks with. The count is resolved through
 // [labelExactRows] under ctx, so a statement cancelled while it is computed gets
 // ctx's error rather than waiting for the MVCC correction (rmp #3010).
 func exactLeadingScanRows(ctx context.Context, arm ir.LogicalPlan, labelSrc labelResolverIface) (int, bool, error) {

@@ -106,6 +106,10 @@ func init() {
 				p.taker = t
 			}
 		}
+	}, func(op any, t nodeseam.Test) {
+		if scan, ok := op.(*PagedNodeScan); ok {
+			scan.test = t
+		}
 	})
 }
 
@@ -350,7 +354,8 @@ func (p *PagedPropIndex) SeekRangeAppend(ctx context.Context, lo, hi *index.Boun
 
 // CountRange returns an upper bound of the number of entities between lo and hi at the
 // current snapshot, stopping past budget; see index.PropIndex.CountRangeBound. It serves
-// the choice of a plan, never an answer. A missing token
+// the choice of a plan, never an answer. One closed bound given as both lo and hi counts the
+// values equal to it, of any kind an equality seek serves. A missing token
 // counts zero; an index not usable at the snapshot reports an inexact count
 // and no error.
 func (p *PagedPropIndex) CountRange(ctx context.Context, lo, hi *index.Bound, budget uint64) (uint64, bool, error) {

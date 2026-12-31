@@ -86,6 +86,8 @@ type pagedExplicit struct {
 // buildErr with no Result; a pipeline error stays on the Result (its Err) and
 // is classified by [pagedMutatorAdapter.statementErr].
 //
+// uses are the uses of the nodes of plan, nil for a statement that keeps no nodes.
+//
 // The operators are closed here, before the caller decides between commit and
 // rollback, so that an error of a Close is an error of the statement (rmp #3927).
 func (e *Engine) execPagedStatement(
@@ -97,6 +99,7 @@ func (e *Engine) execPagedStatement(
 	prof *exec.Profiler,
 	hints *hintState,
 	deleteNodeVars map[string]struct{},
+	uses *nodeUses,
 	inTx *inTxBuild,
 	maxRows, maxBytes int64,
 ) (r *Result, notes []Notification, buildErr error) {
@@ -146,8 +149,12 @@ func (e *Engine) execPagedStatement(
 			hints:              hints,
 			deleteNodeVars:     deleteNodeVars,
 			inTx:               inTx,
-			memStmt:            memtrack.FromContext(ctx)},
+			memStmt:            memtrack.FromContext(ctx),
+			nodeUses:           uses,
+			keptNodesDisabled:  e.disableKeptNodesForTest,
+			noIndexNestedLoop:  e.disableIndexNestedLoopForTest},
 		&evals, prof)
+	defer evals.releaseReads() // after the operators are closed
 	if berr == nil && hints != nil {
 		if notes, berr = hints.outcome(e.hintsError); berr != nil {
 			_ = op.Close() // the hint error is the statement's error
@@ -362,7 +369,7 @@ func (e *Engine) runInTxPaged(ctx context.Context, pg *paged.Graph[string, float
 	at, err := e.runPagedAttempts(ctx, pg, sess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
 			return e.execPagedStatement(ctx, a, entry.plan, queryReg, params, prof,
-				newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
+				newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, entry.scalarUse.nodeUses(entry.plan), nil, e.maxResultRows, e.maxResultBytes)
 		}, nil)
 	if err != nil {
 		if at.buildErr != nil && errors.Is(err, at.buildErr) {
@@ -408,7 +415,7 @@ func (e *Engine) runInTxBatchPaged(ctx context.Context, pg *paged.Graph[string, 
 	}
 	at, err := e.runPagedAttempts(ctx, pg, lsess, stmtNow, "cypher.RunInTx",
 		func(a *pagedMutatorAdapter, queryReg expr.FunctionRegistry) (*Result, []Notification, error) {
-			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, st, st.maxRows, st.maxBytes)
+			return e.execPagedStatement(ctx, a, cs, queryReg, params, nil, nil, deleteVars, nil, st, st.maxRows, st.maxBytes)
 		}, dry)
 	defer at.discard()
 	switch {
@@ -475,7 +482,7 @@ func (tx *ExplicitTx) execPaged(entry *planCacheEntry, queryReg expr.FunctionReg
 	p.tx.NextStatement()
 	a := newPagedMutator(memCtx, e, p.pg, p.tx, &p.st)
 	r, notes, berr := e.execPagedStatement(memCtx, a, entry.plan, queryReg, params, prof,
-		newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, nil, e.maxResultRows, e.maxResultBytes)
+		newHintState(entry.hints, entry.hintJoins), entry.deleteNodeVars, entry.scalarUse.nodeUses(entry.plan), nil, e.maxResultRows, e.maxResultBytes)
 	if berr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", berr)
 	}

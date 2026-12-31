@@ -48,12 +48,24 @@ type Taker interface {
 	ReleaseReads()
 }
 
+// Test decides on a node by the version that a scan has just read, before the scan copies it,
+// hands it on or emits a row for it. It is owned by the scan it is given to.
+type Test interface {
+	// Keys returns the names of the properties that the test reads. The scan resolves them once
+	// for each initialisation, not for each node.
+	Keys() []string
+	// Rejects reports whether the statement is certain not to want the node of v. toks holds the
+	// tokens of Keys, in order, 0 for a name that is no property key yet: no node of the
+	// snapshot has such a property. v is valid during the call only.
+	Rejects(v *Version, toks []uint32) bool
+}
+
 // The registered functions, each behind any: this package cannot name their cursor types.
 var (
 	tokenVersion, propVersion, tokenCandidates any // store/index
 	nodeVersion, scanVersion, seekVersion      any // store/kernel
 	adopt, labelCandidates                     any
-	setTaker                                   any // cypher/exec
+	setTaker, setTest                          any // cypher/exec
 )
 
 func register(slot *any, f any) {
@@ -140,10 +152,20 @@ func LabelCandidates[X any](ctx context.Context, k *X, label uint32, to uint64, 
 	return registered[Candidates[X]](labelCandidates)(ctx, k, label, to, fn)
 }
 
-// RegisterOperators registers how the operators and lookups of cypher/exec get their taker.
-func RegisterOperators(set func(op any, t Taker)) { register(&setTaker, set) }
+// RegisterOperators registers how the operators and lookups of cypher/exec get their taker, and
+// how its node scans get their test.
+func RegisterOperators(taker func(op any, t Taker), test func(op any, t Test)) {
+	register(&setTaker, taker)
+	register(&setTest, test)
+}
 
 // SetTaker makes op, a node scan, a seek or an index lookup of cypher/exec, hand the nodes that
 // it reads to t, and a sort evaluate the keys of each row while t still has the nodes of the
 // row. It does nothing for anything else. Call it before op is used.
 func SetTaker(op any, t Taker) { registered[func(any, Taker)](setTaker)(op, t) }
+
+// SetTest makes op, a node scan of cypher/exec, leave out the nodes that t rejects when it is
+// read row by row. It does nothing for anything else, and a scan that is read by chunks or whose
+// snapshot is no longer that of the statement gives every node, so what t rejects must be
+// rejected above the scan too. Call it before op is used.
+func SetTest(op any, t Test) { registered[func(any, Test)](setTest)(op, t) }

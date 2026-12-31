@@ -45,10 +45,10 @@ package exec
 // # The hybrid, and why the seek alone would return wrong rows
 //
 // The join key's TYPE is not known at plan time: `r.a` over an UNWIND of a
-// parameter may be numeric on one row and a string on the next. The index that
-// makes this plan possible is the numeric btree companion a Cypher CREATE INDEX
-// builds alongside the user's index — it is keyed on float64, which is what makes
-// cross-type numeric equality (3 = 3.0) exact. It holds no non-numeric value, so
+// parameter may be numeric on one row and a string on the next. The planner joins
+// through the paged index ([PagedNumericPoint]), which holds the values of every
+// kind. Any other [NumericPointLookup] is keyed on float64, which is what makes
+// cross-type numeric equality (3 = 3.0) exact, and holds no non-numeric value, so
 // a seek for a string key would find nothing while the nested loop would happily
 // match a string-valued property. Seeking unconditionally would therefore be
 // silently WRONG, not merely narrow.
@@ -173,10 +173,11 @@ type IndexNestedLoopJoin struct {
 	// [ambiguousSeekKey]. It is decided once per outer row, not once per
 	// candidate.
 	verifySeekHits bool
-	// provenNumericCoverage records that the PLANNER proved every node the inner
-	// scan produces carries a numeric value for the join property (see
-	// numericIndexCoversScan). Under that proof a key of any non-numeric kind
-	// matches nothing, so it needs no scan to discover that.
+	// provenNumericCoverage records that the CALLER proved every node the inner
+	// scan produces carries a numeric value for the join property. Under that proof
+	// a key of any non-numeric kind matches nothing, so it needs no scan to discover
+	// that. The planner does not set it: it joins through a paged index, which
+	// answers a key of any kind.
 	//
 	// It is a performance guarantee, not a correctness one: with it false the
 	// operator still answers correctly, by scanning. What it removes is a Θ(B·N)
@@ -220,9 +221,8 @@ func NewIndexNestedLoopJoin(outer, inner Operator, idx NumericPointLookup, outer
 // a non-numeric key with no rows instead of scanning for them. It returns op for
 // chaining.
 //
-// Only a caller that has actually PROVED this may set it — the planner does, by
-// comparing the numeric index's entry count against the scan's row count. Setting
-// it without the proof would drop rows.
+// Only a caller that has actually PROVED this may set it. Setting it without the
+// proof would drop rows.
 func (op *IndexNestedLoopJoin) WithProvenNumericCoverage(proven bool) *IndexNestedLoopJoin {
 	op.provenNumericCoverage = proven
 	return op

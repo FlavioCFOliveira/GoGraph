@@ -962,8 +962,7 @@ func tryNumericRangeSeek(
 // name ("<label>_<property>_btree_num") first, then any covering bound numeric
 // btree as a fallback. An unbound btree (BoundNode ok == false) and a string
 // btree (whose Range signature differs) are never returned. This helper is the
-// funnel for the numeric range seek AND for the index nested-loop join's
-// inner-arm probe.
+// funnel for the numeric range seek.
 func findBoundNumericBTree(idxMgr *index.Manager, label, propKey string) (boundNumericRange, bool) {
 	wantName := numericBTreeName(label, propKey)
 	if sub, err := idxMgr.GetIndex(wantName); err == nil && sub.Kind() == "btree" {

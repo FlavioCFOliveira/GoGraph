@@ -80,9 +80,7 @@ func inljExactAge(i int) any {
 }
 
 // inljExactFixtureGraph builds the fixture described on [inljExactAge]. Every
-// node carries a numeric age, which is the planner's admission condition
-// (numericIndexCoversScan): a gap or a string would make the planner DECLINE the
-// seek and the test would prove nothing.
+// node carries a numeric age.
 func inljExactFixtureGraph(t *testing.T) *lpg.Graph[string, float64] {
 	t.Helper()
 	g := lpgtest.StringFloat64(t)

@@ -74,8 +74,11 @@ type PagedNodeScan struct {
 	// taker takes the version of each node of [PagedNodeScan.Next], which the scan has just
 	// read, so that the expressions over the row need not read the node again; nil for none.
 	taker nodeseam.Taker
-	from  uint64
-	to    uint64
+	// test decides on the version of each node of [PagedNodeScan.Next] before anything is done
+	// for the node; nil for none.
+	test nodeseam.Test
+	from uint64
+	to   uint64
 
 	ctx  context.Context //nolint:containedctx // stored for the per-Next ctx check
 	snap mvcc.Snapshot
@@ -86,9 +89,26 @@ type PagedNodeScan struct {
 	buf  [1]expr.Value
 	box  idBoxer
 	rows int
+	// testToks are the tokens of the keys of test, resolved by Init. testState says whether test
+	// decides on the rows of this initialisation ([PagedNodeScan.tests]).
+	testToks  []uint32
+	testState scanTestState
+	version   nodeseam.Version // of the current node, while it is tested
+	// rejected counts the nodes that test has rejected over the life of the operator, as
+	// [Filter] counts its rows, and rejectedBefore those of the earlier initialisations.
+	rejected, rejectedBefore int64
 	// done is set once the scan is exhausted, failed, or has nothing to emit.
 	done bool
 }
+
+// scanTestState is what a scan knows of its test for one initialisation.
+type scanTestState uint8
+
+const (
+	testUnasked scanTestState = iota // no row was asked for yet
+	testOn
+	testOff
+)
 
 // NewPagedAllNodesScan returns a scan of every node visible at src's snapshot.
 func NewPagedAllNodesScan(src PagedSource) *PagedNodeScan {
@@ -119,6 +139,10 @@ func (op *PagedNodeScan) Init(ctx context.Context) error {
 	}
 	op.snap = op.src.PagedSnapshot()
 	if err := op.planKept(); err != nil {
+		op.done = true
+		return err
+	}
+	if err := op.planTest(); err != nil {
 		op.done = true
 		return err
 	}
@@ -176,6 +200,43 @@ func (op *PagedNodeScan) planKept() error {
 	return nil
 }
 
+// planTest resolves the keys of the test.
+func (op *PagedNodeScan) planTest() error {
+	op.testState, op.rejectedBefore = testOff, op.rejected
+	if op.test == nil {
+		return nil
+	}
+	op.testState, op.testToks = testUnasked, op.testToks[:0]
+	for _, key := range op.test.Keys() {
+		tok, ok, err := pagedToken(op.ctx, op.src.PagedTokens(), record.TokenPropKey, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			tok = 0 // no key has the token 0 (record.FirstTokenID)
+		}
+		op.testToks = append(op.testToks, tok)
+	}
+	return nil
+}
+
+// tests reports whether the test decides on the rows of this initialisation. The filter above
+// the scan reads at the snapshot of the statement now, which a statement that writes moves on.
+// What it wrote between Init and the first row, in another arm of the plan, the filter sees and
+// the scan does not, so the scan then leaves every node to the filter. What it writes from then
+// on comes from the rows above this scan, and the plan has an Eager between the two wherever
+// such a write can change what the filter reads of a node still to come (cypher/ir,
+// eagerness.go). So one look at the first row is enough.
+func (op *PagedNodeScan) tests() bool {
+	if op.testState == testUnasked {
+		op.testState = testOff
+		if op.src.PagedSnapshot() == op.snap {
+			op.testState = testOn
+		}
+	}
+	return op.testState == testOn
+}
+
 // propBlock returns the property block of the current node, or false when it is not at hand.
 func (op *PagedNodeScan) propBlock() ([]byte, bool) {
 	if op.labels == nil {
@@ -216,15 +277,39 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
-	if op.taker != nil && op.lc != nil {
+	if op.taker == nil && op.testState == testOff {
+		id, ok, err := op.advance()
+		return op.emit(out, id, ok, err)
+	}
+	if op.lc != nil {
 		op.lc.ReadWhole()
 	}
-	id, ok, err := op.advance()
+	for {
+		id, ok, err := op.advance()
+		if !ok || err != nil {
+			return false, err
+		}
+		op.version, ok = op.readVersion()
+		if ok && op.tests() && op.test.Rejects(&op.version, op.testToks) {
+			op.rejected++
+			if op.rejected%pagedScanCheckEvery == 0 {
+				if err := op.ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			continue
+		}
+		if ok && op.taker != nil {
+			op.taker.TakeScanned(id, op.snap, op.version)
+		}
+		return op.emit(out, id, true, nil)
+	}
+}
+
+// emit gives the row of node id, or ends the scan when ok is false or err is set.
+func (op *PagedNodeScan) emit(out *Row, id uint64, ok bool, err error) (bool, error) {
 	if !ok || err != nil {
 		return false, err
-	}
-	if op.taker != nil {
-		op.handOn(id)
 	}
 	op.buf[0] = op.box.box(int64(id))
 	*out = op.buf[:]
@@ -232,18 +317,12 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 	return true, nil
 }
 
-// handOn gives the version of node id, the current one, to the taker.
-func (op *PagedNodeScan) handOn(id uint64) {
-	var v nodeseam.Version
-	var ok bool
+// readVersion returns the version of the current node, or false when it is not whole at hand.
+func (op *PagedNodeScan) readVersion() (nodeseam.Version, bool) {
 	if op.labels == nil {
-		v, ok = nodeseam.NodeVersion(op.nc)
-	} else {
-		v, ok = nodeseam.ScanVersion(op.lc)
+		return nodeseam.NodeVersion(op.nc)
 	}
-	if ok {
-		op.taker.TakeScanned(id, op.snap, v)
-	}
+	return nodeseam.ScanVersion(op.lc)
 }
 
 // NewOutputChunk returns a [Chunk] with one static integer column for the node
@@ -314,9 +393,21 @@ func (op *PagedNodeScan) PlanDetail() string {
 // 0 of its output chunk carries the raw node id of the scanned variable.
 func (op *PagedNodeScan) nodeIDColumnProducer() {}
 
-// storageAccesses reports the rows the scan emitted, the records it read for
-// them (rmp #2761 db-hits).
-func (op *PagedNodeScan) storageAccesses() int64 { return int64(op.rows) }
+// storageAccesses reports the nodes the scan read: the rows it emitted and the nodes its test
+// rejected (rmp #2761 db-hits).
+func (op *PagedNodeScan) storageAccesses() int64 {
+	return int64(op.rows) + op.rejected - op.rejectedBefore
+}
+
+// rejectedByTest returns the nodes that the test of op rejected, when op is a scan that has one.
+// The test is a part of the filter above the scan, so PROFILE counts these nodes as rows of the
+// scan and as rows that the filter removed, as if the filter had seen them.
+func rejectedByTest(op Operator) int64 {
+	if scan, ok := UnwrapProfiled(op).(*PagedNodeScan); ok {
+		return scan.rejected
+	}
+	return 0
+}
 
 // Close returns the cursors to the kernel's pools. The operator may be
 // initialised again afterwards; it then takes fresh cursors.
@@ -333,6 +424,7 @@ func (op *PagedNodeScan) Close() error {
 // statement, of which one works at a time (rmp #4048).
 func (op *PagedNodeScan) release() {
 	op.done = true
+	op.version = nodeseam.Version{} // it aliases the cursors
 	if op.nc != nil {
 		op.nc.Close()
 		op.nc = nil

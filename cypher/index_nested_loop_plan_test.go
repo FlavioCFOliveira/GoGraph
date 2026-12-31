@@ -39,13 +39,8 @@ import (
 // creates the index through Cypher so the numeric btree companion the operator
 // seeks is built exactly as production builds it.
 //
-// EVERY node carries a numeric age, because that is the planner's admission
-// condition: the numeric companion must hold an entry per scanned node
-// (numericIndexCoversScan). A fixture with a gap or a string value would be
-// DECLINED and the seek would never run — which is itself worth asserting, and
-// TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage does.
-//
-// Within that constraint the distribution is still deliberate:
+// EVERY node carries a numeric age. TestIndexNestedLoopJoin_AnyKind_4216 has the other
+// kinds and the gaps. The distribution is deliberate:
 //   - ages repeat (i % mod), so a seek returns a multi-row posting list and the
 //     within-outer-row order is actually exercised;
 //   - every 11th carries an integral FLOAT age, so a seek for the integer 3 must
@@ -178,14 +173,12 @@ func TestIndexNestedLoopJoin_DifferentialAgainstBothPlans(t *testing.T) {
 		{"cross-type: integer key against float-valued nodes", []any{int64(0), int64(11)}},
 		{"cross-type: float key against integer-valued nodes", []any{float64(2), float64(3.0)}},
 		{"a NaN key matches nothing", []any{math.NaN()}},
-		// Under proven numeric coverage a string key matches nothing, and the
-		// operator establishes that WITHOUT scanning. The oracle agrees for the same
-		// reason: no node holds a string age.
-		{"a STRING key matches nothing under proven coverage", []any{"s0", "s13"}},
+		// The index says that no node holds a string age, WITHOUT a scan.
+		{"a STRING key matches nothing", []any{"s0", "s13"}},
 		{"a BOOLEAN key matches nothing", []any{true}},
 		{"mixed kinds in one batch", []any{int64(1), "s0", nil, float64(2), int64(9999), true}},
 		{"a float key with a fractional part matches nothing", []any{float64(2.5)}},
-		{"an integer beyond 2^53 takes the fallback", []any{int64(1) << 60}},
+		{"an integer beyond 2^53", []any{int64(1) << 60}},
 		{"duplicate keys repeat their matches", []any{int64(1), int64(1), int64(1)}},
 	}
 
@@ -281,13 +274,7 @@ func inljRunWithoutINLJ(t *testing.T, eng *Engine, q string, params map[string]a
 // differential then compared answers from two DIFFERENT graphs — reporting a row
 // count mismatch that looked exactly like an operator defect.
 //
-// EVERY node carries a numeric age, because that is the planner's admission
-// condition: the numeric companion must hold an entry per scanned node
-// (numericIndexCoversScan). A fixture with a gap or a string value would be
-// DECLINED and the seek would never run — which
-// TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage asserts separately.
-//
-// Within that constraint the distribution is still deliberate: ages repeat
+// EVERY node carries a numeric age. The distribution is deliberate: ages repeat
 // (i % mod) so a seek returns a multi-row posting list and the within-outer-row
 // order is exercised, and every 11th age is an integral FLOAT so a seek for the
 // integer 3 must also find the node whose age is 3.0 — the cross-type numeric case
@@ -428,102 +415,6 @@ func TestIndexNestedLoopWins(t *testing.T) {
 				t.Fatalf("indexNestedLoopWins(%d, %d) = %v, want %v (seek %.0f vs hash %d)",
 					tc.outer, tc.pop, got, tc.want,
 					float64(tc.outer)*math.Log2(math.Max(float64(tc.pop), 1)), tc.pop+tc.outer)
-			}
-		})
-	}
-}
-
-// TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage is the regression gate
-// for the worst defect this task produced before measurement caught it.
-//
-// The first version of the planner admitted the seek whenever a numeric companion
-// EXISTED. A companion exists for every Cypher-created index, including one on a
-// string-valued property — where it is empty. So a string-keyed bulk-load join was
-// admitted, every outer row fell through to the operator's scan fallback, and the
-// shape went Θ(B·N): the three-way load harness measured 9.157 ms → 3.336 s at
-// N=16000, a 364× regression, which is precisely what #2233's "do not add the
-// operator without the gate" warned of.
-//
-// The fix is a COVERAGE proof: the companion must hold an entry per scanned node.
-// Each case below is a population the proof must reject, and rejecting it means
-// falling through to the hash join — which must therefore be observed firing,
-// otherwise the case could pass by failing some unrelated part of the trigger.
-func TestIndexNestedLoopJoin_DeclinesWithoutFullNumericCoverage(t *testing.T) {
-	const (
-		n = 400
-		b = 20
-	)
-	cases := []struct {
-		name string
-		// age assigns the indexed property; ok == false leaves it unset.
-		age func(i int) (lpg.PropertyValue, bool)
-	}{
-		{
-			name: "a string-valued property: the companion is empty",
-			age: func(i int) (lpg.PropertyValue, bool) {
-				return lpg.StringValue(fmt.Sprintf("s%d", i%20)), true
-			},
-		},
-		{
-			name: "one node in fourteen has no value at all",
-			age: func(i int) (lpg.PropertyValue, bool) {
-				if i%14 == 0 {
-					// The value is ignored when set is false; PropertyValue is a concrete
-					// type, so there is no nil to return.
-					return lpg.Int64Value(0), false
-				}
-				return lpg.Int64Value(int64(i % 20)), true
-			},
-		},
-		{
-			name: "one node in fourteen holds a string among the numbers",
-			age: func(i int) (lpg.PropertyValue, bool) {
-				if i%14 == 0 {
-					return lpg.StringValue("x"), true
-				}
-				return lpg.Int64Value(int64(i % 20)), true
-			},
-		},
-	}
-
-	const q = `UNWIND $rows AS r MATCH (x:P) WHERE x.age = r.a RETURN count(x)`
-	keys := make([]any, b)
-	for i := range keys {
-		keys[i] = int64(i % 20)
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := lpgtest.StringFloat64(t)
-			for i := 0; i < n; i++ {
-				key := fmt.Sprintf("n%d", i)
-				if err := g.AddNode(key); err != nil {
-					t.Fatalf("AddNode: %v", err)
-				}
-				if err := g.SetNodeLabel(key, "P"); err != nil {
-					t.Fatalf("SetNodeLabel: %v", err)
-				}
-				if v, set := tc.age(i); set {
-					if err := g.SetNodeProperty(key, "age", v); err != nil {
-						t.Fatalf("SetNodeProperty: %v", err)
-					}
-				}
-			}
-			eng := NewEngine(g)
-			mustCreateIndex(t, eng)
-
-			beforeINLJ := indexNestedLoopBuildCount.Load()
-			beforeHJ := hashJoinBuildCount.Load()
-			inljRun(t, eng, q, map[string]any{"rows": inljKeyRows(keys)})
-
-			if indexNestedLoopBuildCount.Load() != beforeINLJ {
-				t.Fatal("the seek was admitted without proven numeric coverage. Every outer row " +
-					"whose key the companion cannot serve then drives a FULL LABEL SCAN, which is " +
-					"the Θ(B·N) regression measured at 364× on the three-way load harness")
-			}
-			if hashJoinBuildCount.Load() == beforeHJ {
-				t.Fatal("neither plan was substituted, so this case does not show the COVERAGE " +
-					"proof declining — it may have failed the structural trigger instead")
 			}
 		})
 	}

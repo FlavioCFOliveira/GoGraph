@@ -86,7 +86,7 @@ func TestFailedPlanReadEndsStatement_4096(t *testing.T) {
 	shift := env.Rand().IntN(every)
 	decisions := map[string]int{}
 	missing := []string{"pagedRangeCountFn.func1", "pagedPostingCountWithinBudget", "readNodeCount",
-		"pagedNumericIndexCoversScan", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"}
+		"pagedIndexHoldsKeys", "pagedRelRangeSelective", "pagedLabelsCountBound", "pagedRelCountEstimate"}
 	seen := func(by string) bool { return decisions[by] > 0 }
 	// A third can miss one of them, and so can all three of a store: a page that is in the cache when
 	// the planner looks at it is not read, and what the small cache holds differs from run to run. Then

@@ -76,10 +76,12 @@ type pagedSeekLeaf struct {
 	op  exec.NodeByIndexSeek
 }
 
-// newPagedSeekSet builds the paged key-set seek of guard's (label, key).
-func newPagedSeekSet(keys []expr.Value, budget uint64, guard *hashSeekGuard) *exec.NodeByIndexSeekSet {
-	lookup := exec.NewPagedNodeIndex(guard.snap.paged, guard.label, guard.key, leafExtraLabels(guard.leaf, guard.label))
-	return exec.NewNodeByIndexSeekSet(lookup, keys, budget)
+// newPagedSeekSet builds the paged key-set seek on (label, prop); leaf names every label a
+// candidate must carry. The operator gets no budget: the planner has counted the entries
+// ([pagedPostingCountWithinBudget]), and a statement that writes nodes before the seek starts
+// would end with [exec.ErrSeekSetOverBudget] instead of its rows.
+func newPagedSeekSet(ps exec.PagedSource, label, prop string, leaf leafLabels, keys []expr.Value) *exec.NodeByIndexSeekSet {
+	return exec.NewNodeByIndexSeekSet(exec.NewPagedNodeIndex(ps, label, prop, leafExtraLabels(leaf, label)), keys, 0)
 }
 
 // pagedRangeScan builds the paged range scan of the node index on

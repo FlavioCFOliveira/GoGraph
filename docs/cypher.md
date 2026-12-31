@@ -1048,25 +1048,36 @@ MATCH (a:Person {email: $email})          RETURN a
 WITH $email AS k MATCH (a:Person {email: k}) RETURN a
 ```
 
-A key **set** written as a list literal also seeks, with one probe per distinct
-key merged into a single result:
+A key **set** also seeks, with one probe per distinct key merged into a single
+result. It is an `IN` over a list literal or a list parameter, an `OR` of
+equalities on one property, or an `UNWIND` of a list literal:
 
 ```cypher
+MATCH (a:Person) WHERE a.email IN $emails                      RETURN a
+
+MATCH (a:Person) WHERE a.age IN [30, 40]                       RETURN a
+
+MATCH (a:Person) WHERE a.age = 30 OR a.age = 40                RETURN a
+
 UNWIND ['a@example.com', 'b@example.com'] AS k MATCH (a:Person {email: k}) RETURN a
 ```
 
-Duplicate keys in the list cost nothing extra — they are deduplicated before
-probing — and a `null` or type-incompatible element simply contributes no rows
-rather than disabling the seek.
+The keys may be of any kind, and of different kinds in one set. Duplicate keys
+cost nothing extra — they are deduplicated before probing — and a `null` contributes
+no rows rather than disabling the seek. A key that the index cannot seek (a list
+that holds a number, a `DateTime` or a `Time`, a list in a list, a map) leaves the
+whole set to a scan.
 
 A key bound to something that varies per row does not reach the access paths
 above, because their elements cannot be enumerated when the plan is built:
 a key drawn from the graph (`MATCH (q:Q) WITH q.email AS k …`), or a key list
 supplied at runtime (`UNWIND $keys AS k …`).
 
-**Such a key can still be sought, once per row, when it is a number.** The index
-nested-loop join reads a numeric index for each outer row when the label has at
-least 64 nodes. A string key gives a label scan under a `HashJoin` instead.
+**Such a key can still be sought, once per row.** The index nested-loop join seeks
+the index for each outer row, whatever the kind of the key, when the label has at
+least 64 nodes and the number of outer rows is known or can be estimated. Without an
+index on the property, or when the index holds only lists, the plan is a label scan
+under a `HashJoin`.
 
 `MERGE` of a node finds its match through an index on one of its properties, for
 numbers and for strings, also when the transaction has written to that index
@@ -1075,11 +1086,11 @@ before. Without an index it reads every node of the label once per row.
 The seek is chosen for the same reasons in all cases, so it can also decline.
 There are three reasons it does:
 
-- **The key's type is one the index cannot serve** — an integer against a
-  string-keyed hash index. The plan falls back to a scan carrying the original
+- **The key is one the index cannot serve**, a list that holds a number for
+  example. The plan falls back to a scan carrying the original
   predicate as the filter, and returns the rows openCypher requires either way.
 - **A key set covers too much of the label.** The key-set path is additionally
-  cost-gated on its exact merged posting count: a set covering more than 10 % of
+  cost-gated on the index entries of its keys: a set covering more than 10 % of
   the label is answered by a scan, because probing that many keys costs more than
   the scan it would replace.
 - **The caller turned it off.** `EngineOptions.DisableIndexSeek` disables the

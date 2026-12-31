@@ -88,13 +88,11 @@ func TestSeekSet_AccessPath(t *testing.T) {
 			wantOp: "NodeByIndexSeekSet",
 		},
 		{
-			// The string index does not hold a node whose name is the integer 7,
-			// yet `a.name = 7` is true for it, so the seek alone would lose it
-			// (rmp #2954): the set is declined and scanned.
-			name:    "a non-string key declines the seek",
-			query:   `UNWIND ['name-7', 7] AS k MATCH (a:P {name: k}) RETURN a`,
-			wantOp:  "NodeByLabelScan",
-			absentO: "NodeByIndexSeekSet",
+			// The paged index holds the values of every kind, so it finds a node whose
+			// name is the integer 7 as well (rmp #4215).
+			name:   "a non-string key seeks",
+			query:  `UNWIND ['name-7', 7] AS k MATCH (a:P {name: k}) RETURN a`,
+			wantOp: "NodeByIndexSeekSet",
 		},
 		{
 			name:   "a NULL key does not prevent the seek",
@@ -397,10 +395,8 @@ func TestSeekSet_ResultIdentity(t *testing.T) {
 			want:  []string{"name-7"},
 		},
 		{
-			// Cross-type numeric equality must not be served by the string-keyed
-			// hash index: 7 and 7.0 are equal under openCypher, and a string index
-			// cannot express that.
-			name:  "cross-type numeric keys match nothing on a string index",
+			// No name is a number, so equal numbers of two kinds find nothing.
+			name:  "cross-type numeric keys match no string",
 			query: `UNWIND [7, 7.0] AS k MATCH (a:P {name: k}) RETURN a.name AS nm`,
 			want:  nil,
 		},

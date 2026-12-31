@@ -280,15 +280,22 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 	}
 	pv, err = pc.Value()
 	if err != nil {
-		return pv, false, true, fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, err)
+		return pv, false, true, propertyReadError(key, id, err)
 	}
 	return pv, true, true, nil
+}
+
+// propertyReadError returns err, the failure of the read of property key of node id, with what
+// was read.
+func propertyReadError(key string, id uint64, err error) error {
+	return fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, err)
 }
 
 // nodePropertyScalar is [pagedRead.nodeProperty] returning what
 // [lpg.ScalarOf] makes of the value. An inline int64, float64, bool, string or
 // Date is decoded in place, without the boxed [lpg.PropertyValue] that
-// heap-allocates it (rmp #3596); every other value is read boxed.
+// heap-allocates it (rmp #3596); every other value is read boxed. A comparison with a
+// constant does not come here: it reads a string without a copy ([pagedRead.testNodeProperty]).
 func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
@@ -300,7 +307,7 @@ func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertySca
 	}
 	pv, err := pc.Value()
 	if err != nil {
-		return sv, false, true, fmt.Errorf("cypher: paged property %q of node %d: %w", key, id, err)
+		return sv, false, true, propertyReadError(key, id, err)
 	}
 	return lpg.ScalarOf(pv), true, true, nil
 }
@@ -312,7 +319,7 @@ func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id u
 	if exists, err = r.nodeProperties(pc, k, id); err != nil || !exists {
 		return false, exists, err
 	}
-	tok, ok, err := r.ps.PagedTokens().Lookup(r.ctx, record.TokenPropKey, key)
+	tok, ok, err := r.propKey(k, key)
 	if err != nil {
 		return false, true, fmt.Errorf("cypher: resolve property key %q: %w", key, err)
 	}
@@ -610,7 +617,7 @@ func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID,
 	}
 	pv, err := pc.Value()
 	if err != nil {
-		return false, r.fail(fmt.Errorf("cypher: paged property %q of node %d: %w", propName, id, err))
+		return false, r.fail(propertyReadError(propName, uint64(id), err))
 	}
 	if putPlainScalar(dst, col, lpg.ScalarOf(pv)) {
 		return true, nil

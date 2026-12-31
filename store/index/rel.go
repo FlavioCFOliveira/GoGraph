@@ -301,9 +301,18 @@ func (c *RelCursor) Close() {
 // reads a few entries of each leaf. It serves the choice of a plan, never an answer. Errors are
 // those of [PropIndex.CountRange].
 //
+// One closed bound given as both lo and hi asks for the values equal to it: the count is that
+// of [PropIndex.SeekEqual], for every value which that seeks, those without an order included.
+//
 // It is for the packages of the engine, not for programs that use a store.
 func (p *PropIndex) CountRangeBound(ctx context.Context, lo, hi *Bound, s mvcc.Snapshot, budget uint64) (uint64, bool, error) {
-	c, err := p.seekRange(ctx, lo, hi, s)
+	var c *propScan
+	var err error
+	if lo != nil && lo == hi && !lo.Exclusive {
+		c, err = p.seekEqual(ctx, lo.Value, s)
+	} else {
+		c, err = p.seekRange(ctx, lo, hi, s)
+	}
 	if err != nil {
 		return 0, false, err
 	}
