@@ -27,8 +27,7 @@ func (n *nodeReads) TakeScanned(id uint64, s mvcc.Snapshot, v nodeseam.Version) 
 	}
 	k.drop()
 	k.take(n.ps)
-	ks.labels = v.Labels.Append(ks.labels[:0])
-	if err := nodeseam.Adopt(r.ctx, &k.pc, s, id, ks.labels, v.Props); err != nil {
+	if err := nodeseam.Adopt(r.ctx, &k.pc, s, id, v, nil); err != nil {
 		return // the snapshot has ended: the next read says so
 	}
 	k.hold(id, s, true)
@@ -72,7 +71,7 @@ func (r pagedRead) takeSought(k *keptNode, id uint64, s mvcc.Snapshot) bool {
 		return false
 	}
 	labels, props, ok := b.get(id, s)
-	if !ok || nodeseam.Adopt(r.ctx, &k.pc, s, id, labels, props) != nil {
+	if !ok || nodeseam.Adopt(r.ctx, &k.pc, s, id, nodeseam.Version{Props: props}, labels) != nil {
 		return false
 	}
 	k.hold(id, s, true)
@@ -188,10 +187,21 @@ func (b *buildOpts) handNodes(op any, name string, g *lpg.ReadView[string, float
 	}
 }
 
+// handSought is [buildOpts.handNodes] for the seek of an equality, which stands for the first
+// filter over the scan too: what only that filter reads, nobody reads any more.
+func (b *buildOpts) handSought(op any, name string, g *lpg.ReadView[string, float64]) {
+	if b == nil || !b.pinnedRead || b.keptNodesDisabled || g == nil {
+		return
+	}
+	if _, read := b.nodeUses().sought[name]; read {
+		nodeseam.SetTaker(op, nodeReadsOf(b, g))
+	}
+}
+
 // keysOnArrival makes the sort op evaluate the keys of a row while the nodes of the row are
 // kept. A statement that writes evaluates them after the last row, as its writes require.
-func (b *buildOpts) keysOnArrival(op *exec.Sort, g *lpg.ReadView[string, float64]) {
-	if b != nil && b.pinnedRead && g != nil {
+func (b *buildOpts) keysOnArrival(op *exec.Sort, keys []exec.SortKey, g *lpg.ReadView[string, float64]) {
+	if b != nil && b.pinnedRead && g != nil && slices.ContainsFunc(keys, func(k exec.SortKey) bool { return k.Eval != nil }) {
 		nodeseam.SetTaker(op, nodeReadsOf(b, g))
 	}
 }

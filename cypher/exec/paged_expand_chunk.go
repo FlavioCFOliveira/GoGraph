@@ -39,6 +39,12 @@ type columnarPagedExpand struct {
 	*PagedExpand
 }
 
+// expandAhead is what a hop over chunks keeps of the rows it pulls. A hop over rows has none.
+type expandAhead struct {
+	readAhead
+	err error // that ended the last fill; it follows the rows before it
+}
+
 // NewColumnarPagedExpand presents exp as a [ChunkOperator] when exp's child is a
 // [ChunkProducer] and exp is not an OPTIONAL expansion, whose NULL extension the
 // columnar chains do not carry. It returns (nil, false) otherwise, and the caller
@@ -48,7 +54,7 @@ func NewColumnarPagedExpand(exp *PagedExpand) (ChunkOperator, bool) {
 	if !ok || exp.cfg.Optional {
 		return nil, false
 	}
-	exp.chunkChild = cp
+	exp.chunkChild, exp.ahead = cp, new(expandAhead)
 	return columnarPagedExpand{exp}, true
 }
 
@@ -92,7 +98,7 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 	if op.cRow == -1 && !op.cScanDone {
 		metrics.IncCounter(metricColumnarExpandEngage, 1)
 	}
-	op.cAhead.want = maxRows
+	op.ahead.want = maxRows
 	n := 0
 	for n < maxRows {
 		if n&4095 == 0 {
@@ -141,22 +147,22 @@ func (op *PagedExpand) advanceInputChunk() (eos bool, err error) {
 	for {
 		op.cRow++
 		if op.cRow >= op.cScratchLen {
-			if op.cErr != nil {
-				return false, op.cErr
+			if op.ahead.err != nil {
+				return false, op.ahead.err
 			}
 			if op.cScanDone {
 				return true, nil
 			}
 			if op.cScratch == nil {
-				op.cScratch = op.chunkChild.NewOutputChunk(scratchCapacity(op.cAhead.want))
+				op.cScratch = op.chunkChild.NewOutputChunk(scratchCapacity(op.ahead.want))
 			} else {
 				op.cScratch.Reset()
 			}
-			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.cAhead.next(DefaultChunkCapacity))
+			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.ahead.next(DefaultChunkCapacity))
 			if ferr != nil {
 				op.cScratch.truncate(nrows)
 			}
-			op.cScratchLen, op.cRow, op.cErr = nrows, 0, ferr
+			op.cScratchLen, op.cRow, op.ahead.err = nrows, 0, ferr
 			if nrows == 0 {
 				if ferr != nil {
 					return false, ferr

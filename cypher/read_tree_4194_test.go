@@ -511,15 +511,12 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 				if tree.sc.bopts.memStmt != mem || tree.sc.view.Snapshot() != life.snap || tree.view.Snapshot() != life.snap {
 					t.Errorf("%s: the tree charges another account or has another snapshot", q)
 				}
-				for _, m := range tree.sc.bopts.labelMemos {
-					if !m.mem.Active() {
-						t.Errorf("%s: the label test charges no account", q)
-					}
+				for m := tree.sc.bopts.labelMemos; m != nil; m = m.next {
 					for id := range uint64(3 * labelMemoFew) { // more than it remembers without a chunk
 						m.holds(id)
 					}
-					if m.chunks == nil {
-						t.Errorf("%s: the label test made no chunk", q)
+					if m.more == nil || !m.more.mem.Active() {
+						t.Errorf("%s: the label test made no chunk, or charges no account", q)
 					}
 				}
 				life.endTree(true)
@@ -527,8 +524,8 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 					tree.sc.view.Snapshot() != nil || tree.view.Snapshot() != nil {
 					t.Errorf("%s: the idle tree is not empty", q)
 				}
-				for _, m := range tree.sc.bopts.labelMemos {
-					if m.nFew != 0 || m.chunks != nil || m.set != nil || m.mem.Active() {
+				for m := tree.sc.bopts.labelMemos; m != nil; m = m.next {
+					if m.nFew != 0 || m.more != nil {
 						t.Errorf("%s: the idle tree remembers labels", q)
 					}
 				}
@@ -787,7 +784,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		}},
 		{exec.PagedExpand{}, map[string]string{
 			"constant": "input cfg dir intoCol intoFilter chunkChild", "of the tree": "src dstAdmit",
-			"set by Init":                   "ctx types noType inputRow active emitted cRow cScratchLen cScanDone cAhead cErr",
+			"set by Init":                   "ctx types noType inputRow active emitted cRow cScratchLen cScanDone ahead",
 			"set for each source node":      "intoOn intoDst srcVal srcID",
 			"given back by Close":           "tc snap intoSeeks intoSeeksRev",
 			"ids, written before a read":    "pull outBuf",
@@ -828,7 +825,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"of the tree": "ps", "constant": "scanned", "given back by ReleaseReads": "idle own",
 		}},
 		{rowTypedPredicate{}, map[string]string{
-			"set by refresh, emptied by forget": "tp", "of the tree": "bp params reg ps reads",
+			"set by refresh, emptied by forget": "tp", "of the tree": "bp params reg ps reads", "constant": "expr",
 			"empty, as no condition keeps a memo": "idle own", "a test reads it": "boundEvals",
 		}},
 		{typedPred{}, map[string]string{
@@ -837,8 +834,8 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"refused by refresh":                "vals shift leaf",
 		}},
 		{nodeLabelMemo{}, map[string]string{
-			"of the tree": "ps ctx", "constant": "labels", "free between two tests": "busy",
-			"emptied by restart and idle": "snap few nFew chunks vain wait sized token set listed off mem",
+			"of the tree": "ps bopts next", "constant": "labels", "free between two tests": "busy",
+			"emptied by restart and idle": "snap few nFew more",
 		}},
 		{nodeSlot{}, map[string]string{"new for each execution": "cell", "of the tree": "reads", "constant": "bound"}},
 		{buildOpts{}, map[string]string{

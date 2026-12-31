@@ -62,7 +62,7 @@ func newStreamChunks(rs *exec.ResultSet, life *stmtLife, entry *planCacheEntry) 
 
 // nextChunked is [exec.ResultSet.Next] over the chunks of r. An error is left in matErr.
 func (r *Result) nextChunked() bool {
-	s := r.chunks
+	s := r.life.chunks
 	if r.life.released {
 		return false
 	}
@@ -85,7 +85,7 @@ func (r *Result) nextChunked() bool {
 
 // fillChunk reads the next rows and reports whether there is one.
 func (r *Result) fillChunk() bool {
-	s := r.chunks
+	s := r.life.chunks
 	if s.err != nil || s.last {
 		r.matErr = s.err
 		return false
@@ -148,11 +148,20 @@ func (s *streamChunks) drop() {
 	s.cp, s.mem.ctx = nil, nil // of the operator tree, which another execution may use
 }
 
+// ahead returns the rows that r has read ahead, or nil for a Result that is materialised or
+// whose plan gives rows.
+func (r *Result) ahead() *streamChunks {
+	if r.life == nil {
+		return nil
+	}
+	return r.life.chunks
+}
+
 // curRow returns the current row of a Result that is not materialised. It is valid until the
 // next Next.
 func (r *Result) curRow() []expr.Value {
-	if r.chunks != nil {
-		return r.chunks.row
+	if s := r.ahead(); s != nil {
+		return s.row
 	}
 	return r.rs.Row()
 }

@@ -38,6 +38,7 @@ package cypher_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -270,9 +271,14 @@ func TestPatternComp_Projection_UsesDegreeRewrite(t *testing.T) {
 		t.Fatalf("size([...]) = %v, want %d", got, deg)
 	}
 
-	allocs := pcAllocs(func() {
-		_ = pcRunScalar(t, eng, `MATCH (a:Hub) RETURN size([ (a)-[:K]->(x) | 1 ]) AS n`, "n")
-	})
+	// The least of several: the purge of the 20 000 creations can still run beside one of them, and
+	// the count is that of the process.
+	allocs := uint64(math.MaxUint64)
+	for range 5 {
+		allocs = min(allocs, pcAllocs(func() {
+			_ = pcRunScalar(t, eng, `MATCH (a:Hub) RETURN size([ (a)-[:K]->(x) | 1 ]) AS n`, "n")
+		}))
+	}
 	// A degree read allocates a small constant. The list-building path allocates
 	// on the order of the degree. The threshold sits two orders of magnitude
 	// below the degree, far outside anything the runtime's own bookkeeping could

@@ -308,6 +308,8 @@ func TestNodeUses_4144(t *testing.T) {
 		{"MATCH (p:L)-[:R]->(f) WHERE p.a < f.a RETURN p.a", []string{"p", "f"}, 2},
 		{"MATCH (p:L) WITH p AS q WHERE q.a > 1 RETURN count(*) AS c", []string{"p"}, 1},
 		{"MATCH (p:L) RETURN p", []string{"p"}, 1},
+		// A label test keeps no node, and a filter over the own scan is done with it at once.
+		{"MATCH (p:L {a: 1})-[:R]->(f:M)-[:R]->(g:M) RETURN g.a", []string{"p", "f", "g"}, 1},
 	} {
 		entry, _, err := e.parseAndAnalyseContext(t.Context(), tc.q)
 		if err != nil {
@@ -323,6 +325,9 @@ func TestNodeUses_4144(t *testing.T) {
 			if _, ok := u.read[name]; ok && !slices.Contains(tc.read, name) {
 				t.Errorf("%s: %s is read", tc.q, name)
 			}
+		}
+		if _, read := u.sought["p"]; read && strings.Contains(tc.q, "{a: 1}") {
+			t.Errorf("%s: a seek hands on a node that nobody reads", tc.q)
 		}
 		if u.places != tc.places {
 			t.Errorf("%s: %d places, want %d", tc.q, u.places, tc.places)

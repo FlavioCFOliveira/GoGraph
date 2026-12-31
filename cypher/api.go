@@ -299,7 +299,11 @@ type buildOpts struct {
 	writesOf ir.LogicalPlan
 	writes   bool
 	// streamed marks the build of a streamed read ([Engine.RunStreamed]).
-	streamed bool
+	streamed     bool
+	lazyEntities bool
+	// comparesRows is set while the branches of a UNION are built. Its Distinct compares and
+	// keeps their rows, and an entity cell changes with the next row, so they emit none (rmp #4098).
+	comparesRows bool
 	// memStmt is the statement's memory account (rmp #3378), nil when the
 	// statement is not accounted. When set, the breakers receive the row
 	// estimator even with no result-byte cap, and buffering aggregators are
@@ -309,11 +313,7 @@ type buildOpts struct {
 	// result root passes through — and lazyEntities is set while it is built: its
 	// node and relationship columns then emit reusable entity cells instead of
 	// boxed values (rmp #1825, entity_cell.go). Both are nil/false elsewhere.
-	lazyRoot     *ir.Projection
-	lazyEntities bool
-	// comparesRows is set while the branches of a UNION are built. Its Distinct compares and
-	// keeps their rows, and an entity cell changes with the next row, so they emit none (rmp #4098).
-	comparesRows bool
+	lazyRoot *ir.Projection
 	// inTx carries the state of a `CALL { … } IN TRANSACTIONS` statement's
 	// builds between the engine and the CallSubquery cases of both builders
 	// (rmp #3201); nil on every other build. See [inTxBuild].
@@ -515,7 +515,7 @@ type buildOpts struct {
 	expandTripletSeq []pathChainStep
 	// labelMemos are the label tests of the build ([newNodeLabelMemo]), one for each set of
 	// labels. forWorker clears it.
-	labelMemos []*nodeLabelMemo
+	labelMemos *nodeLabelMemo // a list through next
 	// relCols is what [buildOpts.relColumns] returned last.
 	relCols []int
 	// maxCollectItems carries the Engine's per-group element budget for
@@ -658,26 +658,6 @@ type buildOpts struct {
 	// false by every other build path (write path, public BuildPlanWithMutator),
 	// which therefore always build the serial EagerAggregation pipeline.
 	parallelScanEnabled bool
-	// labelCountPushdownDisabled turns OFF the constant-time labelled count
-	// pushdown ([tryBuildLabelCountScan]) for THIS build, forcing the serial
-	// NodeByLabelScan + EagerAggregation pipeline.
-	//
-	// It is a DIFFERENTIAL-TEST SEAM, not a tuning knob, and it is deliberately
-	// unexported with no EngineOptions counterpart. The pushdown answers from the
-	// same snapshot-aware source the serial scan reads (see the "No size gate"
-	// section of [tryBuildLabelCountScan]), so there is no workload for which a
-	// user should want it off — the unlabelled counterpart
-	// [tryBuildAllNodesCountScan] has no knob either, for the same reason.
-	//
-	// What it does buy is a control arm. label_count_scan_diff_test.go proves the
-	// pushdown returns what the serial pipeline returns, and that needs two
-	// engines differing in exactly one variable. Before rmp #2654 the control was
-	// EngineOptions{DisableParallelScan: true}, which worked only because the
-	// pushdown was (wrongly) wired to that flag; un-gating it collapsed both arms
-	// onto the fast path and would have left the differential comparing the
-	// pushdown with itself. The polarity is negative so every build path that
-	// never sets it keeps the pushdown.
-	labelCountPushdownDisabled bool
 	// hints is this build's planner-hint state (rmp #2165): which USING hints
 	// constrain the access paths, and which ones a path honoured. nil when the
 	// statement carries no hint, which every method accepts.
@@ -686,24 +666,12 @@ type buildOpts struct {
 	// built (rmp #3200): [tryBuildBSIAggregation] builds the ordinary pipeline for
 	// the same plan node and must not recognise it a second time.
 	bsiAggSkip *ir.EagerAggregation
-	// pinnedRead is true when the statement is read-only and reads a pinned
-	// snapshot, so every read of a node id within the statement observes the same
-	// state. It is set by [readBuildScaffold.init] and carried into subqueries by
-	// [buildOpts.forSubquery]; every write build leaves it false. It licenses
-	// reusing one materialised node value for consecutive rows carrying the same
-	// node id (see [newAggregationNodeKeyEval], rmp #2732): on a writing statement a
-	// later row may observe a write an earlier row's value predates.
-	pinnedRead bool
 	// nodeIDCarriers are the Projection and EagerAggregation nodes of the plan
 	// being built that carry a plain node as its id on a pinned read (rmp #3326,
 	// node_id_carry.go): [collectNodeIDCarriers] of the plan root, set by
 	// [buildPlanEngine] for the plan it builds. Read-only after it is set; nil on
 	// every build that sets none, which carries nothing.
 	nodeIDCarriers []ir.LogicalPlan
-	// carryNodeIDProj is set while a carrier projection is built: its bare node
-	// items then forward the row's node id instead of materialising the node
-	// (see [buildIRProjection]). False everywhere else.
-	carryNodeIDProj bool
 	// scalarUseMemo is the plan-cache entry's cross-execution memo for
 	// [analyseNodeScalarUse] (rmp #2383). The read-path build points it at the
 	// entry serving this query; every other build path leaves it nil, and
@@ -764,6 +732,38 @@ type buildOpts struct {
 	// a scan, a seek or another expression has read (node_reads.go). It is set only from
 	// [Engine.disableKeptNodesForTest].
 	keptNodesDisabled bool
+	// pinnedRead is true when the statement is read-only and reads a pinned
+	// snapshot, so every read of a node id within the statement observes the same
+	// state. It is set by [readBuildScaffold.init] and carried into subqueries by
+	// [buildOpts.forSubquery]; every write build leaves it false. It licenses
+	// reusing one materialised node value for consecutive rows carrying the same
+	// node id (see [newAggregationNodeKeyEval], rmp #2732): on a writing statement a
+	// later row may observe a write an earlier row's value predates.
+	pinnedRead bool
+	// carryNodeIDProj is set while a carrier projection is built: its bare node
+	// items then forward the row's node id instead of materialising the node
+	// (see [buildIRProjection]). False everywhere else.
+	carryNodeIDProj bool
+	// labelCountPushdownDisabled turns OFF the constant-time labelled count
+	// pushdown ([tryBuildLabelCountScan]) for THIS build, forcing the serial
+	// NodeByLabelScan + EagerAggregation pipeline.
+	//
+	// It is a DIFFERENTIAL-TEST SEAM, not a tuning knob, and it is deliberately
+	// unexported with no EngineOptions counterpart. The pushdown answers from the
+	// same snapshot-aware source the serial scan reads (see the "No size gate"
+	// section of [tryBuildLabelCountScan]), so there is no workload for which a
+	// user should want it off — the unlabelled counterpart
+	// [tryBuildAllNodesCountScan] has no knob either, for the same reason.
+	//
+	// What it does buy is a control arm. label_count_scan_diff_test.go proves the
+	// pushdown returns what the serial pipeline returns, and that needs two
+	// engines differing in exactly one variable. Before rmp #2654 the control was
+	// EngineOptions{DisableParallelScan: true}, which worked only because the
+	// pushdown was (wrongly) wired to that flag; un-gating it collapsed both arms
+	// onto the fast path and would have left the differential comparing the
+	// pushdown with itself. The polarity is negative so every build path that
+	// never sets it keeps the pushdown.
+	labelCountPushdownDisabled bool
 	// boundExprDisabled makes every row plan evaluate its expression by name
 	// lookup, as before rmp #3348 ([rowBindPlan.boundExpr]). It is set only from
 	// [Engine.disableBoundExprForTest], so a differential test can obtain the
@@ -5640,13 +5640,10 @@ type Result struct {
 	// life is the lifecycle of a STREAMED Result ([Engine.RunStreamed]): the
 	// snapshot, operator tree and quota unit the Result reads through while it
 	// is iterated, released on exhaustion, on Close or by the finalizer. nil for
-	// every materialised Result. streamRows counts the rows delivered, so RowAt
-	// can tell the current row; streamBytes accumulates their size as data
+	// every materialised Result. Its rows are the rows delivered, so RowAt
+	// can tell the current row; its bytes accumulate their size as data
 	// ([streamedValueSize]) for the byte cap, which a streamed Result enforces row by row.
-	life        *stmtLife
-	chunks      *streamChunks // of a streamed Result whose plan fills chunks; nil for rows
-	streamRows  int64
-	streamBytes int64
+	life *stmtLife
 	// direct is set by [Result.ReadEntitiesDirectly]: Next leaves the current
 	// row's entity cells unboxed and the reader validates with CheckRow.
 	// entityBytes accumulates what the reader read of them, for the byte cap.
@@ -5676,8 +5673,8 @@ type Result struct {
 	// finalizer of its own ([Result.guard]). treeErr is the error of the close of its operator
 	// tree ([Result.endRun]).
 	group     *resultGroup
-	finalized bool
 	treeErr   error
+	finalized bool
 
 	closed atomic.Bool // tripped by Close; checked by the finalizer
 }
@@ -5778,7 +5775,7 @@ func (r *Result) Record() exec.Record {
 	if r.direct {
 		boxEntityCells(r.curRow())
 	}
-	if r.chunks == nil {
+	if r.ahead() == nil {
 		return r.rs.Record()
 	}
 	if r.recScratch == nil {
@@ -5800,7 +5797,7 @@ func (r *Result) Record() exec.Record {
 func (r *Result) RowAt(i int) []expr.Value {
 	if r.life != nil {
 		// A streamed Result holds only its current row (design decision D2).
-		if i != int(r.streamRows)-1 || r.streamRows == 0 {
+		if i != int(r.life.rows)-1 || r.life.rows == 0 {
 			panic(fmt.Sprintf("cypher: Result.RowAt(%d) on a streamed result, whose only readable row is the current one", i))
 		}
 		if r.direct {
@@ -11050,7 +11047,7 @@ func buildOperatorRec(
 		if serr != nil {
 			return nil, serr
 		}
-		bopts.keysOnArrival(sortOp, sortG)
+		bopts.keysOnArrival(sortOp, keys, sortG)
 		sortMB, sortEst := resultByteBudget(bopts)
 		return sortOp.WithByteBudget(sortMB, sortEst), nil
 
@@ -14447,7 +14444,7 @@ func tryBuildIndexSeekFromSelection(
 			if !ok {
 				continue
 			}
-			bopts.handNodes(op, nodeVar, viewOfLabelSrc(labelSrc))
+			bopts.handSought(op, nodeVar, viewOfLabelSrc(labelSrc))
 			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true, nil
@@ -18774,19 +18771,28 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// disjunction of those (rmp #3343, #3352) — is decided per row without a
 	// RowContext, a lazy node or a boxed operand; an undecided row falls back to
 	// the boxed path below. See [rowTypedPredicate] for why the two are result-identical.
-	boxed := func(row exec.Row) (expr.Value, error) {
+	rp, ok := newRowTypedPredicate(predExpr, bp, params, reg)
+	if h := rowFilterHook.Load(); h != nil {
+		return hookedRowPredicate(*h, rp, predExpr, bp, params, reg)
+	}
+	if ok {
+		rp.expr = predExpr
+		return rp.filter
+	}
+	return func(row exec.Row) (expr.Value, error) {
 		return evalRowPooled(predExpr, row, bp, params, reg)
 	}
+}
+
+// hookedRowPredicate is the end of [newRowPredicate] under h. rp is nil without a typed form.
+func hookedRowPredicate(h rowFilterHookFn, rp *rowTypedPredicate, predExpr ast.Expression, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) exec.FilterFn {
 	typed := func(exec.Row) (expr.Value, bool, error) { return nil, false, nil }
-	rp, ok := newRowTypedPredicate(predExpr, bp, params, reg)
-	if ok {
+	if rp != nil {
 		typed = rp.eval
 	}
-	if h := rowFilterHook.Load(); h != nil {
-		boxed, typed = (*h)(pagedOf(g), boxed, typed)
-	} else if !ok {
-		return boxed
-	}
+	boxed, typed := h(pagedOf(bp.g), func(row exec.Row) (expr.Value, error) {
+		return evalRowPooled(predExpr, row, bp, params, reg)
+	}, typed)
 	return func(row exec.Row) (expr.Value, error) {
 		if v, decided, err := typed(row); decided {
 			return v, err
@@ -19350,7 +19356,8 @@ type rowTypedPredicate struct {
 	params map[string]expr.Value
 	reg    expr.FunctionRegistry
 	ps     exec.PagedSource
-	reads  *nodeReads // of the build; nil for none
+	reads  *nodeReads     // of the build; nil for none
+	expr   ast.Expression // the whole predicate, for the rows it cannot decide
 	// idle holds the per-row state ([typedScratch]) while no call holds it; it
 	// is nil when the predicate has no leaf that keeps any. own backs it.
 	idle atomic.Pointer[typedScratch]
@@ -19359,6 +19366,14 @@ type rowTypedPredicate struct {
 	// ([typedPred.rowDateOperandDays]): one per distinct operand cell while one
 	// goroutine evaluates the predicate (rmp #3343).
 	boundEvals atomic.Int64
+}
+
+// filter is the [exec.FilterFn] of rp: a row that it cannot decide goes to the boxed form.
+func (rp *rowTypedPredicate) filter(row exec.Row) (expr.Value, error) {
+	if v, decided, err := rp.eval(row); decided {
+		return v, err
+	}
+	return evalRowPooled(rp.expr, row, rp.bp, rp.params, rp.reg)
 }
 
 // newRowTypedPredicate parses predExpr into the typed grammar against bp's frozen

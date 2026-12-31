@@ -459,7 +459,8 @@ func TestSchemaBuildWithoutFrames_4164(t *testing.T) {
 		n = 100
 	}
 	var sum tally4164
-	for range n {
+	// More rounds when no frame was wanted yet: that takes a write beside the others at the right time.
+	for i := 0; i < n || i < 5*n && sum.noFrame == 0; i++ {
 		frames4164(t, env.Fork(), &sum)
 		if t.Failed() {
 			break

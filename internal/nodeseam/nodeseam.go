@@ -104,7 +104,7 @@ func TokenCandidates[X any](ctx context.Context, x *X, token uint32, to uint64, 
 // a property cursor takes one, and how the candidates of a label are listed.
 func RegisterKernel[N, S, K, C, X any](
 	node func(*N) (Version, bool), scan func(*S) (Version, bool), seek func(*K) (Version, bool),
-	take func(ctx context.Context, c *C, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error,
+	take func(ctx context.Context, c *C, s mvcc.Snapshot, id uint64, v Version, labels []uint32) error,
 	list Candidates[X],
 ) {
 	register(&nodeVersion, node)
@@ -129,10 +129,10 @@ func SeekVersion[K any](c *K) (Version, bool) {
 	return registered[func(*K) (Version, bool)](seekVersion)(c)
 }
 
-// Adopt positions the property cursor c on node id at s, from a copy of its labels and its
-// property block, as if c had read them itself.
-func Adopt[C any](ctx context.Context, c *C, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error {
-	return registered[func(context.Context, *C, mvcc.Snapshot, uint64, []uint32, []byte) error](adopt)(ctx, c, s, id, labels, props)
+// Adopt positions the property cursor c on node id at s, from a copy of its version v, as if c
+// had read it itself. labels, when not nil, stand for those of v.
+func Adopt[C any](ctx context.Context, c *C, s mvcc.Snapshot, id uint64, v Version, labels []uint32) error { //nolint:gocritic // hugeParam: a pointer through the registered function would move the version to the heap
+	return registered[func(context.Context, *C, mvcc.Snapshot, uint64, Version, []uint32) error](adopt)(ctx, c, s, id, v, labels)
 }
 
 // LabelCandidates is [TokenCandidates] for a label in the kernel k.

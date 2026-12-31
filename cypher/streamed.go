@@ -191,8 +191,7 @@ func (e *Engine) runReadStreamed(ctx context.Context, entry *planCacheEntry, par
 	life.rs = rs
 	r := newResultWithLimit(rs, cols, e.maxResultRows, e.maxResultBytes)
 	r.life = life
-	r.chunks = newStreamChunks(rs, life, entry)
-	life.chunks = r.chunks
+	life.chunks = newStreamChunks(rs, life, entry)
 	r.notifications = withHintNotes(entry.notifications, hintNotes)
 	r.guard(e)
 	handedOff = true
@@ -218,9 +217,9 @@ func (r *Result) nextStreamed() bool {
 	}
 	if r.maxBytes > 0 {
 		for _, v := range r.curRow() {
-			r.streamBytes += streamedValueSize(v)
+			r.life.bytes += streamedValueSize(v)
 		}
-		if r.streamBytes > r.maxBytes {
+		if r.life.bytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
 			return false
@@ -233,7 +232,7 @@ func (r *Result) nextStreamed() bool {
 		r.endStream()
 		return false
 	}
-	r.streamRows++
+	r.life.rows++
 	return true
 }
 
@@ -333,7 +332,7 @@ func (r *Result) rsNext() (ok bool) {
 			ok = false
 		}
 	}()
-	if r.chunks != nil {
+	if r.life.chunks != nil {
 		return r.nextChunked()
 	}
 	return r.rs.Next()
@@ -400,15 +399,15 @@ func (r *Result) CheckRow() error {
 		// map and, for a relationship, its type.
 		for _, v := range r.curRow() {
 			if c, ok := v.(*entityCell); ok {
-				r.streamBytes += perValueOverhead
+				r.life.bytes += perValueOverhead
 				if c.rel {
-					r.streamBytes += int64(len(c.typ))
+					r.life.bytes += int64(len(c.typ))
 				}
 			}
 		}
-		r.streamBytes += r.entityBytes
+		r.life.bytes += r.entityBytes
 		r.entityBytes = 0
-		if r.streamBytes > r.maxBytes {
+		if r.life.bytes > r.maxBytes {
 			r.rowsErr = ErrResultBytesExceeded
 			r.endStream()
 			return r.rowsErr

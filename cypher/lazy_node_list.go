@@ -216,7 +216,7 @@ func (r *Result) resolveRowNodes() error {
 	n := r.life.nodes
 	if n != nil {
 		n.mem.reset() // the row before is gone
-		n.given, n.size = r.streamBytes, 0
+		n.given, n.size = r.life.bytes, 0
 	}
 	row := r.curRow()
 	for i, v := range row {
@@ -224,7 +224,7 @@ func (r *Result) resolveRowNodes() error {
 			continue
 		}
 		if n == nil {
-			n = &streamedNodes{mem: listMemory{ctx: r.life.ctx, open: r.life.open}, given: r.streamBytes, max: r.maxBytes, ahead: r.chunks}
+			n = &streamedNodes{mem: listMemory{ctx: r.life.ctx, open: r.life.open}, given: r.life.bytes, max: r.maxBytes, ahead: r.life.chunks}
 			n.Hold = n.hold
 			r.life.nodes = n
 		}

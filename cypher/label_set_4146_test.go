@@ -87,8 +87,12 @@ func TestLabelCandidates_4146(t *testing.T) {
 	} {
 		m := newNodeLabelMemo(ps, tc.labels, nil)
 		if tc.full {
-			_ = m.holds(0) // takes the snapshot
-			_ = m.mem.Grow(labelSetFree)
+			for id := range uint64(labelMemoFew) { // until the memo has an account
+				_ = m.holds(id)
+			}
+			m.more.off = false // it may have listed already: once more, without room
+			m.more.listed, m.more.set, m.more.wait = false, nil, 0
+			_ = m.more.mem.Grow(labelSetFree)
 		}
 		plain := &nodeLabelMemo{ps: ps, labels: tc.labels}
 		c.reset()
@@ -101,8 +105,8 @@ func TestLabelCandidates_4146(t *testing.T) {
 		if n := c.labels.Load(); n > tc.most+20 {
 			t.Errorf("%v, full %v: %d reads, want at most %d", tc.labels, tc.full, n, tc.most+20)
 		}
-		if tc.full && (m.listed || !m.off) {
-			t.Errorf("%v: listed %v and off %v without memory", tc.labels, m.listed, m.off)
+		if tc.full && (m.more.listed || !m.more.off) {
+			t.Errorf("%v: listed %v and off %v without memory", tc.labels, m.more.listed, m.more.off)
 		}
 		for id := range got {
 			if want := plain.read(uint64(id)); got[id] != want {
@@ -111,7 +115,7 @@ func TestLabelCandidates_4146(t *testing.T) {
 		}
 	}
 	// The bound of the memory of the candidates holds for ids far apart.
-	m := newNodeLabelMemo(ps, []string{"Rare"}, nil)
+	m := new(labelMemoMore)
 	var err error
 	for base := uint64(0); base < labelMemoMaxID && err == nil; base += labelMemoChunkIDs {
 		err = m.addCandidates(base, 1)
@@ -210,7 +214,7 @@ func TestLabelSetMemory_4146(t *testing.T) {
 		if err := operator.Grow(held); err != nil {
 			t.Fatal(err)
 		}
-		m := &nodeLabelMemo{}
+		m := new(labelMemoMore)
 		m.mem.Bind(st)
 		for base := uint64(0); base < labelMemoMaxID && err == nil; base += labelMemoChunkIDs {
 			err = m.addCandidates(base, 1)
@@ -283,5 +287,38 @@ func TestLabelSetAfterRevocation_4146(t *testing.T) {
 			t.Fatalf("round %d: %v, want %v", round, got, ref)
 		}
 		run(e, "MATCH (n:Fresh) WHERE n.i % 2 = 0 DETACH DELETE n")
+	}
+}
+
+// TestLabelMemoRemembers_4146: every verdict is found again, while the memo goes from its first
+// few over the tables to the chunks, for ids that lie close and far apart.
+func TestLabelMemoRemembers_4146(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	for _, spread := range []uint64{5000, labelMemoMaxID} {
+		m := new(nodeLabelMemo)
+		want := map[uint64]bool{}
+		for len(want) < 64*labelMemoSlots { // the table, then chunks
+			id := r.Uint64N(spread)
+			if holds, known := m.known(id); known {
+				if h, ok := want[id]; !ok || h != holds {
+					t.Fatalf("node %d after %d others: %v, tested %v, want %v", id, len(want), holds, ok, h)
+				}
+				continue
+			}
+			if _, ok := want[id]; ok {
+				t.Fatalf("node %d is forgotten after %d others", id, len(want))
+			}
+			want[id] = r.IntN(2) == 0
+			m.remember(id, want[id])
+		}
+		if m.more.chunks == nil {
+			t.Fatal("the memo made no chunks: the test proves less than it says")
+		}
+		for id, h := range want {
+			if holds, known := m.known(id); !known || holds != h {
+				t.Errorf("node %d: %v, known %v, want %v", id, holds, known, h)
+			}
+		}
 	}
 }

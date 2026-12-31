@@ -137,10 +137,10 @@ func TestLabelMemoConcurrent_4019(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if len(m.chunks) == 0 {
+	if m.more == nil || m.more.used == 0 {
 		t.Error("the memo remembered nothing")
 	}
-	if m.holds(labelMemoMaxID+1) || len(m.chunks) > labelMemoMaxID/labelMemoChunkIDs {
+	if m.holds(labelMemoMaxID+1) || len(m.more.chunks) > labelMemoMaxID/labelMemoChunkIDs {
 		t.Error("an id above the bound")
 	}
 }

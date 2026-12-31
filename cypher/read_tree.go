@@ -440,7 +440,11 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 	t.keep = t.inspect(tp, s.kind)
 	if t.keep && tp.seek != nil {
 		t.index = exec.NewPagedNodeIndex(&t.src, tp.label, tp.prop, nil)
-		t.sc.bopts.handNodes(t.index, tp.nodeVar, &t.sc.view)
+		if t.point != nil {
+			t.sc.bopts.handSought(t.index, tp.nodeVar, &t.sc.view)
+		} else {
+			t.sc.bopts.handNodes(t.index, tp.nodeVar, &t.sc.view)
+		}
 	}
 	return t, nil
 }
@@ -458,9 +462,6 @@ func (t *readTree) bind(ctx context.Context, e *Engine, view *lpg.ReadView[strin
 		}
 	}
 	t.sc.bopts.memStmt = mem
-	for _, m := range t.sc.bopts.labelMemos {
-		m.mem.Bind(mem)
-	}
 	for _, c := range t.cells {
 		c.renew(t)
 	}
@@ -581,10 +582,8 @@ func (t *readTree) idle() {
 	for _, rp := range t.preds {
 		rp.tp.forget()
 	}
-	for _, m := range t.sc.bopts.labelMemos {
+	for m := t.sc.bopts.labelMemos; m != nil; m = m.next {
 		m.restart(mvcc.Snapshot{})
-		m.chunks = nil
-		m.mem.Bind(nil)
 	}
 	for _, c := range t.cells {
 		c.retire()

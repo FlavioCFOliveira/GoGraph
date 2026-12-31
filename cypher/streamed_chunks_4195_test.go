@@ -110,7 +110,7 @@ func TestStreamedReadAhead_4195(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.chunks == nil {
+		if r.life.chunks == nil {
 			t.Fatal("the plan gives rows, not batches")
 		}
 		return r
@@ -121,14 +121,14 @@ func TestStreamedReadAhead_4195(t *testing.T) {
 		if !r.Next() {
 			t.Fatal(r.Err())
 		}
-		if r.chunks.next == 1 {
-			read += r.chunks.rows
+		if r.life.chunks.next == 1 {
+			read += r.life.chunks.rows
 		}
-		if read > 2*taken || r.chunks.rows > streamChunkMax {
-			t.Fatalf("%d rows read for %d taken, %d at once", read, taken, r.chunks.rows)
+		if read > 2*taken || r.life.chunks.rows > streamChunkMax {
+			t.Fatalf("%d rows read for %d taken, %d at once", read, taken, r.life.chunks.rows)
 		}
 	}
-	if r.chunks.next == r.chunks.rows {
+	if r.life.chunks.next == r.life.chunks.rows {
 		t.Fatal("no row is left in the batch: the test proves nothing")
 	}
 	cancel()
@@ -202,7 +202,7 @@ func TestStreamedReadAheadIsOptional_4195(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if r.chunks == nil {
+		if r.life.chunks == nil {
 			t.Fatalf("%s: the plan gives rows, not batches", name)
 		}
 		rows := 0

@@ -76,6 +76,8 @@ type stmtLife struct {
 	nodes *streamedNodes
 	// chunks are the rows the Result has read ahead, nil when it reads row by row.
 	chunks *streamChunks
+	// rows and bytes are those that the streamed Result has given out ([Result.life]).
+	rows, bytes int64
 	// tree is the kept tree that the statement runs, nil when it was built for this execution
 	// alone (read_tree.go), and ended that a streamed Result has given out its last row and
 	// nothing failed.

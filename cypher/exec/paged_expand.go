@@ -130,8 +130,7 @@ type PagedExpand struct {
 	cScratchLen int
 	cRow        int
 	cScanDone   bool
-	cAhead      readAhead
-	cErr        error // that ended the fill of cScratch; it follows the rows before it
+	ahead       *expandAhead // nil without a chunkChild
 }
 
 // NewPagedExpand returns the expansion of input's rows over src.
@@ -213,7 +212,9 @@ func (op *PagedExpand) Init(ctx context.Context) error {
 	op.inputRow = nil
 	op.noType = false
 	op.cRow, op.cScratchLen, op.cScanDone = -1, 0, false
-	op.cAhead, op.cErr = readAhead{}, nil
+	if op.ahead != nil {
+		*op.ahead = expandAhead{}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

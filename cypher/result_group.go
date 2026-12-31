@@ -7,8 +7,8 @@ package cypher
 // it is returned. It holds its share of the memory that all results of the engine may take
 // ([globalMemBudget]), and it must be counted when its caller drops it. Both can be done for many
 // results at once: up to [resultGroupSize] small ones share a [resultGroup], which has the one
-// finalizer. A group is unreachable once all its results are, and then gives back what those not
-// closed still held.
+// finalizer. A group that takes no more results is unreachable once all its results are, and then
+// gives back what those not closed still held.
 //
 // So the share of a dropped result comes back only when the others of its group are gone too.
 // That is bounded: a result with a larger share than [resultGroupShare] keeps a finalizer of its
@@ -19,7 +19,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"weak"
 
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 )
@@ -44,10 +43,12 @@ type resultGroup struct {
 // safe for concurrent use.
 type resultGroups struct{ pool sync.Pool }
 
-// openGroup is a group that takes more results. The reference is weak: only the results of a
-// group keep it, or the pool would keep it from being collected.
+// openGroup is a group that takes more results. The pool keeps it from being collected until it is
+// full, or until the pool drops it, which two garbage collections without a use do. A weak pointer
+// would not keep it, but to follow one waits for the end of a running collection: every statement
+// of the engine stood still for as long as the marking took.
 type openGroup struct {
-	group weak.Pointer[resultGroup]
+	group *resultGroup
 	used  int
 }
 
@@ -57,15 +58,17 @@ func (gs *resultGroups) join(budget *globalMemBudget, bytes int64) *resultGroup 
 	if o == nil {
 		o = new(openGroup)
 	}
-	g := o.group.Value()
-	if g == nil || o.used == resultGroupSize {
-		g = &resultGroup{budget: budget}
-		runtime.SetFinalizer(g, (*resultGroup).dropped)
-		o.group, o.used = weak.Make(g), 0
+	if o.group == nil {
+		o.group, o.used = &resultGroup{budget: budget}, 0
+		runtime.SetFinalizer(o.group, (*resultGroup).dropped)
 	}
-	o.used++
+	g := o.group
 	g.open.Add(1)
 	g.bytes.Add(bytes)
+	o.used++
+	if o.used == resultGroupSize {
+		o.group = nil // only its results keep it now
+	}
 	gs.pool.Put(o)
 	return g
 }

@@ -42,8 +42,8 @@ func seekVersion(c *IndexSeekCursor) (nodeseam.Version, bool) {
 }
 
 // adoptVersion positions c on a version that another cursor has read.
-func adoptVersion(ctx context.Context, c *PropertyCursor, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error {
-	return c.adopt(ctx, s, id, labels, props)
+func adoptVersion(ctx context.Context, c *PropertyCursor, s mvcc.Snapshot, id uint64, v nodeseam.Version, labels []uint32) error { //nolint:gocritic // hugeParam: see nodeseam.Adopt
+	return c.adopt(ctx, s, id, &v, labels)
 }
 
 // labelCandidates lists the nodes that may carry label.

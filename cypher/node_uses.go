@@ -5,6 +5,7 @@ package cypher
 // that is missing costs a second read, one too many a copy.
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
@@ -17,7 +18,13 @@ type nodeUsesKey struct{}
 // nodeUses are the names whose properties or labels an expression of a plan reads, and the
 // number of nodes worth keeping for them. Read-only once it is made.
 type nodeUses struct {
-	read   map[string]struct{}
+	read map[string]struct{}
+	// sought are those that something reads besides the first filter over the scan of the
+	// variable. A seek of an equality takes the place of the scan and of that filter.
+	sought map[string]struct{}
+	// places counts no variable that only the filters over its own scan read, which are done
+	// with a node before any other operator sees it, and none that only a label test reads,
+	// which keeps no node.
 	places int
 }
 
@@ -49,42 +56,63 @@ func (b *buildOpts) keptPlaces() int {
 func nodeUsesOf(plan ir.LogicalPlan) *nodeUses {
 	w := nodeUseWalk{
 		read: map[string]struct{}{}, alias: map[string][]string{}, bound: map[string]struct{}{},
-		carriers: collectNodeIDCarriers(plan),
+		first: map[string]struct{}{}, later: map[string]struct{}{}, labelled: map[string]struct{}{}, carriers: collectNodeIDCarriers(plan),
 	}
 	w.plan(plan)
-	u := &nodeUses{read: w.read}
+	u := &nodeUses{}
 	todo := make([]string, 0, len(w.read))
 	for name := range w.read {
-		if _, ok := w.bound[name]; ok {
-			u.places++
-		}
 		todo = append(todo, name)
 	}
 	// What reads a name reads the variables that it renames.
 	for len(todo) > 0 {
 		name := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
+		if _, ok := w.bound[name]; ok {
+			u.places++
+		}
 		for _, src := range w.alias[name] {
-			if _, ok := w.read[src]; ok {
-				continue
-			}
-			w.read[src] = struct{}{}
-			todo = append(todo, src)
-			if _, ok := w.bound[src]; ok {
-				u.places++
+			if _, ok := w.read[src]; !ok {
+				w.read[src] = struct{}{}
+				todo = append(todo, src)
 			}
 		}
 	}
 	u.places = max(1, min(u.places, maxKeptNodes))
+	u.sought = w.read
+	maps.Copy(u.sought, w.later)
+	maps.Copy(u.sought, w.labelled)
+	u.read = maps.Clone(u.sought)
+	maps.Copy(u.read, w.first)
 	return u
+}
+
+// scannedBelow returns the variable of the scan that p, a stack of filters, stands on.
+func scannedBelow(p ir.LogicalPlan) string {
+	for {
+		switch n := p.(type) {
+		case *ir.Selection:
+			p = n.Child
+		case *ir.AllNodesScan:
+			return n.NodeVar
+		case *ir.NodeByLabelScan:
+			return n.NodeVar
+		default:
+			return ""
+		}
+	}
 }
 
 // nodeUseWalk collects the uses of a plan.
 type nodeUseWalk struct {
-	read     map[string]struct{}
-	alias    map[string][]string // a name, and the variables that it renames
-	bound    map[string]struct{} // by a scan, a seek or an expansion
-	carriers []ir.LogicalPlan    // the operators that pass a node on as its id
+	read  map[string]struct{}
+	alias map[string][]string // a name, and the variables that it renames
+	bound map[string]struct{} // by a scan, a seek or an expansion
+	// first are read by the filter next to their own scan, later by another one over it.
+	first, later map[string]struct{}
+	// labelled are read by a label test.
+	labelled map[string]struct{}
+	carriers []ir.LogicalPlan // the operators that pass a node on as its id
 }
 
 func (w *nodeUseWalk) plan(p ir.LogicalPlan) {
@@ -106,6 +134,19 @@ func (w *nodeUseWalk) plan(p ir.LogicalPlan) {
 	case *ir.VarLengthExpand:
 		w.bound[n.ToVar] = struct{}{}
 	case *ir.Selection:
+		if name := scannedBelow(n); name != "" {
+			own := nodeUseWalk{read: map[string]struct{}{}}
+			own.labelled = own.read
+			own.expr(n.PredicateExpr)
+			if _, ok := own.read[name]; ok && len(own.read) == 1 {
+				if _, more := n.Child.(*ir.Selection); more {
+					w.later[name] = struct{}{}
+				} else {
+					w.first[name] = struct{}{}
+				}
+				break
+			}
+		}
 		w.expr(n.PredicateExpr)
 	case *ir.Projection:
 		for i := range n.Items {
@@ -164,7 +205,7 @@ func (w *nodeUseWalk) expr(e ast.Expression) {
 	if e == nil {
 		return
 	}
-	var ident ast.Node // the variable of an id() just seen, which Walk yields later
+	var ident ast.Node // the variable of an id() or a label test just seen, which Walk yields later
 	for n := range ast.Walk(e) {
 		switch x := n.(type) {
 		case *ast.FunctionInvocation:
@@ -172,6 +213,11 @@ func (w *nodeUseWalk) expr(e ast.Expression) {
 				if v, ok := x.Args[0].(*ast.Variable); ok {
 					ident = v
 				}
+			}
+		case *ast.LabelPredicate:
+			if v, ok := x.Receiver.(*ast.Variable); ok {
+				ident = v
+				w.labelled[v.Name] = struct{}{}
 			}
 		case *ast.Variable:
 			if ast.Node(x) != ident {

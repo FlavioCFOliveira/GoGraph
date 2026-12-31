@@ -84,13 +84,14 @@ func (n *nodeReads) bindsNode(name string) bool {
 	return ok
 }
 
-// keptNodes are the places of the kept nodes. Their holder owns them.
+// keptNodes are the places of the kept nodes. Their holder owns them. Most plans read the nodes
+// of one variable, so the others are made for the plans that need them.
 type keptNodes struct {
-	at     [maxKeptNodes]keptNode
-	places int          // in use, at least one
-	clock  uint64       // counts the uses
-	labels []uint32     // scratch of TakeScanned
-	sought *soughtNodes // nil until a seek hands a node on
+	one    keptNode
+	more   *[maxKeptNodes - 1]keptNode // nil for one place
+	sought *soughtNodes                // nil until a seek hands a node on
+	clock  uint32                      // counts the uses; it only chooses the place that is given up
+	places uint8                       // in use, at least one
 }
 
 // keptNode is a node and the cursor on its properties.
@@ -98,19 +99,27 @@ type keptNode struct {
 	// pc is the cursor itself and not a pointer to it, which would be one object more for
 	// each statement. open is that it was taken from the kernel and not given back.
 	pc   kernel.PropertyCursor
-	open bool
 	snap mvcc.Snapshot
 	id   uint64
-	used uint64 // when, by the clock
+	used uint32 // when, by the clock
+	open bool
 	// held is that the fields describe the node id at snap: exists, and when it does pc
 	// is on its properties.
 	held, exists bool
 }
 
+// at returns place i, below places.
+func (ks *keptNodes) at(i int) *keptNode {
+	if i == 0 {
+		return &ks.one
+	}
+	return &ks.more[i-1]
+}
+
 // find returns the place that holds node id, or nil.
 func (ks *keptNodes) find(id uint64) *keptNode {
-	for i := range ks.at[:ks.places] {
-		if k := &ks.at[i]; k.held && k.id == id {
+	for i := range int(ks.places) {
+		if k := ks.at(i); k.held && k.id == id {
 			return k
 		}
 	}
@@ -120,12 +129,15 @@ func (ks *keptNodes) find(id uint64) *keptNode {
 // place returns the place for node id: the one that holds it, else one that holds nothing,
 // else the one used longest ago.
 func (ks *keptNodes) place(id uint64) *keptNode {
+	if ks.places == 1 {
+		return &ks.one
+	}
 	ks.clock++
 	k := ks.find(id)
 	if k == nil {
-		k = &ks.at[0]
-		for i := range ks.at[:ks.places] {
-			c := &ks.at[i]
+		k = &ks.one
+		for i := range int(ks.places) {
+			c := ks.at(i)
 			if !c.held {
 				k = c
 				break
@@ -144,7 +156,10 @@ func (ks *keptNodes) place(id uint64) *keptNode {
 func newNodeReads(ps exec.PagedSource, places int) *nodeReads {
 	n := &nodeReads{ps: ps}
 	if places > 0 {
-		n.own.places = min(places, maxKeptNodes)
+		n.own.places = uint8(min(places, maxKeptNodes))
+		if places > 1 {
+			n.own.more = new([maxKeptNodes - 1]keptNode)
+		}
 		n.idle.Store(&n.own)
 	}
 	return n
@@ -203,13 +218,14 @@ func (n *nodeReads) ReleaseReads() {
 	if ks == nil {
 		return // nothing is kept, or a reader holds it
 	}
-	for i := range ks.at[:ks.places] {
-		if ks.at[i].open {
-			ks.at[i].pc.Close()
+	for i := range int(ks.places) {
+		if k := ks.at(i); k.open {
+			k.pc.Close()
+			*k = keptNode{}
 		}
 	}
 	ks.sought.release()
-	*ks = keptNodes{places: ks.places}
+	ks.sought = nil
 	n.idle.Store(ks)
 }
 

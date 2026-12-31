@@ -7,6 +7,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -204,15 +205,21 @@ func (c *propertyCursor) Labels(dst []uint32) ([]uint32, error) {
 }
 
 // adopt is InitNode without a read: another cursor has just read the version of node id that s
-// sees, and labels and props, its property block, are what it found. The cursor copies both.
-func (c *propertyCursor) adopt(ctx context.Context, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error {
+// sees, and v is what it found, with labels in the place of its own when they are not nil. The
+// cursor copies both.
+func (c *propertyCursor) adopt(ctx context.Context, s mvcc.Snapshot, id uint64, v *nodeseam.Version, labels []uint32) error {
 	c.inv.live("PropertyCursor.InitNode")
 	if err := c.restart(ctx, s); err != nil {
 		return err
 	}
-	c.keep(props, false)
+	c.keep(v.Props, false)
 	c.load(id)
-	c.copied, c.isCopy, c.hasLabels = append(c.copied[:0], labels...), true, true
+	if labels != nil {
+		c.copied = append(c.copied[:0], labels...)
+	} else {
+		c.copied = v.Labels.Append(c.copied[:0])
+	}
+	c.isCopy, c.hasLabels = true, true
 	return nil
 }
 
