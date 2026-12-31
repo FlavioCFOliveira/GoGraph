@@ -155,12 +155,22 @@ func (h *hostStore) segmentSize(no uint64) int64 {
 	return info.Size()
 }
 
-// unsyncedLog returns the bytes of the first two segments no completed fsync covers.
+// unsyncedLog returns the bytes of the first two segments that a crash of the host changes. The
+// sizes do not tell: the log is filled with zeros ahead of its end.
 func (h *hostStore) unsyncedLog() int64 {
 	var n int64
 	for no := range uint64(2) {
-		durable, _ := h.s.Disk().DurableSize(wal.SegmentPath(h.walBase, no+1))
-		n += h.segmentSize(no+1) - durable
+		path := wal.SegmentPath(h.walBase, no+1)
+		live, err := h.s.Disk().ReadFile(path)
+		if err != nil {
+			continue // not created
+		}
+		durable, _ := h.s.Disk().DurableImage(path)
+		for i, b := range live {
+			if i >= len(durable) && b != 0 || i < len(durable) && b != durable[i] {
+				n++
+			}
+		}
 	}
 	return n
 }

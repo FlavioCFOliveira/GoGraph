@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/logstart"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
@@ -294,14 +295,19 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 //
 // A Log is not safe for concurrent use; open one per goroutine.
 type Log struct {
-	hint    int64 // Options.DurableHint
-	hintBy  string
-	fsys    LogFS
-	walPath string
-	ctl     Control
-	hasCtl  bool
-	list    segListing
-	fam     frameFamily
+	// fromRedo asks for no frame below the redo point (redostart.go).
+	fromRedo bool
+	// skippedTo is the redo point when the frames below it were left out, else 0, and skippedPrev
+	// the position of the frame before it.
+	skippedTo, skippedPrev int64
+	hint                   int64 // Options.DurableHint
+	hintBy                 string
+	fsys                   LogFS
+	walPath                string
+	ctl                    Control
+	hasCtl                 bool
+	list                   segListing
+	fam                    frameFamily
 
 	tailErr      error
 	end          int64
@@ -314,6 +320,8 @@ type Log struct {
 	stopSeg   int
 	stopOff   int64
 	discarded *DiscardedRange
+	// zeroTail says that a paged log ends before its file does, with zeros after it.
+	zeroTail bool
 	// proved is the highest position that a frame read proves to be durable, and unproved are
 	// the frames of the last segment that end above it (secure.go).
 	proved   int64
@@ -384,7 +392,12 @@ func OpenLogFSCtx(ctx context.Context, fsys LogFS, walPath string, opts LogOptio
 	if err != nil {
 		return nil, err
 	}
-	return openLogFS(withContext(ctx, fsys), walPath, fam)
+	l, err := openLogFS(withContext(ctx, fsys), walPath, fam)
+	if err != nil {
+		return nil, err
+	}
+	l.fromRedo = logstart.IsAtRedoPoint(ctx)
+	return l, nil
 }
 
 // openLogFS is the body of [OpenLogFS] and [OpenLogFSWithOptions].
@@ -513,6 +526,16 @@ func (l *Log) streamSegments(yield func(Frame) bool) bool {
 	or := int64(l.ctl.OldestRetainedPos) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 	expected := int64(-1)
 	passedOR := false
+	from := int64(segHeaderSize) // where the first segment is read from
+	if off, prev, ok := l.redoStart(); ok {
+		redo := int64(l.ctl.CheckpointRedoPos) //nolint:gosec // G115: positions are bounded by int64 file arithmetic
+		from, expected, passedOR = off, redo, true
+		l.end, l.lastFramePos = redo, prev
+		l.tailSegNo, l.tailSegOff = segs[l.list.start].no, off
+		// The control file names a redo point only when the log is durable beyond it.
+		l.proved = redo
+		l.skippedTo, l.skippedPrev = redo, prev
+	}
 	for i := l.list.start; i < len(segs); i++ {
 		s := segs[i]
 		if s.firstPos < 0 && !s.partial {
@@ -522,9 +545,10 @@ func (l *Log) streamSegments(yield func(Frame) bool) bool {
 			}
 			continue
 		}
-		if !l.streamSegment(i, i == lastFramed, or, &expected, &passedOR, yield) {
+		if !l.streamSegment(i, from, i == lastFramed, or, &expected, &passedOR, yield) {
 			return false
 		}
+		from = segHeaderSize
 	}
 	if expected < 0 {
 		l.end = or
@@ -539,9 +563,9 @@ func (l *Log) streamSegments(yield func(Frame) bool) bool {
 	return true
 }
 
-// streamSegment yields one segment's frames, validating each. It returns false
+// streamSegment yields one segment's frames from offset off on, validating each. It returns false
 // when iteration must stop (an error, a benign tail, or yield returning false).
-func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passedOR *bool, yield func(Frame) bool) bool {
+func (l *Log) streamSegment(i int, off int64, isLast bool, or int64, expected *int64, passedOR *bool, yield func(Frame) bool) bool {
 	s := l.list.segs[i]
 	rc, err := l.fsys.Open(s.path)
 	if err != nil {
@@ -559,13 +583,17 @@ func (l *Log) streamSegment(i int, isLast bool, or int64, expected *int64, passe
 		l.tailErr = fmt.Errorf("wal: read segment %q: %w", s.path, dev.err)
 		return true
 	}
-	if _, err := br.Discard(segHeaderSize); err != nil {
-		if !refused() {
-			l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+	if off == segHeaderSize {
+		if _, err := br.Discard(segHeaderSize); err != nil {
+			if !refused() {
+				l.tailErr = fmt.Errorf("%w: %s", ErrSegmentHeader, s.path)
+			}
+			return false
 		}
+	} else if err := skipTo(rc, off); err != nil {
+		l.tailErr = fmt.Errorf("wal: read segment %q: %w", s.path, err)
 		return false
 	}
-	off := int64(segHeaderSize)
 	// stop ends the scan at offset off with err. Of a paged log it first decides
 	// whether the rest is an unsynced tail or damage.
 	stop := func(err error) bool {
@@ -666,7 +694,8 @@ func prevLinkMatches(f Frame, prev uint64) bool {
 }
 
 // TailError returns why [Log.Frames] stopped: nil at a clean end, [ErrTornFrame]
-// for a benign torn tail, or a corruption sentinel.
+// for a benign torn tail, or a corruption sentinel. Zeros from the last frame to the end of the file are
+// a clean end of a [PagedVersion] log: a log in use has them.
 func (l *Log) TailError() error { return l.tailErr }
 
 // TailOffset returns E, the logical position just past the last valid frame

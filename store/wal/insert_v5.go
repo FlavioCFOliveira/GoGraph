@@ -213,6 +213,7 @@ type pagedLog struct {
 	written     int64  // log position written to the active segment
 	ringWritten int64  // ring cursor of the next byte to write
 	block       []byte // the block that joins two parts of a write (writePair)
+	fill        logFill
 	shut        bool
 
 	// Group-commit wait list, guarded by waitMu: the syncTo callers parked
@@ -253,6 +254,7 @@ func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
 	if !p.drop {
 		p.ring = make([]byte, bufBytes)
 	}
+	p.fill.end = w.activeOffset(p.written)
 	p.waiterPool.New = func() any { return &syncWaiter{ch: make(chan struct{}, 1)} }
 	w.durableAt.Store(w.durablePos)
 	return p
@@ -837,6 +839,11 @@ func (p *pagedLog) writeLocked(upto int64) error {
 // b is written. The caller holds writeMu.
 func (p *pagedLog) switchSegment(b segBoundary) error {
 	w := p.w
+	// Nothing is left to cut here (fill.go). If there were, it would have to be durable before the next
+	// segment gets a byte.
+	if err := p.cutFill(); err != nil {
+		return p.poison(err)
+	}
 	crashpoint.Breakpoint("wal.rollover.old-flushed-pre-fsync")
 	if err := w.dataSyncFile(); err != nil {
 		return p.poison(err)
@@ -855,6 +862,7 @@ func (p *pagedLog) switchSegment(b segBoundary) error {
 	_ = old.Close() // best-effort: every byte of it is durable
 	w.segNo++
 	w.segStart, w.fileBase = b.pos, segHeaderSize
+	p.fill.end, p.fill.off = segHeaderSize, false
 	w.segMu.Lock()
 	w.segs = append(w.segs, segMeta{no: w.segNo, start: b.pos, prevFramePos: b.prevFramePos})
 	w.segMu.Unlock()
@@ -865,11 +873,15 @@ func (p *pagedLog) switchSegment(b segBoundary) error {
 }
 
 // syncLocked fsyncs the active segment when the written prefix is not yet
-// durable, and publishes the new durable position. The caller holds writeMu.
+// durable, and publishes the new durable position. Before the fsync it may write zeros ahead of the
+// end of the log (fill.go). The caller holds writeMu.
 func (p *pagedLog) syncLocked() error {
 	w := p.w
 	if w.durableAt.Load() >= p.written {
 		return nil
+	}
+	if err := p.fillAhead(); err != nil {
+		return err
 	}
 	crashpoint.Breakpoint("wal.sync.pre-datasync")
 	if err := w.dataSyncFile(); err != nil {
@@ -1051,7 +1063,12 @@ func (p *pagedLog) close() error {
 	// reads the ring again. Drop it: a closed Writer can stay reachable for
 	// two collections through the sync.Pools of the store objects that
 	// reference it (rmp #3620), and the ring must not stay with it.
-	p.ring = nil
+	p.ring, p.fill.zeros = nil, nil
+	if err == nil {
+		// A closed log ends at its last frame. No fsync follows: zeros that come back at a power
+		// failure are a clean end for the next open, which cuts them.
+		_ = p.cutFill()
+	}
 	if err != nil {
 		// Second-chance truncation of the non-durable suffix, as Writer.Close.
 		_ = w.f.Truncate(w.activeOffset(w.durableAt.Load()))

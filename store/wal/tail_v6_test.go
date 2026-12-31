@@ -210,7 +210,7 @@ func putSegment(t *testing.T, d *simdisk.Disk, b []byte) {
 // TestDamageOfDurableBytesIsNeverSilent (T2): every bit of the header of the last frame, a
 // bit of every byte of its payload, every sector,
 // and every cut. The log is refused, or it reports what it leaves out; only a cut exactly
-// between two frames after the last checkpoint cannot be seen (U2).
+// between two frames after the last checkpoint (U2), and zeros from there to the end (U1), cannot be seen.
 func TestDamageOfDurableBytesIsNeverSilent(t *testing.T) {
 	env := testfw.Begin(t)
 	d, good, frames := damageStore(t, env.Rand())
@@ -231,7 +231,8 @@ func TestDamageOfDurableBytesIsNeverSilent(t *testing.T) {
 		var damage *wal.LogDamageError
 		switch {
 		case err == nil:
-			if !boundary {
+			end := header + int(lg.TailOffset())
+			if zeros := end < len(b) && end >= header+int(frames[8].Pos) && bytes.Equal(b[end:], make([]byte, len(b)-end)); !boundary && !zeros {
 				t.Fatalf("%s: %d of %d records left, without an error", what, len(got), len(frames))
 			}
 		case errors.Is(err, wal.ErrSegmentGap) && len(b) < ends0:
@@ -365,13 +366,11 @@ func TestWriteBoundaries(t *testing.T) {
 	d := tailDisk(t, 1)
 	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 	var mu sync.Mutex
-	size := map[string]int64{}
 	ends := map[string][]int64{}
 	c.FailOn(func(op faultfs.Op) error {
 		if op.Kind == faultfs.KindWrite && filepath.Ext(op.Path) == ".wal" {
 			mu.Lock()
-			size[op.Path] += int64(op.Len)
-			ends[op.Path] = append(ends[op.Path], size[op.Path])
+			ends[op.Path] = append(ends[op.Path], op.Off+int64(op.Len)) // zeros too, which later writes go over
 			mu.Unlock()
 		}
 		return nil

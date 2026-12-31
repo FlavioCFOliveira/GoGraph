@@ -587,6 +587,10 @@ func TestPagedRateLimit(t *testing.T) {
 			// smaller ones together), so each node dirties its own page and
 			// the checkpoint writes back at least the 32 pages measured below.
 			commitNodes(t, s.g, 50, 9000)
+			// Purge comes some time after a commit, and its record during the flush would end the
+			// pacing (D619): a quiet WAL needs it to be over.
+			s.c.Purger.Drain(ctx)
+			s.c.Purger.Close()
 			var (
 				mu     sync.Mutex
 				stamps []time.Time

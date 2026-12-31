@@ -88,7 +88,10 @@ type pagedScan struct {
 // newPagedScan allocates the fixed tables, charging them to cfg.Acct.
 func newPagedScan(cfg *PagedConfig, p0 uint64) (*pagedScan, error) {
 	sc := &pagedScan{cfg: cfg, p0: p0}
-	fixed := int64(mvcc.MaxUndoStreams)*(streamTrackBytes+attEntryBytes+8) + scratchBytes
+	fixed := int64(mvcc.MaxUndoStreams) * (streamTrackBytes + attEntryBytes + 8)
+	if !hostLittleEndian {
+		fixed += scratchBytes
+	}
 	if err := sc.charge(fixed); err != nil {
 		return nil, err
 	}
@@ -96,7 +99,7 @@ func newPagedScan(cfg *PagedConfig, p0 uint64) (*pagedScan, error) {
 	sc.captured = make([]wal.ATTEntry, mvcc.MaxUndoStreams)
 	sc.ckptHW = make([]uint64, mvcc.MaxUndoStreams)
 	sc.undoLower = make(map[uint64]uint16)
-	sc.rd = &redoer{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, stats: &sc.stats}
+	sc.rd = &redoer{pager: cfg.Pager, frames: cfg.Frames, arena: cfg.Arena, stats: &sc.stats, copies: !hostLittleEndian}
 	return sc, nil
 }
 
@@ -133,7 +136,7 @@ func (sc *pagedScan) run(ctx context.Context, log *wal.Log) error {
 	var n uint64
 	for f := range log.Frames() {
 		if f.Pos < sc.p0 {
-			continue
+			continue // no frame lies at the redo point: the reader began before it
 		}
 		if first {
 			if f.Pos != sc.p0 {

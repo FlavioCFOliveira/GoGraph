@@ -24,6 +24,10 @@ import (
 // and never reference this type directly; tests reach for
 // [OpenWith] / [OpenFS].
 //
+// A file that was opened without os.O_APPEND reads and writes at its position, which every Read, Write and
+// Seek moves, as an *os.File does. The segments of a [PagedVersion] log are opened so: the writer
+// seeks back and writes over zeros. A file that appended there would put frames behind the zeros.
+//
 // Concurrency: a WALFile is used by a single [Writer] whose own mutex
 // serialises every access; any implementation's further guarantees are its own.
 type WALFile interface {
@@ -52,7 +56,8 @@ type Preallocator interface {
 
 // PreallocateFile allocates disk space in f as [Preallocator] states, where the system
 // can do it without changing the size of the file (Linux, macOS), and returns an error
-// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use.
+// that wraps errors.ErrUnsupported elsewhere. Safe for concurrent use as long as nobody changes the
+// size of f meanwhile.
 func PreallocateFile(f *os.File, off, n int64) error { return osPreallocate(f, off, n) }
 
 // preallocate allocates disk space in f when f can.

@@ -211,6 +211,131 @@ func TestCutLog(t *testing.T) {
 	}
 }
 
+// TestDamageBelowTheRedoPoint: a record that the last checkpoint has made obsolete is damaged. No open reads it, so
+// the store opens with everything in it; Verify finds the damage.
+func TestDamageBelowTheRedoPoint(t *testing.T) {
+	env := testfw.Begin(t)
+	dir := filepath.Join(t.TempDir(), "s")
+	o := openVerify(t, dir)
+	for k := range 20 {
+		putNode(t, o, k)
+	}
+	if err := o.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctl, ok, err := wal.ReadControl(filepath.Join(dir, "wal"))
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	recs, seg, end := frames(t, dir)
+	old := slices.IndexFunc(recs, func(f wal.Frame) bool { return f.Pos >= ctl.CheckpointRedoPos })
+	if old < 10 {
+		t.Fatalf("%d records below the redo point %d", old, ctl.CheckpointRedoPos)
+	}
+	i := testfw.IntBetween(env.Rand(), 1, old-2) // neither the first of the segment nor the last before the redo point
+	for _, f := range recs[i:] {
+		end -= int64(wal.FrameSize(f))
+	}
+	b, err := os.ReadFile(seg) //nolint:gosec // G304: the test's own store
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[end+wal.PagedHeaderSize] ^= 1
+	if err := os.WriteFile(seg, b, 0o600); err != nil { //nolint:gosec // G703: the test's own store
+		t.Fatal(err)
+	}
+	rep, err := check.Verify(t.Context(), dir, check.VerifyOptions{})
+	if err != nil || rep.OK() {
+		t.Errorf("Verify of a log with a damaged record %d = %+v, %v; want a finding", i, rep, err)
+	}
+	o = openVerify(t, dir)
+	if got := nodesOf(t, o, 20); len(got) != 20 {
+		t.Errorf("the store holds the nodes %v, want all 20", got)
+	}
+	if err := o.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBackupOfAStoreWithAnObsoleteDamagedRecord: the store has damage below its redo point, which no open reads. Its
+// backup opens with the same content. Damage of a backup at its redo point or after it is refused.
+func TestBackupOfAStoreWithAnObsoleteDamagedRecord(t *testing.T) {
+	testfw.Begin(t)
+	root := t.TempDir()
+	dir, sound, dst := filepath.Join(root, "s"), filepath.Join(root, "sound"), filepath.Join(root, "backup")
+	o := openVerify(t, dir)
+	for k := range 20 {
+		putNode(t, o, k)
+	}
+	if _, err := o.BackupDir(t.Context(), sound, store.BackupOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.CloseCtx(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// flip changes a byte of record i of the log in dir, whose segment is b.
+	flip := func(seg string, b []byte, recs []wal.Frame, end int64, i int) {
+		t.Helper()
+		for _, f := range recs[i:] {
+			end -= int64(wal.FrameSize(f))
+		}
+		b = slices.Clone(b)
+		b[end+wal.PagedHeaderSize] ^= 1
+		if err := os.WriteFile(seg, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func(dir string) (recs []wal.Frame, seg string, end int64, b []byte, redo int) {
+		t.Helper()
+		ctl, ok, err := wal.ReadControl(filepath.Join(dir, "wal"))
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		recs, seg, end = frames(t, dir)
+		redo = slices.IndexFunc(recs, func(f wal.Frame) bool { return f.Pos == ctl.CheckpointRedoPos })
+		if redo < 10 {
+			t.Fatalf("%d records below the redo point", redo)
+		}
+		if b, err = os.ReadFile(seg); err != nil { //nolint:gosec // G304: the test's own store
+			t.Fatal(err)
+		}
+		return recs, seg, end, b, redo
+	}
+
+	recs, seg, end, b, redo := load(sound)
+	for _, i := range []int{redo, len(recs) - 1} {
+		flip(seg, b, recs, end, i)
+		var damage *store.LogDamageError
+		if x, err := store.OpenPaged(sound, mixedOptions(), verifyOpts()); !errors.As(err, &damage) || damage.End != int64(recs[i].Pos) {
+			if err == nil {
+				_ = x.CloseCtx(t.Context())
+			}
+			t.Fatalf("a backup with record %d damaged, redo point at %d: open = %v, want damage", i, redo, err)
+		}
+	}
+
+	recs, seg, end, b, _ = load(dir)
+	flip(seg, b, recs, end, 5)
+	o = openVerify(t, dir)
+	want := nodesOf(t, o, 20)
+	_, err := o.BackupDir(t.Context(), dst, store.BackupOptions{})
+	if err := errors.Join(err, o.CloseCtx(t.Context())); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := check.Verify(t.Context(), dst, check.VerifyOptions{}); err != nil || rep.OK() {
+		t.Fatalf("Verify of the backup = %+v, %v: it does not hold the damaged record, so the test proves nothing", rep, err)
+	}
+	for range 2 { // as a copy, and as a store of its own
+		o = openVerify(t, dst)
+		if got := nodesOf(t, o, 20); len(want) != 20 || !slices.Equal(got, want) {
+			t.Errorf("the backup holds the nodes %v, the store %v, want all 20", got, want)
+		}
+		if err := o.CloseCtx(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestVerifyNamesPagesNewerThanTheLog: the log lost its last records, cut between two of
 // them, which no open can see (U2); pages with changes from after the cut are on the disk.
 func TestVerifyNamesPagesNewerThanTheLog(t *testing.T) {

@@ -570,7 +570,7 @@ store, emits none of them.
 | ------------------------- | ------------------------------------------------------------------------------- |
 | `cypher.Run`              | Full latency of `Engine.Run` (parse + plan + materialise) per query.            |
 | `cypher.RunInTx`          | Full latency of `Engine.RunInTx` (parse + plan + write-tx materialise).         |
-| `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. |
+| `cypher.result.leaked`    | Count of `*Result` values collected by the GC without an explicit `Close` call. Small materialised results share one finalizer in groups of up to 64: a dropped one is counted once its whole group is collected. |
 | `cypher.result.leaked.panics` | Panics recovered while such a dropped `*Result` was closed. |
 | `cypher.parallel.worker.panics` | Panics recovered in the workers of a parallel scan. Each ends its statement with `ErrInternalPanic`, which also counts in the `.panics` series of the call, unless the result was closed first. |
 
@@ -888,6 +888,7 @@ under the name of that variant:
 | `cypher.ExplicitTx.committed` / `cypher.ExplicitTx.rolledBack` | Counter: explicit transactions that ended that way. |
 | `cypher.ExplicitTx.serializationConflicts` / `cypher.RunInTx.serializationConflicts` | Counter: commits of an explicit transaction, and attempts of an autocommit statement, refused with `ErrSerializationConflict`. |
 | `cypher.RunInTx.mergeUniqueRaceRetries` | Counter: autocommit statements run again because a `MERGE` lost the creation of a UNIQUE value to another transaction. |
+| `cypher.plan_tree.builds` / `cypher.plan_tree.dropped` | Counter: operator trees built to be used again by later executions of a cached read statement, and such trees given up: after an end that was not clean, or because the indexes changed. An execution that uses a kept tree writes neither. |
 | `cypher.snapshotTooOld` | Counter: statements that failed because their snapshot was withdrawn. |
 | `cypher.Run.panics` / `cypher.RunInTx.panics` / `cypher.Explain.panics` / `cypher.ExplainLogical.panics` / `cypher.ExplainTable.panics` / `cypher.Profile.panics` / `cypher.ProfileTable.panics` / `cypher.ExplicitTx.Exec.panics` / `cypher.ExplicitTx.finish.panics` | Counter: panics turned into an error of the call. `finish` is the commit of an explicit transaction. |
 | `cypher.memory.admission.wait` | Latency: time a statement waited for memory before it ran. |
@@ -924,6 +925,8 @@ under the name of that variant:
 | `store.wal.AppendRecordFPI.errors` / `store.wal.AppendRecordRun.errors` / `store.wal.MarkCheckpoint.errors` / `store.wal.MarkFormatCurrent.errors` / `store.wal.ReclaimSegments.errors` | Counter: failures of the function. |
 | `store.wal.ReclaimSegments.segments` | Counter: segments removed below a checkpoint. |
 | `store.wal.Open.tornTailDiscarded` | Counter: opens that cut an incomplete end off the last segment. |
+| `store.wal.Open.rewrittenBytes` | Counter: bytes at the end of the log that an open wrote again because nothing proved that they were durable. It does not move at an open after a clean close; the first open of a copy writes the last segment again. |
+| `store.wal.fill.errors` | Counter: writes of zeros after the last record that failed, for example on a full disk. The commit goes on; the segment gets no more zeros. |
 | `store.wal.Decode.tornMasksData` | Counter: damaged frames with a valid frame inside the bytes they claim; reported as corruption, not as a torn end. |
 | `store.wal.Decode.embedScanBudgetExceeded` | Counter: searches for such a frame that reached their work limit. |
 | `store.wal.segment.prepareErrors` | Counter: segments that could not be created in advance; the writer creates the segment itself. |

@@ -106,7 +106,8 @@ const maxTailFrames = 1 << 16
 
 // classifyTail decides what follows position v, at offset off of segment i, where the
 // scan stopped with cause; nil at the end of the segment. It returns the error the log
-// ends with: nil for a clean end, [ErrTornFrame] for a tail to cut, else damage.
+// ends with: nil for a clean end, which zeros to the end of the file are too, [ErrTornFrame] for a tail
+// to cut, else damage.
 func (l *Log) classifyTail(i int, off, v int64, cause error) error {
 	l.stopSeg, l.stopOff = i, off
 	if errors.Is(cause, pagefile.ErrFormat) {
@@ -150,8 +151,9 @@ func (l *Log) classifyTail(i int, off, v int64, cause error) error {
 	case cause == nil:
 		return nil
 	case t.zeros:
-		// The file had grown, and nothing was written: nothing is lost with it.
-		return fmt.Errorf("%w: %d zero bytes", ErrTornFrame, t.size)
+		// The file had grown, and nothing was written there: a log in use ends so (fill.go).
+		l.zeroTail = true
+		return nil
 	case t.unwritten:
 		l.discarded = &DiscardedRange{From: v, To: v + t.size}
 		if err := l.countDiscarded(i, off, t.frames); err != nil {
@@ -166,16 +168,11 @@ func (l *Log) classifyTail(i int, off, v int64, cause error) error {
 
 // openSegmentAt opens segment i for reading from offset off.
 func (l *Log) openSegmentAt(i int, off int64) (io.ReadCloser, *bufio.Reader, error) {
-	rc, err := l.fsys.Open(l.list.segs[i].path)
+	rc, err := l.openRawAt(i, off)
 	if err != nil {
 		return nil, nil, err
 	}
-	br := bufio.NewReaderSize(rc, 256<<10)
-	if _, err := io.CopyN(io.Discard, br, off); err != nil && !errors.Is(err, io.EOF) {
-		_ = rc.Close()
-		return nil, nil, err
-	}
-	return rc, br, nil
+	return rc, bufio.NewReaderSize(rc, 256<<10), nil
 }
 
 // segmentUsed reports whether segment i holds a non-zero byte after its header.

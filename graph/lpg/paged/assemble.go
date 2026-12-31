@@ -1298,7 +1298,8 @@ const closeDrainTime = time.Second
 // metrics publisher and the prefetcher; let purge finish, for at most
 // [closeDrainTime]; stop purge and the rollback pool (pending
 // rollbacks stay ABORTING for the next open); return the id allocators'
-// unused extents; stop the page reclaimer; run the final checkpoint; then
+// unused extents; stop the page reclaimer; run the final checkpoint, unless nothing has
+// changed since the last one ([checkpoint.Paged.Close]); then
 // stop the evictor and close the pager, the arena, the data files and the
 // WAL. A store that was never started (Assemble's caller failed before
 // [Components.Start], for example after a recovery error) runs no final

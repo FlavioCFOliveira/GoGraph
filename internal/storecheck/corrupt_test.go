@@ -184,6 +184,25 @@ func structureRows() []corruptRow {
 				})
 				return walFile, NoPage, nil
 			}},
+		// No open reads a frame below the redo point (store/wal, redostart.go), so only a check can find this.
+		{name: "wal-frame-below-the-redo-point", level: LevelChecksum, kind: KindWALFrame,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, _ *fixture, b *backend) (string, uint64, *Input) {
+				seg := framedSegment(t, b)
+				editWAL(t, b, seg, func(data []byte) []byte {
+					first, err := wal.DecodePaged(bytes.NewReader(data[32:]))
+					if err != nil {
+						t.Fatal(err)
+					}
+					off := 32 + wal.PagedHeaderSize + len(first.Payload) // the second frame
+					second, err := wal.DecodePaged(bytes.NewReader(data[off:]))
+					if err != nil || second.Pos+uint64(wal.PagedHeaderSize+len(second.Payload)) >= c.ctl.CheckpointRedoPos {
+						t.Fatalf("the second frame, at %d, is not below the redo point %d (%v)", second.Pos, c.ctl.CheckpointRedoPos, err)
+					}
+					data[off+wal.PagedHeaderSize+4] ^= 0xFF
+					return data
+				})
+				return walFile, NoPage, nil
+			}},
 		// The fixture is closed, so its log ends with the checkpoint that the control file
 		// names: a cut there is damage, and only bytes behind it can be an unsynced tail.
 		{name: "wal-unsynced-tail", level: LevelChecksum, kind: KindTornTail,

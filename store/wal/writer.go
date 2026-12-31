@@ -725,6 +725,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		return err
 	}
 	log.hint, log.hintBy = opts.DurableHint, opts.DurableHintBy
+	log.fromRedo = true
 	for range log.Frames() {
 	}
 	if err := contextErr(lfs); err != nil {
@@ -746,8 +747,9 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		}
 	}
 	secured := false
+	torn := errors.Is(tailErr, ErrTornFrame)
 	if w.frameVersion == PagedVersion {
-		if secured, err = w.secureEnd(log, opts.Copied, errors.Is(tailErr, ErrTornFrame)); err != nil {
+		if secured, err = w.secureEnd(log, opts.Copied, torn || log.zeroTail); err != nil {
 			return err
 		}
 	}
@@ -793,7 +795,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 	if active < 0 && len(retained) > 0 {
 		active = 0
 	}
-	if errors.Is(tailErr, ErrTornFrame) && w.frameVersion == PagedVersion {
+	if (torn || log.zeroTail) && w.frameVersion == PagedVersion {
 		// The log ends in the segment where the scan stopped. The segments after it hold
 		// zeros at most, and are removed below.
 		active = log.stopSeg - list.start
@@ -826,7 +828,7 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		return nil
 	}
 	act := retained[active]
-	if errors.Is(tailErr, ErrTornFrame) {
+	if torn {
 		// Discard the benign torn tail so new frames are never appended
 		// behind junk every reader stops at. The torn bytes were never part of
 		// an acknowledged commit, so discarding them loses nothing.
@@ -868,17 +870,24 @@ func (w *Writer) attachOnce(lfs LogFS, opts *Options) error {
 		}
 		w.segs = append(w.segs, m)
 	}
-	if active+1 < len(retained) {
-		sf, err := w.fsys.OpenFile(retained[active+1].path, os.O_RDWR|os.O_APPEND)
-		if err != nil {
-			return fmt.Errorf("wal: open spare segment: %w", err)
-		}
-		if _, err := sf.Seek(0, io.SeekEnd); err != nil {
-			_ = sf.Close()
-			return fmt.Errorf("wal: probe spare segment: %w", err)
-		}
-		w.spare, w.spareNo, w.spareFound = sf, retained[active+1].no, true
+	return w.adoptSpare(retained[active+1:])
+}
+
+// adoptSpare opens the first of after, the segments that follow the active one, as the spare. It does
+// nothing when after is empty.
+func (w *Writer) adoptSpare(after []segEntry) error {
+	if len(after) == 0 {
+		return nil
 	}
+	sf, err := w.fsys.OpenFile(after[0].path, w.segmentFlags())
+	if err != nil {
+		return fmt.Errorf("wal: open spare segment: %w", err)
+	}
+	if _, err := sf.Seek(0, io.SeekEnd); err != nil {
+		_ = sf.Close()
+		return fmt.Errorf("wal: probe spare segment: %w", err)
+	}
+	w.spare, w.spareNo, w.spareFound = sf, after[0].no, true
 	return nil
 }
 
@@ -898,7 +907,7 @@ func (w *Writer) openActive(act *segEntry, synced bool) (WALFile, int64, error) 
 			return nil, 0, fmt.Errorf("wal: close segment %d: %w", act.no, err)
 		}
 	}
-	f, err := w.fsys.OpenFile(act.path, os.O_RDWR|os.O_APPEND)
+	f, err := w.fsys.OpenFile(act.path, w.segmentFlags())
 	if err != nil {
 		return nil, 0, fmt.Errorf("wal: open segment %d: %w", act.no, err)
 	}
@@ -1022,13 +1031,22 @@ type eofReader struct{}
 
 func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
 
+// segmentFlags returns the flags that a segment is opened with to append to it. A paged writer writes
+// at the position of the file, over the zeros that it has put there (fill.go).
+func (w *Writer) segmentFlags() int {
+	if w.frameVersion == PagedVersion {
+		return os.O_RDWR
+	}
+	return os.O_RDWR | os.O_APPEND
+}
+
 // createSegment creates segment no durably: exclusive create, header, fsync,
 // directory fsync. A crash part-way leaves a short or invalid trailing
 // segment, which readers ignore and the next open deletes. A failure removes the
 // file; when that fails too, the next call for no replaces it.
 func (w *Writer) createSegment(no uint64) (WALFile, error) {
 	p := SegmentPath(w.path, no)
-	const flags = os.O_RDWR | os.O_CREATE | os.O_EXCL | os.O_APPEND
+	flags := w.segmentFlags() | os.O_CREATE | os.O_EXCL
 	f, err := w.fsys.OpenFile(p, flags)
 	if errors.Is(err, os.ErrExist) {
 		// Left by a creation that failed before (rmp #3994).
@@ -1379,7 +1397,7 @@ var ErrNotPaged = errors.New("wal: v5 records need a writer opened with FrameVer
 
 // DiscardedTail returns the error of the benign torn final frame whose bytes
 // the open of a segmented writer truncated (it wraps [ErrTornFrame]), or nil
-// when the log ended cleanly. A reader opened after the writer finds a clean
+// when the log ended cleanly. Zeros after the last frame of a [PagedVersion] log are a clean end. A reader opened after the writer finds a clean
 // end, so recovery reports the discarded tail through this value. It is set
 // once by the open and safe for concurrent reads.
 func (w *Writer) DiscardedTail() error { return w.discardedTail }

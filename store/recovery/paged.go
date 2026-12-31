@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/logstart"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -38,8 +39,9 @@ import (
 //     block rebuilds its page the same way; any other block faults the page
 //     and applies its ops iff the page LSN is below the record's LSN. Each
 //     op stream is validated whole ([wal.ValidateOps]) before its first op
-//     touches the page, and applied to a private copy that replaces the frame
-//     only once every op succeeded and the header validates;
+//     touches the page, and is applied in the frame; when an op fails all the
+//     same, the Pager fails before the frame is unlatched, so the frame is
+//     never written back (paged_redo.go);
 //     - the CHECKPOINT record whose redo LSN is P0 supplies the active
 //     transaction table, the per-stream txid high-waters and the max commit
 //     timestamp; TX_BEGIN, WRITE (and every transactional record appending an
@@ -289,7 +291,7 @@ func (o *PagedOutcome) IsClean() bool {
 // [pagefile.ErrFormat] when the log has no control file, and ctx's error or an
 // I/O error otherwise. On any error the store must not open: frames redo
 // dirtied must not be written back (the caller closes the cache without a
-// checkpoint).
+// checkpoint). After an error in the redo of a record the Pager has failed, too.
 func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -299,11 +301,12 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		err error
 	)
 	opts := wal.LogOptions{FrameVersion: wal.PagedVersion}
+	logCtx := logstart.AtRedoPoint(ctx) // recovery uses no frame below P0
 	openLog := func() (*wal.Log, error) {
 		if cfg.LogFS != nil {
-			return wal.OpenLogFSCtx(ctx, cfg.LogFS, cfg.WALPath, opts)
+			return wal.OpenLogFSCtx(logCtx, cfg.LogFS, cfg.WALPath, opts)
 		}
-		return wal.OpenLogCtx(ctx, cfg.WALPath, opts)
+		return wal.OpenLogCtx(logCtx, cfg.WALPath, opts)
 	}
 	if log, err = openLog(); err != nil {
 		if isContainerCorruption(err) {

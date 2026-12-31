@@ -303,8 +303,11 @@ type Paged struct {
 	triggerCh chan chan error
 
 	// counters
-	lastRedo     atomic.Int64
-	lastRecEnd   atomic.Int64
+	lastRedo   atomic.Int64
+	lastRecEnd atomic.Int64
+	// settled is the end of the CHECKPOINT record of the last checkpoint, of an earlier process too, when
+	// that is complete and no other was begun after it; else -1. See [Paged.idle].
+	settled      atomic.Int64
 	lastAt       atomic.Int64 // unix nanoseconds of the last completed checkpoint
 	checkpoints  atomic.Uint64
 	failures     atomic.Uint64
@@ -385,6 +388,10 @@ func NewPaged(cfg *PagedConfig) (*Paged, error) {
 	// position the control file held at open, which is the writer's horizon.
 	c.lastRedo.Store(cfg.WAL.FPIHorizon())
 	c.lastRecEnd.Store(-1)
+	c.settled.Store(-1)
+	if ctl := cfg.WAL.Control(); ctl.Flags&wal.ControlPrefixTruncated != 0 {
+		c.settled.Store(int64(ctl.DurableFloor)) //nolint:gosec // G115: log positions are below 2^63
+	}
 	c.lastAt.Store(clk.Now().UnixNano())
 	return c, nil
 }
@@ -467,6 +474,9 @@ func (c *Paged) Stop() {
 // goroutine, honouring ctx (storage format §15.8: after purge and rollback have
 // stopped, before the writers, the evictor and the WAL are closed). It returns
 // the final checkpoint's error. Later calls return [ErrPagedClosed].
+//
+// It runs no checkpoint when that could change nothing: the log ends with the record of the last
+// complete checkpoint, and no page is dirty.
 func (c *Paged) Close(ctx context.Context) error {
 	c.lifeMu.Lock()
 	if c.closed {
@@ -476,7 +486,42 @@ func (c *Paged) Close(ctx context.Context) error {
 	c.closed = true
 	c.lifeMu.Unlock()
 	c.Stop()
-	return c.RunOnce(ctx)
+	if err := c.enter(ctx); err != nil {
+		return err
+	}
+	defer c.leave()
+	if c.idle() {
+		// What the hold of a backup had kept goes now, as after a checkpoint.
+		n, err := c.wlog.ReclaimSegments()
+		if n > 0 {
+			c.reclaimed.Add(uint64(n))
+		}
+		if err != nil {
+			return fmt.Errorf("checkpoint: reclaim segments: %w", err)
+		}
+		return nil
+	}
+	return c.runLocked(ctx, false)
+}
+
+// idle reports whether a checkpoint would find nothing to do. The caller holds runSlot.
+//
+// Every change that recovery needs is in the log before its page is unlatched, and a changed page is
+// marked dirty before its record is appended. So when the log ends where the last checkpoint left it,
+// nothing was logged since, whoever would have done it: a commit, a rollback, purge, or the open. The
+// log from the redo point of that checkpoint stays, and holds what was logged while it ran. A page
+// that is dirty all the same was changed by the redo of those records, or without a record (a stamp
+// hint); it is written once, so that the next open does not redo it again.
+//
+// A store that has failed is not idle: the checkpoint reports the failure.
+func (c *Paged) idle() bool {
+	if c.settled.Load() != c.wlog.InsertPos() || c.pager.Err() != nil || c.wlog.Poisoned() != nil {
+		return false
+	}
+	for range c.frames.DirtyFrames() {
+		return false
+	}
+	return true
 }
 
 // Trigger requests a checkpoint from the trigger loop and waits for its
@@ -536,6 +581,15 @@ func (c *Paged) RunOnce(ctx context.Context) error {
 // run runs one checkpoint in runSlot, for which it waits until ctx ends; paced selects the rate limit
 // ([PagedConfig.RateBytesPerSec]), set only for background checkpoints.
 func (c *Paged) run(ctx context.Context, paced bool) error {
+	if err := c.enter(ctx); err != nil {
+		return err
+	}
+	defer c.leave()
+	return c.runLocked(ctx, paced)
+}
+
+// enter takes runSlot, for which it waits until ctx ends; leave gives it back.
+func (c *Paged) enter(ctx context.Context) error {
 	select {
 	case c.runSlot <- struct{}{}: // free: a ctx that has ended is the checkpoint's concern
 	default:
@@ -548,9 +602,10 @@ func (c *Paged) run(ctx context.Context, paced bool) error {
 			return fmt.Errorf("checkpoint: wait for the running checkpoint: %w", ctx.Err())
 		}
 	}
-	defer func() { <-c.runSlot }()
-	return c.runLocked(ctx, paced)
+	return nil
 }
+
+func (c *Paged) leave() { <-c.runSlot }
 
 // Stats returns the checkpointer's counters.
 func (c *Paged) Stats() PagedStats {
@@ -666,6 +721,7 @@ func (c *Paged) due() bool {
 func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 	defer metrics.Time(metricPaged).Stop()
 	start := c.clk.Now()
+	c.settled.Store(-1) // until this one is complete
 	pages, err := c.checkpoint(ctx, paced)
 	d := c.clk.Since(start)
 	c.lastDuration.Store(uint64(max(d, 0)))
@@ -686,6 +742,7 @@ func (c *Paged) runLocked(ctx context.Context, paced bool) error {
 		return err
 	}
 	c.failing.Store(nil)
+	c.settled.Store(c.lastRecEnd.Load())
 	c.checkpoints.Add(1)
 	c.lastErr.Store(nil)
 	c.lastAt.Store(c.clk.Now().UnixNano())

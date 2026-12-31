@@ -23,6 +23,31 @@ func TestPreallocateFile(t *testing.T) {
 	if _, err := f.WriteString("content"); err != nil {
 		t.Fatal(err)
 	}
+	preallocate4060(t, f, "content")
+}
+
+// TestPreallocateInFilledFile: as before in a file that already has zeros after the place where the space is
+// wanted, as the log has.
+func TestPreallocateInFilledFile(t *testing.T) {
+	env := testfw.Begin(t)
+	f, err := os.Create(filepath.Join(env.TempDir(), "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }() // checked by the reads below
+	content := "content" + string(make([]byte, 64<<10))
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil { // so that the space of the zeros is counted
+		t.Fatal(err)
+	}
+	preallocate4060(t, f, content)
+}
+
+// preallocate4060 allocates space from byte 7 of f on, which holds content.
+func preallocate4060(t *testing.T, f *os.File, content string) {
+	t.Helper()
 	for range 2 {
 		if err := wal.PreallocateFile(f, 7, 1<<20); err != nil {
 			if errors.Is(err, errors.ErrUnsupported) {
@@ -43,7 +68,7 @@ func TestPreallocateFile(t *testing.T) {
 	if n := blocks4060(t, f); n > 1<<20+1<<16 {
 		t.Errorf("the file takes %d bytes of the disk after a refusal", n)
 	}
-	if b, err := os.ReadFile(f.Name()); err != nil || string(b) != "content" {
-		t.Errorf("the file holds %q, %v", b, err)
+	if b, err := os.ReadFile(f.Name()); err != nil || string(b) != content {
+		t.Errorf("the file holds %d bytes, %v, want its %d bytes", len(b), err, len(content))
 	}
 }
