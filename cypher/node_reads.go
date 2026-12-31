@@ -10,28 +10,38 @@ package cypher
 // of the whole-node reads of a statement touched a node it had read already
 // (docs/benchmarks/needless-work-2026-12-30.md).
 //
-// # Where the node lives
+// # Where the nodes live
 //
 // [nodeReads] belongs to one build of a statement ([buildOpts.nodeResolver]) and keeps the
-// property cursor of the node read last, which has its labels too (rmp #4190). Every
+// property cursors of the nodes read last, which have their labels too (rmp #4190). Every
 // expression and every operator of the build asks it, so consecutive operators over one row
 // share the read, and so do the rows of one node that follow each other, as an expansion
-// gives them. It is one node and not a cache: 1,024 nodes made two workloads slower.
+// gives them. It keeps one node for each variable that the plan reads, [maxKeptNodes] at
+// most (rmp #4144): `(p)-[]->(f) WHERE p.age < f.age` reads p once for all its rows. A read
+// of another node takes the place of the one used longest ago. It is no cache by id: only
+// the nodes of the present row are read again, and 1,024 nodes made two workloads slower.
 //
-// # When the kept node answers
+// # Who fills it
+//
+// A read of an expression does, and also the scan or the seek that finds a node: these read
+// the version of the node to check their index entry, and hand it on ([nodeseam.Taker])
+// when an expression of the plan reads the variable ([buildOpts.nodeUses]). A seek finds all
+// its nodes before the first goes out, so they wait in a small buffer ([soughtNodes]).
+//
+// # When a kept node answers
 //
 // For the same id at the same [mvcc.Snapshot], which is compared whole: start, transaction
 // and command. What a snapshot sees never changes, so the answer is the one a new read
-// would give. It is kept only by a statement that reads at a pinned snapshot
+// would give. Nodes are kept only by a statement that reads at a pinned snapshot
 // ([buildOpts.pinnedRead]), never by one that writes. The snapshot is asked of the view for
 // each read, as before, so a revoked or ended reader is found out at the same place, and
 // once a read of the statement has failed nothing is kept.
 //
 // # What is kept
 //
-// A private copy of the labels and the property block, of one version: no page stays
-// pinned, and every value handed out is copied from it. [exec.Project] gives the cursor back
-// when it is closed.
+// Private copies of the labels and the property block, of one version each: no page stays
+// pinned, and every value handed out is copied from them. [exec.Project] and the scan give
+// the cursors back when they are closed.
 
 import (
 	"fmt"
@@ -41,17 +51,25 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 )
 
-// nodeReads is the [expr.NodeResolver] of one build, with the node it read last.
+// maxKeptNodes is the largest number of nodes a build keeps, and someKeptNodes the number for a
+// build whose variables are not known.
+const (
+	maxKeptNodes  = 4
+	someKeptNodes = 2
+)
+
+// nodeReads is the [expr.NodeResolver] of one build, with the nodes it read last.
 //
-// It is safe for concurrent use: idle hands the kept node to one reader at a time, and a
-// reader that finds it taken reads for itself.
+// It is safe for concurrent use: idle hands the kept nodes to one reader at a time, and a
+// reader that finds them taken reads for itself.
 type nodeReads struct {
 	ps   exec.PagedSource
-	idle atomic.Pointer[keptNode] // nil while a reader holds the node, and when nothing is kept
-	own  keptNode                 // what idle points at
+	idle atomic.Pointer[keptNodes] // nil while a reader holds the nodes, and when nothing is kept
+	own  keptNodes                 // what idle points at
 	// scanned are the names whose integers need no test ([buildOpts.scannedNodes]).
 	scanned map[string]struct{}
 }
@@ -66,7 +84,16 @@ func (n *nodeReads) bindsNode(name string) bool {
 	return ok
 }
 
-// keptNode is a node and the cursor on its properties. Its holder owns it.
+// keptNodes are the places of the kept nodes. Their holder owns them.
+type keptNodes struct {
+	at     [maxKeptNodes]keptNode
+	places int          // in use, at least one
+	clock  uint64       // counts the uses
+	labels []uint32     // scratch of TakeScanned
+	sought *soughtNodes // nil until a seek hands a node on
+}
+
+// keptNode is a node and the cursor on its properties.
 type keptNode struct {
 	// pc is the cursor itself and not a pointer to it, which would be one object more for
 	// each statement. open is that it was taken from the kernel and not given back.
@@ -74,16 +101,50 @@ type keptNode struct {
 	open bool
 	snap mvcc.Snapshot
 	id   uint64
+	used uint64 // when, by the clock
 	// held is that the fields describe the node id at snap: exists, and when it does pc
 	// is on its properties.
 	held, exists bool
 }
 
-// newNodeReads returns the node reads of a build over ps, which keep the last node when
-// keep is set.
-func newNodeReads(ps exec.PagedSource, keep bool) *nodeReads {
+// find returns the place that holds node id, or nil.
+func (ks *keptNodes) find(id uint64) *keptNode {
+	for i := range ks.at[:ks.places] {
+		if k := &ks.at[i]; k.held && k.id == id {
+			return k
+		}
+	}
+	return nil
+}
+
+// place returns the place for node id: the one that holds it, else one that holds nothing,
+// else the one used longest ago.
+func (ks *keptNodes) place(id uint64) *keptNode {
+	ks.clock++
+	k := ks.find(id)
+	if k == nil {
+		k = &ks.at[0]
+		for i := range ks.at[:ks.places] {
+			c := &ks.at[i]
+			if !c.held {
+				k = c
+				break
+			}
+			if c.used < k.used {
+				k = c
+			}
+		}
+	}
+	k.used = ks.clock
+	return k
+}
+
+// newNodeReads returns the node reads of a build over ps, which keep the last nodes, one for
+// each place; 0 keeps none.
+func newNodeReads(ps exec.PagedSource, places int) *nodeReads {
 	n := &nodeReads{ps: ps}
-	if keep {
+	if places > 0 {
+		n.own.places = min(places, maxKeptNodes)
 		n.idle.Store(&n.own)
 	}
 	return n
@@ -98,7 +159,7 @@ func nodeReadsOf(bopts *buildOpts, g *lpg.ReadView[string, float64]) *nodeReads 
 	}
 	n, ok := bopts.nodeResolver.(*nodeReads)
 	if !ok {
-		n = newNodeReads(pagedOf(g), bopts.pinnedRead)
+		n = newNodeReads(pagedOf(g), bopts.keptPlaces())
 		n.scanned = bopts.scannedNodes()
 		bopts.nodeResolver = n
 	}
@@ -132,41 +193,50 @@ func (n *nodeReads) HasNodeLabels(id uint64, labels []string) bool {
 	return pagedNodeResolver{ps: n.ps, reads: n}.HasNodeLabels(id, labels)
 }
 
-// ReleaseReads implements [exec.ReadReleaser]: it gives the cursor back. A later read takes
-// another one. A nil receiver does nothing.
+// ReleaseReads implements [exec.ReadReleaser]: it gives the cursors back. A later read takes
+// others. A nil receiver does nothing.
 func (n *nodeReads) ReleaseReads() {
 	if n == nil {
 		return
 	}
-	k := n.idle.Swap(nil)
-	if k == nil {
+	ks := n.idle.Swap(nil)
+	if ks == nil {
 		return // nothing is kept, or a reader holds it
 	}
-	if k.open {
-		k.pc.Close()
+	for i := range ks.at[:ks.places] {
+		if ks.at[i].open {
+			ks.at[i].pc.Close()
+		}
 	}
-	*k = keptNode{}
-	n.idle.Store(k)
+	ks.sought.release()
+	*ks = keptNodes{places: ks.places}
+	n.idle.Store(ks)
 }
 
-// propertyCursor returns a cursor for one read of properties, and the kept node it belongs
-// to or nil. The caller gives both to doneWith.
-func (r pagedRead) propertyCursor() (*kernel.PropertyCursor, *keptNode) {
+// propertyCursor returns a cursor for one read of the properties of node id, and the kept
+// node it belongs to or nil. The caller gives both to doneWith.
+func (r pagedRead) propertyCursor(id uint64) (*kernel.PropertyCursor, *keptNode) {
 	if r.reads != nil {
-		if k := r.reads.idle.Swap(nil); k != nil {
-			if !k.open {
-				k.pc, k.open = *r.ps.PagedKernel().PropertyCursor(), true
-			}
+		if ks := r.reads.idle.Swap(nil); ks != nil {
+			k := ks.place(id)
+			k.take(r.ps)
 			return &k.pc, k
 		}
 	}
 	return r.ps.PagedKernel().PropertyCursor(), nil
 }
 
+// take makes sure that k has a cursor.
+func (k *keptNode) take(ps exec.PagedSource) {
+	if !k.open {
+		k.pc, k.open = *ps.PagedKernel().PropertyCursor(), true
+	}
+}
+
 // doneWith ends the read that propertyCursor began.
 func (r pagedRead) doneWith(pc *kernel.PropertyCursor, k *keptNode) {
 	if k != nil {
-		r.reads.idle.Store(k)
+		r.reads.idle.Store(&r.reads.own)
 		return
 	}
 	pc.Close()
@@ -202,6 +272,10 @@ func (r pagedRead) nodeProperties(pc *kernel.PropertyCursor, k *keptNode, id uin
 		return k.exists, nil
 	}
 	k.drop()
+	if k != nil && r.takeSought(k, id, s) {
+		pc.Rewind()
+		return true, nil
+	}
 	r.countRead(readWholeNode)
 	exists, err = pc.InitNode(r.ctx, s, id)
 	if err != nil {
@@ -217,13 +291,23 @@ func (r pagedRead) keptLabels(id uint64, dst []uint32) (toks []uint32, exists, k
 	if r.reads == nil {
 		return dst, false, false, nil
 	}
-	k := r.reads.idle.Swap(nil)
-	if k == nil {
+	ks := r.reads.idle.Swap(nil)
+	if ks == nil {
 		return dst, false, false, nil
 	}
-	defer r.reads.idle.Store(k)
-	if !r.answers(k, id, r.ps.PagedSnapshot()) {
-		return dst, false, false, nil
+	defer r.reads.idle.Store(ks)
+	s := r.ps.PagedSnapshot()
+	k := ks.find(id)
+	if !r.answers(k, id, s) {
+		if !ks.sought.has(id, s) {
+			return dst, false, false, nil
+		}
+		k = ks.place(id)
+		k.drop()
+		k.take(r.ps)
+		if !r.takeSought(k, id, s) {
+			return dst, false, false, nil
+		}
 	}
 	if k.exists {
 		dst, err = k.pc.Labels(dst)
@@ -238,9 +322,11 @@ func (r pagedRead) keptLabels(id uint64, dst []uint32) (toks []uint32, exists, k
 func (r pagedRead) nodeExists(id uint64) (bool, error) {
 	s := r.ps.PagedSnapshot()
 	if r.reads != nil {
-		if k := r.reads.idle.Swap(nil); k != nil {
-			known, exists := r.answers(k, id, s), k.exists
-			r.reads.idle.Store(k)
+		if ks := r.reads.idle.Swap(nil); ks != nil {
+			k := ks.find(id)
+			known := r.answers(k, id, s)
+			exists := known && k.exists
+			r.reads.idle.Store(ks)
 			if known {
 				return exists, nil
 			}
@@ -273,6 +359,11 @@ const (
 	readWholeNode nodeReadKind = iota
 	// readNodeExistence asks only whether a node exists.
 	readNodeExistence
+	// readNodeHandedOn is a read of a scan or a seek, which checked the node for its index
+	// entry and handed it on.
+	readNodeHandedOn
+	// readNodeLabels reads only the labels of a node at the end of a relationship.
+	readNodeLabels
 )
 
 // nodeReadHook, when set, is told of each node read of this package's row readers. Only
@@ -288,4 +379,5 @@ func (r pagedRead) countRead(kind nodeReadKind) {
 var (
 	_ expr.NodeResolver = (*nodeReads)(nil)
 	_ exec.ReadReleaser = (*nodeReads)(nil)
+	_ nodeseam.Taker    = (*nodeReads)(nil)
 )

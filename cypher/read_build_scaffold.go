@@ -19,10 +19,9 @@ import (
 // # Why this exists
 //
 // The physical tree is rebuilt on every execution of a query, INCLUDING a
-// plan-cache hit, and that is not going to change: the tree binds this
-// execution's MVCC read view, this execution's parameters and this statement's
-// frozen now(), so a tree reused across executions would read at a stale instant
-// whose versions the reclamation horizon has already released. What CAN change is
+// plan-cache hit, unless the statement is one of those whose trees are kept
+// ([readTree]): the tree binds this execution's MVCC read view, this execution's
+// parameters and this statement's frozen now(). What can change for the others is
 // how much the rebuild allocates.
 //
 // The node walker, the label resolver, the build options and the label bitmap
@@ -53,11 +52,10 @@ import (
 // carries a subquery or pattern predicate, precisely so no two workers share
 // these evaluators (rmp #2257).
 //
-// It is deliberately NOT pooled. Everything in it stays reachable from the
-// operator tree for as long as the caller holds the [Result], and a [Result]'s
-// lifetime is the caller's — so returning a scaffold to a pool would hand live
-// state to the next query on any caller that closed twice or read after Close.
-// A wrong plan is worse than a slow one.
+// A scaffold is not pooled by itself: a [Result]'s lifetime is the caller's, and a
+// scaffold that a caller could still reach would hand live state to the next query.
+// Only the one of a kept tree is used again ([readTree]), after the tree has been
+// closed, the Result has let go of it, and everything of the execution is out of it.
 type readBuildScaffold struct {
 	// view is the execution's read view and stmtReg its function registry
 	// (rmp #3570): both live exactly as long as the build objects that point at
@@ -166,6 +164,7 @@ func (sc *readBuildScaffold) evaluators() *readEvaluators {
 	// A pinned read-only statement observes one state throughout, so a pattern
 	// predicate's verdict may be reused across its rows (rmp #3344).
 	ev.patEval.memoVerdicts = sc.bopts.pinnedRead
+	ev.patEval.bound.scanned = sc.bopts.scannedNodes()
 	sc.evals = ev
 	return ev
 }

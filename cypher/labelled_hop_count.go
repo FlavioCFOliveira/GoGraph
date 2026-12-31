@@ -172,7 +172,9 @@ func recogniseLabelledHopPattern(pat *ast.Pattern, where *ast.Where, row expr.Ro
 // the caller must fall back to the inner plan. An unresolvable LABEL is not such
 // a case: a label the registry has never interned is carried by no node, so the
 // answer is a real zero.
-func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], row expr.RowContext, limit int64) (int64, bool) {
+//
+// bound is what the caller knows of the nodes of the row, nil for nothing.
+func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], bound *boundNodes, row expr.RowContext, limit int64) (int64, bool) {
 	if g == nil {
 		return 0, false
 	}
@@ -184,7 +186,7 @@ func (s *labelledHopShape) count(g *lpg.ReadView[string, float64], row expr.RowC
 	// Paged engine (task 3456): one traversal cursor over the anchor's
 	// outgoing relationships of the type, each far node's labels read
 	// through a node cursor, stopping at the cap.
-	id, resolved := pagedValueNodeID(ps, v)
+	id, resolved := anchorNodeID(ps, bound, s.anchorVar, v, row)
 	if !resolved {
 		return 0, false
 	}
@@ -235,7 +237,7 @@ func (e *subqueryEvaluator) countLabelledHop(sub ast.Expression, row expr.RowCon
 	if sh == nil {
 		return 0, false
 	}
-	n, ok := sh.count(e.g, row, limit)
+	n, ok := sh.count(e.g, nil, row, limit)
 	if !ok {
 		return 0, false
 	}
@@ -256,7 +258,7 @@ func (pe *patternEvaluator) matchLabelledHop(pp *ast.PathPattern, row expr.RowCo
 	if sh == nil {
 		return false, false
 	}
-	n, resolved := sh.count(pe.g, row, 1)
+	n, resolved := sh.count(pe.g, &pe.bound, row, 1)
 	if !resolved {
 		return false, false
 	}

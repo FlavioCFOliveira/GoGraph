@@ -85,9 +85,9 @@ func TestBoundSite_FusedItemsScanOncePerItem(t *testing.T) {
 
 // The row-plan tests of the typed node-property bound
 // (TestRowTypedPredicate_NodePropBound_MatchesBoxed and
-// TestRowTypedPredicate_NodePropBoundOncePerOuterNode) were deleted: on the
-// paged engine newRowTypedPredicate declines every view (D645), so only the
-// engine-level reference test below exercises the bound.
+// TestRowTypedPredicate_NodePropBoundOncePerOuterNode) were deleted while the
+// typed row predicate was off on the paged engine; the engine-level reference
+// test below and typed_row_filter_4193_test.go exercise the bound.
 
 // TestFilterNodePropBound_MatchesReference is Q055's pairing and bound through
 // the engine: the bound selects exactly what the same filter selects when

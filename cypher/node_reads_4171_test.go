@@ -29,7 +29,16 @@ import (
 // tests of the package may run at the same time.
 var nodeReadCounts sync.Map
 
-type nodeReadCount struct{ whole, existence atomic.Int64 }
+// nodeReadCount counts the reads of whole nodes, those of a scan or a seek that handed the
+// node on among them (handed), the questions whether a node exists, and the reads of labels
+// alone at the end of a relationship.
+type nodeReadCount struct{ whole, handed, existence, labels atomic.Int64 }
+
+func (c *nodeReadCount) reset() {
+	for _, n := range []*atomic.Int64{&c.whole, &c.handed, &c.existence, &c.labels} {
+		n.Store(0)
+	}
+}
 
 // countNodeReads returns the counter of the node reads of e's store.
 func countNodeReads(t *testing.T, e *Engine) *nodeReadCount {
@@ -40,10 +49,16 @@ func countNodeReads(t *testing.T, e *Engine) *nodeReadCount {
 			return
 		}
 		c, _ := v.(*nodeReadCount)
-		if kind == readWholeNode {
+		switch kind {
+		case readWholeNode:
 			c.whole.Add(1)
-		} else {
+		case readNodeHandedOn:
+			c.whole.Add(1)
+			c.handed.Add(1)
+		case readNodeExistence:
 			c.existence.Add(1)
+		case readNodeLabels:
+			c.labels.Add(1)
 		}
 	}
 	nodeReadHook.CompareAndSwap(nil, &hook)
@@ -150,8 +165,7 @@ func TestStreamedEntityReadOnce_4171(t *testing.T) {
 	seed4171(t, e)
 	c := countNodeReads(t, e)
 	for _, labelsFirst := range []bool{false, true} {
-		c.whole.Store(0)
-		c.existence.Store(0)
+		c.reset()
 		res, err := e.RunStreamed(t.Context(), "MATCH (n:L) RETURN n", nil)
 		if err != nil {
 			t.Fatal(err)
@@ -185,13 +199,9 @@ func TestStreamedEntityReadOnce_4171(t *testing.T) {
 		if err := errors.Join(res.Err(), res.Close()); err != nil || n != nodes4171 {
 			t.Fatalf("%d rows, %v", n, err)
 		}
-		// Labels alone are read without the properties, and not kept.
-		want := n
-		if labelsFirst {
-			want = 2 * n
-		}
-		if c.whole.Load() != want {
-			t.Errorf("%d whole-node reads, want %d", c.whole.Load(), want)
+		// The scan read each node, and handed on its labels and its properties.
+		if c.whole.Load() != n || c.handed.Load() != c.whole.Load() {
+			t.Errorf("%d whole-node reads, %d of them of the scan, want %d", c.whole.Load(), c.handed.Load(), n)
 		}
 		if c.existence.Load() != 0 {
 			t.Errorf("asked %d times whether a scanned node exists", c.existence.Load())
@@ -268,7 +278,7 @@ func TestKeptNodeFollowsSnapshot_4171(t *testing.T) {
 	var id uint64
 	pagedWalkLabel(src, "L", func(n graph.NodeID) bool { id = uint64(n); return false })
 	c := countNodeReads(t, e)
-	reads := newNodeReads(src, true)
+	reads := newNodeReads(src, 1)
 	want := func(when, key, value string) {
 		t.Helper()
 		v, _ := reads.NodeProperty(id, key)
@@ -336,7 +346,7 @@ func TestSharedNodeReads_4171(t *testing.T) {
 		s, _ := pagedNodeResolver{ps: src}.NodeProperty(id, "s")
 		want[id] = answer{a.String(), s.String()}
 	}
-	reads := newNodeReads(src, true)
+	reads := newNodeReads(src, 1)
 	var wg sync.WaitGroup
 	for range 4 {
 		draws := make([]int, 300)
@@ -446,6 +456,8 @@ func TestScannedNodesNeedNoTest_4180(t *testing.T) {
 		"MATCH (n:L), (o:L) WHERE n.a + 0 = o.a + 0 RETURN n.a + o.b AS v":            0,
 		"MATCH (n:L) CALL { WITH n RETURN n.a + 0 AS k } RETURN n.b + k AS v LIMIT 1": 1,
 	} {
+		// Without the node that the scan has handed on: it would answer too.
+		e.disableKeptNodesForTest = want > 0
 		for range 2 {
 			c.existence.Store(0)
 			if rows, err := rows4171(t.Context(), e, q); err != nil || len(rows) == 0 {
@@ -491,7 +503,7 @@ func TestLabelsFollowSnapshot_4190(t *testing.T) {
 	src.snap = snaps[0]
 	pagedWalkLabel(src, "A", func(n graph.NodeID) bool { id = uint64(n); return false })
 	c := countNodeReads(t, e)
-	reads := newNodeReads(src, true)
+	reads := newNodeReads(src, 1)
 	for i, want := range [][]string{{"A"}, {"B"}, append([]string{"B"}, many...)} {
 		src.snap = snaps[i]
 		c.whole.Store(0)

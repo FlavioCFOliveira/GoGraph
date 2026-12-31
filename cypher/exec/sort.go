@@ -120,6 +120,13 @@ type Sort struct {
 	keyBuf  []expr.Value
 	permBuf []int
 
+	// keysOnArrival makes the operator evaluate the keys of a row when the row arrives, not
+	// once all rows are there: the nodes of the row are then still at hand and are not read
+	// again. The plan sets it only for a statement that reads at one snapshot, whose keys have
+	// the same values at both times; one that writes evaluates them after its writes.
+	keysOnArrival bool
+	arrivedBytes  int64 // charged for keyBuf then
+
 	maxRows int
 	emitIdx int
 	sorted  bool
@@ -212,6 +219,8 @@ func (op *Sort) collectAndSort() error {
 		hint, hinted = h.rowCountHint()
 	}
 
+	early := op.keysOnArrival && !sortseam.KeyDecorationDisabled()
+	op.keyBuf, op.arrivedBytes = op.keyBuf[:0], 0
 	var row Row
 	iter := 0
 	for {
@@ -240,6 +249,9 @@ func (op *Sort) collectAndSort() error {
 			// Presize once, on the first row, so the byte bound can use that
 			// row's estimate (rmp #2733).
 			op.presize(hint)
+			if early {
+				op.keyBuf = slices.Grow(op.keyBuf, cap(op.rows)*len(op.keys))
+			}
 		}
 
 		// The copy is REQUIRED and cannot be elided (rmp #2702): op.rows is
@@ -254,6 +266,13 @@ func (op *Sort) collectAndSort() error {
 		cp := make(Row, len(row))
 		copy(cp, row)
 		op.rows = append(op.rows, cp)
+		if early {
+			if err := op.keysOf(cp); err != nil {
+				clear(op.keyBuf)
+				op.keyBuf = op.keyBuf[:0]
+				return err
+			}
+		}
 	}
 
 	// The control is read ONCE per blocking phase, never per row.
@@ -273,6 +292,22 @@ func (op *Sort) collectAndSort() error {
 		return nil
 	}
 	return op.sortDecorated()
+}
+
+// keysOf evaluates the keys of row, the last of op.rows, into keyBuf, and charges them.
+func (op *Sort) keysOf(row Row) error {
+	at, k := len(op.keyBuf), len(op.keys)
+	op.keyBuf = slices.Grow(op.keyBuf, k)[:at+k]
+	block := op.keyBuf[at:]
+	if err := decorateRow(op.ctx, op.keys, row, len(op.rows)-1, block); err != nil {
+		return err
+	}
+	n := op.budget.keyBytes(op.keys, block)
+	if n == 0 {
+		return nil
+	}
+	op.arrivedBytes += n
+	return op.budget.mem.Grow(n)
 }
 
 // presize reserves op.rows for the child's row-count hint (rmp #2733). Without
@@ -366,14 +401,18 @@ func (op *Sort) presize(hint int) {
 // and the resulting order arbitrary.
 func (op *Sort) sortDecorated() error {
 	n := len(op.rows)
+	k := len(op.keys)
+	arrived := n > 0 && len(op.keyBuf) == n*k // [Sort.keysOnArrival]
 	if n < 2 {
 		// Nothing to order, but the keys of a row are evaluated all the same.
-		if n == 0 {
+		if n == 0 || arrived {
+			clear(op.keyBuf)
+			op.keyBuf = op.keyBuf[:0]
+			op.budget.mem.Shrink(op.arrivedBytes)
 			return nil
 		}
 		return checkSortKeys(op.ctx, op.keys, op.rows[0], 0)
 	}
-	k := len(op.keys)
 
 	// DECORATE — one evaluation per row per key.
 	kv := op.keyBuf
@@ -383,10 +422,13 @@ func (op *Sort) sortDecorated() error {
 		kv = kv[:n*k]
 	}
 	op.keyBuf = kv[:0]
-	keyBytes, err := decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget)
-	if err != nil {
-		clear(kv)
-		return err
+	keyBytes := op.arrivedBytes
+	if !arrived {
+		var err error
+		if keyBytes, err = decorateRows(op.ctx, op.keys, op.rows, kv, &op.budget); err != nil {
+			clear(kv)
+			return err
+		}
 	}
 
 	// SORT — an index permutation, comparator reading only decorated values.

@@ -189,6 +189,7 @@ func tryBuildIndexSeekSetFromSelection(
 		}
 		guard.admit = admit
 		if op, ok := buildSeekSetOperator(bopts.context(), idxMgr, label, propKey, keys, budget, &guard); ok {
+			bopts.handNodes(op, nodeVar, g)
 			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true

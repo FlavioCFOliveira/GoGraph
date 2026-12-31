@@ -189,9 +189,10 @@ func (n *rowNodes) hold(_ expr.Value, bytes int64) error {
 type streamedNodes struct {
 	expr.NodeBuilder
 	mem   listMemory
-	given int64 // size as data of the rows before
-	size  int64 // of the nodes built for this row
-	max   int64 // 0: no cap
+	given int64         // size as data of the rows before
+	size  int64         // of the nodes built for this row
+	max   int64         // 0: no cap
+	ahead *streamChunks // the rows read ahead, whose memory the nodes may need; nil for none
 }
 
 func (n *streamedNodes) hold(node expr.Value, bytes int64) error {
@@ -199,6 +200,12 @@ func (n *streamedNodes) hold(node expr.Value, bytes int64) error {
 		if n.size += streamedNodeSize(&nv); n.max > 0 && n.given+n.size > n.max {
 			return ErrResultBytesExceeded
 		}
+	}
+	if n.ahead != nil && n.ahead.mem.local.Used() > 0 {
+		if n.mem.tryGrow(bytes) {
+			return nil
+		}
+		n.ahead.giveBack() // the row in hand comes before the rows after it
 	}
 	return n.mem.grow(bytes)
 }
@@ -211,13 +218,13 @@ func (r *Result) resolveRowNodes() error {
 		n.mem.reset() // the row before is gone
 		n.given, n.size = r.streamBytes, 0
 	}
-	row := r.rs.Row()
+	row := r.curRow()
 	for i, v := range row {
 		if !holdsLazy(v) {
 			continue
 		}
 		if n == nil {
-			n = &streamedNodes{mem: listMemory{ctx: r.life.ctx, open: r.life.open}, given: r.streamBytes, max: r.maxBytes}
+			n = &streamedNodes{mem: listMemory{ctx: r.life.ctx, open: r.life.open}, given: r.streamBytes, max: r.maxBytes, ahead: r.chunks}
 			n.Hold = n.hold
 			r.life.nodes = n
 		}

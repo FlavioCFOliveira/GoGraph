@@ -160,7 +160,9 @@ func tryBuildIndexNestedLoopJoin(
 	// The paged engine (task 3455) seeks the paged index on (innerLabel, propKey)
 	// under openCypher numeric equality, every candidate rechecked (D9a).
 	if ps := pagedOf(lw.g); ps != nil {
-		pointIdx = exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil).NumericPoint()
+		idx := exec.NewPagedNodeIndex(ps, innerLabel, propKey, nil)
+		bopts.handNodes(idx, innerVar, lw.g)
+		pointIdx = idx.NumericPoint()
 	}
 
 	// ── The cost gate ──

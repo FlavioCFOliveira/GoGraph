@@ -306,5 +306,13 @@ func (rs *ResultSet) Close() error {
 		return nil
 	}
 	rs.closed = true
-	return rs.plan.Close()
+	// A caller may hold a closed ResultSet for long, and its last row; the plan may run again
+	// for another. So this one forgets the plan, and the plan forgets the row.
+	plan := rs.plan
+	rs.plan, rs.drive, rs.ctx = nil, nil, nil
+	err := plan.Close()
+	if p, ok := plan.(interface{ giveRow() }); ok {
+		p.giveRow()
+	}
+	return err
 }

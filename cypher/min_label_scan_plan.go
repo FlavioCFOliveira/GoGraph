@@ -252,6 +252,7 @@ func buildMinLabelScanIfEnabled(
 	var scanOp exec.Operator
 	if ps := pagedOf(lw.g); ps != nil {
 		scanOp = exec.NewPagedLabelScan(ps, []string{chosen}) // task 3451
+		bopts.handNodes(scanOp, nodeVar, lw.g)
 	} else {
 		scanOp = exec.NewNodeByLabelScan(chosen, &execLabelAdapter{labelSrc: labelSrc})
 	}

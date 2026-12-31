@@ -333,7 +333,9 @@ func buildLabelIntersectionIfEnabled(
 	// snapshot.
 	ps := pagedOfLabelSrc(labelSrc)
 	labelIntersectBuildCount.Add(1)
-	return exec.NewPagedLabelScan(ps, ordered), true, nil
+	scan := exec.NewPagedLabelScan(ps, ordered)
+	bopts.handNodes(scan, nodeVar, viewOfLabelSrc(labelSrc))
+	return scan, true, nil
 }
 
 // parallelIntersectionSource extends the intersection to the MORSEL-PARALLEL

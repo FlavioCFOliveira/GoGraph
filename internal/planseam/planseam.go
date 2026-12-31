@@ -30,8 +30,8 @@
 // a reader that needs the delta to be attributable to its own query must not run
 // concurrently with another query that could bump the same counter.
 //
-// Nothing in the module's normal operation reads them; the planner's behaviour
-// does not depend on their value.
+// Nothing in the module's normal operation reads the counters; the planner's behaviour
+// does not depend on their value. The one switch, [CheckKeptTrees], is off unless a test sets it.
 package planseam
 
 import "sync/atomic"
@@ -45,3 +45,12 @@ import "sync/atomic"
 // that attributes a cost to ParallelScanProject and never checks this counter is
 // measuring an operator it has not shown is running.
 var ParallelScanProjectBuilds atomic.Uint64
+
+// CheckKeptTrees makes every engine that is made afterwards check itself: each execution
+// that a kept operator tree can serve first runs such a tree with other parameters, then the
+// same tree with its own, and compares the rows with those of a new build at the same snapshot
+// (cypher/read_tree_check.go). A difference fails the statement. Only tests set it.
+var CheckKeptTrees atomic.Bool
+
+// KeptTreeChecks counts those comparisons, so that a test can prove that it made some.
+var KeptTreeChecks atomic.Uint64

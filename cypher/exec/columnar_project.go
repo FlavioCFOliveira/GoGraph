@@ -302,7 +302,7 @@ func (op *ColumnarProject) fillChunkFromChunk(dst *Chunk, maxRows int) (int, err
 	}
 	if op.scratchPos == op.scratchLen {
 		if op.scratch == nil {
-			op.scratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
+			op.scratch = op.chunkChild.NewOutputChunk(scratchCapacity(maxRows))
 		}
 		op.scratch.Reset()
 		op.scratchPos = 0

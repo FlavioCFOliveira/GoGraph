@@ -202,7 +202,7 @@ func buildRangeSeekIfEnabled(
 	g *lpg.ReadView[string, float64],
 	params map[string]expr.Value,
 ) (exec.Operator, bool) {
-	if bopts == nil || !bopts.rangeSeekEnabled {
+	if bopts == nil || !bopts.rangeSeekEnabled || bopts.seekDeclined != nil && bopts.seekDeclined == sel {
 		return nil, false
 	}
 	// No registered index covers this Selection at the current catalog epoch, so
@@ -216,6 +216,7 @@ func buildRangeSeekIfEnabled(
 		return nil, false
 	}
 	nodeVar, _, _ := scanLeafNodeVar(sel.Child) // a label scan, or there is no range seek
+	bopts.handNodes(op, nodeVar, g)
 	bopts.bindLeaf(sel, schema, nodeVar)
 	return op, true
 }
@@ -572,7 +573,7 @@ func collectStringRange(e ast.Expression, nodeVar string, params map[string]expr
 	return true
 }
 
-// narrow keeps the tighter of the bounds of acc and c, two ranges on one property.
+// narrow keeps the tighter of the bounds of p and c, two ranges on one property.
 func (acc *stringRangePred) narrow(c stringRangePred) {
 	if c.lo != nil && (acc.lo == nil || tighterStringLo(c.lo, acc.lo)) {
 		acc.lo = c.lo
@@ -863,6 +864,29 @@ func stringOperand(e ast.Expression, params map[string]expr.Value) (expr.StringV
 // Numeric range seek (#1652) — unified float64 companion
 // ─────────────────────────────────────────────────────────────────────────────
 
+// pagedNumericSeekWins is the cost gate of a numeric range seek on the paged engine (task
+// 3456): the in-range count is the paged index's over the exact numeric bounds, at the
+// reader's snapshot. A kept tree asks it again for the values of each execution
+// ([treePlan.seekFor]).
+func pagedNumericSeekWins(ctx context.Context, g *lpg.ReadView[string, float64], ps exec.PagedSource, label string, pred *numericRangePred) bool {
+	countFn := pagedRangeCountFn(ctx, ps, label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
+	return rangeCountWinsFn(ctx, g, label, countFn)
+}
+
+// seekBounds returns the bounds of the seek for p. The operator returns the inclusive
+// [lo, hi] superset; the residual Selection Filter enforces the exact open/closed predicate
+// (#F-EXEC1). An unbounded side stays nil (the adapter widens it to ∓∞). Include is set for
+// documentation only — the operator no longer enforces it.
+func (p *numericRangePred) seekBounds() (lo, hi exec.RangeBound) {
+	if p.lo != nil {
+		lo = exec.RangeBound{Value: p.lo.exact, Include: true}
+	}
+	if p.hi != nil {
+		hi = exec.RangeBound{Value: p.hi.exact, Include: true}
+	}
+	return lo, hi
+}
+
 // tryNumericRangeSeek builds a NodeByIndexRangeScan over the UNIFIED numeric
 // btree companion when the Selection predicate is a single-property numeric
 // range (n.age > 30, with integer OR float literals, or numeric PARAMETER
@@ -913,28 +937,14 @@ func tryNumericRangeSeek(
 	}
 
 	if ps := pagedOf(g); ps != nil {
-		// Paged engine (task 3456): the in-range count is the paged index's over
-		// the exact numeric bounds, at the reader's snapshot.
-		countFn := pagedRangeCountFn(ctx, ps, lblScan.Label, pred.propKey, pagedNumericBound(pred.lo), pagedNumericBound(pred.hi))
-		if hint == nil && !rangeCountWinsFn(ctx, g, lblScan.Label, countFn) {
+		if hint == nil && !pagedNumericSeekWins(ctx, g, ps, lblScan.Label, &pred) {
 			return nil, false
 		}
 	} else if lo, hi := rangeBoundFloats(pred); hint == nil && !rangeCountWins(ctx, g, lblScan.Label, sub.RangeCount, lo, hi) {
 		return nil, false
 	}
 
-	// The operator returns the inclusive [lo, hi] superset; the residual
-	// Selection Filter enforces the exact open/closed predicate (#F-EXEC1). An
-	// unbounded side stays nil (the adapter widens it to ∓∞). Include is set for
-	// documentation only — the operator no longer enforces it.
-	loB := exec.RangeBound{}
-	hiB := exec.RangeBound{}
-	if pred.lo != nil {
-		loB = exec.RangeBound{Value: pred.lo.exact, Include: true}
-	}
-	if pred.hi != nil {
-		hiB = exec.RangeBound{Value: pred.hi.exact, Include: true}
-	}
+	loB, hiB := pred.seekBounds()
 	// See the string path: the label must still restrict the result (rmp #2423).
 	// On the paged engine (task 3455) the paged index's recheck guarantees it.
 	var op *exec.NodeByIndexRangeScan
@@ -1048,15 +1058,15 @@ func collectNumericRange(e ast.Expression, nodeVar string, params map[string]exp
 	return true
 }
 
-// narrow keeps the tighter of the bounds of acc and c, two ranges on one property.
-func (acc *numericRangePred) narrow(c numericRangePred) {
-	if c.lo != nil && (acc.lo == nil || c.lo.value > acc.lo.value ||
-		(c.lo.value == acc.lo.value && !c.lo.include && acc.lo.include)) {
-		acc.lo = c.lo
+// narrow keeps the tighter of the bounds of p and c, two ranges on one property.
+func (p *numericRangePred) narrow(c numericRangePred) {
+	if c.lo != nil && (p.lo == nil || c.lo.value > p.lo.value ||
+		(c.lo.value == p.lo.value && !c.lo.include && p.lo.include)) {
+		p.lo = c.lo
 	}
-	if c.hi != nil && (acc.hi == nil || c.hi.value < acc.hi.value ||
-		(c.hi.value == acc.hi.value && !c.hi.include && acc.hi.include)) {
-		acc.hi = c.hi
+	if c.hi != nil && (p.hi == nil || c.hi.value < p.hi.value ||
+		(c.hi.value == p.hi.value && !c.hi.include && p.hi.include)) {
+		p.hi = c.hi
 	}
 }
 

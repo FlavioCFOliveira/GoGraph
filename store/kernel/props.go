@@ -53,6 +53,10 @@ type propertyCursor struct {
 	chain     []byte
 	hasLabels bool
 	chainRead bool
+	// copied are the labels in the place of labels, when the cursor took the version from
+	// another reader (adopt) and isCopy is set.
+	copied []uint32
+	isCopy bool
 
 	ready      bool // a block is loaded
 	positioned bool // ent is an entry of the block
@@ -66,7 +70,7 @@ func (c *propertyCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	}
 	c.ctx, c.snap, c.err = ctx, s, nil
 	c.ready, c.positioned = false, false
-	c.labels, c.hasLabels, c.chainRead = record.NodeLabels{}, false, false
+	c.labels, c.hasLabels, c.chainRead, c.isCopy = record.NodeLabels{}, false, false, false
 	c.ent = record.PropEntry{}
 	c.it = record.NewPropIter(nil)
 }
@@ -175,6 +179,9 @@ func (c *propertyCursor) Labels(dst []uint32) ([]uint32, error) {
 	if !c.hasLabels {
 		return dst, ErrNoPosition
 	}
+	if c.isCopy {
+		return append(dst, c.copied...), nil
+	}
 	ref, chained := c.labels.Chain()
 	if !chained {
 		return c.labels.Append(dst), nil
@@ -194,6 +201,19 @@ func (c *propertyCursor) Labels(dst []uint32) ([]uint32, error) {
 		dst = append(dst, binary.LittleEndian.Uint32(c.chain[i:]))
 	}
 	return dst, nil
+}
+
+// adopt is InitNode without a read: another cursor has just read the version of node id that s
+// sees, and labels and props, its property block, are what it found. The cursor copies both.
+func (c *propertyCursor) adopt(ctx context.Context, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error {
+	c.inv.live("PropertyCursor.InitNode")
+	if err := c.restart(ctx, s); err != nil {
+		return err
+	}
+	c.keep(props, false)
+	c.load(id)
+	c.copied, c.isCopy, c.hasLabels = append(c.copied[:0], labels...), true, true
+	return nil
 }
 
 // InitRel positions the cursor on the properties of relationship id as

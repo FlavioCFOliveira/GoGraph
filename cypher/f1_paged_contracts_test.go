@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
@@ -260,8 +261,8 @@ func TestF1PagedScansUseTheNeo4jOperatorNames(t *testing.T) {
 }
 
 // TestF1RowNodeIDRefusesAViewWithoutASnapshot: FINDING 5785. A view of a paged
-// graph taken without a snapshot has no paged seam; the typed row predicate's
-// node binding then leaves the row undecided instead of dereferencing it.
+// graph taken without a snapshot has no paged seam, so no typed row predicate is
+// built over it and the boxed one decides every row.
 func TestF1RowNodeIDRefusesAViewWithoutASnapshot(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
@@ -273,10 +274,12 @@ func TestF1RowNodeIDRefusesAViewWithoutASnapshot(t *testing.T) {
 	if pagedOf(view) != nil {
 		t.Fatal("a view without a snapshot has a paged seam: the case this guards no longer exists")
 	}
-	bp := &rowBindPlan{g: view}
-	id, ok := rowNodeID(exec.Row{expr.IntegerValue(1)}, &boundVar{name: "n", col: 0}, bp)
-	if ok {
-		t.Fatalf("rowNodeID = (%d, true) on a view without a snapshot, want undecided", id)
+	pred := &ast.BinaryOp{
+		Operator: "=", Left: &ast.Property{Receiver: &ast.Variable{Name: "n"}, Key: "x"}, Right: &ast.IntLiteral{Value: 1},
+	}
+	rs := newRowSchema(map[string]int{"n": 0})
+	if _, ok := newRowTypedPredicate(pred, newRowBindPlan(rs, &buildOpts{}, view, nil), nil, nil); ok {
+		t.Fatal("a typed row predicate was built over a view without a snapshot")
 	}
 }
 

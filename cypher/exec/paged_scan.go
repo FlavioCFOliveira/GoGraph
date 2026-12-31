@@ -51,6 +51,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -70,8 +71,11 @@ type PagedNodeScan struct {
 	src    PagedSource
 	labels []string // nil: every node; one: a label scan; more: a conjunction
 	keep   []string // properties handed on with the rows ([KeepNodeProperties])
-	from   uint64
-	to     uint64
+	// taker takes the version of each node of [PagedNodeScan.Next], which the scan has just
+	// read, so that the expressions over the row need not read the node again; nil for none.
+	taker nodeseam.Taker
+	from  uint64
+	to    uint64
 
 	ctx  context.Context //nolint:containedctx // stored for the per-Next ctx check
 	snap mvcc.Snapshot
@@ -212,14 +216,34 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 	if err := op.ctx.Err(); err != nil {
 		return false, err
 	}
+	if op.taker != nil && op.lc != nil {
+		op.lc.ReadWhole()
+	}
 	id, ok, err := op.advance()
 	if !ok || err != nil {
 		return false, err
+	}
+	if op.taker != nil {
+		op.handOn(id)
 	}
 	op.buf[0] = op.box.box(int64(id))
 	*out = op.buf[:]
 	op.rows++
 	return true, nil
+}
+
+// handOn gives the version of node id, the current one, to the taker.
+func (op *PagedNodeScan) handOn(id uint64) {
+	var v nodeseam.Version
+	var ok bool
+	if op.labels == nil {
+		v, ok = nodeseam.NodeVersion(op.nc)
+	} else {
+		v, ok = nodeseam.ScanVersion(op.lc)
+	}
+	if ok {
+		op.taker.TakeScanned(id, op.snap, v)
+	}
 }
 
 // NewOutputChunk returns a [Chunk] with one static integer column for the node
@@ -298,6 +322,9 @@ func (op *PagedNodeScan) storageAccesses() int64 { return int64(op.rows) }
 // initialised again afterwards; it then takes fresh cursors.
 func (op *PagedNodeScan) Close() error {
 	op.release()
+	if op.taker != nil {
+		op.taker.ReleaseReads()
+	}
 	return nil
 }
 

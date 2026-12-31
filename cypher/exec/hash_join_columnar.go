@@ -114,9 +114,11 @@ type ColumnarHashJoin struct {
 	probeCols int
 
 	probeLen    int // rows in the current probe batch
-	probeRowCur int // next unread row index within probeScratch
-	probeCurRow int // active probe row (its bucket is being scanned)
-	bucketIdx   int // next index into bucket to test
+	probeAhead  readAhead
+	probeErr    error // that ended the fill of the batch; it follows the rows before it
+	probeRowCur int   // next unread row index within probeScratch
+	probeCurRow int   // active probe row (its bucket is being scanned)
+	bucketIdx   int   // next index into bucket to test
 
 	// emitted is the CUMULATIVE row count across FillChunk calls, and it drives
 	// the periodic cancellation check (rmp #2261).
@@ -281,6 +283,7 @@ func (op *ColumnarHashJoin) Init(ctx context.Context) error {
 	op.built = false
 	op.activeProbe = false
 	op.probeScanEOS = false
+	op.probeAhead, op.probeErr = readAhead{}, nil
 	op.probeLen = 0
 	op.probeRowCur = 0
 	op.probeCurRow = 0
@@ -417,6 +420,7 @@ func (op *ColumnarHashJoin) FillChunk(dst *Chunk, maxRows int) (int, error) {
 			return 0, err
 		}
 	}
+	op.probeAhead.want = maxRows
 	n := 0
 	for n < maxRows {
 		if op.emitted&4095 == 0 && op.emitted > 0 {
@@ -498,17 +502,20 @@ func (op *ColumnarHashJoin) pullProbeRow() (row int, has bool, err error) {
 			op.probeRowCur++
 			return r, true, nil
 		}
+		if op.probeErr != nil {
+			return 0, false, op.probeErr
+		}
 		if op.probeScanEOS {
 			return 0, false, nil
 		}
 		op.probeScratch.Reset()
-		n, ferr := op.probe.FillChunk(op.probeScratch, op.probeScratch.Cap())
+		n, ferr := op.probe.FillChunk(op.probeScratch, op.probeAhead.next(op.probeScratch.Cap()))
 		if ferr != nil {
-			return 0, false, ferr
+			op.probeScratch.truncate(n)
 		}
-		op.probeLen = n
+		op.probeLen, op.probeErr = n, ferr
 		op.probeRowCur = 0
-		if n == 0 {
+		if n == 0 && ferr == nil {
 			op.probeScanEOS = true
 			return 0, false, nil
 		}

@@ -513,6 +513,9 @@ type buildOpts struct {
 	// consumes the triplets appended during the child build to associate
 	// IR chain elements with row slots.
 	expandTripletSeq []pathChainStep
+	// labelMemos are the label tests of the build ([newNodeLabelMemo]), one for each set of
+	// labels. forWorker clears it.
+	labelMemos []*nodeLabelMemo
 	// relCols is what [buildOpts.relColumns] returned last.
 	relCols []int
 	// maxCollectItems carries the Engine's per-group element budget for
@@ -757,11 +760,21 @@ type buildOpts struct {
 	// [Engine.disableLazyNodeListsForTest], so a differential test can obtain
 	// the whole-node answer for the same statement.
 	lazyNodeListsDisabled bool
+	// keptNodesDisabled makes every expression read its nodes itself, without the nodes that
+	// a scan, a seek or another expression has read (node_reads.go). It is set only from
+	// [Engine.disableKeptNodesForTest].
+	keptNodesDisabled bool
 	// boundExprDisabled makes every row plan evaluate its expression by name
 	// lookup, as before rmp #3348 ([rowBindPlan.boundExpr]). It is set only from
 	// [Engine.disableBoundExprForTest], so a differential test can obtain the
 	// name-lookup answer for the same statement.
 	boundExprDisabled bool
+	// tree is the kept tree that the build makes, nil for every other build (read_tree.go).
+	// What it must set again for each execution registers there. forWorker clears it.
+	tree *readTree
+	// seekDeclined is the selection whose numeric seek the cost gate has declined already for
+	// the values and the snapshot of this build ([Engine.treeFor]), nil for none.
+	seekDeclined *ir.Selection
 }
 
 // relColumnUnread reports whether nothing reads exp's relationship column, so
@@ -1502,6 +1515,8 @@ type Engine struct {
 	// it bounds memory across all connections of a Bolt server sharing this
 	// engine. nil when the ceiling is unlimited (the resolved limit is <= 0).
 	globalMem *globalMemBudget
+	// results detects the small materialised Results that nobody closed.
+	results resultGroups
 
 	// memPool is the statement memory pool (EngineOptions.MemoryBudget, rmp
 	// #3378), or the shared pool of the graph's memory budget when the graph
@@ -1641,6 +1656,10 @@ type Engine struct {
 	// read (rmp #3339). Written only by the in-package differential tests,
 	// before the engine is shared.
 	disableLazyNodeListsForTest bool
+
+	// disableKeptNodesForTest makes a read statement keep no node it has read, so a
+	// differential test can obtain the answer of the store for the same statement.
+	disableKeptNodesForTest bool
 	// disableBoundExprForTest makes every row plan read its variables by name
 	// (rmp #3348). Written only by the in-package differential tests, before
 	// the engine is shared.
@@ -1671,6 +1690,11 @@ type Engine struct {
 	// What it buys is a differential. With it set the query must return exactly what
 	// the columnar chain returns, because declining is supposed to fall back to the
 	// byte-identical serial build. Before #2665 it returned nothing at all.
+	disableTreesForTest bool // builds every statement again; written only by in-package tests, before the engine is shared
+	// checkTrees makes each execution that a kept tree can serve compare it with a new build
+	// first ([planseam.CheckKeptTrees], read when the engine is made).
+	checkTrees bool
+
 	forceColumnarChainDeclineForTest bool // written only by the in-package differential test; see profile_plan_parity_test.go
 
 	// rangeSeekEnabled gates the range-predicate btree index seek (#1505). True
@@ -2020,6 +2044,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		adjacencyCountRewritesEnabled: !opts.DisableAdjacencyCountRewrites,
 		parallelScanThreshold:         resolveParallelScanThreshold(opts.ParallelScanThreshold),
 		parallelGov:                   &exec.ParallelGovernor{},
+		checkTrees:                    planseam.CheckKeptTrees.Load(),
 	}
 	// On a store-backed graph the lpg skeleton holds nothing: the name
 	// procedures read the paged store instead (task 3458, same in-use
@@ -2564,7 +2589,6 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	if entry.planMode != parser.PlanModeNone {
 		return e.runPlanPrefixed(ctx, entry, params, at)
 	}
-	plan := entry.plan
 
 	// ── 1a-2. Reject a write/DDL query up front, with a clear, actionable
 	// error. Run opens no storage transaction to record into
@@ -2623,7 +2647,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// delegated unchanged. Using a per-query registry avoids touching the
 	// process-global statementNow in funcs, so concurrent Engine.Run calls
 	// never race on it.
-	queryReg := newNowAwareRegistry(e.reg, time.Now())
+	now := time.Now() // the registry over it is made with the operators ([Engine.readPhysical])
 	// ── 1c. Open the read view (rmp #2289, MVCC P4b) ─────────────────────────
 	// One start timestamp for the whole query, registered with the reclamation
 	// horizon so no version this read can still reach is freed while it runs.
@@ -2681,7 +2705,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 		return nil, err
 	}
 	if streamed && at == nil && e.acquireDeferred() {
-		return e.runReadStreamed(ctx, entry, plan, params, queryReg, memSt)
+		return e.runReadStreamed(ctx, entry, params, now, memSt)
 	}
 	defer endStmtMemory(entry, memSt)
 	// The snapshot is held by the statement's lifecycle ([stmtLife]), which
@@ -2694,7 +2718,6 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 		life.own(e.g.BeginReadRevocable())
 	}
 	defer life.release()
-	snap := life.snap
 	// NO SWEEP HERE (rmp #2308). This used to call lpg.Graph.ReclaimIdle, which
 	// swept the version chains inline on the query's own goroutine — once per
 	// query, but still on the read path, and still O(objects carrying history).
@@ -2704,7 +2727,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 	// throttle, same convergence, none of it on the query.
 	func() {
 		var hintNotes []Notification
-		op, cols, err := e.buildReadPhysicalNotes(ctx, entry, plan, params, queryReg, nil, snap, nil, &hintNotes, nil, false, &life)
+		op, cols, err := e.readPhysical(ctx, entry, params, now, &hintNotes, false, &life, memSt)
 		if err != nil {
 			buildErr = err
 			return
@@ -2712,6 +2735,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 		r = e.runMaterialised(life.ctx, op, cols, e.maxResultRows, e.maxResultBytes, memSt, nil)
 		r.notifications = withHintNotes(entry.notifications, hintNotes)
 		learnResultSize(entry, r)
+		r.endRun()
 	}()
 	if buildErr != nil {
 		return nil, fmt.Errorf("cypher: build plan: %w", buildErr)
@@ -2722,6 +2746,10 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 		_ = r.Close() // releases the engine-wide memory charge; the rows are discarded
 		cmetrics.IncCounter("cypher.snapshotTooOld", 1)
 		return nil, fmt.Errorf("cypher: %w", serr)
+	}
+	if life.tree != nil {
+		r.late.ctx = nil // the tree's; the memory behind it is closed
+		life.endTree(r.treeErr == nil && r.err() == nil)
 	}
 	return r, nil
 }
@@ -2811,13 +2839,22 @@ func (e *Engine) buildReadPhysicalNotes(
 	// EVERY read this build binds goes through rv, so the whole query observes
 	// ONE instant (rmp #2289). A nil snapshot yields a view of the current
 	// value, which is what the rendering paths pass and what a writer needs.
-	var sc readBuildScaffold // see below
-	sc.view = *e.g.ReadAt(snap)
+	var sc *readBuildScaffold // see below
+	if life != nil && life.tree != nil {
+		sc = &life.tree.sc // bound to the execution already ([readTree.bind])
+	} else {
+		sc = new(readBuildScaffold)
+		sc.view = *e.g.ReadAt(snap)
+	}
 	if inTx != nil && !inTx.outerPhase && inTx.first != nil {
 		sc.view = *e.g.ReadAtBackendView(snap, &afterBatchesSource{PagedSource: pagedOf(&sc.view), first: inTx.first})
 	}
 	rv := &sc.view
-	if life != nil {
+	switch {
+	case life == nil:
+	case life.tree != nil:
+		ctx = life.ctx
+	default:
 		life.pv = pagedOf(rv)
 		ctx = endAtReadFailure(ctx, life.pv, &sc.readCtx)
 		life.ctx = ctx
@@ -2832,7 +2869,10 @@ func (e *Engine) buildReadPhysicalNotes(
 	// built on first use, so a statement that holds neither does not pay for them
 	// (rmp #3100). See [readBuildScaffold] for why that is safe and why it is not
 	// pooled.
-	walker, labelSrc, bopts := (&sc).init(ctx, e, rv, queryReg)
+	walker, labelSrc, bopts := sc.init(ctx, e, rv, queryReg)
+	if life != nil {
+		bopts.tree, bopts.seekDeclined = life.tree, life.declined
+	}
 	// Hand the evaluators this query's parameters, so an inner plan is compiled
 	// in a scope that can resolve them and an inline property map can match a
 	// hoisted string literal (rmp #2507). The evaluators themselves are built on
@@ -2980,6 +3020,7 @@ func (e *Engine) buildReadPhysicalNotes(
 	}
 	bopts.relTypeIndexDisabled = e.disableRelTypeIndexForTest
 	bopts.lazyNodeListsDisabled = e.disableLazyNodeListsForTest
+	bopts.keptNodesDisabled = e.disableKeptNodesForTest
 	bopts.boundExprDisabled = e.disableBoundExprForTest
 	// Unread relationship columns (rmp #3334): only for a build of the cached
 	// plan itself that no rewrite re-shapes — a USING hint, a reorder or an
@@ -3338,6 +3379,7 @@ func (e *Engine) profileMaterialised(
 		// only where a Profiler was installed — which is here and nowhere else.
 		// TestQError_ObservationIsReachableOnlyFromTheProfilePath is the gate.
 		e.observeEstimateQuality(op, est)
+		r.endRun()
 		res = r
 	}()
 	if buildErr != nil {
@@ -3892,9 +3934,8 @@ func (e *Engine) runDDLOpCounted(ctx context.Context, op exec.Operator, count fu
 // the sequence builds the statement's single [Result] itself, at the end.
 //
 // It exists because [Engine.runDDLOpCounted] returns a fresh [Result], and four
-// intra-sequence callers used to discard it with `_`. A Result arms a
-// runtime.SetFinalizer that increments the `cypher.result.leaked` counter when
-// it is collected unclosed, so every CREATE CONSTRAINT, DROP CONSTRAINT and
+// intra-sequence callers used to discard it with `_`. A Result counts in
+// `cypher.result.leaked` when it is collected unclosed ([Result.guard]), so every CREATE CONSTRAINT, DROP CONSTRAINT and
 // constraint unwind reported a leak against the library's own metric — and, in
 // the test binary, tripped TestResult_Close_DisarmsFinalizer from whichever
 // test happened to force the next GC. Closing the unwanted Result would also
@@ -4927,6 +4968,9 @@ type planCacheEntry struct {
 	// idLists memoises the collected lists of plan that may carry node ids (rmp
 	// #3335). See [idListMemo].
 	idLists idListMemo
+	// trees keeps built operator trees for the executions of this plan (rmp #4194), nil when
+	// the plan is not one of those that may. Set before the entry is published.
+	trees *treePlan
 }
 
 // nodeScalarUseMemo memoises [analyseNodeScalarUse] per AST expression for the
@@ -5438,6 +5482,7 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	if bytes := planMemory(plan, 0); bytes >= planMemoryAccounted {
 		entry.planBytes = bytes
 	}
+	entry.trees = newTreePlan(entry)
 	if e.countMemoHitsForTest {
 		entry.scalarUse.counting = true
 		entry.countVarRewrite.counting = true
@@ -5480,9 +5525,11 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 //
 // # Safety net
 //
-// Result installs a [runtime.SetFinalizer] that detects callers who forget
-// to Close. When the garbage collector reclaims an unclosed Result, the
-// finalizer:
+// A Result whose caller forgets to Close it is detected by a finalizer: its own
+// for a streamed Result and for one that holds much memory, one for a group of up
+// to 64 for the others, which hold a small share of the memory limit of the engine
+// and nothing else. When the garbage collector reclaims an unclosed Result — and,
+// for one of a group, the others of its group — the finalizer:
 //
 //  1. Increments the metric "cypher.result.leaked" so operators see the
 //     incidence count in their monitoring; and
@@ -5597,6 +5644,7 @@ type Result struct {
 	// can tell the current row; streamBytes accumulates their size as data
 	// ([streamedValueSize]) for the byte cap, which a streamed Result enforces row by row.
 	life        *stmtLife
+	chunks      *streamChunks // of a streamed Result whose plan fills chunks; nil for rows
 	streamRows  int64
 	streamBytes int64
 	// direct is set by [Result.ReadEntitiesDirectly]: Next leaves the current
@@ -5623,6 +5671,13 @@ type Result struct {
 	// See cypher/plan_prefix.go.
 	planNode *exec.PlanNode
 	planMode parser.PlanMode
+
+	// group is the group of a small materialised Result, and finalized that the Result has a
+	// finalizer of its own ([Result.guard]). treeErr is the error of the close of its operator
+	// tree ([Result.endRun]).
+	group     *resultGroup
+	finalized bool
+	treeErr   error
 
 	closed atomic.Bool // tripped by Close; checked by the finalizer
 }
@@ -5721,9 +5776,18 @@ func (r *Result) Record() exec.Record {
 		return r.recScratch
 	}
 	if r.direct {
-		boxEntityCells(r.rs.Row())
+		boxEntityCells(r.curRow())
 	}
-	return r.rs.Record()
+	if r.chunks == nil {
+		return r.rs.Record()
+	}
+	if r.recScratch == nil {
+		r.recScratch = make(exec.Record, len(r.cols))
+	}
+	for i, col := range r.cols {
+		r.recScratch[col] = r.ValueAt(i)
+	}
+	return r.recScratch
 }
 
 // RowAt returns the materialised row at index i as a positional slice of values
@@ -5740,9 +5804,9 @@ func (r *Result) RowAt(i int) []expr.Value {
 			panic(fmt.Sprintf("cypher: Result.RowAt(%d) on a streamed result, whose only readable row is the current one", i))
 		}
 		if r.direct {
-			boxEntityCells(r.rs.Row())
+			boxEntityCells(r.curRow())
 		}
-		return r.rs.Row()
+		return r.curRow()
 	}
 	return r.rowSlice(i)
 }
@@ -5768,9 +5832,9 @@ func (r *Result) RowAt(i int) []expr.Value {
 // than the one instance — any future non-materialised plan is now safe here.
 func (r *Result) ValueAt(col int) expr.Value {
 	if !r.matOn {
-		// Streaming result: read the positional view the ResultSet already holds
-		// for the current row. Next() has advanced it; Row() does not re-project.
-		row := r.rs.Row()
+		// Streaming result: read the positional view of the current row, which
+		// Next() has advanced.
+		row := r.curRow()
 		if col < 0 || col >= len(row) {
 			return nil
 		}
@@ -6387,7 +6451,9 @@ func (r *Result) Close() error {
 	}
 	// Disarm the finalizer: we are about to release the resources ourselves
 	// and there is no point in the GC calling us back later.
-	runtime.SetFinalizer(r, nil)
+	if r.finalized {
+		runtime.SetFinalizer(r, nil)
+	}
 	return storeerr.Map(r.closeLocked())
 }
 
@@ -6398,6 +6464,10 @@ func (r *Result) closeLocked() error {
 	// Return this result's engine-wide memory charge so the shared ceiling frees
 	// up as soon as the caller closes (or the finalizer reclaims) the result
 	// (#1842). Idempotent via the zero-out; closeLocked runs exactly once.
+	if r.group != nil {
+		r.group.leave(r.globalCharged)
+		r.group, r.globalCharged = nil, 0
+	}
 	if r.globalMem != nil && r.globalCharged > 0 {
 		r.globalMem.release(r.globalCharged)
 		r.globalCharged = 0
@@ -6407,7 +6477,10 @@ func (r *Result) closeLocked() error {
 		// follow the snapshot's release. Deferred, because Close of the tree may panic.
 		defer r.life.release()
 	}
-	return r.rs.Close()
+	if err := r.rs.Close(); err != nil {
+		return err
+	}
+	return r.treeErr
 }
 
 // closeLeaked is closeLocked for a Result that its caller dropped. It runs on a goroutine of
@@ -6424,10 +6497,11 @@ func (r *Result) closeLeaked() {
 	returned = true
 }
 
-// newResult wraps the construction of every Result returned by Run/RunInTx,
-// installing the leak-detection finalizer on the freshly built value. The
-// finalizer is the only safety net against callers that forget Close; it
-// emits cypher.result.leaked and performs a best-effort release.
+// newResultWithLimit wraps the construction of every Result returned by
+// Run/RunInTx. Its caller arms the detection of a missing Close with
+// [Result.guard] once the Result is complete: it is the only safety net against
+// callers that forget Close, emits cypher.result.leaked and performs a
+// best-effort release.
 //
 // When cols is empty the query has no RETURN clause and the caller cares
 // only about side effects (CREATE/SET/DELETE/MERGE/REMOVE without a
@@ -6447,12 +6521,14 @@ func newResultWithLimit(rs *exec.ResultSet, cols []string, maxRows, maxBytes int
 			}
 		}
 	}
-	runtime.SetFinalizer(r, finalizeResult)
 	return r
 }
 
+// newResult returns a Result that no engine accounts for, such as that of a DDL statement.
 func newResult(rs *exec.ResultSet, cols []string) *Result {
-	return newResultWithLimit(rs, cols, 0, 0)
+	r := newResultWithLimit(rs, cols, 0, 0)
+	r.guard(nil)
+	return r
 }
 
 // NewErrResult returns a zero-row [Result] whose [Result.Err] reports err
@@ -10090,8 +10166,9 @@ func buildOperatorRec(
 		// The paged engine (sprint 382 task 3451) scans through a kernel node
 		// cursor; a morsel walker keeps its id list, which a worker owns.
 		if lw, ok := walker.(*lpgNodeWalker); ok && lw.morsel == nil {
-			ps := pagedOf(lw.g)
-			return exec.NewPagedAllNodesScan(ps), nil
+			scan := exec.NewPagedAllNodesScan(pagedOf(lw.g))
+			bopts.handNodes(scan, p.NodeVar, lw.g)
+			return scan, nil
 		}
 		return exec.NewAllNodesScan(walker), nil
 
@@ -10101,7 +10178,9 @@ func buildOperatorRec(
 		bopts.noteWidth(p, schema, col+1)
 		// The paged engine scans the token index (task 3451, D9a recheck).
 		if ps := pagedOfLabelSrc(labelSrc); ps != nil && p.Label != "" {
-			return exec.NewPagedLabelScan(ps, []string{p.Label}), nil
+			scan := exec.NewPagedLabelScan(ps, []string{p.Label})
+			bopts.handNodes(scan, p.NodeVar, viewOfLabelSrc(labelSrc))
+			return scan, nil
 		}
 		// Adapt lpgLabelResolver to exec.labelResolver; both have the same
 		// method signature so a direct wrapper suffices.
@@ -10971,6 +11050,7 @@ func buildOperatorRec(
 		if serr != nil {
 			return nil, serr
 		}
+		bopts.keysOnArrival(sortOp, sortG)
 		sortMB, sortEst := resultByteBudget(bopts)
 		return sortOp.WithByteBudget(sortMB, sortEst), nil
 
@@ -12058,6 +12138,8 @@ func (b *buildOpts) forWorker() *buildOpts {
 	// Lazily-written-at-eval fields.
 	cp.nodeResolver = nil
 	cp.relResolver = nil
+	cp.labelMemos = nil
+	cp.tree = nil
 	// Build-written maps: nil so each worker allocates its own (no shared-map race).
 	cp.scalarCols = nil
 	cp.projAliasScalarCols = nil
@@ -12161,7 +12243,7 @@ func (b *buildOpts) forSubquery() *buildOpts {
 	}
 	return &buildOpts{
 		subEval: b.subEval,
-		patEval: b.patEval,
+		patEval: patEvalOfBody(b.patEval),
 		// A subquery of a writing statement reads the entities its seed holds as the
 		// statement now sees them (rmp #3878). Scope-independent: it is keyed by entity.
 		fresh:    b.fresh,
@@ -12187,6 +12269,8 @@ func (b *buildOpts) forSubquery() *buildOpts {
 		// The lazy node list differential-test seam (rmp #3339): it holds for the
 		// whole statement, for the reason labelCountPushdownDisabled does.
 		lazyNodeListsDisabled: b.lazyNodeListsDisabled,
+		// The kept node differential-test seam, carried for the same reason.
+		keptNodesDisabled: b.keptNodesDisabled,
 		// The bound-expression differential-test seam (rmp #3348), carried for
 		// the same reason.
 		boundExprDisabled: b.boundExprDisabled,
@@ -14363,6 +14447,7 @@ func tryBuildIndexSeekFromSelection(
 			if !ok {
 				continue
 			}
+			bopts.handNodes(op, nodeVar, viewOfLabelSrc(labelSrc))
 			bopts.bindLeaf(sel, schema, nodeVar)
 			bopts.hints.claimIndex(nodeVar, label, propKey)
 			return op, true, nil
@@ -16952,12 +17037,22 @@ func buildIRProjection(
 							// A lazy node cell (rmp #1825): the identity now, the
 							// labels and properties when the row is read.
 							reads := nodeReadsOf(bopts, capturedG)
-							cell := &entityCell{g: capturedG, reads: reads, bound: reads.bindsNode(v.Name)}
-							evalFn = func(row exec.Row) (expr.Value, error) {
-								if idx < len(row) {
-									return cell.setNode(row[idx]), nil
+							if bopts.tree != nil {
+								slot := bopts.tree.slot(reads, reads.bindsNode(v.Name))
+								evalFn = func(row exec.Row) (expr.Value, error) {
+									if idx < len(row) {
+										return slot.cell.setNode(row[idx]), nil
+									}
+									return expr.Null, nil
 								}
-								return expr.Null, nil
+							} else {
+								cell := &entityCell{g: capturedG, reads: reads, bound: reads.bindsNode(v.Name)}
+								evalFn = func(row exec.Row) (expr.Value, error) {
+									if idx < len(row) {
+										return cell.setNode(row[idx]), nil
+									}
+									return expr.Null, nil
+								}
 							}
 						} else if bopts != nil && bopts.carryNodeIDProj && !bopts.aliasHasScalarFact(name) {
 							// A carrier projection (rmp #3326, node_id_carry.go):
@@ -17691,7 +17786,7 @@ func tryBuildColumnarExpandFilterChain(
 	// exactly as [tryBuildColumnarAggSource] does for a count (#2629).
 	if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 		if labels, pushable := expandDstLabels(predsInner[0], exp); pushable {
-			if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
+			if admit := makeExpandDstLabelAdmit(labels, g, bopts); admit != nil {
 				setDstAdmit(admit)
 				expandDstLabelPushCount.Add(1)
 				projOp, perr := buildIRProjection(proj.Items, profileIntermediate(bopts, colExp), schema, g, params, reg, bopts, nil)
@@ -17918,7 +18013,7 @@ func tryBuildColumnarAggSource(
 		// expand_dst_label_plan.go.
 		if bopts.expandLabelPushEnabled && len(predsInner) == 1 {
 			if labels, pushable := expandDstLabels(predsInner[0], expandArm); pushable {
-				if admit := makeExpandDstLabelAdmit(labels, g); admit != nil {
+				if admit := makeExpandDstLabelAdmit(labels, g, bopts); admit != nil {
 					setDstAdmit(admit)
 					expandDstLabelPushCount.Add(1)
 					// The expansion now applies the Selection's whole predicate, so it
@@ -18679,18 +18774,36 @@ func newRowPredicate(predExpr ast.Expression, schema map[string]int, g *lpg.Read
 	// disjunction of those (rmp #3343, #3352) — is decided per row without a
 	// RowContext, a lazy node or a boxed operand; an undecided row falls back to
 	// the boxed path below. See [rowTypedPredicate] for why the two are result-identical.
-	if rp, ok := newRowTypedPredicate(predExpr, bp, params, reg); ok {
-		return func(row exec.Row) (expr.Value, error) {
-			if v, decided := rp.eval(row); decided {
-				return v, nil
-			}
-			return evalRowPooled(predExpr, row, bp, params, reg)
-		}
-	}
-	return func(row exec.Row) (expr.Value, error) {
+	boxed := func(row exec.Row) (expr.Value, error) {
 		return evalRowPooled(predExpr, row, bp, params, reg)
 	}
+	typed := func(exec.Row) (expr.Value, bool, error) { return nil, false, nil }
+	rp, ok := newRowTypedPredicate(predExpr, bp, params, reg)
+	if ok {
+		typed = rp.eval
+	}
+	if h := rowFilterHook.Load(); h != nil {
+		boxed, typed = (*h)(pagedOf(g), boxed, typed)
+	} else if !ok {
+		return boxed
+	}
+	return func(row exec.Row) (expr.Value, error) {
+		if v, decided, err := typed(row); decided {
+			return v, err
+		}
+		return boxed(row)
+	}
 }
+
+// rowFilterHook, when set, is given the boxed and the typed form of each row predicate that is
+// built, and returns the forms to use. Only tests set it, to count the evaluations.
+var rowFilterHook atomic.Pointer[rowFilterHookFn]
+
+type (
+	boxedRowFilter  = func(exec.Row) (expr.Value, error)
+	typedRowFilter  = func(exec.Row) (v expr.Value, decided bool, err error)
+	rowFilterHookFn = func(exec.PagedSource, boxedRowFilter, typedRowFilter) (boxedRowFilter, typedRowFilter)
+)
 
 // buildColumnarPredicate recognises the WHERE-predicate shapes the columnar filter
 // can evaluate WITHOUT boxing (#1704 P3) and returns the matching
@@ -18796,12 +18909,13 @@ type typedPred struct {
 	// walkIdx is the receiver's index in the row walk; set by
 	// [typedPred.bindWalk] for the row evaluator only.
 	walkIdx int
-	op      string       // typedPredCompare, typedPredRowDate
-	prop    string       // typedPredCompare, typedPredIn, typedPredRowDate
-	cv      expr.Value   // typedPredCompare: the pre-evaluated constant
-	vals    []expr.Value // typedPredIn: the pre-evaluated constants
-	labels  []string     // typedPredLabel: a private copy of the AST's labels
-	kids    []typedPred  // typedPredAnd, typedPredOr
+	op      string         // typedPredCompare, typedPredRowDate
+	prop    string         // typedPredCompare, typedPredIn, typedPredRowDate
+	cv      expr.Value     // typedPredCompare: the pre-evaluated constant
+	src     ast.Expression // typedPredCompare: what cv is the value of ([typedPred.refresh])
+	vals    []expr.Value   // typedPredIn: the pre-evaluated constants
+	labels  []string       // typedPredLabel: a private copy of the AST's labels
+	kids    []typedPred    // typedPredAnd, typedPredOr
 	// The operand of typedPredRowDate and typedPredPropCmp: its variable, the
 	// property it reads of that node variable (empty for a scalar-column
 	// operand; rmp #3352), the variable's column and row-walk index, and the
@@ -18813,15 +18927,9 @@ type typedPred struct {
 	opWalkIdx int
 	shift     ast.Expression
 	opLayout  *expr.RowLayout
-	// leaf is the leaf's entry in its row evaluator's [typedScratch]; set by
-	// [typedPred.bindWalk] for the leaves that read a property.
+	// leaf is the entry of a [typedPredRowDate] leaf in its row evaluator's
+	// [typedScratch]; set by [typedPred.bindWalk].
 	leaf int
-	// rgrp and rkey are the leaf's receiver group and key within it in its
-	// evaluator's [propRowReads]; set by [typedPred.bindReads] for the leaves
-	// that read a property (rmp #3351).
-	rgrp, rkey int
-	// opgrp and opkey are the same for a node-property operand (rmp #3352).
-	opgrp, opkey int
 }
 
 // parseTypedPredicate parses predExpr into the typed grammar described on
@@ -18914,12 +19022,12 @@ func parseTypedPredicate(
 		case "<", "<=", ">", ">=", "=", "<>":
 			if propName, varName, nodeCol, isProp := resolve(e.Left); isProp {
 				if cv, isConst := columnarConstValue(e.Right, params, reg); isConst {
-					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: e.Operator, prop: propName, cv: cv}, true
+					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: e.Operator, prop: propName, cv: cv, src: e.Right}, true
 				}
 			}
 			if propName, varName, nodeCol, isProp := resolve(e.Right); isProp {
 				if cv, isConst := columnarConstValue(e.Left, params, reg); isConst {
-					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: flipComparisonOp(e.Operator), prop: propName, cv: cv}, true
+					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: flipComparisonOp(e.Operator), prop: propName, cv: cv, src: e.Left}, true
 				}
 			}
 			if rowBound {
@@ -18954,7 +19062,7 @@ func parseTypedPredicate(
 			if _, isStr := cv.(expr.StringValue); !isStr {
 				return typedPred{}, false
 			}
-			return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: startsWithOp, prop: propName, cv: cv}, true
+			return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: startsWithOp, prop: propName, cv: cv, src: e.Right}, true
 		default:
 			return typedPred{}, false
 		}
@@ -19056,10 +19164,8 @@ func parseTypedJunction(
 	return kids, true
 }
 
-// chunkPredicate builds tp's [exec.ChunkPredicate] over g. Its property reads
-// resolve each receiver node's bag once per row ([propRowReads], rmp #3351);
-// the state is lent to one caller at a time, and a concurrent caller reads each
-// leaf directly.
+// chunkPredicate builds tp's [exec.ChunkPredicate] over g. Its leaves read through
+// the kept nodes of the build ([nodeReads]).
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64], reads *nodeReads) exec.ChunkPredicate {
 	ps := pagedOf(g)
 	// Paged engine (D575): every property and label is read through the
@@ -19069,56 +19175,14 @@ func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64], reads *nod
 	// drop); the seam records a read failure on the view instead, which
 	// fails the statement.
 	return func(src *exec.Chunk, row int) (keep, decided bool) {
-		return tp.evalChunk(src, row, g, ps, reads, nil)
+		return tp.evalChunk(src, row, g, ps, reads)
 	}
-}
-
-// bindReads numbers every property-reading leaf of tp into the group of its
-// receiver column, appending a group per new column and a key per new key of a
-// group to specs, and sets the leaf's rgrp and rkey (rmp #3351). Two leaves
-// reading the same key of the same receiver share one entry.
-//
-// A node-property operand ([typedPredRowDate], [typedPredPropCmp]) is numbered
-// the same way into the group of its own column (rmp #3352), so the operand
-// node's keys are read with the rest of that node's keys, once per row.
-func (tp *typedPred) bindReads(specs *[]readGroupSpec) {
-	switch tp.kind {
-	case typedPredAnd, typedPredOr:
-		for i := range tp.kids {
-			tp.kids[i].bindReads(specs)
-		}
-		return
-	case typedPredLabel:
-		return
-	}
-	tp.rgrp, tp.rkey = readSlot(specs, tp.col, tp.prop)
-	if tp.opProp != "" {
-		tp.opgrp, tp.opkey = readSlot(specs, tp.opCol, tp.opProp)
-	}
-}
-
-// readSlot returns the group of column col in specs and the index of key in
-// it, appending either when it is new.
-func readSlot(specs *[]readGroupSpec, col int, key string) (gi, ki int) {
-	gi = slices.IndexFunc(*specs, func(s readGroupSpec) bool { return s.col == col })
-	if gi < 0 {
-		gi = len(*specs)
-		*specs = append(*specs, readGroupSpec{col: col})
-	}
-	s := &(*specs)[gi]
-	ki = slices.Index(s.keys, key)
-	if ki < 0 {
-		ki = len(s.keys)
-		s.keys = append(s.keys, key)
-	}
-	return gi, ki
 }
 
 // readChunkScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns
 // for the leaf's key of node id, the node of row row of src: from the scan that
-// filled src when it handed the property on ([keptScalar]), through the
-// evaluator's per-row reads when r is held, directly otherwise.
-func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, reads *nodeReads, id graph.NodeID, r *propRowReads) (lpg.PropertyScalar, bool) {
+// filled src when it handed the property on ([keptScalar]), through reads otherwise.
+func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, reads *nodeReads, id graph.NodeID) (lpg.PropertyScalar, bool) {
 	if ps != nil {
 		if sv, st := keptScalar(ps, src, row, tp.col, tp.prop); st != exec.KeptUnknown {
 			return sv, st == exec.KeptValue
@@ -19131,15 +19195,11 @@ func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[s
 		}
 		return sv, found
 	}
-	if r == nil {
-		return g.NodePropertyScalarByID(id, tp.prop)
-	}
-	return r.read(g, tp.rgrp, tp.rkey, id)
+	return g.NodePropertyScalarByID(id, tp.prop)
 }
 
 // evalChunk decides tp for row of src: keep and decided as an
-// [exec.ChunkPredicate] returns them. r is the evaluator's per-row read state,
-// or nil when another goroutine holds it.
+// [exec.ChunkPredicate] returns them.
 //
 // A conjunction is folded as [makeColumnarConjunctionPredicate] folds its
 // leaves: a decided drop from any leaf decides it FALSE-or-NULL; all leaves
@@ -19170,11 +19230,11 @@ func (tp *typedPred) readChunkScalar(src *exec.Chunk, row int, g *lpg.ReadView[s
 //     element comparison decided" is a decided drop, and an undecided element
 //     comparison (a kind mismatch the unboxed path will not resolve) leaves the
 //     whole test undecided. The property is read once for all the elements.
-func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, reads *nodeReads, r *propRowReads) (keep, decided bool) {
+func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string, float64], ps exec.PagedSource, reads *nodeReads) (keep, decided bool) {
 	if tp.kind == typedPredAnd {
 		allDecided := true
 		for i := range tp.kids {
-			k, d := tp.kids[i].evalChunk(src, row, g, ps, reads, r)
+			k, d := tp.kids[i].evalChunk(src, row, g, ps, reads)
 			if !d {
 				allDecided = false
 				continue
@@ -19214,7 +19274,7 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		}
 		return true, true
 	case typedPredIn:
-		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id, r)
+		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id)
 		if !present {
 			return false, true // NULL IN [non-empty list] is NULL → drop
 		}
@@ -19234,7 +19294,7 @@ func (tp *typedPred) evalChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		}
 		return false, true // every element decided not-equal → FALSE or NULL → drop
 	default: // typedPredCompare
-		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id, r)
+		pv, present := tp.readChunkScalar(src, row, g, ps, reads, id)
 		if !present {
 			// Absent property → NULL comparison → row dropped (three-valued logic),
 			// for every comparison operator.
@@ -19265,14 +19325,14 @@ const (
 //
 // It reads the same inputs, through the same calls, as the boxed path it
 // short-cuts. The boxed path binds a node variable by [populateRowCtx] — the
-// cell must be an [expr.IntegerValue] that [lpg.ReadView]'s mapper resolves,
-// and the variable must be bound as a plain node, which [rowBindPlan] records —
-// and then reads the property through [lpg.ReadView.NodePropertyByID] or tests
-// the label through [lpg.ReadView.HasNodeLabelByID] on the same view. The row
-// evaluator applies the same binding test to the same resolved plan and calls
-// the same two reads; any row where the test fails is undecided. The
-// comparison is [compareStoredScalar], the certified core of the columnar
-// filter (#1824), which decides only same-kind scalar pairs.
+// cell must be an [expr.IntegerValue] that names a node of the snapshot, and the
+// variable must be bound as a plain node, which [rowBindPlan] records — and then
+// reads the property or tests the label through the node reads of the build
+// ([nodeReads]). The row evaluator applies the same binding test to the same
+// resolved plan and reads through the same node reads; any row where the test
+// fails is undecided. A failed read fails the statement, as on the boxed path,
+// and never decides a row. The comparison is [compareStoredScalar], the certified
+// core of the columnar filter (#1824), which decides only same-kind scalar pairs.
 //
 // The verdict is the exact openCypher value, not merely its truthiness: an
 // absent property is NULL, a conjunction is Kleene AND, a disjunction Kleene
@@ -19289,8 +19349,10 @@ type rowTypedPredicate struct {
 	bp     *rowBindPlan
 	params map[string]expr.Value
 	reg    expr.FunctionRegistry
+	ps     exec.PagedSource
+	reads  *nodeReads // of the build; nil for none
 	// idle holds the per-row state ([typedScratch]) while no call holds it; it
-	// is nil when the predicate has no leaf that reads a property. own backs it.
+	// is nil when the predicate has no leaf that keeps any. own backs it.
 	idle atomic.Pointer[typedScratch]
 	own  typedScratch
 	// boundEvals counts the evaluations of a shifted row-bound operand
@@ -19300,40 +19362,39 @@ type rowTypedPredicate struct {
 }
 
 // newRowTypedPredicate parses predExpr into the typed grammar against bp's frozen
-// schema and binds every receiver to its row-walk entry, or reports false.
+// schema and binds every receiver to its row-walk entry, or reports false. A view
+// without the paged seam (lpg.Graph.ReadAt(nil)) keeps the boxed predicate.
 func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[string]expr.Value, reg expr.FunctionRegistry) (*rowTypedPredicate, bool) {
-	// A paged view declines for the reason [buildColumnarPredicateAt] does: the
-	// typed leaves read the old engine's stores, empty on the paged engine.
-	if bp.g == nil || pagedOf(bp.g) != nil {
+	if bp.g == nil || pagedOf(bp.g) == nil {
 		return nil, false
 	}
 	tp, ok := parseTypedPredicate(predExpr, bp.rs.cols, params, reg, bp.bopts, true, true)
 	if !ok {
 		return nil, false
 	}
-	var keys []string
-	if !tp.bindWalk(bp.rs.walk, &keys) {
+	leaves := 0
+	if !tp.bindWalk(bp.rs.walk, &leaves) {
 		return nil, false
 	}
-	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg}
-	if len(keys) != 0 {
-		var specs []readGroupSpec
-		rp.tp.bindReads(&specs)
-		rp.own.reads = newPropRowReads(specs)
-		rp.own.leaves = make([]typedLeafScratch, len(keys))
+	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg, ps: pagedOf(bp.g), reads: nodeReadsOf(bp.bopts, bp.g)}
+	if leaves != 0 {
+		rp.own.leaves = make([]typedLeafScratch, leaves)
 		rp.idle.Store(&rp.own)
+	}
+	if bp.bopts != nil && bp.bopts.tree != nil {
+		bp.bopts.tree.preds = append(bp.bopts.tree.preds, rp)
 	}
 	return rp, true
 }
 
 // bindWalk sets every leaf's walkIdx (and an operand leaf's opWalkIdx) to its
 // variable's entry in walk, reporting false when a variable has no entry at the
-// column the parse resolved. Each leaf that reads a property is numbered in
-// leaf and its key appended to keys, so the evaluator can size its scratch.
-func (tp *typedPred) bindWalk(walk schemaWalk, keys *[]string) bool {
+// column the parse resolved. It numbers the [typedPredRowDate] leaves, which keep a
+// memo, in leaf and counts them in leaves, so the evaluator can size its scratch.
+func (tp *typedPred) bindWalk(walk schemaWalk, leaves *int) bool {
 	if tp.kind == typedPredAnd || tp.kind == typedPredOr {
 		for i := range tp.kids {
-			if !tp.kids[i].bindWalk(walk, keys) {
+			if !tp.kids[i].bindWalk(walk, leaves) {
 				return false
 			}
 		}
@@ -19349,9 +19410,9 @@ func (tp *typedPred) bindWalk(walk schemaWalk, keys *[]string) bool {
 			return false
 		}
 	}
-	if tp.kind != typedPredLabel {
-		tp.leaf = len(*keys)
-		*keys = append(*keys, tp.prop)
+	if tp.kind == typedPredRowDate {
+		tp.leaf = *leaves
+		*leaves++
 	}
 	return true
 }
@@ -19366,58 +19427,76 @@ func walkIndex(walk schemaWalk, name string, col int) (int, bool) {
 	return 0, false
 }
 
+// rowEval is one evaluation of a typed predicate over a row.
+type rowEval struct {
+	rp   *rowTypedPredicate
+	row  exec.Row
+	vars []boundVar
+	rd   pagedRead
+	sc   *typedScratch // nil when another goroutine holds it
+	err  error         // the first failed read
+}
+
+// property reads property key of node id, which [rowEval.nodeID] returned, through the
+// kept nodes of the build. After a failed read nothing is read, and [rowTypedPredicate.eval]
+// returns the failure whatever the verdict.
+func (c *rowEval) property(id graph.NodeID, key string) (lpg.PropertyScalar, bool) {
+	if c.err != nil {
+		return lpg.PropertyScalar{}, false
+	}
+	sv, found, _, err := c.rd.nodePropertyScalar(uint64(id), key)
+	if err != nil {
+		c.err = c.rd.fail(err)
+		return lpg.PropertyScalar{}, false
+	}
+	return sv, found
+}
+
+// hasLabels is [rowEval.property] for a test of labels.
+func (c *rowEval) hasLabels(id graph.NodeID, labels []string) bool {
+	if c.err != nil {
+		return false
+	}
+	has, err := c.rd.nodeHasLabels(uint64(id), labels)
+	if err != nil {
+		c.err = c.rd.fail(err)
+	}
+	return has && err == nil
+}
+
 // eval decides the predicate for row. decided is false when the boxed predicate
-// must evaluate the row.
-func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool) {
+// must evaluate the row. An error is a failed read, which fails the statement.
+func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool, err error) {
 	// The per-row state goes to one caller at a time; a concurrent caller
 	// evaluates without it, which yields the same verdict.
 	sc := rp.idle.Swap(nil)
-	if sc != nil {
-		sc.reads.nextRow()
-	}
-	verdict := rp.tp.evalRow(row, rp.bp.resolved(), rp, sc)
+	c := rowEval{rp: rp, row: row, vars: rp.bp.resolved(), rd: rp.reads.reader(rp.ps), sc: sc}
+	verdict := rp.tp.evalRow(&c)
 	if sc != nil {
 		rp.idle.Store(sc)
 	}
+	if c.err != nil {
+		return nil, true, c.err
+	}
 	switch verdict {
 	case triTrue:
-		return expr.BoolValue(true), true
+		return expr.BoolValue(true), true, nil
 	case triFalse:
-		return expr.BoolValue(false), true
+		return expr.BoolValue(false), true, nil
 	case triNull:
-		return expr.Null, true
+		return expr.Null, true, nil
 	}
-	return nil, false
+	return nil, false, nil
 }
 
-// readScalar returns what [lpg.ReadView.NodePropertyScalarByID] returns for the
-// leaf's key of node id: through the evaluator's per-row reads when the scratch
-// is held (rmp #3346, #3351), directly otherwise.
-func (tp *typedPred) readScalar(g *lpg.ReadView[string, float64], id graph.NodeID, sc *typedScratch) (lpg.PropertyScalar, bool) {
-	if sc == nil {
-		return g.NodePropertyScalarByID(id, tp.prop)
-	}
-	return sc.reads.read(g, tp.rgrp, tp.rkey, id)
-}
-
-// readOperand is [typedPred.readScalar] for the leaf's node-property operand
-// (rmp #3352): the operand node's keys are read in its group's one call per row.
-func (tp *typedPred) readOperand(g *lpg.ReadView[string, float64], id graph.NodeID, sc *typedScratch) (lpg.PropertyScalar, bool) {
-	if sc == nil {
-		return g.NodePropertyScalarByID(id, tp.opProp)
-	}
-	return sc.reads.read(g, tp.opgrp, tp.opkey, id)
-}
-
-// evalRow is the per-node evaluation behind [rowTypedPredicate.eval]. sc is the
-// evaluator's scratch, or nil when another goroutine holds it.
-func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicate, sc *typedScratch) triState {
+// evalRow is the per-node evaluation behind [rowTypedPredicate.eval].
+func (tp *typedPred) evalRow(c *rowEval) triState {
 	switch tp.kind {
 	case typedPredAnd:
 		// Kleene AND: FALSE if any kid is FALSE, else NULL if any is NULL.
 		verdict := triTrue
 		for i := range tp.kids {
-			switch tp.kids[i].evalRow(row, vars, rp, sc) {
+			switch tp.kids[i].evalRow(c) {
 			case triUndecided:
 				return triUndecided
 			case triFalse:
@@ -19434,7 +19513,7 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 		// NULL. Every kid is evaluated: one undecided kid defers the row.
 		verdict := triFalse
 		for i := range tp.kids {
-			switch tp.kids[i].evalRow(row, vars, rp, sc) {
+			switch tp.kids[i].evalRow(c) {
 			case triUndecided:
 				return triUndecided
 			case triTrue:
@@ -19447,39 +19526,24 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 		}
 		return verdict
 	}
-	bp := rp.bp
-	id, ok := rowNodeID(row, &vars[tp.walkIdx], bp)
+	id, ok := c.nodeID(&c.vars[tp.walkIdx])
 	if !ok {
 		return triUndecided
 	}
-	g := bp.g
 	switch tp.kind {
 	case typedPredLabel:
-		if ps := pagedOf(g); ps != nil {
-			rd := pagedReader(ps)
-			has, err := rd.nodeHasLabels(uint64(id), tp.labels)
-			if err != nil {
-				_ = rd.fail(err) // recorded on the view, which fails the statement
-			}
-			if !has {
-				return triFalse
-			}
-			return triTrue
-		}
-		for _, name := range tp.labels {
-			if !g.HasNodeLabelByID(id, name) {
-				return triFalse
-			}
+		if !c.hasLabels(id, tp.labels) {
+			return triFalse
 		}
 		return triTrue
 	case typedPredIn:
-		pv, present := tp.readScalar(g, id, sc)
+		pv, present := c.property(id, tp.prop)
 		if !present {
 			return triNull // NULL IN [non-empty list] is NULL
 		}
 		verdict := triFalse
-		for _, c := range tp.vals {
-			keep, decided := compareStoredScalar("=", pv, c)
+		for _, want := range tp.vals {
+			keep, decided := compareStoredScalar("=", pv, want)
 			if !decided {
 				verdict = triUndecided
 				continue
@@ -19493,11 +19557,11 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 		// The operand first, as the boxed path evaluates it before it reads the
 		// property: an operand it cannot decide leaves the row to the boxed
 		// path, which raises whatever the operand raises.
-		bound, ok := tp.rowDateOperandDays(row, vars, rp, sc)
+		bound, ok := tp.rowDateOperandDays(c)
 		if !ok {
 			return triUndecided
 		}
-		pv, present := tp.readScalar(g, id, sc)
+		pv, present := c.property(id, tp.prop)
 		if !present {
 			return triNull // NULL compared with a Date is NULL
 		}
@@ -19512,12 +19576,12 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 	case typedPredPropCmp:
 		// Both nodes must be bound as the boxed path binds them before either
 		// side's value can stand for the boxed one.
-		opID, ok := rowNodeID(row, &vars[tp.opWalkIdx], bp)
+		opID, ok := c.nodeID(&c.vars[tp.opWalkIdx])
 		if !ok {
 			return triUndecided
 		}
-		pv, present := tp.readScalar(g, id, sc)
-		ov, opPresent := tp.readOperand(g, opID, sc)
+		pv, present := c.property(id, tp.prop)
+		ov, opPresent := c.property(opID, tp.opProp)
 		if !present || !opPresent {
 			return triNull // a comparison with NULL is NULL, for every operator
 		}
@@ -19530,7 +19594,7 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 		}
 		return triFalse
 	default: // typedPredCompare
-		pv, present := tp.readScalar(g, id, sc)
+		pv, present := c.property(id, tp.prop)
 		if !present {
 			return triNull
 		}
@@ -19545,35 +19609,31 @@ func (tp *typedPred) evalRow(row exec.Row, vars []boundVar, rp *rowTypedPredicat
 	}
 }
 
-// rowNodeID returns the NodeID bound to b in row when [populateRowCtx] would bind
-// b as a plain node read through bp.g — the precondition of every typed row leaf —
+// nodeID returns the NodeID bound to b in the row when [populateRowCtx] would bind
+// b as a plain node read through the view — the precondition of every typed row leaf —
 // and reports false otherwise.
-func rowNodeID(row exec.Row, b *boundVar, bp *rowBindPlan) (graph.NodeID, bool) {
+func (c *rowEval) nodeID(b *boundVar) (graph.NodeID, bool) {
 	// An entity kind (relationship, path, VLE list) or a scalar pass-through
 	// column is not bound as a node; a gated plan leaves a variable its
 	// expression never names out of the context altogether.
 	if b.kind&(bindEntityKinds|bindScalarPassThrough) != 0 {
 		return 0, false
 	}
-	if bp.gated && b.kind&bindScalarUsed == 0 {
+	if c.rp.bp.gated && b.kind&bindScalarUsed == 0 {
 		return 0, false
 	}
-	if b.col >= len(row) {
+	if b.col >= len(c.row) {
 		return 0, false
 	}
-	iv, ok := row[b.col].(expr.IntegerValue)
+	iv, ok := c.row[b.col].(expr.IntegerValue)
 	if !ok {
 		return 0, false
 	}
 	id := graph.NodeID(iv)
-	// The identity gate both node upgrades apply: an unresolved integer stays an
-	// integer in the boxed path, which the typed leaves do not model. On the
-	// paged engine (task 3452) identity is existence at the snapshot. A view
-	// with no paged seam — a view of a paged graph without a snapshot
-	// (lpg.Graph.ReadAt(nil)) — cannot answer it, so the row is left undecided
-	// and the boxed path answers it (rmp #3532, FINDING 5785).
-	ps := pagedOf(bp.g)
-	if ps == nil || iv < 0 || !pagedNodeExists(ps, id) {
+	// The identity gate both node upgrades apply: an integer that names no node stays
+	// an integer in the boxed path, which the typed leaves do not model. The store is
+	// not asked for a node that a scan or an expansion of the statement gave.
+	if iv < 0 || b.kind&bindScannedNode == 0 && !c.rd.checkNode(uint64(id)) {
 		return 0, false
 	}
 	return id, true

@@ -9,6 +9,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
@@ -297,11 +298,11 @@ type tokenScan struct {
 	// Scan.
 	legs []tokenLeg
 	toks []uint32
-	// whole is set by ReadWhole; props is then the property block of the current
-	// node, and propsOK false when it is in a chain.
-	props   []byte
-	whole   bool
-	propsOK bool
+	// whole is set by ReadWhole; body is then the version of the current node, in lk, and
+	// read that there is one.
+	body  record.NodeBody
+	whole bool
+	read  bool
 }
 
 // Next advances to the next entity that carries the token at the snapshot
@@ -466,12 +467,13 @@ func (c *tokenScan) ReadWhole() { c.whole = c.t != nil && c.t.entity == EntityNo
 
 // readWhole is the recheck of node id after ReadWhole: [lookup.hasTokens] on the whole version.
 func (c *tokenScan) readWhole(id uint64) (bool, error) {
-	c.props, c.propsOK = nil, false
-	body, ok, err := c.lk.visibleNode(c.ctx, c.t.x, id, c.s)
-	if err != nil || !ok {
+	c.read = false
+	var ok bool
+	var err error
+	if c.body, ok, err = c.lk.visibleNode(c.ctx, c.t.x, id, c.s); err != nil || !ok {
 		return false, err
 	}
-	labels := body.Labels()
+	labels := c.body.Labels()
 	toks := c.toks
 	if len(c.legs) == 0 {
 		toks = []uint32{c.token}
@@ -481,15 +483,20 @@ func (c *tokenScan) readWhole(id uint64) (bool, error) {
 			return false, err
 		}
 	}
-	_, chained := body.PropsChain()
-	c.props, c.propsOK = body.PropBlock(), !chained
+	c.read = true
 	return true, nil
 }
 
 // PropBlock returns the property block of the current node (§8.4) without copying it, or false
 // when the node keeps it in a chain and when the scan does not read whole nodes. The bytes are
 // valid until the next call of Next or Close.
-func (c *tokenScan) PropBlock() ([]byte, bool) { return c.props, c.propsOK }
+func (c *tokenScan) PropBlock() ([]byte, bool) {
+	if !c.read {
+		return nil, false
+	}
+	_, chained := c.body.PropsChain()
+	return c.body.PropBlock(), !chained
+}
 
 // ID returns the current entity id.
 func (c *tokenScan) ID() uint64 { return c.id }

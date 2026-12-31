@@ -1122,6 +1122,32 @@ func (c *Chunk) Reset() {
 	}
 }
 
+// truncate drops the rows from n on, the last of which a failed fill may have left in a part
+// of the columns only. Nothing may be appended before the next Reset.
+func (c *Chunk) truncate(n int) {
+	for j := range c.cols {
+		col := &c.cols[j]
+		if col.n <= n {
+			continue
+		}
+		col.n = n
+		switch col.store {
+		case stI64:
+			col.i64 = col.i64[:n]
+		case stF64:
+			col.f64 = col.f64[:n]
+		case stStr:
+			clear(col.str[n:])
+			col.str = col.str[:n]
+		case stBool:
+			col.b = col.b[:n]
+		case stBoxed:
+			clear(col.boxed[n:])
+			col.boxed = col.boxed[:n]
+		}
+	}
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers
 // ─────────────────────────────────────────────────────────────────────────────

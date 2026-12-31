@@ -109,7 +109,7 @@ type Project struct {
 	reads ReadReleaser // nil for none; see [Project.WithReads]
 
 	items    []ProjectionItem
-	outBuf   Row // reusable output backing slice; len = len(items)
+	outBuf   Row // reusable output backing slice; len = len(items); nil after [Project.giveRow]
 	inputRow Row // reusable scratch header for the child's row (see Next)
 
 	// maxRowBytes and estimateValue bound the estimated size of a single
@@ -203,6 +203,9 @@ func (op *Project) Columns() []string {
 
 // Init initialises the operator and its child.
 func (op *Project) Init(ctx context.Context) error {
+	if op.outBuf == nil {
+		op.outBuf = make(Row, len(op.items))
+	}
 	op.ctx = ctx
 	return op.child.Init(ctx)
 }
@@ -283,3 +286,7 @@ func (op *Project) rowCountHint() (int, bool) {
 	}
 	return 0, false
 }
+
+// giveRow leaves the last row to whoever reads it. An operator that is initialised again
+// writes into a row of its own.
+func (op *Project) giveRow() { op.outBuf, op.inputRow = nil, nil }

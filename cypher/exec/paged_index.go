@@ -50,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -78,6 +79,34 @@ type PagedPropIndex struct {
 	prop   string
 	extra  []string
 	entity index.Entity
+	// taker takes the version of each node a seek finds, which the seek has read to check
+	// the index entry; nil for none. Set before the first lookup.
+	taker nodeseam.Taker
+}
+
+func init() {
+	nodeseam.RegisterOperators(func(op any, t nodeseam.Taker) {
+		switch o := op.(type) {
+		case *PagedNodeScan:
+			o.taker = t
+		case *PagedPropIndex:
+			o.taker = t
+		case *Sort:
+			o.keysOnArrival = t != nil
+		case *NodeByIndexSeek:
+			if p, ok := o.idx.(*PagedPropIndex); ok {
+				p.taker = t
+			}
+		case *NodeByIndexSeekSet:
+			if p, ok := o.idx.(*PagedPropIndex); ok {
+				p.taker = t
+			}
+		case *NodeByIndexRangeScan:
+			if p, ok := o.idx.(*PagedPropIndex); ok && len(o.extra) == 0 {
+				p.taker = t
+			}
+		}
+	})
 }
 
 // NewPagedNodeIndex returns the lookup of the node property index on
@@ -154,6 +183,13 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 		nc = k.NodeCursor()
 		defer nc.Close()
 	}
+	taker := p.taker
+	if p.entity != index.EntityNode {
+		taker = nil
+	}
+	if taker != nil {
+		taker.BeginSeek()
+	}
 	from := len(dst)
 	for sc.Next() {
 		id := sc.ID()
@@ -164,6 +200,11 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 			}
 			if !keep {
 				continue
+			}
+		}
+		if taker != nil {
+			if v, ok := nodeseam.SeekVersion(sc); ok {
+				taker.TakeSought(id, snap, v)
 			}
 		}
 		dst = append(dst, id)

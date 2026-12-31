@@ -28,11 +28,16 @@ type lookup struct {
 	props []byte
 	val   []byte
 	enc   []byte
+	// node is the version that value read last when it was a node's, in vb, and hasNode
+	// that it was.
+	node    record.NodeBody
+	hasNode bool
 }
 
 // trim drops scratch buffers that grew past maxRetainedBytes, so a pooled
-// lookup does not pin the memory of one huge value.
+// lookup does not pin the memory of one huge value, and forgets the node it read.
 func (l *lookup) trim() {
+	l.node, l.hasNode = record.NodeBody{}, false
 	for _, b := range []*[]byte{&l.chain, &l.props, &l.val, &l.enc} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
@@ -176,6 +181,7 @@ func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64,
 // the version of entity id visible to s, and reports whether that version
 // exists, carries def's token and holds the property.
 func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64, s mvcc.Snapshot) (bool, error) {
+	l.hasNode = false
 	if def.Entity == EntityRel {
 		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
 		if err != nil || !ok || rec.Slot.Type != def.Token {
@@ -200,5 +206,6 @@ func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64,
 	if err != nil {
 		return false, err
 	}
+	l.node, l.hasNode = body, true
 	return propEnc(ctx, x.chains, block, id, def.PropKey, &l.val, &l.enc)
 }

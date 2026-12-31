@@ -1,0 +1,149 @@
+// Package nodeseam hands the version of a node that one part of the module has read to
+// another part, so that it is not read a second time, without a new name in the public API.
+//
+// A scan of a label and a seek of a property index read each node to check the index entry
+// (store/index). The Cypher engine needs the labels and the properties of the same version a
+// moment later. The packages between them (store/index, store/kernel, cypher/exec) can be
+// imported by a user of the module, so the calls that pass the version on live here, where
+// only the module can reach them.
+//
+// Each of those packages registers its functions once, when it is initialised; nothing is
+// registered later. That happens before any other use, so no lock is needed. A call for which
+// nothing is registered is a mistake in the program and panics.
+package nodeseam
+
+import (
+	"context"
+
+	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
+)
+
+// Version is what a reader found of one version of a node: its labels and its property
+// block. It aliases the memory of the reader and is valid until that reader moves or closes.
+type Version struct {
+	Labels record.NodeLabels
+	Props  []byte
+}
+
+// VersionOf returns the version whose parts body holds, or false when a part of it is stored
+// in a chain, which its reader has not read.
+func VersionOf(body *record.NodeBody) (Version, bool) {
+	v := Version{Labels: body.Labels(), Props: body.PropBlock()}
+	_, labels := v.Labels.Chain()
+	_, props := body.PropsChain()
+	return v, !labels && !props
+}
+
+// Taker takes the versions that a scan or a seek has confirmed. An implementation is safe for
+// concurrent use, copies what it keeps, and may keep nothing.
+type Taker interface {
+	// TakeScanned is told of the node that a scan is about to give to its consumer.
+	TakeScanned(id uint64, s mvcc.Snapshot, v Version)
+	// BeginSeek is told that a seek starts, and TakeSought of each node it finds, all of
+	// them before the first one goes to the consumer.
+	BeginSeek()
+	TakeSought(id uint64, s mvcc.Snapshot, v Version)
+	// ReleaseReads gives back what the taker holds. A later call takes it again.
+	ReleaseReads()
+}
+
+// The registered functions, each behind any: this package cannot name their cursor types.
+var (
+	tokenVersion, propVersion, tokenCandidates any // store/index
+	nodeVersion, scanVersion, seekVersion      any // store/kernel
+	adopt, labelCandidates                     any
+	setTaker                                   any // cypher/exec
+)
+
+func register(slot *any, f any) {
+	if *slot != nil {
+		panic("nodeseam: a function is registered twice")
+	}
+	*slot = f
+}
+
+func registered[F any](slot any) F {
+	f, ok := slot.(F)
+	if !ok {
+		panic("nodeseam: no function is registered for this type")
+	}
+	return f
+}
+
+// Candidates calls fn with the bits of the ids base to base+63, for each group of 64 ids below
+// to that may carry token in the index x. An id without its bit carries the token at no
+// snapshot that a registered reader holds; one with it must be read.
+type Candidates[X any] func(ctx context.Context, x *X, token uint32, to uint64, fn func(base, bits uint64) error) error
+
+// RegisterIndex registers how the cursors of store/index give the version of their node, and
+// how a token index lists its candidates.
+func RegisterIndex[T, P, X any](token func(*T) (Version, bool), prop func(*P) (Version, bool), list Candidates[X]) {
+	register(&tokenVersion, token)
+	register(&propVersion, prop)
+	register(&tokenCandidates, list)
+}
+
+// TokenVersion returns the version that the token cursor c has read of its current node, or
+// false when it has read less than the whole node.
+func TokenVersion[T any](c *T) (Version, bool) {
+	return registered[func(*T) (Version, bool)](tokenVersion)(c)
+}
+
+// PropVersion is [TokenVersion] for a cursor of a property index.
+func PropVersion[P any](c *P) (Version, bool) {
+	return registered[func(*P) (Version, bool)](propVersion)(c)
+}
+
+// TokenCandidates lists the candidates of token below the id to in the token index x.
+func TokenCandidates[X any](ctx context.Context, x *X, token uint32, to uint64, fn func(base, bits uint64) error) error {
+	return registered[Candidates[X]](tokenCandidates)(ctx, x, token, to, fn)
+}
+
+// RegisterKernel registers how the cursors of store/kernel give the version of their node, how
+// a property cursor takes one, and how the candidates of a label are listed.
+func RegisterKernel[N, S, K, C, X any](
+	node func(*N) (Version, bool), scan func(*S) (Version, bool), seek func(*K) (Version, bool),
+	take func(ctx context.Context, c *C, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error,
+	list Candidates[X],
+) {
+	register(&nodeVersion, node)
+	register(&scanVersion, scan)
+	register(&seekVersion, seek)
+	register(&adopt, take)
+	register(&labelCandidates, list)
+}
+
+// NodeVersion is [TokenVersion] for a node cursor of store/kernel.
+func NodeVersion[N any](c *N) (Version, bool) {
+	return registered[func(*N) (Version, bool)](nodeVersion)(c)
+}
+
+// ScanVersion is [TokenVersion] for a label scan of store/kernel.
+func ScanVersion[S any](c *S) (Version, bool) {
+	return registered[func(*S) (Version, bool)](scanVersion)(c)
+}
+
+// SeekVersion is [TokenVersion] for an index seek of store/kernel.
+func SeekVersion[K any](c *K) (Version, bool) {
+	return registered[func(*K) (Version, bool)](seekVersion)(c)
+}
+
+// Adopt positions the property cursor c on node id at s, from a copy of its labels and its
+// property block, as if c had read them itself.
+func Adopt[C any](ctx context.Context, c *C, s mvcc.Snapshot, id uint64, labels []uint32, props []byte) error {
+	return registered[func(context.Context, *C, mvcc.Snapshot, uint64, []uint32, []byte) error](adopt)(ctx, c, s, id, labels, props)
+}
+
+// LabelCandidates is [TokenCandidates] for a label in the kernel k.
+func LabelCandidates[X any](ctx context.Context, k *X, label uint32, to uint64, fn func(base, bits uint64) error) error {
+	return registered[Candidates[X]](labelCandidates)(ctx, k, label, to, fn)
+}
+
+// RegisterOperators registers how the operators and lookups of cypher/exec get their taker.
+func RegisterOperators(set func(op any, t Taker)) { register(&setTaker, set) }
+
+// SetTaker makes op, a node scan, a seek or an index lookup of cypher/exec, hand the nodes that
+// it reads to t, and a sort evaluate the keys of each row while t still has the nodes of the
+// row. It does nothing for anything else. Call it before op is used.
+func SetTaker(op any, t Taker) { registered[func(any, Taker)](setTaker)(op, t) }

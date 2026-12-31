@@ -158,16 +158,16 @@ func expandDstLabels(pe ast.Expression, exp *ir.Expand) ([]string, bool) {
 // ([expandDstLabels] returns the AST slice), which nothing changes; a copy of it for each
 // hop and execution was work without a use (rmp #4191).
 func makeExpandDstLabelAdmit(
-	labels []string, g *lpg.ReadView[string, float64],
+	labels []string, g *lpg.ReadView[string, float64], bopts *buildOpts,
 ) exec.DstAdmit {
 	if g == nil || len(labels) == 0 {
 		return nil
 	}
 	ps := pagedOf(g)
 	// Paged engine (task 3456): each destination's labels are read through a
-	// node cursor at the statement's snapshot, once when there are many. A read failure is recorded on
+	// node cursor at the statement's snapshot, once for each node. A read failure is recorded on
 	// the view, which fails the statement, and rejects the slot.
-	m := &nodeLabelMemo{ps: ps, labels: labels}
+	m := newNodeLabelMemo(ps, labels, bopts)
 	return func(dst graph.NodeID) bool { return m.holds(uint64(dst)) }
 }
 
@@ -204,7 +204,7 @@ func pushDstLabelIntoExpand(
 	if !ok {
 		return false
 	}
-	admit := makeExpandDstLabelAdmit(labels, lw.g)
+	admit := makeExpandDstLabelAdmit(labels, lw.g, bopts)
 	if admit == nil {
 		return false
 	}

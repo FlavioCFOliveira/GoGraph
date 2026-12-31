@@ -346,6 +346,29 @@ type Stmt struct {
 func (s *Stmt) grab(need, chunk int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	got, err := s.grabLocked(need, chunk)
+	if err != nil {
+		if errors.Is(err, ErrPoolExhausted) {
+			s.pool.refused.Add(1)
+		}
+		if s.refused == nil {
+			s.refused = err
+		}
+	}
+	return got, err
+}
+
+// tryGrab grants need bytes and reports whether it did. A refusal leaves no trace: it is of
+// memory that the statement goes on without.
+func (s *Stmt) tryGrab(need int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.grabLocked(need, need)
+	return err == nil
+}
+
+// grabLocked is grab without the record of a refusal. The caller holds s.mu.
+func (s *Stmt) grabLocked(need, chunk int64) (int64, error) {
 	if s.closed {
 		// A statement that has finished no longer accounts; nothing is reserved
 		// on its behalf, so nothing can leak.
@@ -375,15 +398,10 @@ func (s *Stmt) grab(need, chunk int64) (int64, error) {
 		s.peak = max(s.peak, nu)
 		return amt, nil
 	}
-	err := ErrStatementExceeded
 	if poolShort && (s.limit <= 0 || s.used+need <= s.limit) {
-		err = ErrPoolExhausted
-		s.pool.refused.Add(1)
+		return 0, ErrPoolExhausted
 	}
-	if s.refused == nil {
-		s.refused = err
-	}
-	return 0, err
+	return 0, ErrStatementExceeded
 }
 
 // giveBack returns n granted bytes, and to the Pool whatever the statement no
@@ -509,6 +527,29 @@ func (l *Local) draw() error {
 	l.granted += got
 	l.limit = l.granted
 	return nil
+}
+
+// TryGrow is [Local.Grow] for memory that the owner can do without: a refusal reports false,
+// charges nothing, and is no refusal of the statement.
+func (l *Local) TryGrow(n int64) bool {
+	if l.used+n > l.limit && l.s != nil {
+		need := l.used + n - l.granted
+		if !l.s.tryGrab(need) {
+			return false
+		}
+		l.granted += need
+		l.limit = l.granted
+	}
+	l.used += n
+	return true
+}
+
+// StatementLimit returns the limit of the statement the Local is bound to, 0 for none.
+func (l *Local) StatementLimit() int64 {
+	if l.s == nil {
+		return 0
+	}
+	return l.s.limit
 }
 
 // Shrink records that the owner released n bytes. The grant is kept for reuse

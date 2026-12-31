@@ -260,7 +260,7 @@ func (c *entityCell) visitRel(ps exec.PagedSource, visit func(string, lpg.Proper
 // [Entity.Labels] ([nodeReads]).
 func (c *entityCell) visitNode(ps exec.PagedSource, visit func(string, lpg.PropertyValue)) error {
 	r := c.reads.reader(ps)
-	pc, k := r.propertyCursor()
+	pc, k := r.propertyCursor(c.id)
 	defer r.doneWith(pc, k)
 	exists, err := r.nodeProperties(pc, k, c.id)
 	if err != nil || !exists {

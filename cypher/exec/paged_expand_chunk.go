@@ -92,6 +92,7 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 	if op.cRow == -1 && !op.cScanDone {
 		metrics.IncCounter(metricColumnarExpandEngage, 1)
 	}
+	op.cAhead.want = maxRows
 	n := 0
 	for n < maxRows {
 		if n&4095 == 0 {
@@ -140,20 +141,26 @@ func (op *PagedExpand) advanceInputChunk() (eos bool, err error) {
 	for {
 		op.cRow++
 		if op.cRow >= op.cScratchLen {
+			if op.cErr != nil {
+				return false, op.cErr
+			}
 			if op.cScanDone {
 				return true, nil
 			}
 			if op.cScratch == nil {
-				op.cScratch = op.chunkChild.NewOutputChunk(DefaultChunkCapacity)
+				op.cScratch = op.chunkChild.NewOutputChunk(scratchCapacity(op.cAhead.want))
 			} else {
 				op.cScratch.Reset()
 			}
-			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.cScratch.Cap())
+			nrows, ferr := op.chunkChild.FillChunk(op.cScratch, op.cAhead.next(DefaultChunkCapacity))
 			if ferr != nil {
-				return false, ferr
+				op.cScratch.truncate(nrows)
 			}
-			op.cScratchLen, op.cRow = nrows, 0
+			op.cScratchLen, op.cRow, op.cErr = nrows, 0, ferr
 			if nrows == 0 {
+				if ferr != nil {
+					return false, ferr
+				}
 				op.cScanDone = true
 				return true, nil
 			}

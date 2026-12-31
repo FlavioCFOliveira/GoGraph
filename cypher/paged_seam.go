@@ -142,7 +142,7 @@ func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (e
 		ok, err := r.nodeExists(id)
 		return nv, ok, err
 	}
-	pc, k := r.propertyCursor()
+	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
 	ok, err := r.nodeProperties(pc, k, id)
 	if err != nil || !ok {
@@ -273,7 +273,7 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 // nodeProperty reads property key of node id. exists reports whether the node
 // exists at the snapshot, found whether it holds the property.
 func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, found, exists bool, err error) {
-	pc, k := r.propertyCursor()
+	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
 	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
 		return pv, false, exists, err
@@ -290,7 +290,7 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 // Date is decoded in place, without the boxed [lpg.PropertyValue] that
 // heap-allocates it (rmp #3596); every other value is read boxed.
 func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
-	pc, k := r.propertyCursor()
+	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
 	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
 		return sv, false, exists, err
@@ -590,7 +590,7 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 
 // fillScalarProperty is [pagedFillScalarProperty] through r.
 func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
-	pc, k := r.propertyCursor()
+	pc, k := r.propertyCursor(uint64(id))
 	defer r.doneWith(pc, k)
 	found, exists, err := r.findNodeProperty(pc, k, uint64(id), propName)
 	if err != nil {

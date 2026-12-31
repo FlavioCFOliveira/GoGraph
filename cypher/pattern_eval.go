@@ -176,6 +176,9 @@ type patternEvaluator struct {
 	// matched, memo hits excluded (rmp #3344); the regression test reads it. A
 	// plain counter, for the same reason as relTypeChecks.
 	patternMatchRuns uint64
+
+	// bound is what is known of the nodes that the rows give (pattern_bound_node.go).
+	bound boundNodes
 }
 
 // bind attaches the enclosing query's parameter map and subquery evaluator. It is
@@ -795,7 +798,7 @@ func (pe *patternEvaluator) boundEndID(np *ast.NodePattern, row expr.RowContext)
 	if !present {
 		return 0, false, false
 	}
-	id, ok = pe.valueNodeID(v)
+	id, ok = pe.valueNodeID(*np.Variable, v, row)
 	return id, true, ok
 }
 
@@ -929,7 +932,7 @@ func (pe *patternEvaluator) checkStartNode(np *ast.NodePattern, props *nodePropV
 	if np.Variable != nil {
 		varName := *np.Variable
 		if v, ok := row.Get(varName); ok {
-			boundID, resolved := pe.valueNodeID(v)
+			boundID, resolved := pe.valueNodeID(varName, v, row)
 			if !resolved || boundID != srcID {
 				return false
 			}
@@ -950,7 +953,7 @@ func (pe *patternEvaluator) checkEndNode(s step, dstID graph.NodeID, row expr.Ro
 	if np.Variable != nil {
 		varName := *np.Variable
 		if v, ok := row.Get(varName); ok {
-			boundID, resolved := pe.valueNodeID(v)
+			boundID, resolved := pe.valueNodeID(varName, v, row)
 			if !resolved || boundID != dstID {
 				return false
 			}
