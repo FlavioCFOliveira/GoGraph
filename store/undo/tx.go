@@ -79,18 +79,26 @@ type Tx struct {
 // allocator's errors, and the store's fail-stop error. On failure nothing was
 // appended and the stream is free again.
 func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
-	return s.beginTx(ctx, txid, false)
+	return s.beginTx(ctx, txid, false, true)
+}
+
+// BeginAdmitted is [Store.Begin] without the wait for undo space and for purge, for a caller
+// that has just found [Store.Crowded] false and holds something that others may wait for. The
+// limit of the undo space holds for its records as for those of any other.
+func (s *Store) BeginAdmitted(ctx context.Context, txid uint64) (*Tx, error) {
+	return s.beginTx(ctx, txid, false, false)
 }
 
 // BeginPastLimit is [Store.Begin] for a transaction that takes back what a failed one
 // left: it is not refused for undo space, neither here nor when it needs another page,
 // as a rollback is not ([CLRLogger.Tx]). The caller writes a few records at most.
 func (s *Store) BeginPastLimit(ctx context.Context, txid uint64) (*Tx, error) {
-	return s.beginTx(ctx, txid, true)
+	return s.beginTx(ctx, txid, true, false)
 }
 
-// beginTx is the body of [Store.Begin] and [Store.BeginPastLimit].
-func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit bool) (*Tx, error) {
+// beginTx is the body of [Store.Begin] and its variants. With admit set it waits for undo space
+// and for purge first.
+func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit, admit bool) (*Tx, error) {
 	if err := s.Err(); err != nil {
 		return nil, err
 	}
@@ -101,7 +109,7 @@ func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit bool) (*Tx, 
 	if si >= len(s.streams) {
 		return nil, fmt.Errorf("%w: %#x names stream %d of %d", ErrInvalidTxID, txid, si, len(s.streams))
 	}
-	if !pastLimit {
+	if admit {
 		if err := s.admit(ctx); err != nil {
 			return nil, err
 		}
@@ -188,9 +196,9 @@ func (tx *Tx) begin(ctx context.Context) error {
 	st.hasTxHdr = true
 	st.lastTxHdr = ptr
 	tx.txHdr, tx.last, tx.bytes, tx.writes = ptr, ptr, TxHdrBytes, 0
-	s.records.Add(1)
-	s.bytes.Add(TxHdrBytes)
-	s.transactions.Add(1)
+	c := s.counts.of(tx.stream)
+	c.appended(TxHdrBytes)
+	c.transactions.Add(1)
 	return nil
 }
 
@@ -693,8 +701,7 @@ func (tx *Tx) finish(logErr error) error {
 	if p.purge {
 		tx.purgeWork = true
 	}
-	s.records.Add(1)
-	s.bytes.Add(uint64(p.n)) //nolint:gosec // G115: p.n > 0.
+	s.counts.of(tx.stream).appended(p.n)
 	return nil
 }
 
@@ -755,7 +762,7 @@ func (tx *Tx) LogCommit(ctx context.Context, commitTS uint64, deltas []wal.Count
 		return 0, err
 	}
 	tx.committed = true
-	tx.s.commits.Add(1)
+	tx.s.counts.of(tx.stream).commits.Add(1)
 	return lsn, nil
 }
 
@@ -852,6 +859,7 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	if err != nil {
 		return 0, s.fail(fmt.Errorf("log TXHDR state %d of %#x: %w", state, tx.txid, err))
 	}
+	tx.noteEnd(state, commitTS, flags)
 	s.ended.set(int(tx.stream)) // before the end is published: a pass that sees it finds the mark
 	return lsn, nil
 }

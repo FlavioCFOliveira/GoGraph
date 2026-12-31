@@ -11,7 +11,8 @@ import (
 )
 
 // SetPurgeLoadFault installs f as the purge worker's page-load fault: every
-// undo page purge copies afterwards first calls f and fails with its error.
+// undo page purge copies afterwards, and every look for the next transaction in the notes
+// of a stream (note.go), first calls f and fails with its error.
 // A nil f removes it. Test-only seam (task 3498).
 func SetPurgeLoadFault(p *Purger, f func(page uint64) error) {
 	if f == nil {
@@ -30,6 +31,19 @@ func SetPurgeCopied(p *Purger, f func(page uint64, bytes int)) {
 	}
 	p.copied.Store(&f)
 }
+
+// SetPurgeLooked installs f, which is called whenever the horizon is computed to learn whether purge is
+// behind ([Purger.behind]). A nil f removes it. Test-only seam (rmp #4222).
+func SetPurgeLooked(p *Purger, f func()) {
+	if f == nil {
+		p.looked.Store(nil)
+		return
+	}
+	p.looked.Store(&f)
+}
+
+// PacedWriters returns the number of writers that wait for the pace of purge.
+func PacedWriters(p *Purger) int { return int(p.waiting.Load()) }
 
 // SetPurgeReadyFault installs f as the purge worker's readiness fault: a head
 // transaction whose txid f reports true is treated as not yet having released
@@ -167,3 +181,11 @@ func ComparePurgeImage(p *Purger) (words int, err error) {
 
 // FailStore makes s fail.
 func FailStore(s *Store) { _ = s.fail(errors.New("a failure for a test")) }
+
+// RefuseNotes makes every stream of s one without notes, as a refused memory reservation does.
+// Call it before the first transaction.
+func RefuseNotes(s *Store) {
+	for i := range s.streams {
+		s.streams[i].unnoted.Store(true)
+	}
+}

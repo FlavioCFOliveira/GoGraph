@@ -125,7 +125,8 @@ type nodeEdit struct {
 // chain it needs, recorded for rollback by CHAINALLOC undo — then calls
 // record.NodeStore.WriteOver with that version and a plan that accepts no other.
 // The node is read again only when it has changed meanwhile. It reports
-// whether a version was written: an edit that changes nothing writes nothing.
+// whether a version was written: an edit that changes nothing writes nothing,
+// and leaves the transaction without an undo stream when it has none.
 // After it returns, t.scratch.oldLbl and newLbl hold the node's label sets
 // before and after.
 func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *nodeEdit) (bool, error) {
@@ -192,6 +193,9 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 		return false, err
 	}
 	sc.body = bodyBytes[:0]
+	if err := t.beginWriter(ctx); err != nil { // the plan rules on what came in between
+		return false, err
+	}
 
 	flags := rec.Slot.Header.Flags & (record.FlagDeleted | record.FlagHasDense)
 	var epoch uint32
@@ -243,10 +247,17 @@ func sameNodeVersion(cur, want record.NodeSlot) bool {
 
 // sameHeadVersion reports whether the record header cur, latched for a
 // write, belongs to the version whose header want was read and ruled on by
-// the writer's claim (record.Claims): same CID, flags and epoch, and either
-// the same undo pointer — undo positions are unique while their page is
-// live — or want's undo pointer cut to zero by purge, with want's stamp kept
-// or hinted (a txid rewritten to its commit timestamp or FrozenTS, §7.4).
+// the writer's claim (record.Claims): same CID, flags and epoch, the stamp
+// kept or hinted (a txid rewritten to its commit timestamp or FrozenTS, §7.4),
+// and either the same undo pointer or want's undo pointer cut to zero by purge.
+//
+// The same undo pointer alone does not prove it. Purge may free the undo of want
+// between the read and the write, because the writer's snapshot does not need it,
+// and most of all while the writer waits for purge before it takes its undo stream
+// ([Tx.beginWriter]). Another transaction can then write its undo record for the same
+// node at the same place of a page used again. Its version has another stamp: a txid while it
+// is in flight, and purge, which alone hints a stamp, does not come to it
+// before this writer's snapshot has ended (rmp #4223).
 //
 // The claim passed only if want is the writer's own version or a committed
 // version its snapshot sees, and the writer holds the purge horizon at or
@@ -262,10 +273,7 @@ func sameHeadVersion(cur, want record.Header) bool {
 	if cur.CID != want.CID || cur.Flags != want.Flags || cur.Epoch != want.Epoch {
 		return false
 	}
-	if cur.UndoPtr == want.UndoPtr {
-		return true
-	}
-	if cur.UndoPtr != 0 {
+	if cur.UndoPtr != want.UndoPtr && cur.UndoPtr != 0 {
 		return false
 	}
 	return cur.Stamp == want.Stamp || (want.Stamp >= mvcc.TxIDBase && cur.Stamp < mvcc.TxIDBase)
@@ -560,6 +568,9 @@ func appendRawEntry(dst []byte, ent record.PropEntry) []byte {
 // transaction (its pages and head run are freed by rollback, CHAINALLOC
 // undo); pack asks for a packed chain (format §10.5).
 func (t *Tx[N, W]) writeChain(ctx context.Context, owner uint64, data []byte, pack bool) (record.ChainRef, error) {
+	if err := t.beginWriter(ctx); err != nil {
+		return record.ChainRef{}, err
+	}
 	w := t.chainWrite(owner)
 	w.Pack = pack
 	return t.g.c.Chains.WriteChain(ctx, w, data)
@@ -572,10 +583,14 @@ func (t *Tx[N, W]) writeBlockChain(ctx context.Context, owner uint64, block []by
 	return t.writeChain(ctx, owner, block, record.PackBudget(block) > 0)
 }
 
-// token returns the token of name of kind, creating it (D22: never undone).
+// token returns the token of name of kind, creating it (D22: never undone). A new token is a
+// change, which the transaction's commit makes durable, so it needs a writer.
 func (t *Tx[N, W]) token(ctx context.Context, kind record.TokenKind, name string) (uint32, error) {
 	if id, ok, err := t.g.c.Tokens.Lookup(ctx, kind, name); err == nil && ok {
 		return id, nil
+	}
+	if err := t.beginWriter(ctx); err != nil {
+		return 0, err
 	}
 	t.tokens = true // before the call: an error may leave a part of the record in the log
 	return t.g.c.Tokens.Create(ctx, kind, name)
@@ -637,14 +652,14 @@ func (t *Tx[N, W]) CreateKeyedNode(ctx context.Context, key N, labels []string, 
 	if err := t.validateProps(ctx, props); err != nil {
 		return 0, false, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, false, err
 	}
 	id, enc, ok := t.cachedNode(key)
 	if ok {
 		return id, false, nil
 	}
-	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	id, out, err := t.internKey(ctx, key)
 	if err != nil {
 		return 0, false, err
 	}
@@ -700,6 +715,20 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 	return nil
 }
 
+// internKey maps key to a node id ([record.UserKeyStore.Intern]). The transaction becomes a writer
+// only when the key has to be written: under the stripe of the key when that needs no wait, and
+// otherwise before a second call.
+func (t *Tx[N, W]) internKey(ctx context.Context, key N) (uint64, record.InternOutcome, error) {
+	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	if err != nil || out != record.InternDeferred {
+		return id, out, err
+	}
+	if err := t.beginWriter(ctx); err != nil {
+		return 0, 0, err
+	}
+	return t.g.keys.Intern(ctx, &t.ukw, key)
+}
+
 // MergeNode returns the node keyed key, creating it when no node visible to
 // the transaction has that key: a new id and record (InternCreated), or — when
 // the key's node was deleted and not yet purged — a new, empty version of the
@@ -707,14 +736,14 @@ func (t *Tx[N, W]) createNode(ctx context.Context, id uint64, op nodeOp, labels 
 // either.
 func (t *Tx[N, W]) MergeNode(ctx context.Context, key N) (id uint64, created bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, false, err
 	}
 	id, enc, ok := t.cachedNode(key)
 	if ok {
 		return id, false, nil
 	}
-	id, out, err := t.g.keys.Intern(ctx, &t.ukw, key)
+	id, out, err := t.internKey(ctx, key)
 	if err != nil {
 		return 0, false, err
 	}
@@ -795,7 +824,7 @@ func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
 // carries it.
 func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, err := t.token(ctx, record.TokenLabel, label)
@@ -819,7 +848,7 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 // the node did not carry. Its effect is that of [Tx.AddLabel] for each.
 func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, err
 	}
 	toks, err := t.labelTokens(ctx, labels)
@@ -853,7 +882,7 @@ func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_
 // not carry it.
 func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenLabel, label)
@@ -871,7 +900,7 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 // them the node carried. Its effect is that of [Tx.RemoveLabel] for each.
 func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string) (_ int, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, err
 	}
 	toks := make([]uint32, 0, len(labels))
@@ -934,7 +963,7 @@ func (t *Tx[N, W]) EditNodeProperties(ctx context.Context, id uint64, e PropEdit
 	if err := t.validateProps(ctx, e.Set); err != nil {
 		return 0, 0, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, 0, err
 	}
 	list, err := t.propsEditOf(ctx, &e)
@@ -979,7 +1008,7 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 	if v.Kind() == 0 {
 		return fmt.Errorf("%w: zero property value for key %q", record.ErrInvalidValue, key)
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
 	tok, err := t.token(ctx, record.TokenPropKey, key)
@@ -998,7 +1027,7 @@ func (t *Tx[N, W]) setNodeProperty(ctx context.Context, id uint64, key string, v
 // the node has none.
 func (t *Tx[N, W]) RemoveNodeProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)

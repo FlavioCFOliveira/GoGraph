@@ -157,7 +157,20 @@ const (
 	// in the same transaction, so node purge of the delete finds a newer head
 	// and does not release the id.
 	InternRevived
+	// InternDeferred: the key must be written, and the transaction has no undo handle yet
+	// and could not get one without waiting ([UserKeyStarter]). Nothing was written. The
+	// caller gets the handle, holding nothing, and calls Intern again.
+	InternDeferred
 )
+
+// UserKeyStarter gives a transaction its undo handle when [UserKeyStore.Intern] finds that it
+// must write, so that a transaction that only finds its keys takes none (rmp #4223).
+type UserKeyStarter interface {
+	// StartWrite sets Tx, Chain and Hint of the transaction's [UserKeyWrite], or returns
+	// false, with nothing set, when it would have to wait for another transaction or for
+	// purge: the caller holds the stripe of the key, which those may wait for.
+	StartWrite(ctx context.Context) (bool, error)
+}
 
 // UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Stripes and
 // Next is required.
@@ -199,8 +212,11 @@ type UserKeyStoreConfig struct {
 // concurrent use.
 type UserKeyWrite struct {
 	// Tx is the transaction's undo handle; the write's undo records are
-	// appended to its stream and its stream allocates new node ids.
+	// appended to its stream and its stream allocates new node ids. It may be nil for
+	// [UserKeyStore.Intern] alone, with a Starter.
 	Tx *undo.Tx
+	// Starter sets Tx once Intern has to write. It is not used while Tx is set.
+	Starter UserKeyStarter
 	// Claims is the transaction's write-claim state; it rules on the heads
 	// the write replaces or builds on.
 	Claims *mvcc.Claimant
@@ -839,7 +855,12 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 //   - [InternCreated]: the key has no entry — never interned, its only
 //     creation rolled back (unborn), or its delete purged — and maps to a
 //     newly allocated id. An id allocated by an Intern that fails is leaked,
-//     never handed out twice.
+//     never handed out twice;
+//   - [InternDeferred]: the key must be written, and w has no undo handle and could
+//     not get one at once.
+//
+// A key that maps to a node the writer sees needs no undo handle: the claim on its entry is
+// ruled on all the same, against the transaction's snapshot.
 //
 // The caller then writes the node record as the outcome requires (see the
 // outcome constants), in the same transaction.
@@ -864,8 +885,10 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 // corruption (ErrUserKeyCollision included), the store's fail-stop error and
 // ctx's error.
 func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) (uint64, InternOutcome, error) {
-	if err := checkWrite(w); err != nil {
-		return 0, 0, err
+	if w == nil || w.Tx != nil || w.Starter == nil || w.Claims == nil {
+		if err := checkWrite(w); err != nil {
+			return 0, 0, err
+		}
 	}
 	if err := checkUserKey(enc); err != nil {
 		return 0, 0, err
@@ -883,7 +906,6 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	defer func() { <-st }()
 
-	txid := w.Tx.TxID()
 	var cur *userKeyEntry
 	var eflags btree.EntryFlags
 	if long {
@@ -908,12 +930,19 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 			s.created.Add(1)
 			return ed.cur.id, InternCreated, nil
 		}
+		if ed.deferred {
+			return 0, InternDeferred, nil
+		}
 		cur = &ed.cur
 	}
+	if cur != nil && !cur.hdr.Has(FlagDeleted) {
+		return cur.id, InternExisting, nil
+	}
+	if started, err := w.start(ctx); err != nil || !started {
+		return 0, InternDeferred, err
+	}
+	txid := w.Tx.TxID()
 	if cur != nil {
-		if !cur.hdr.Has(FlagDeleted) {
-			return cur.id, InternExisting, nil
-		}
 		// Revival: a new version of the same entry maps the key to the same
 		// id; KEY_BY_ID(id) still holds the key (purge has not started while
 		// the entry exists). entries verified it for a long key.
@@ -958,16 +987,29 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	return id, InternCreated, nil
 }
 
+// start gives w its undo handle through w.Starter, unless it has one. It reports false when that
+// would have to wait. The caller may hold the stripe of a key, but no latch.
+func (w *UserKeyWrite) start(ctx context.Context) (bool, error) {
+	if w.Tx != nil {
+		return true, nil
+	}
+	return w.Starter.StartWrite(ctx)
+}
+
 // longEntry returns the entry of the long key enc, whose tree key prefix is in sc.tkey, after the
 // claim of w has ruled on it, or nil when the key has none.
 func (s *UserKeyStore) longEntry(ctx context.Context, w *UserKeyWrite, enc []byte, sc *ukScratch) (*userKeyEntry, error) {
 	if err := s.entries(ctx, enc, sc); err != nil {
 		return nil, err
 	}
+	txid := uint64(0) // no entry carries it: a stamp of 0 is no writer's
+	if w.Tx != nil {
+		txid = w.Tx.TxID()
+	}
 	var cur *userKeyEntry
 	for i := range sc.cands {
 		e := &sc.cands[i]
-		if e.unver && e.hdr.Stamp == w.Tx.TxID() {
+		if e.unver && e.hdr.Stamp == txid {
 			return nil, ErrIncompleteIntern
 		}
 		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
@@ -996,9 +1038,11 @@ type internEdit struct {
 	// cur is the entry found, or, when created is set, the one made.
 	cur     userKeyEntry
 	created bool
-	undo    undo.Update
-	taken   wal.Credits
-	value   [userKeyValueBytes]byte
+	// deferred says that the key is new and the transaction could not become a writer at once.
+	deferred bool
+	undo     undo.Update
+	taken    wal.Credits
+	value    [userKeyValueBytes]byte
 }
 
 // EditEntry implements [btree.EntryEditor].
@@ -1006,6 +1050,11 @@ func (e *internEdit) EditEntry(ctx context.Context, value []byte, flags btree.En
 	e.sc.val = value[:0]
 	if !found {
 		if !e.created {
+			started, err := e.w.start(ctx)
+			if err != nil || !started {
+				e.deferred = err == nil
+				return nil, 0, false, err
+			}
 			if err := e.create(ctx); err != nil {
 				return nil, 0, false, err
 			}
@@ -1048,13 +1097,13 @@ func (e *internEdit) create(ctx context.Context) error {
 }
 
 // end cancels an undo record that was prepared and not logged, returns the credits left, and drops
-// the references of the edit, which lives on in a pool. It keeps cur. It is idempotent.
+// the references of the edit, which lives on in a pool. It keeps cur and deferred. It is idempotent.
 func (e *internEdit) end() {
 	e.AbandonFill()
 	if e.s != nil {
 		e.s.env.wal.ReleaseCredits(&e.taken)
 	}
-	*e = internEdit{cur: e.cur}
+	*e = internEdit{cur: e.cur, deferred: e.deferred}
 }
 
 // Delete writes the delete stamp of the key of node id for w's transaction

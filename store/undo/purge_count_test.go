@@ -24,8 +24,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
 )
 
-// TestPurge_BusyAfterPurgeStillCounts: the first page load after T's head
-// advance — the refresh of T's stream in the same pass — fails as a busy
+// TestPurge_BusyAfterPurgeStillCounts: the first look for the next transaction after
+// T is purged — the refresh of T's stream in the same pass — fails as a busy
 // latch. Once T is purged, PurgeStats.Transactions must have grown by exactly
 // the one transaction T appended to undo.
 func TestPurge_BusyAfterPurgeStillCounts(t *testing.T) {
@@ -69,13 +69,12 @@ func TestPurge_BusyAfterPurgeStillCounts(t *testing.T) {
 	}
 	id := tx.TxID()
 
-	a0 := c.Purger.Stats().Advances
 	var armed atomic.Bool
 	fired := make(chan struct{})
 	undo.SetPurgeLoadFault(c.Purger, func(uint64) error {
-		// The first load after an advance: the refresh that follows the
-		// purge of T's head, in the same pass.
-		if c.Purger.Stats().Advances > a0 && armed.CompareAndSwap(false, true) {
+		// The first look after T is forgotten: the refresh that follows the
+		// purge of T, in the same pass.
+		if st, _ := c.Status.Resolve(id); st == mvcc.StatusAbsent && armed.CompareAndSwap(false, true) {
 			close(fired)
 			return pagecache.ErrWouldBlock
 		}
@@ -86,7 +85,7 @@ func TestPurge_BusyAfterPurgeStillCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Purger.Notify()
-	wait(t, fired, "the load after T's head advance to fail on a busy latch")
+	wait(t, fired, "the look after the purge of T to fail on a busy latch")
 	waitFor(t, "purge of T", func() bool {
 		c.Purger.Notify()
 		if err := c.Purger.Err(); err != nil {

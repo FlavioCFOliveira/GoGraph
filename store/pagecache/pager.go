@@ -143,7 +143,7 @@ type PagerConfig struct {
 //
 // Pager is safe for concurrent use by any number of goroutines. The hit path
 // of Fault is lock-free (a page-table lookup, two atomic loads, the CLOCK
-// touch and the striped hit counter) and does not check its context. Close
+// touch and the hit counter, hitcount.go) and does not check its context. Close
 // must not run concurrently with any other method.
 //
 // Cancellation: a fault checks ctx before it takes a frame to read a page and
@@ -178,7 +178,7 @@ type Pager struct {
 	closed atomic.Bool
 
 	stats pagerCounters
-	hits  stripedCounter
+	hits  *hitCounter
 }
 
 // wbFrame orders the write-backs of one frame (rmp #3729). Two write-backs of
@@ -238,6 +238,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		wal:    cfg.WAL,
 		seed:   pagefile.SeedOf(cfg.StoreID),
 		acct:   cfg.Acct,
+		hits:   newHitCounter(),
 	}
 	p.log, _ = cfg.WAL.(durableLog) // nil without the position
 	cfg.Frames.arena = cfg.Arena
@@ -488,7 +489,8 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 // or the Pager has failed: the caller then takes its fault, optimistic and
 // shared-latch path, which reports any error. It never waits, does no I/O and,
 // like a hit of Fault, does not check a context. first+len(dst) must not
-// exceed the page. Safe for concurrent use; allocates nothing.
+// exceed the page. Safe for concurrent use; allocates nothing, but for the few cells of
+// the hit counter.
 func (p *Pager) ReadResident(k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) (frame uint32, v Version, ok bool) {
 	if page > MaxPageNo || p.failed.Load() != nil {
 		return UnmappedFrame, 0, false

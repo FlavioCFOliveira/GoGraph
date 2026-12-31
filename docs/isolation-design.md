@@ -55,13 +55,17 @@ survives only as the stream's commit record that `Clock.AllocateFor`
 registers; it is not stored in versions.
 
 - **Structure.** One ring of `CommitRingSlots` (256) entries per undo
-  stream. A transaction holds one stream exclusively from its first write
+  stream. A transaction holds one stream exclusively from its first change
   (`CommitStatus.Begin`, which mints the txid and stores ACTIVE before the
   first stamp reaches a page) until its commit is published or its rollback
   ends. Its entry is `ring[stream][seq mod 256]`. Purge removes the entry,
-  which it finds through the transaction's TXHDR; a transaction whose first
-  write fails before the TXHDR exists has stamped nothing and removes its own
-  entry when it ends (rmp #3973).
+  which it finds through the transaction's TXHDR, or the note that the
+  transaction left in memory (`store/undo/note.go`); a transaction whose first
+  change fails before the TXHDR exists has stamped nothing and removes its own
+  entry when it ends (rmp #3973). A write that changes nothing takes no stream:
+  it rules on the newest version with the transaction's snapshot, as every
+  write does, and then finds that nothing is to be written (`Tx.prepareWrite`,
+  rmp #4223).
 - **Entry.** Two atomic words: a tag (the txid without flag bits; 0 = free)
   and a state word (kind ACTIVE, ABORTING, ABORTED(freeTS) or
   COMMITTED(ts); ACTIVE may carry the `stCommitting` bit).
@@ -115,7 +119,10 @@ whose `Clock.ReadTS` returns `≥ c` observes COMMITTED(c) or a later state.
 everything back), then `Clock.ReadTS`, then `Horizon.Publish`. A purge pass
 samples the frontier before `Horizon.Oldest`, and `Oldest` returns at most
 that sample, so it never exceeds the start ts of a reader that registers
-during the scan (`horizon.go` `Oldest`, "the fallback is a ceiling").
+during the scan (`horizon.go` `Oldest`, "the fallback is a ceiling"). The same
+holds for a reader that takes an idle slot again while the scan passes over it:
+its compare-and-swap comes after the scan's load, and its `ReadTS` after that
+(`horizon_idle.go`).
 
 **Theorem 4.3 — atomic visibility.** Let T commit at `c` and let a reader
 hold snapshot `s` (not T). Every stamp of T resolves, over time, through
@@ -317,7 +324,7 @@ otherwise the commit is refused with a serialization conflict.
   detection.
 - **Admission.** Write transactions are bounded by `paged.Graph.admit`
   (`admission.go`); an explicit transaction takes its slot at its first write
-  (`Tx.ensureWriter`, decision D618). A writer waits FIFO for as long as slots
+  (`Tx.prepareWrite`, decision D618). A writer waits FIFO for as long as slots
   are given back, then gets `ErrNoWriteSlot`. Stream acquisition
   (`CommitStatus.Begin`) waits FIFO for as long as purge frees entries, then
   returns `ErrNoUndoStream`.
@@ -390,7 +397,9 @@ that part must not commit (rmp #3968).
 - **Committed T.** Purged when `T.commitTS ≤ horizon`, in each stream's
   commit order. `Purger.purgeHead` walks T's records (data-side work through
   the `RecordPurger`, guarded by `record.VersionGuard`), then
-  `CommitStatus.Forget(T)`, then frees T's undo pages (`Purger.freeChunk`).
+  `CommitStatus.Forget(T)`, then frees T's undo pages (`Purger.freeChunk`). A T
+  without `HAS_PURGE_WORK` has no records to walk; the heads of the streams are
+  then moved for a whole run of such transactions (`Purger.logHeads`).
 - **Rolled-back T.** Freed when `mvcc.AbortedEntryReclaimable`: every
   registered reader started after `freeTS`, or none is registered.
 
@@ -421,7 +430,8 @@ pointer.
 
 **Purge does not repeat over an open.** The walk of T follows links through
 the undo of later transactions, whose pages are freed after T is purged. That
-T is purged is therefore durable before purge takes the next transaction: the
+a T with purge work is purged is therefore durable before purge takes the next
+transaction (one without has no walk, and may be purged again): the
 `PURGE ADVANCE` record moves the stream's head past T, or, when T ends at the
 end of a full page and the head cannot move, clears `HAS_PURGE_WORK` in T's
 TXHDR (`Purger.logPurged`, format §15.6). A T that an older build purged

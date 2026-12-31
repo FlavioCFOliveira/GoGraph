@@ -175,8 +175,10 @@ func (p *Purger) waitAfter(busy bool, backoff time.Duration) time.Duration {
 		return time.Duration(d) // test seam
 	}
 	switch {
+	case p.waiting.Load() > 0:
+		return pacedBackoff
 	case p.overPace() && p.behind():
-		return purgeMinBackoff // writers wait for this worker, so the end of none wakes it
+		return purgeMinBackoff // new writers will wait for this worker, and the end of none wakes it
 	case busy && p.status.Entries() < purgeFarBehind:
 		return max(backoff, purgeBusyWait)
 	case busy:

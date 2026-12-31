@@ -522,6 +522,18 @@ func (t *CommitStatus) Begin(ctx context.Context, flags uint64) (uint64, *Commit
 	}
 }
 
+// TryBegin is [CommitStatus.Begin] that does not wait: ok is false, and nothing has changed, when
+// other writers wait for a stream or none is ready.
+func (t *CommitStatus) TryBegin(flags uint64) (txid uint64, info *CommitInfo, ok bool, err error) {
+	if flags&^txFlagBits != 0 {
+		return 0, nil, false, fmt.Errorf("%w: txid flags %#x", ErrCommitStatusConfig, flags)
+	}
+	if t.queued.Load() != 0 {
+		return 0, nil, false, nil
+	}
+	return t.tryBegin(flags)
+}
+
 // purgeWait is the bound of one writer's wait for purge: the acquisition bound,
 // starting again whenever purge has freed an entry.
 type purgeWait struct {

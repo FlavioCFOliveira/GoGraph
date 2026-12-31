@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
@@ -59,8 +58,9 @@ import (
 // ([Purger.behind]). It never fails for this, and it does not wait for history that a
 // reader holds: no wait frees that. It waits in the same way while the commit-status
 // rings are half full, because one sequential writer of small transactions is already
-// faster than purge, whose passes end at each page latch the writer holds: the rings
-// then filled although no reader was open, and the writer was refused (rmp #3959).
+// faster than purge can be: the rings then filled although no reader was open, and
+// the writer was refused (rmp #3959).
+// The writer parks, and purge lets it go (pace.go).
 //
 // While half of the undo space is used, or all of it, and purge works on history that no reader
 // needs, the wait lasts until purge has made room, for at most a second: a transaction that begins
@@ -136,6 +136,10 @@ func (s *Store) wakePurge() {
 	}
 }
 
+// Crowded reports whether [Store.Begin] would make a new writer wait: for undo space, or for a
+// purge that is behind.
+func (s *Store) Crowded() bool { return s.overSpace() || s.pacing() != nil }
+
 // admit is step 3 of the ladder for a new writer: it returns at once while live
 // undo space is below the limit; otherwise it wakes purge and waits, bounded and
 // honouring ctx, for the space to fall below the limit, then fails with
@@ -191,56 +195,6 @@ func (s *Store) spaceErr() error {
 		}
 	}
 	return fmt.Errorf("%w: %d live undo bytes, limit %d%s", ErrUndoSpace, s.LiveUndoBytes(), s.spaceLimit, held)
-}
-
-// pace makes a new writer wait, no longer than admit does, while the live undo bytes
-// exceed the retention budget, or the commit-status rings are half full, and purge has
-// history it may free. It fails only with
-// ctx's error. The caller holds no latch; its snapshot holds the horizon at most where
-// it is, which purge can reach.
-func (s *Store) pace(ctx context.Context) error {
-	p := s.purger.Load()
-	over := func() bool { return p.overPace() || s.halfFull() }
-	if p == nil || !over() || !p.behind() {
-		return nil
-	}
-	s.paceWait.Add(1)
-	metrics.IncCounter("undo.space.pace_waits", 1)
-	passes, txs := p.reached.Load(), p.txs.Load()
-	// Two passes that ran to their end since the wait began and purged nothing:
-	// what is left waits for something else, such as the next page of a stream.
-	done := func() bool {
-		return !over() || !p.behind() || p.reached.Load() >= passes+2 && p.txs.Load() == txs
-	}
-	p.Notify()
-	for range admitYields {
-		runtime.Gosched()
-		if done() {
-			return nil
-		}
-	}
-	timer := time.NewTimer(admitSleep)
-	defer timer.Stop()
-	for i := range roomSleeps {
-		if i >= admitSleeps && (!s.halfFull() || !p.makesRoom()) {
-			break
-		}
-		// Every time: with the writers waiting no commit wakes purge, which backs
-		// off after a busy latch.
-		p.Notify()
-		if i > 0 {
-			timer.Reset(admitSleep)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-		if done() {
-			return nil
-		}
-	}
-	return nil
 }
 
 // SpaceStats is a point-in-time view of the live undo space. It is a plain

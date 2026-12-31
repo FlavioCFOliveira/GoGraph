@@ -41,7 +41,7 @@ func (t *Tx[N, W]) editNode(ctx context.Context, id uint64, e *nodeeditseam.Edit
 			return err
 		}
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
 	ne := nodeEdit{op: opEdit}

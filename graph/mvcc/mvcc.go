@@ -202,13 +202,10 @@ type Clock struct {
 	// its slot inside that window. Set it only before the clock is shared.
 	afterInOrderPublish func(ts uint64)
 
-	// waiters is how many callers are inside [Clock.AwaitVisible], and wait is the
-	// broadcast channel generation they block on (rmp #2328). The publish path reads
-	// waiters to decide whether a broadcast is owed, so the common case — a commit
-	// with no session blocked on it — costs one atomic load and no channel work.
-	// See await.go.
-	waiters atomic.Int64
-	wait    atomic.Pointer[waitGate]
+	// waiting holds the callers blocked in [Clock.AwaitVisible], by the timestamp each waits
+	// for. A publication reads one word of it to learn whether it has made the commit of a
+	// waiter visible (rmp #2328, #4226). See await.go.
+	waiting visibleWaiters
 
 	// topo is the newest commit timestamp recorded as a TOPOLOGY commit, raised
 	// before that commit can become visible (rmp #3167). See topo_commit.go.
@@ -517,12 +514,9 @@ func (c *Clock) finishCommitTS(ts uint64, own *CommitInfo) {
 				c.reg.unlink(rec)
 			}
 		}
-		if c.waiters.Load() > 0 {
-			c.wakeWaiters()
-		}
+		c.wakeVisible()
 		return
 	}
-	advanced := false
 	outOfOrder := false
 	if ts > c.visible.Load() {
 		// OUT OF ORDER: an earlier commit is still in flight. Mark it finished,
@@ -552,13 +546,7 @@ func (c *Clock) finishCommitTS(ts uint64, own *CommitInfo) {
 		}
 	}
 	if c.advance(ts, outOfOrder) {
-		advanced = true
-	}
-	// The broadcast happens AFTER the frontier is stored: a woken waiter re-reads
-	// the frontier, so waking it before the store would send it straight back to
-	// sleep having missed the advance it was waiting for (rmp #2328).
-	if advanced && c.waiters.Load() > 0 {
-		c.wakeWaiters()
+		c.wakeVisible() // after the frontier is stored (await.go)
 	}
 }
 

@@ -702,7 +702,7 @@ func budgetShared(b *memtrack.Budget) int64 {
 // [DefaultAdmissionWait], while the
 // admission limit of write transactions is alive, so that excess writers hold
 // no transaction and no statement memory while they wait. An explicit
-// transaction is admitted at its first write instead ([Tx.ensureWriter],
+// transaction is admitted at its first write instead ([Tx.prepareWrite],
 // D618): it may stay read-only and may be held across round-trips.
 func (g *Graph[N, W]) begin(ctx context.Context, flags uint64, inherited mvcc.WaitQueue) (*Tx[N, W], error) {
 	if err := ctx.Err(); err != nil {

@@ -28,7 +28,8 @@ func pi4182Open(t *testing.T, streams int) *ffGraph {
 }
 
 // TestPurgeCopiesAPageOnce_4182: a purge of many small transactions of the same undo pages copies
-// their records about once, not each page once or more for each transaction.
+// their records about once, not each page once or more for each transaction. The transactions leave purge
+// work, a label removed: the records of others are not read at all (rmp #4221).
 func TestPurgeCopiesAPageOnce_4182(t *testing.T) {
 	testfw.Begin(t)
 	const txs = 200 // fewer than a ring holds
@@ -57,7 +58,11 @@ func TestPurgeCopiesAPageOnce_4182(t *testing.T) {
 	snap := g.BeginRead() // holds all of it back, for one purge at the end
 	for i := range txs {
 		if err := g.Update(ctx, func(tx *paged.Tx[string, float64]) error {
-			return tx.SetNodeProperty(ctx, ids[i%len(ids)], "p", lpg.StringValue(strings.Repeat("v", 20+i%50)))
+			id := ids[i%len(ids)]
+			if err := tx.SetNodeProperty(ctx, id, "p", lpg.StringValue(strings.Repeat("v", 20+i%50))); err != nil {
+				return err
+			}
+			return addAndRemoveLabel(ctx, tx, id)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -77,6 +82,17 @@ func TestPurgeCopiesAPageOnce_4182(t *testing.T) {
 	if copied.Load() < written/2 {
 		t.Errorf("purge copied %d of %d bytes: the test counts too little", copied.Load(), written)
 	}
+}
+
+// addAndRemoveLabel leaves node id as it was, and purge work for the transaction.
+func addAndRemoveLabel(ctx context.Context, tx *paged.Tx[string, float64], id uint64) error {
+	tx.NextStatement()
+	if _, err := tx.AddLabel(ctx, id, "Brief"); err != nil {
+		return err
+	}
+	tx.NextStatement()
+	_, err := tx.RemoveLabel(ctx, id, "Brief")
+	return err
 }
 
 // TestPurgeImageIsThePage_4182: at the end of each pass the image that purge holds is the undo page as it
@@ -130,6 +146,11 @@ func TestPurgeImageIsThePage_4182(t *testing.T) {
 						return err
 					}
 					set[id] = v
+				}
+				if r.IntN(2) == 0 { // records that purge reads
+					if err := addAndRemoveLabel(ctx, tx, ids[r.IntN(len(ids))]); err != nil {
+						return err
+					}
 				}
 				if abort {
 					return rolledBack

@@ -86,7 +86,7 @@ type pagerCounters struct {
 	_                 [128]byte
 }
 
-// Striped hit counter geometry: 32 shards of one 128-byte line each, chosen
+// Striped counter geometry: 32 shards of one 128-byte line each, chosen
 // by the calling goroutine's stack address (the shard selector measured in
 // internal/metrics/prometheus/striped.go, rmp #2698: a shared atomic scaled
 // 0.17x from 1 to 8 goroutines, random shards 0.40x, stack-address shards
@@ -105,26 +105,19 @@ type hitShard struct {
 	_ [hitShardPadded - 8]byte
 }
 
-// stripedCounter is a monotonic counter for the cache-hit path: an increment
-// touches one of hitShards cache lines, so concurrent hits on different cores
-// do not serialise on one line (CLAUDE.md: no lock and no shared hot word on
-// the hit path). It is safe for concurrent use.
+// stripedCounter is a monotonic counter for events that many goroutines count, such as
+// full-page images: an increment touches one of hitShards cache lines, so increments on
+// different cores seldom meet on one line. Page hits are too many even for that
+// (hitcount.go). It is safe for concurrent use.
 type stripedCounter struct {
 	shards [hitShards]hitShard
 }
 
-// inc adds one to the counter.
-func (c *stripedCounter) inc() {
+// add adds n to the counter.
+func (c *stripedCounter) add(n uint64) {
 	// The address of x identifies the calling goroutine's stack; it is used as
 	// an integer hint only and never converted back to a pointer, so a stack
 	// move changes the preferred shard and nothing else.
-	var x byte
-	base := uint64(uintptr(unsafe.Pointer(&x)) >> hitStackShift) //nolint:gosec // G103: address sampled as an integer hint; never dereferenced.
-	c.shards[(base*hitFibMul)>>(64-hitShardBits)].n.Add(1)
-}
-
-// add adds n to the counter, on the shard [stripedCounter.inc] would choose.
-func (c *stripedCounter) add(n uint64) {
 	var x byte
 	base := uint64(uintptr(unsafe.Pointer(&x)) >> hitStackShift) //nolint:gosec // G103: address sampled as an integer hint; never dereferenced.
 	c.shards[(base*hitFibMul)>>(64-hitShardBits)].n.Add(n)
@@ -174,7 +167,8 @@ type PagerStats struct {
 	IOSlotsInUse int
 }
 
-// Stats returns a snapshot of the Pager's counters. It takes no lock.
+// Stats returns a snapshot of the Pager's counters. It takes no lock that a page access
+// takes, but for the first ones of a goroutine (hitcount.go).
 func (p *Pager) Stats() PagerStats {
 	return PagerStats{
 		Hits:              p.hits.load(),

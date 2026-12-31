@@ -235,7 +235,7 @@ func (t *Tx[N, W]) SetRelProperty(ctx context.Context, id uint64, key string, v 
 	if err := t.validateProp(ctx, key, v); err != nil {
 		return err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return err
 	}
 	tok, err := t.token(ctx, record.TokenPropKey, key)
@@ -258,7 +258,7 @@ func (t *Tx[N, W]) EditRelProperties(ctx context.Context, id uint64, e PropEdit)
 	if err := t.validateProps(ctx, e.Set); err != nil {
 		return 0, 0, err
 	}
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return 0, 0, err
 	}
 	list, err := t.propsEditOf(ctx, &e)
@@ -273,7 +273,7 @@ func (t *Tx[N, W]) EditRelProperties(ctx context.Context, id uint64, e PropEdit)
 // when the relationship has none.
 func (t *Tx[N, W]) RemoveRelProperty(ctx context.Context, id uint64, key string) (_ bool, err error) {
 	defer t.endWrite(&err)
-	if err := t.ensureWriter(ctx); err != nil {
+	if err := t.prepareWrite(ctx); err != nil {
 		return false, err
 	}
 	tok, ok, err := t.g.c.Tokens.Lookup(ctx, record.TokenPropKey, key)
@@ -339,6 +339,9 @@ func (t *Tx[N, W]) writeRelProps(ctx context.Context, id uint64, key uint32, v v
 	// (indexmaint.go), is purge's.
 	if dropped || rec.PropsChain.Ptr != 0 || (replaced && t.editIndexed(index.EntityRel, types[:], key, all)) {
 		upd.UndoFlags = undo.FlagPurgeAction
+	}
+	if err := t.beginWriter(ctx); err != nil { // the plan rules on what came in between
+		return false, err
 	}
 	want := rec.Slot.Header
 	plan := func(cur *record.RelRecord, next *record.RelUpdate) error {
