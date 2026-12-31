@@ -16,11 +16,12 @@ import (
 
 // nodes.go — the node stream of the bulk build and the identity map.
 //
-// Ids are not preserved (user decision of 2026-12-12): the bulk build gives
-// the nodes dense ids pagefile.FirstID, FirstID+1, … in stream order (id 0 is
-// reserved, decision D550), and the stream is in ascending old NodeID order,
-// so a node's paged id is FirstID plus its rank among the live old ids. The stream writes those old ids, in order, to the identity file;
-// the relationship step translates an old endpoint by walking it.
+// Ids are not preserved (user decision of 2026-12-12): the bulk build chooses
+// them. Relationships name a node by its position in the stream, from 1, and
+// the stream is in ascending old NodeID order, so that position is one more
+// than the node's rank among the live old ids. The stream writes those old
+// ids, in order, to the identity file; the relationship step translates an old
+// endpoint by walking it.
 
 // mapperKeyCodecVersion is the mapper.bin version whose keys are the store
 // codec's bytes, the user-key bytes of the paged store.
@@ -138,7 +139,7 @@ func (p *pipeline[N, W]) emitNodes(ctx context.Context, yield func(*bulk.Node, e
 	return nil
 }
 
-// idMap translates old NodeIDs, queried in ascending order, to paged ids by
+// idMap translates old NodeIDs, queried in ascending order, to stream positions by
 // walking the identity file. It is owned by one goroutine.
 type idMap struct {
 	f   *os.File

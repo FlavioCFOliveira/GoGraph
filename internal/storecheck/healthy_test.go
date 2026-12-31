@@ -85,7 +85,7 @@ func TestHealthyBulkBuild(t *testing.T) {
 			opts := bulk.BuildOptions{
 				UnnamedCodecs:  true, // checked only
 				Weight:         pagefile.WeightEncoding{Kind: pagefile.WeightFixed, Width: 8, Copy: env.Rand().IntN(2) == 0},
-				MemoryBytes:    2 * bulk.MinBuildPageCacheBytes,
+				MemoryBytes:    8 * bulk.MinBuildPageCacheBytes, // enough to group the nodes by label (rmp #4257)
 				PageCacheBytes: bulk.MinBuildPageCacheBytes,
 				FS:             b.fs, WALFS: b.wal,
 			}
@@ -117,7 +117,7 @@ func TestHealthyBulkBuild(t *testing.T) {
 	}
 }
 
-// bulkInput draws a bulk-build input: labelled, keyed nodes with integer and
+// bulkInput draws a bulk-build input: nodes of two first labels, keyed nodes with integer and
 // sometimes long string properties; a hub above the dense threshold;
 // relationships between random endpoints, self-loops and parallels.
 func bulkInput(env *testfw.Env) ([]bulk.Node, []bulk.Rel) {
@@ -126,6 +126,9 @@ func bulkInput(env *testfw.Env) ([]bulk.Node, []bulk.Rel) {
 	nodes := make([]bulk.Node, n)
 	for i := range nodes {
 		nd := bulk.Node{Labels: []string{"A"}, Props: []bulk.Property{{Key: "i", Value: lpg.Int64Value(int64(i))}}}
+		if r.IntN(2) == 0 {
+			nd.Labels[0] = "C"
+		}
 		if r.IntN(3) == 0 {
 			nd.Labels = append(nd.Labels, "B")
 		}

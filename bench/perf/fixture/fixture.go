@@ -292,8 +292,9 @@ func ldbcRecords(s Spec) ([]Node, []Edge) {
 // publish writes the generated records into a new paged store at dir with
 // the paged bulk builder (store/bulk.Build): string user keys
 // (txn.NewStringCodec) and float64 weights (txn.NewFloat64WeightCodec, the
-// fixed 8-byte encoding with the D18 adjacency copy). Node ids are assigned
-// 1, 2, 3, … in record order and relationship endpoints resolved from them;
+// fixed 8-byte encoding with the D18 adjacency copy). Relationships name
+// their endpoints by the position of the node record, from 1; the build chooses
+// the node ids and stores the nodes of a frequent first label together;
 // properties are handed over in key order, so equal records build equal
 // stores.
 func publish(ctx context.Context, dir string, nodes []Node, edges []Edge) error {

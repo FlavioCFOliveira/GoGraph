@@ -15,7 +15,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
-// build_adj.go — step 3 of the build: node records with their inline
+// build_adj.go — step 3 of the build: the label index, node records with their inline
 // adjacency, dense sub-trees and degree counts (task 3462; §8.3–§8.6, §12.7, §12.10; D12a).
 
 // typeCount is the adjacency of one node and one relationship type: its
@@ -193,13 +193,18 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		if err := na.reset(); err != nil {
 			return err
 		}
+		for _, l := range n.labels {
+			if err := b.addTokenWord(b.labelWord, uint16(btree.TreeLabelIndex), l, n.id); err != nil {
+				return err
+			}
+		}
 		types = types[:0]
 		for cur.valid {
 			if err := decodeAdj(cur.rec, &e, weighted); err != nil {
 				return err
 			}
 			if e.owner < n.id {
-				return fmt.Errorf("%w: relationship %d has endpoint %d, which is not a node", ErrInvalidInput, e.rel, e.owner)
+				return errNoNode(e.rel, e.owner)
 			}
 			if e.owner > n.id {
 				break
@@ -235,10 +240,13 @@ func (b *builder) buildAdjacency(ctx context.Context) error {
 		if err := decodeAdj(cur.rec, &e, weighted); err != nil {
 			return err
 		}
-		return fmt.Errorf("%w: relationship %d has endpoint %d, which is not a node", ErrInvalidInput, e.rel, e.owner)
+		return errNoNode(e.rel, e.owner)
 	}
 	if cur.err != nil {
 		return cur.err
+	}
+	if err := b.flushTokenWords(b.labelWord, uint16(btree.TreeLabelIndex)); err != nil {
+		return err
 	}
 	if err := page.flush(ctx, b.env); err != nil {
 		return err
@@ -297,7 +305,7 @@ func (b *builder) writeNode(ctx context.Context, page *recordPage, n *spoolNode,
 			}
 		}
 		if big < 0 {
-			return fmt.Errorf("%w: node %d body exceeds %d bytes without adjacency", ErrInvalidInput, n.id, record.MaxNodeBodyBytes)
+			return fmt.Errorf("%w: node %d body exceeds %d bytes without adjacency", ErrInvalidInput, b.inputNodeID(n.id), record.MaxNodeBodyBytes)
 		}
 		types[big].dense = true
 		denseN++

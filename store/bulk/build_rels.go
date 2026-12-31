@@ -119,6 +119,12 @@ func (b *builder) buildRels(ctx context.Context) error {
 	return b.flushFree(&b.freeRel)
 }
 
+// errNoNode reports relationship rel, whose endpoint node is no node of the
+// input.
+func errNoNode(rel, node uint64) error {
+	return fmt.Errorf("%w: relationship %d has endpoint %d, which is not a node", ErrInvalidInput, rel, node)
+}
+
 // rel processes one relationship: its record (and run), its adjacency
 // entries, the type index, E counts, constraints and property indexes.
 func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlotImage, id uint64, r *Rel) error {
@@ -128,15 +134,25 @@ func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlot
 	if r.Src < pagefile.FirstID || r.Dst < pagefile.FirstID {
 		return fmt.Errorf("%w: relationship %d endpoint is the reserved node id 0", ErrInvalidInput, id)
 	}
+	src, dst := r.Src, r.Dst
+	if !b.cfg.preserveIDs {
+		var ok bool
+		if src, ok = b.place.id(r.Src); !ok {
+			return errNoNode(id, r.Src)
+		}
+		if dst, ok = b.place.id(r.Dst); !ok {
+			return errNoNode(id, r.Dst)
+		}
+	}
 	t, err := b.intern(record.TokenRelType, r.Type)
 	if err != nil {
 		return err
 	}
-	block, err := b.encodeProps(ctx, id, r.Props)
+	block, err := b.encodeProps(ctx, id, id, r.Props)
 	if err != nil {
 		return err
 	}
-	spec := record.RelSlotSpec{Header: frozenHeader(0), Src: r.Src, Dst: r.Dst, Type: t, Weight: r.Weight}
+	spec := record.RelSlotSpec{Header: frozenHeader(0), Src: src, Dst: dst, Type: t, Weight: r.Weight}
 	if record.NeedsBlockChain(len(block)) {
 		if spec.PropsChain, err = b.env.writeBlockChain(ctx, id, block); err != nil {
 			return err
@@ -169,17 +185,17 @@ func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlot
 	if weighted {
 		e.weight = record.CopiedWeight(r.Weight)
 	}
-	if r.Src == r.Dst {
-		e.owner, e.nbr, e.dir = r.Src, r.Src, record.DirLoop
+	if src == dst {
+		e.owner, e.nbr, e.dir = src, src, record.DirLoop
 		if err := b.adj.add(appendAdj(b.recBuf[:0], &e, weighted)); err != nil {
 			return err
 		}
 	} else {
-		e.owner, e.nbr, e.dir = r.Src, r.Dst, record.DirOut
+		e.owner, e.nbr, e.dir = src, dst, record.DirOut
 		if err := b.adj.add(appendAdj(b.recBuf[:0], &e, weighted)); err != nil {
 			return err
 		}
-		e.owner, e.nbr, e.dir = r.Dst, r.Src, record.DirIn
+		e.owner, e.nbr, e.dir = dst, src, record.DirIn
 		if err := b.adj.add(appendAdj(b.recBuf[:0], &e, weighted)); err != nil {
 			return err
 		}
@@ -192,7 +208,7 @@ func (b *builder) rel(ctx context.Context, page *recordPage, img *record.RelSlot
 	if err := b.addTokenWord(b.typeWord, uint16(btree.TreeRelTypeIndex), t, id); err != nil {
 		return err
 	}
-	return b.entityIndexes(index.EntityRel, t, id)
+	return b.entityIndexes(index.EntityRel, t, id, id)
 }
 
 // Count aggregation (§12.7). Counts are summed in a bounded RAM map and

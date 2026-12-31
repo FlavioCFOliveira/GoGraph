@@ -83,7 +83,7 @@ func buildCrashRow(t *testing.T, env *testfw.Env, point string) {
 	default:
 		t.Fatalf("open after a crash at %s = %v, want *store.UncommittedStoreError or the complete store", point, err)
 	}
-	m, v := bulkModel(t, gd)
+	m, v := bulkModel(ctx, t, gd, o.Paged())
 	requireModel(ctx, t, "store opened after the crash at "+point, m, v, o.Paged())
 	if err := o.CloseCtx(ctx); err != nil {
 		t.Fatalf("close: %v", err)

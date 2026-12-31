@@ -298,7 +298,8 @@ func (b *builder) loadGroup(ctx context.Context, cur *sortCursor, tag uint16) er
 					node = binary.LittleEndian.Uint64(v[record.RecordHeaderBytes:])
 				}
 				if prev != nil && bytes.Equal(prev, key[:p]) {
-					groupErr = fmt.Errorf("%w: nodes %d and %d", ErrDuplicateKey, prevID, node)
+					x, y := b.inputNodeID(prevID), b.inputNodeID(node)
+					groupErr = fmt.Errorf("%w: nodes %d and %d", ErrDuplicateKey, min(x, y), max(x, y))
 					yield(btree.Entry{}, groupErr)
 					return
 				}
@@ -362,9 +363,12 @@ func (b *builder) checkUnique(cur *sortCursor, tag uint16) error {
 		}
 		form, id := k[:len(k)-8], binary.BigEndian.Uint64(k[len(k)-8:])
 		if have && bytes.Equal(form, prev) {
+			if it.entity == index.EntityNode {
+				id, prevID = b.inputNodeID(id), b.inputNodeID(prevID)
+			}
 			return &ConstraintViolationError{
 				Constraint: it.def.Name, Kind: index.ConstraintUnique, Entity: it.entity,
-				EntityID: id, Holder: prevID, Reason: index.ReasonDuplicate,
+				EntityID: max(id, prevID), Holder: min(id, prevID), Reason: index.ReasonDuplicate,
 			}
 		}
 		prev, prevID, have = append(prev[:0], form...), id, true

@@ -42,10 +42,11 @@ type builderNode struct {
 // (store/bulk.Build): [Builder.Finish] writes the store and publishes it
 // atomically, so a failed import leaves no store behind.
 //
-// Node ids are assigned pagefile.FirstID, FirstID+1, … in the order keys
-// first appear — the ids bulk.Build assigns in stream order (id 0 is
-// reserved and names no node). The
-// key → id map and every node's labels and properties stay in RAM until
+// Nodes are numbered pagefile.FirstID, FirstID+1, … in the order keys first
+// appear — their positions in the stream, by which bulk.Build takes the ends of
+// relationships. The ids in the store are those numbers too while no first
+// label is frequent; bulk.Build stores the nodes of a frequent one together. The
+// key → number map and every node's labels and properties stay in RAM until
 // Finish — bounded by the calling reader's input byte cap — while the
 // relationships, the bulk of an edge list, are spooled to a temporary file
 // (mode 0600) created in the target directory's parent and removed by
@@ -247,8 +248,8 @@ func (b *Builder) Finish(ctx context.Context) (*bulk.BuildStats, error) {
 	return bulk.Build(ctx, b.dir, in, bulk.BuildOptions{Weight: weight, Codecs: pagefile.CodecNames{Key: codec.Name(txn.NewStringCodec()), Weight: codec.Name(weights)}})
 }
 
-// nodeSeq yields the nodes in id order — b.nodes[i] is node
-// pagefile.FirstID+i, the id bulk.Build assigns to the i-th node — their keys encoded with the string
+// nodeSeq yields the nodes in the order of their numbers — b.nodes[i] is number
+// pagefile.FirstID+i, the position of the node in the stream — their keys encoded with the string
 // user-key codec.
 func (b *Builder) nodeSeq() iter.Seq2[*bulk.Node, error] {
 	return func(yield func(*bulk.Node, error) bool) {

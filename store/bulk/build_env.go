@@ -47,6 +47,7 @@ import (
 type env struct {
 	headBuf   []byte // a packed chain's head run payload (writePackedChain)
 	budget    *memtrack.Budget
+	placeRoom int64 // the budget the grouping of nodes may take: a quarter of what is not spoken for
 	cache     *paged.Cache
 	acctSort  *memtrack.Account
 	acctDict  *memtrack.Account
@@ -67,10 +68,15 @@ type env struct {
 	horizon   *mvcc.Horizon
 	clock     *mvcc.Clock
 	chainEnc  *record.ChainPageEncoder
-	dyn       *record.DynPageImage
-	dynCur    pagefile.Allocation
+	dyn       *dynCursor // takes the next runs; step 1 gives each group of nodes its own
 	weight    pagefile.WeightEncoding
-	dynActive bool
+}
+
+// dynCursor is a dynamic page of props.bin being filled.
+type dynCursor struct {
+	img    record.DynPageImage
+	alloc  pagefile.Allocation
+	active bool
 }
 
 // open creates the staging directory, the WAL and the data files, and
@@ -139,9 +145,11 @@ func (e *env) assemble(ctx context.Context, cfg *buildConfig) error {
 	}); err != nil {
 		return budgetErr("page cache", err)
 	}
-	if err := checkFixedReservations(budget, cfg); err != nil {
+	free, err := checkFixedReservations(budget, cfg)
+	if err != nil {
 		return err
 	}
+	e.placeRoom = free / 4
 	pc := e.cache
 	e.arena, e.frames, e.pages, e.evictor, e.pager, e.logger = pc.Arena, pc.Frames, pc.Pages, pc.Evictor, pc.Pager, pc.Logger
 	e.allocs, e.reclaimer, e.dir, e.forest, e.chains = pc.Allocs, pc.Reclaimer, pc.Directory, pc.Forest, pc.Chains
@@ -152,7 +160,7 @@ func (e *env) assemble(ctx context.Context, cfg *buildConfig) error {
 		return fmt.Errorf("bulk: start page reclaimer: %w", err)
 	}
 	e.chainEnc = new(record.ChainPageEncoder)
-	e.dyn = new(record.DynPageImage)
+	e.dyn = new(dynCursor)
 	for id := btree.TreeTokens; id <= btree.TreeFreeRelIDs; id++ {
 		d, _ := btree.SystemDescriptor(id)
 		if err := e.dir.Create(ctx, id, d); err != nil {
@@ -170,16 +178,18 @@ func (e *env) assemble(ctx context.Context, cfg *buildConfig) error {
 // adjacency), the count aggregation and one node's adjacency
 // buffer. It runs before step 1, so a budget too small for the build fails
 // without reading the input (task 3501, NOTE 5161); what remains after it is
-// for the token dictionary and page-table growth, which depend on the input.
-func checkFixedReservations(budget *memtrack.Budget, cfg *buildConfig) error {
+// for the token dictionary, the grouping of nodes and page-table growth, which depend on the
+// input; it returns that rest.
+func checkFixedReservations(budget *memtrack.Budget, cfg *buildConfig) (int64, error) {
 	need := 2*int64(cfg.sortChunk) + int64(cfg.aggEntries)*aggEntryCharge + int64(cfg.adjEntries)*adjEntryCharge
 	pool := budget.Pool()
 	cache := budget.MetadataUsed()
-	if free := pool.Limit() - pool.Used(); need > free {
-		return fmt.Errorf("%w: %d bytes outside the page cache hold its %d bytes of bookkeeping, leaving %d for the %d bytes of sort buffers and counters",
+	free := pool.Limit() - pool.Used()
+	if need > free {
+		return 0, fmt.Errorf("%w: %d bytes outside the page cache hold its %d bytes of bookkeeping, leaving %d for the %d bytes of sort buffers and counters",
 			ErrBuildBudget, budget.Shared(), cache, free, need)
 	}
-	return nil
+	return free - need, nil
 }
 
 // budgetErr wraps a component's construction error, classifying a refused
@@ -330,11 +340,11 @@ func (e *env) writePackedChain(ctx context.Context, owner uint64, data []byte) (
 }
 
 // writeRun stores payload as a dynamic run of owner (§10.1) and returns its
-// reference. Runs are packed into one page image at a time; a page that
+// reference. Runs are packed into the page image of e.dyn; a page that
 // cannot take the run is written first.
 func (e *env) writeRun(ctx context.Context, owner uint64, kind record.OwnerKind, payload []byte) (record.PagePtr, error) {
-	if e.dynActive {
-		if ref, ok := e.dyn.AddRun(owner, kind, payload); ok {
+	if e.dyn.active {
+		if ref, ok := e.dyn.img.AddRun(owner, kind, payload); ok {
 			return ref, nil
 		}
 		if err := e.flushDyn(ctx); err != nil {
@@ -345,10 +355,10 @@ func (e *env) writeRun(ctx context.Context, owner uint64, kind record.OwnerKind,
 	if err != nil {
 		return 0, err
 	}
-	e.dynCur = a
-	e.dyn.Reset(a.Page)
-	e.dynActive = true
-	ref, ok := e.dyn.AddRun(owner, kind, payload)
+	e.dyn.alloc = a
+	e.dyn.img.Reset(a.Page)
+	e.dyn.active = true
+	ref, ok := e.dyn.img.AddRun(owner, kind, payload)
 	if !ok {
 		return 0, fmt.Errorf("%w: run payload of %d bytes", ErrInvalidInput, len(payload))
 	}
@@ -358,15 +368,16 @@ func (e *env) writeRun(ctx context.Context, owner uint64, kind record.OwnerKind,
 // flushDyn writes the dynamic page being filled and sets its space class
 // (OPEN when at least a quarter of its units are free, §10.2).
 func (e *env) flushDyn(ctx context.Context) error {
-	if !e.dynActive {
+	d := e.dyn
+	if !d.active {
 		return nil
 	}
-	e.dynActive = false
-	if err := e.putPage(ctx, pagefile.FileKindProps, e.dyn.Page(), e.dyn.Words()); err != nil {
+	d.active = false
+	if err := e.putPage(ctx, pagefile.FileKindProps, d.img.Page(), d.img.Words()); err != nil {
 		return err
 	}
-	if c := record.SpaceClass(e.dyn.FreeUnits()); c != pagefile.SpaceAllocated {
-		return e.setSpace(ctx, e.dynCur, pagefile.SpaceAllocated, c)
+	if c := record.SpaceClass(d.img.FreeUnits()); c != pagefile.SpaceAllocated {
+		return e.setSpace(ctx, d.alloc, pagefile.SpaceAllocated, c)
 	}
 	return nil
 }

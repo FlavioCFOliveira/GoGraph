@@ -53,8 +53,10 @@
 //
 // The command writes a paged store (store/bulk.Build) with string node keys
 // (txn.NewStringCodec) and int64 weights (txn.NewInt64WeightCodec); open it
-// with those codecs. Node ids are assigned from pagefile.FirstID in ascending
-// key order; relationship ids follow the edges file's row order.
+// with those codecs. The build chooses the node ids: 1, 2, 3, … in ascending
+// key order, except that the nodes of a frequent first label (in the order of
+// their label list) are stored together. Relationship ids follow the edges
+// file's row order.
 //
 // # Resources
 //

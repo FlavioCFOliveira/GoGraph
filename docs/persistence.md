@@ -339,6 +339,8 @@ Bolt status codes: `bolt/server/errors.go` and format §17.
 
 `bulk.Build(ctx, dir, …)` creates a paged store in an absent or empty directory, or through a link to an empty one (§3), from streams of nodes (keys, labels, properties) and relationships (types, weights, properties), with indexes and constraints, outside the transactional write path; `cmd/gograph-import` runs it. The parent of the directory must exist: neither creates it, nor do `store.OpenCtx`, `BackupDir` and `gograph-check cut-log`. On error nothing it created remains; on success the store is committed with an empty redo tail.
 
+**Placement of nodes.** Unless `BuildOptions.PreserveIDs` is set, the build chooses the node ids, and with them the pages. The nodes of a frequent first label (`Node.Labels[0]`) take ids from ranges of whole record pages of their own, and their bodies follow in the same order, so a statement about one label reads few pages of other nodes. A label gets ranges of its own after 127 of its nodes (one record page), once a second label has come; at most 63 labels do. All other nodes keep the order of the stream. The ids that stay unused at the end of a range are free, and later creations use them first. Relationships name their endpoints by the position of the node in the stream, from 1. The build remembers the placement in about 1.3 bytes for each node, within `BuildOptions.MemoryBytes`: about 9 million nodes with the default of 512 MiB. The nodes after that limit keep the order of the stream, and a very small budget groups none; raise `MemoryBytes` for a larger load.
+
 ## 11. Backup and restore
 
 A backup is a copy of the store that `Opened.BackupDir` makes while the store is in use, or a copy of the whole store directory taken while no process has it open.

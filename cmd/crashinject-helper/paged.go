@@ -426,7 +426,7 @@ func runPagedLoser(ctx context.Context, g *paged.Graph[string, float64], e paged
 }
 
 // bulkGroups is the input of the bulk workload: e.txs groups in the shape of
-// createGroup, with the ids the builder assigns (1, 2, 3, … in stream order).
+// createGroup, relationships naming nodes by their position in the stream (1, 2, 3, …).
 func bulkGroups(e pagedEnv) *bulk.Input {
 	keys, weights := txn.NewStringCodec(), txn.NewFloat64WeightCodec()
 	n := int64(e.txs)

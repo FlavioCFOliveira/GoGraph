@@ -660,6 +660,10 @@ deprecated before.
     it answers short ones with fewer thread switches and copies no reply (rmp #4179, #4189). A `RESET` that a client sends
     together with earlier requests always cancels them; before, that depended on the scheduler. It stops a statement
     that runs up to 2 ms later than before.
+- **A bulk load stores the nodes of a frequent label together** (rmp #4257). `store/bulk.Build`, and with it
+  `gograph-import`, `gograph-migrate` and the `BuildStore` functions of `graph/io`, gives the nodes of such a first label
+  neighbouring ids, so a statement about one label reads fewer pages. The order of the nodes in the input decides the ids
+  only within a label; `PreserveIDs` keeps ids as they are ([docs/persistence.md](docs/persistence.md#10-bulk-creation)).
 - **The causes that a profile of the engine found are corrected** (sprint 388, `docs/benchmarks/engine-corrections-2026-12-31.md`):
   - the log is filled with zeros ahead of its end, so a durable commit does not wait for the file system to record a new
     size; the format stays. **A `WALFS` of your own must honour the file position**: segments are no longer opened with
