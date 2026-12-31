@@ -571,6 +571,11 @@ func (a *pagedMutatorAdapter) WalkNodeIDs(fn func(graph.NodeID) bool) {
 	pagedWalkNodeIDs(&a.src, fn)
 }
 
+// MergeReadSource gives the match phase of MERGE the source of the statement, so that it reads
+// each node once (cypher/exec, merge_search_paged.go). Every write of the adapter marks that
+// source, whose next snapshot then sees the write.
+func (a *pagedMutatorAdapter) MergeReadSource() exec.PagedSource { return &a.src }
+
 // ─── node reads (every own write visible) ──────────────────────────────────
 
 // nodeExists reports whether node id exists as the transaction sees it. It

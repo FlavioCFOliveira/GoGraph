@@ -59,8 +59,8 @@ func mustRun4194(t testing.TB, e *Engine, q string) {
 	}
 }
 
-// shapes4194 are the statements that kept trees serve. Each takes $n, a name, and $i, a number,
-// or a part of them.
+// shapes4194 are the statements that kept trees serve. Each takes $n, a name, and $i, a number
+// that is not negative, or a part of them.
 var shapes4194 = []string{
 	"RETURN 1 AS x",
 	"RETURN $i AS x, $n AS y",
@@ -78,30 +78,83 @@ var shapes4194 = []string{
 	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.age > $i RETURN f.age AS a",
 	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.age > $i OR f.name = $n RETURN f.name AS n",
 	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE p.age < f.age AND f:Vip RETURN f.name AS n",
+
+	// rmp #4212: values that are computed.
+	"RETURN 1 + 1 AS x",
+	"RETURN size($n) + $i AS x, toUpper($n) AS y, [$i, $n, null] AS l, $i IN [1, 7, 14] AS e, $n STARTS WITH 'n1' AS s",
+	"MATCH (p:Person {id: $i}) RETURN p.age + 1 AS a",
+	"MATCH (p:Person {name: $n}) RETURN p.id AS i, p.name AS n, size(p.big) AS s",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN coalesce(f.missing, $n + f.name) AS c, f.age * -$i AS a, NOT f.age > p.age OR f.missing IS NULL AS b",
+	// Filters over a prefix and a list.
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.name STARTS WITH $n RETURN f.id AS i",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.age IN [$i, 1, 2, 9, 16] OR f.name IN ['n8', $n] RETURN f.id AS i",
+	// LIMIT and SKIP.
+	"MATCH (p:Person {id: $i}) RETURN p.age AS a LIMIT 1",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.name AS n, f LIMIT 2",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.age + 1 AS a SKIP 1 LIMIT 2",
+	"MATCH (p:Person {name: 'n3'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n, $n AS m SKIP $i LIMIT $i",
+	// ORDER BY.
+	"MATCH (p:Person {name: $n})-[:KNOWS]-(f) RETURN f.name AS n, f.age AS a ORDER BY n DESC",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f ORDER BY f.age % 3, size(f.name) + $i, f.name",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.name AS n ORDER BY f.age DESC, n SKIP 1",
+	"MATCH (p:Person {name: 'n5'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n, $n AS m ORDER BY f.age % 4, n SKIP 2 LIMIT $i",
+	"MATCH (p:Person {name: 'n5'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n, $n AS m ORDER BY f.age LIMIT 3",
+	// Aggregates.
+	"MATCH (p:Person {id: $i}) RETURN count(p) AS c",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f:Vip) RETURN count(*) AS c",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN count(f) AS c, sum(f.age) AS s, avg(f.age) AS v, min(f.name) AS l, max(f.age + $i) AS h",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(x)-[:KNOWS]-(f) RETURN f.age % 3 AS k, count(*) AS c, collect(f.name) AS l, count(DISTINCT f.name) AS d ORDER BY k",
+	"MATCH (p:Person {name: $n})-[:KNOWS]-(x)-[:KNOWS]-(f) RETURN p.name AS p, collect(DISTINCT f.age) AS l, count(*) + $i AS c",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.age AS a, count(*) AS c ORDER BY c DESC, a LIMIT 2",
+	// UNWIND.
+	"UNWIND [$i, $n, 1, null] AS x RETURN x",
+	"MATCH (p:Person {id: $i}) UNWIND [p.name, p.age, $n] AS x RETURN x, p.id AS i",
+	"MATCH (p:Person {name: $n}) UNWIND split(p.big, ' ') AS x RETURN x ORDER BY x",
+	"MATCH (p:Person {name: $n})-[:KNOWS]-(f) UNWIND [f.age, $i] AS x RETURN count(x) AS c, max(x) AS m, f.id AS i LIMIT 3",
+	// OPTIONAL MATCH.
+	"MATCH (p:Person {id: $i}) OPTIONAL MATCH (p)-[:KNOWS]->(f:Vip) RETURN p.name AS p, f.name AS n, f",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) OPTIONAL MATCH (f)-[:KNOWS]->(g) WHERE g.age > $i AND g:Vip RETURN f.id AS f, g.id AS g ORDER BY f, g",
+	"MATCH (p:Person {id: $i}) OPTIONAL MATCH (p)-[:LIKES]->(f) RETURN p.name AS p, f.name AS f, count(*) + 1 AS c",
+	"MATCH (p:Person {id: $i}) OPTIONAL MATCH (p)-[:KNOWS]->(f) RETURN p.name AS p, collect(f.name) AS l",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(q) OPTIONAL MATCH (q)-[:KNOWS]->(f) OPTIONAL MATCH (f)-[:KNOWS]->(g:Vip) RETURN f.id AS f, g.name AS g LIMIT 3",
 }
 
 // notKept4194 are statements next to those, which must be built each time.
 var notKept4194 = []string{
 	"RETURN rand() AS x",
 	"RETURN timestamp() AS x",
-	"RETURN 1 + 1 AS x",
-	"MATCH (p:Person {id: $i}) RETURN p.age + 1 AS a",
-	"MATCH (p:Person {id: $i}) RETURN count(p) AS c",
-	"MATCH (p:Person {id: $i}) RETURN p.age AS a LIMIT 1",
 	"MATCH (p:Person {id: $i}) RETURN DISTINCT p.age AS a",
 	"MATCH (p:Person {id: $i})-[r:KNOWS]->(f) RETURN r",
 	"MATCH (p:Person {id: $i})-[:KNOWS*1..2]->(f) RETURN f.id AS i",
 	"MATCH q = (p:Person {id: $i})-[:KNOWS]->(f) RETURN q",
-	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.name STARTS WITH $n RETURN f.id AS i",
-	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.id IN [$i, 1] RETURN f.id AS i",
 	"MATCH (p:Person {id: $i}) WHERE EXISTS { (p)-[:KNOWS]->() } RETURN p.id AS i",
 	"MATCH (p:Person) RETURN p.id AS i",
 	"MATCH (p:Person {id: $i}) USING INDEX p:Person(id) RETURN p.age AS a",
 	"MATCH (p:Person {id: $i}) RETURN p.age AS a UNION ALL MATCH (p:Person {name: $n}) RETURN p.age AS a",
+	"RETURN date() AS x",
+	"RETURN date($d) AS x",
+	"RETURN 'a' =~ $n AS x",
+	"RETURN CASE WHEN $i > 7 THEN 1 ELSE 2 END AS x",
+	"RETURN [x IN [1, 2] WHERE x < $i | x] AS l",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN f, count(*) AS c",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN collect(f) AS l",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN percentileCont(f.age, 0.5) AS m",
+	"MATCH (p:Person {id: $i})-[r:KNOWS]->(f) RETURN r.since AS s",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE NOT f.age = $i RETURN f.id AS i",
+	"MATCH (p:Person {id: $i})-[:KNOWS]->(f) WHERE f.id IN $l RETURN f.id AS i",
+	"MATCH (p:Person) WHERE p.id IN [$i, 1] RETURN p.id AS i",
+	"MATCH (p:Person) WHERE p.id = $i AND p.age > 3 RETURN p.id AS i",
+	"MATCH (p:Person {id: $i}) RETURN p.age AS a LIMIT 1 + 1",
+	"MATCH (p:Person {id: $i}) WITH p.age AS a RETURN a",
+	"MATCH (p:Person {id: $i}) RETURN [(p)-[:KNOWS]->(f) | f.name] AS l",
+	"MATCH (p:Person {id: $i}) OPTIONAL MATCH (g:Person {id: 3}) RETURN g.name AS n",
 }
 
 func params4194(i int) map[string]expr.Value {
-	return map[string]expr.Value{"i": expr.IntegerValue(i), "n": expr.StringValue(fmt.Sprintf("n%d", i))}
+	return map[string]expr.Value{
+		"i": expr.IntegerValue(i), "n": expr.StringValue(fmt.Sprintf("n%d", i)),
+		"d": expr.StringValue("2020-01-02"), "l": expr.ListValue{expr.IntegerValue(i + 1)},
+	}
 }
 
 // answer4194 returns the rows of res as text, or its error.
@@ -188,6 +241,7 @@ func TestTreesOfShapes_4194(t *testing.T) {
 			}
 			if used != admitted {
 				t.Errorf("streamed %v, %s: a tree was used twice: %v, want %v", streamed, q, used, admitted)
+				t.Logf("the plan is admitted: %v", entry4194(t, e, q).trees != nil)
 			}
 		}
 	}
@@ -327,6 +381,108 @@ func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 	tree, err := e.treeFor(t.Context(), entry, params4194(7), time.Now(), false, &life, nil)
 	if err != nil || tree != nil {
 		t.Errorf("the entry without its index gives the tree %p (%v), want none", tree, err)
+	}
+}
+
+// TestCountsOfATree_4212: a kept tree takes the counts of each execution, and a value that is no
+// count is refused with the error of a new build. The next execution is right again.
+func TestCountsOfATree_4212(t *testing.T) {
+	testfw.Begin(t)
+	e := seed4194(t)
+	e.checkTrees = true
+	const people = "MATCH (p:Person {name: 'n3'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n "
+	counts := []expr.Value{
+		expr.IntegerValue(2), expr.IntegerValue(0), expr.IntegerValue(5), expr.IntegerValue(-1), expr.FloatValue(1), expr.Null,
+		expr.StringValue("1"), expr.IntegerValue(1), expr.IntegerValue(1 << 62), expr.IntegerValue(3),
+	}
+	for _, q := range []string{
+		people + "LIMIT $k", people + "SKIP $k", people + "SKIP $j LIMIT $k", people + "ORDER BY n LIMIT $k", people + "ORDER BY n SKIP $k",
+		people + "ORDER BY n SKIP $j LIMIT $k", people + "ORDER BY n SKIP $k LIMIT 2", people + "ORDER BY n SKIP 1 LIMIT $k",
+	} {
+		used := planseam.KeptTreeChecks.Load()
+		for _, k := range counts {
+			for _, j := range []expr.Value{expr.IntegerValue(1), expr.IntegerValue(4), expr.StringValue("x")} {
+				p := map[string]expr.Value{"k": k, "j": j}
+				got := answer4194(e.Run(t.Context(), q, p))
+				e.disableTreesForTest = true
+				want := answer4194(e.Run(t.Context(), q, p))
+				e.disableTreesForTest = false
+				if got != want {
+					t.Fatalf("%s with %v:\n%s\na new build gives\n%s", q, p, got, want)
+				}
+			}
+		}
+		if planseam.KeptTreeChecks.Load() == used {
+			t.Errorf("%s: no kept tree served it", q)
+		}
+	}
+}
+
+// TestLastRowBelowALimit_4212: the row that a caller holds after the end of a statement is that of
+// the projection, which the LIMIT only hands on. The next use of the tree must not write into it.
+func TestLastRowBelowALimit_4212(t *testing.T) {
+	testfw.Begin(t)
+	e := seed4194(t)
+	for _, q := range []string{
+		"MATCH (p:Person {name: $n}) RETURN p.age + 0 AS a, p.name AS n LIMIT 1",
+		"MATCH (p:Person {name: $n}) RETURN p.age + 0 AS a, p.name AS n SKIP 0 LIMIT 5",
+		"MATCH (p:Person {name: $n}) RETURN p.age + 0 AS a, p.name AS n ORDER BY a LIMIT 5",
+	} {
+		for i := 1; i < 20; i++ {
+			res, err := e.RunStreamed(t.Context(), q, params4194(i))
+			if err != nil || !res.Next() {
+				t.Fatalf("%s: no row (%v)", q, err)
+			}
+			row := fmt.Sprintf("%#v %#v", res.ValueAt(0), res.ValueAt(1))
+			if res.Next() || res.Err() != nil {
+				t.Fatalf("%s: a second row, or %v", q, res.Err())
+			}
+			_ = answer4194(e.RunStreamed(t.Context(), q, params4194(i+20)))
+			if got := fmt.Sprintf("%#v %#v", res.ValueAt(0), res.ValueAt(1)); got != row {
+				t.Errorf("%s: the last row became %s after another statement, it was %s", q, got, row)
+			}
+			_ = res.Close()
+		}
+	}
+}
+
+// TestAccountedTreesApart_4212: a tree built for a statement without a memory account has operators
+// that charge none, so a statement with one does not use it.
+func TestAccountedTreesApart_4212(t *testing.T) {
+	testfw.Begin(t)
+	e := seed4194(t)
+	pool := memtrack.NewPool(64 << 20)
+	const q = "MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN collect(f.big) AS l"
+	entry := entry4194(t, e, q)
+	run := func(accounted bool) *readTree {
+		t.Helper()
+		life := &stmtLife{g: e.g}
+		life.own(e.g.BeginReadRevocable())
+		defer life.release()
+		ctx := t.Context()
+		var mem *memtrack.Stmt
+		if accounted {
+			var err error
+			if ctx, mem, err = pool.Begin(ctx, 0, 0, 0); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _, _ = mem.Finish() }()
+		}
+		tree, err := e.treeFor(ctx, entry, params4194(7), time.Now(), false, life, mem)
+		if err != nil || tree == nil {
+			t.Fatalf("no tree (%v)", err)
+		}
+		if tree.accounted != accounted {
+			t.Fatalf("a tree of a statement with an account: %v, want %v", tree.accounted, accounted)
+		}
+		if _, err := treeRows(life.ctx, tree.op, tree.cols); err != nil {
+			t.Fatal(err)
+		}
+		life.endTree(true)
+		return tree
+	}
+	for _, accounted := range []bool{false, true, true, false, true} {
+		run(accounted)
 	}
 }
 
@@ -520,6 +676,9 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 					}
 				}
 				life.endTree(true)
+				if tree.now.nSites.Load() != 0 || tree.now.delegate != nil {
+					t.Errorf("%s: the idle tree keeps the functions of the statement and their values", q)
+				}
 				if tree.src.PagedSource != nil || tree.sc.bopts.memStmt != nil || len(tree.params) != 0 ||
 					tree.sc.view.Snapshot() != nil || tree.view.Snapshot() != nil {
 					t.Errorf("%s: the idle tree is not empty", q)
@@ -553,11 +712,12 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 // needsConstant4194 reports whether tp compares with a constant, and constants4194 whether each of
 // those comparisons has one.
 func needsConstant4194(tp *typedPred) bool {
-	return tp.kind == typedPredCompare || slices.ContainsFunc(tp.kids, func(k typedPred) bool { return needsConstant4194(&k) })
+	return tp.kind == typedPredCompare || tp.kind == typedPredIn || slices.ContainsFunc(tp.kids, func(k typedPred) bool { return needsConstant4194(&k) })
 }
 
 func constants4194(tp *typedPred) bool {
 	return (tp.kind != typedPredCompare || tp.cv != nil) &&
+		(tp.kind != typedPredIn || len(tp.vals) != 0 && !slices.Contains(tp.vals, nil)) &&
 		!slices.ContainsFunc(tp.kids, func(k typedPred) bool { return !constants4194(&k) })
 }
 
@@ -655,6 +815,14 @@ func TestKeptTreesAllocateLess_4194(t *testing.T) {
 		"MATCH (p:Person {name: $n}) RETURN p.age AS a",
 		"MATCH (p:Person {id: $i}) RETURN p.age AS a",
 		"MATCH (p:Person {name: $n})-[:KNOWS]->(f) RETURN f.name AS n",
+		"RETURN size($n) + $i AS x",
+		"MATCH (p:Person {id: $i}) RETURN p.age AS a LIMIT 1",
+		"MATCH (p:Person {name: $n})-[:KNOWS]->(f) RETURN f.name AS n ORDER BY n",
+		"MATCH (p:Person {name: $n})-[:KNOWS]->(f) RETURN f.name AS n ORDER BY n LIMIT 1",
+		"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN count(*) AS c",
+		"MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN f.age AS a, count(*) AS c",
+		"MATCH (p:Person {name: $n}) UNWIND [p.age, $i] AS x RETURN x",
+		"MATCH (p:Person {id: $i}) OPTIONAL MATCH (p)-[:KNOWS]->(f) RETURN f.name AS n",
 	} {
 		p := params4194(7)
 		allocs := func() float64 {
@@ -688,12 +856,12 @@ var notKeptOperators4194 = map[string]string{
 	"writes, or binds a transaction": `CreateConstraintOp CreateIndexOp CreateNode CreateRelationship
 		DeleteNode DeleteRelationship DetachDelete DropConstraintOp DropIndexOp Foreach Merge MergeActions
 		MergePattern MergeRelationship RemoveLabels RemoveProperty SetAllProperties SetLabels SetProperty WriteList`,
-	"retains rows or groups": `Distinct Eager EagerAggregation GlobalAggregateAdapter HashJoin ColumnarHashJoin
-		RollUpApply Sort Top Union CountRows NodeIndexAggregation`,
+	"retains rows or groups": `Distinct Eager HashJoin ColumnarHashJoin
+		RollUpApply Union NodeIndexAggregation`,
 	"runs workers": "ParallelAggregateScan ParallelCountScan ParallelScanProject",
-	"runs a plan for each row": `AntiSemiApply Apply Argument CallSubquery CorrelatedApply IndexNestedLoopJoin
-		OptionalApply SemiApply subqueryApply singleRow UnionAll`,
-	"copies a value computed from the parameters": `Limit ColumnarLimit Skip Unwind NodeByIndexSeekSet ProcedureCallOp
+	"runs a plan for each row": `AntiSemiApply Apply CallSubquery CorrelatedApply IndexNestedLoopJoin
+		SemiApply subqueryApply singleRow UnionAll`,
+	"copies a value computed from the parameters": `NodeByIndexSeekSet ProcedureCallOp
 		DirectedRelationshipIndexSeek DirectedRelationshipIndexSeekByRange DirectedRelationshipTypeScan`,
 	"a scan or a search, whose build costs little beside it": `AllNodesCountScan AllNodesScan AllShortestPaths
 		ColumnarFilter EntityCheck Expand ExpandIntersect LabelCountScan NodeByLabelScan OptionalExpand PagedAllShortestPaths
@@ -702,7 +870,11 @@ var notKeptOperators4194 = map[string]string{
 	"measures, or holds rows of its own": "profiledOp StaticRows",
 }
 
-var keptOperators4194 = []string{"SingleRow", "NodeByIndexSeek", "NodeByIndexRangeScan", "PagedExpand", "Filter", "Project", "ColumnarProject"}
+var keptOperators4194 = []string{
+	"SingleRow", "NodeByIndexSeek", "NodeByIndexRangeScan", "PagedExpand", "Filter", "Project", "ColumnarProject",
+	"Limit", "ColumnarLimit", "Skip", "Sort", "Top", "EagerAggregation", "GlobalAggregateAdapter", "CountRows", "Unwind",
+	"OptionalApply", "Argument",
+}
 
 // TestOperatorsAreJudged_4194 reads the source: every type with an Init of an operator is in one of
 // the two lists.
@@ -800,9 +972,37 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"constant": "chunkChild Project estimateBoxedValue chunkMaxRowBytes chunkValueOverhead", "of the tree": "fillers chunkFillers",
 			"set by Init": "scratchPos scratchLen scratchErr scratchLast engaged", "given back by Close": "scratch",
 		}},
+		{exec.Limit{}, map[string]string{"constant": "child", "set by Init": "ctx emitted", "set by setLeaf": "n"}},
+		{exec.ColumnarLimit{}, map[string]string{"constant": "Limit chunkChild", "set by Init": "engaged"}},
+		{exec.Skip{}, map[string]string{"constant": "child", "set by Init": "ctx skipped", "set by setLeaf": "n"}},
+		{exec.Sort{}, map[string]string{
+			"constant": "child maxRows keysOnArrival", "of the tree": "keys", "set by Init": "ctx emitIdx sorted",
+			"dropped by Close": "rows keyBuf permBuf budget", "set before it is read": "arrivedBytes",
+		}},
+		{exec.Top{}, map[string]string{
+			"constant": "child maxRows", "of the tree": "keys", "set by Init": "ctx emitIdx built", "set by setLeaf": "n",
+			"dropped by Close": "rows kvBuf permBuf budget", "entries dropped by Close, the rest set by Init": "h", "a test reads it": "usedHeap",
+		}},
+		{exec.EagerAggregation{}, map[string]string{
+			"constant": "child chunkChild keyCols aggFactories maxGroups", "set by Init": "ctx emitIdx built",
+			"dropped by Close": "groups scratch chunkBuckets chunkKeyVals kernels keyBuf order budget",
+		}},
+		{exec.GlobalAggregateAdapter{}, map[string]string{
+			"constant": "child aggFactories", "set by Init": "ctx gotRow exhausted emitted",
+		}},
+		{exec.CountRows{}, map[string]string{
+			"constant": "child", "set by Init": "ctx count emitted counted", "a number, written before it is read": "buf",
+		}},
+		{exec.Unwind{}, map[string]string{
+			"constant": "child elemFn", "of the tree": "listFn", "set by Init": "ctx listIdx closed", "dropped by Close": "curRow curList pull",
+		}},
+		{exec.OptionalApply{}, map[string]string{
+			"constant": "outer inner arg paddedWidth", "set by Init": "ctx pendingInner emittedAny outerEOS", "dropped by Close": "outerRow outBuf pull",
+		}},
+		{exec.Argument{}, map[string]string{"set by Init": "ctx emitted", "dropped by Close": "outerRow"}},
 		{readTree{}, map[string]string{
-			"bound and emptied": "sc src now params view", "constant": "op cols index preds cells home epoch keep names",
-			"made again by setLeaf": "point span",
+			"bound and emptied": "sc src now params view", "constant": "op cols index preds cells home epoch keep names accounted filters",
+			"made again by setLeaf": "point span", "given their counts by setLeaf": "limit skip top",
 		}},
 		{readBuildScaffold{}, map[string]string{
 			"bound and emptied": "view readCtx", "of the tree": "stmtReg walker labelSrc bopts reg params",
@@ -811,7 +1011,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		{lpgNodeWalker{}, map[string]string{"of the tree": "g", "constant": "morsel stream"}},
 		{lpgLabelResolver{}, map[string]string{"of the tree": "g ctx", "constant": "eng"}},
 		{nowAwareRegistry{}, map[string]string{
-			"bound": "delegate now foldsBuiltins sites nSites",
+			"bound and emptied": "delegate foldsBuiltins sites nSites", "bound, an instant": "now",
 		}},
 		{rowBindPlan{}, map[string]string{
 			"of the tree": "bopts g", "constant": "rs scalarUse key prog mu nextPending site gated fresh",
@@ -829,9 +1029,9 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"empty, as no condition keeps a memo": "idle own", "a test reads it": "boundEvals",
 		}},
 		{typedPred{}, map[string]string{
-			"set by refresh, emptied by forget": "cv kids",
+			"set by refresh, emptied by forget": "cv vals kids",
 			"constant":                          "kind varName col walkIdx op prop src labels opVar opProp opCol opWalkIdx opLayout",
-			"refused by refresh":                "vals shift leaf",
+			"refused by refresh":                "shift leaf",
 		}},
 		{nodeLabelMemo{}, map[string]string{
 			"of the tree": "ps bopts next", "constant": "labels", "free between two tests": "busy",

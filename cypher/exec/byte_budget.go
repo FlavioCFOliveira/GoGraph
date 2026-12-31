@@ -85,9 +85,10 @@ func (b *byteBudget) begin(ctx context.Context, entryBytes int64) {
 	b.mem.Bind(st)
 }
 
-// end returns the breaker's grant to the statement tracker.
+// end returns the breaker's grant to the statement tracker and lets go of the tracker: a
+// breaker of a kept operator tree lives longer than its statement.
 func (b *byteBudget) end() {
-	b.mem.Close()
+	b.mem.Bind(nil)
 }
 
 // reset zeroes the running totals; call it when a breaker (re)initialises or

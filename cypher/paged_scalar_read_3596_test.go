@@ -28,9 +28,10 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 )
 
-func TestPagedScalarRead_MatchesBoxedRead_3596(t *testing.T) {
-	t.Parallel()
-	values := []lpg.PropertyValue{
+// storedValues3596 has a value of every stored kind, and the encodings at the edges of the
+// decoding in place.
+func storedValues3596() []lpg.PropertyValue {
+	return []lpg.PropertyValue{
 		lpg.Int64Value(7),
 		lpg.Int64Value(1 << 40),
 		lpg.Int64Value(math.MinInt64),
@@ -51,6 +52,11 @@ func TestPagedScalarRead_MatchesBoxedRead_3596(t *testing.T) {
 		lpg.BytesValue([]byte{0, 1, 2}),
 		lpg.TimeValue(time.Unix(1_700_000_000, 5).UTC()),
 	}
+}
+
+func TestPagedScalarRead_MatchesBoxedRead_3596(t *testing.T) {
+	t.Parallel()
+	values := storedValues3596()
 	g := lpgtest.StringFloat64(t)
 	for i, v := range values {
 		k := fmt.Sprintf("n%d", i)

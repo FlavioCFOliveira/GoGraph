@@ -18,24 +18,26 @@ package cypher
 //     the entity cells that a caller may hold belong to the execution.
 //
 // A value that the builder computes from the parameters is the one thing the environment does
-// not cover. There are three, and bind sets each again: the value of the seek, its bounds, and
-// the constants of the typed row filters ([typedPred.refresh]).
+// not cover. There are four, and each is set again: the value of the seek, its bounds, the counts
+// of SKIP and LIMIT ([readTree.setLeaf]), and the constants of the typed row filters
+// ([typedPred.refresh]). Which statements are served: read_tree_shape.go.
 
 import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	cmetrics "github.com/FlavioCFOliveira/GoGraph/internal/metrics"
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readfail"
 )
 
@@ -62,97 +64,16 @@ const (
 // many as executions of the statement ran at one time, and the collector takes those that are
 // not used.
 type treePlan struct {
-	seek                 *ir.Selection           // the equality at the leaf; nil when the leaf is a single row
-	nodeVar, label, prop string                  // of the seek
+	seek                 *ir.Selection // the equality at the leaf; nil when the leaf is a single row
+	nodeVar, label, prop string        // of the seek
+	limit                *ir.Limit     // nil for none, like the next two
+	skip                 *ir.Skip
+	top                  *ir.Top
 	params               []string                // the parameters that the plan reads
 	pools                [2][treeKinds]sync.Pool // of *readTree; the second row for streamed builds
-}
-
-// newTreePlan returns how the trees of entry are kept, or nil when they are not. The plan is
-//
-//	RETURN over 0 to 8 expansions and filters over a single row or a seek
-//
-// where the seek is one equality of a property with a constant, each filter a condition in the
-// grammar of [treeCondition], and each item what [treeItem] admits.
-func newTreePlan(entry *planCacheEntry) *treePlan {
-	if entry.containsWrite || entry.inTx != nil || entry.planMode != parser.PlanModeNone ||
-		len(entry.hints)+len(entry.hintJoins) != 0 || entry.hintErr != nil || entry.semaErr != nil ||
-		len(entry.reorderCandidates) != 0 || len(entry.anchorSwapCandidates) != 0 {
-		return nil
-	}
-	pr, ok := entry.plan.(*ir.ProduceResults)
-	if !ok {
-		return nil
-	}
-	proj, ok := pr.Child.(*ir.Projection)
-	if !ok || len(proj.Items) == 0 || len(proj.Items) > treeMaxItems {
-		return nil
-	}
-	tp := &treePlan{}
-	nodes := map[string]struct{}{}
-	var hops []*ir.Expand
-	var filters []ast.Expression
-	at := proj.Child
-descent:
-	for steps := 0; ; steps++ {
-		switch p := at.(type) {
-		case nil:
-			if steps != 0 {
-				return nil
-			}
-			break descent
-		case *ir.Expand:
-			if p.PathVar != "" || p.IntoVar != "" {
-				return nil
-			}
-			hops = append(hops, p)
-			if p.ToVar != "" {
-				nodes[p.ToVar] = struct{}{}
-			}
-			at = p.Child
-		case *ir.Selection:
-			if p.BoundNode != "" || p.InSearch || p.PredicateExpr == nil {
-				return nil
-			}
-			if scan, isScan := p.Child.(*ir.NodeByLabelScan); isScan {
-				if !tp.seeks(p, scan) {
-					return nil
-				}
-				nodes[scan.NodeVar] = struct{}{}
-				break descent
-			}
-			filters = append(filters, p.PredicateExpr)
-			at = p.Child
-		default:
-			return nil
-		}
-		if steps == treeMaxSteps {
-			return nil
-		}
-	}
-	for _, h := range hops {
-		if _, bound := nodes[h.FromVar]; !bound {
-			return nil
-		}
-	}
-	for _, f := range filters {
-		if !treeCondition(f, nodes) {
-			return nil
-		}
-	}
-	for i := range proj.Items {
-		if !treeItem(proj.Items[i].Expr, nodes) {
-			return nil
-		}
-		tp.reads(proj.Items[i].Expr)
-	}
-	for _, f := range filters {
-		tp.reads(f)
-	}
-	if tp.seek != nil {
-		tp.reads(tp.seek.PredicateExpr)
-	}
-	return tp
+	// refused is set where the builder made operators that no kept tree may hold: it would make
+	// them again, so such an execution is built as always and does not pay for a tree.
+	refused [2][treeKinds]atomic.Bool
 }
 
 // reads adds the parameters of e to those of tp.
@@ -188,65 +109,12 @@ func (tp *treePlan) seeks(sel *ir.Selection, scan *ir.NodeByLabelScan) bool {
 	return true
 }
 
-func treeConstant(e ast.Expression) bool {
-	switch e.(type) {
-	case *ast.IntLiteral, *ast.FloatLiteral, *ast.StringLiteral, *ast.BoolLiteral, *ast.NullLiteral, *ast.Parameter:
-		return true
-	}
-	return false
-}
-
-func treeProperty(e ast.Expression, nodes map[string]struct{}) bool {
-	p, ok := e.(*ast.Property)
-	if !ok || p.Key == "" {
-		return false
-	}
-	v, ok := p.Receiver.(*ast.Variable)
-	if !ok {
-		return false
-	}
-	_, isNode := nodes[v.Name]
-	return isNode
-}
-
-// treeItem reports whether e is a constant, a node of the row, or a property of one.
-func treeItem(e ast.Expression, nodes map[string]struct{}) bool {
-	if v, ok := e.(*ast.Variable); ok {
-		_, isNode := nodes[v.Name]
-		return isNode
-	}
-	return treeConstant(e) || treeProperty(e, nodes)
-}
-
-// treeCondition reports whether e is a test of labels, a comparison of a property with a
-// constant or with a property, or an AND or OR of those. It is a part of the grammar of
-// [parseTypedPredicate]: the parts left out keep a memo or a list of values.
-func treeCondition(e ast.Expression, nodes map[string]struct{}) bool {
-	switch x := e.(type) {
-	case *ast.LabelPredicate:
-		v, ok := x.Receiver.(*ast.Variable)
-		if !ok {
-			return false
-		}
-		_, isNode := nodes[v.Name]
-		return isNode
-	case *ast.BinaryOp:
-		switch x.Operator {
-		case "AND", "OR":
-			return treeCondition(x.Left, nodes) && treeCondition(x.Right, nodes)
-		case "=", "<>", "<", "<=", ">", ">=":
-			left, right := treeProperty(x.Left, nodes), treeProperty(x.Right, nodes)
-			return left && (right || treeConstant(x.Right)) || right && treeConstant(x.Left)
-		}
-	}
-	return false
-}
-
-// treeSeek is what one execution looks for at the leaf.
+// treeSeek is what one execution looks for at the leaf, and how many rows it wants.
 type treeSeek struct {
-	value expr.Value
-	pred  numericRangePred // of a number
-	kind  treeKind
+	value  expr.Value
+	pred   numericRangePred // of a number
+	counts treeCounts
+	kind   treeKind
 }
 
 // seekFor returns the seek of an execution with params; ok is false for a value that no kept
@@ -333,6 +201,9 @@ type readTree struct {
 	point *exec.NodeByIndexSeek
 	span  *exec.NodeByIndexRangeScan
 	index *exec.PagedPropIndex
+	// The operators of the LIMIT, the SKIP and the bound of the ORDER BY, nil for none.
+	limit, skip, top exec.Operator
+	filters          int // in the tree
 
 	preds []*rowTypedPredicate // of the filters
 	cells []*nodeSlot          // of the items that are whole nodes, in a streamed build
@@ -341,6 +212,9 @@ type readTree struct {
 	home  *sync.Pool
 	epoch uint64 // of the index catalogue, read before the build
 	keep  bool   // [readTree.inspect] admits it
+	// accounted is that the statement of the build had a memory account. Only then do the
+	// operators that hold rows charge one.
+	accounted bool
 }
 
 // treesOff reports whether a test wants to see what a build does. Production never sets any of
@@ -380,6 +254,9 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 	if !ok {
 		return nil, nil
 	}
+	if s.counts, ok = tp.countsFor(ctx, params, e.reg); !ok {
+		return nil, nil
+	}
 	view := *e.g.ReadAt(life.snap)
 	ps := pagedOf(&view)
 	if ps == nil || life.snap == nil {
@@ -389,11 +266,14 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 	if streamed {
 		mode = 1
 	}
+	if tp.refused[mode][s.kind].Load() {
+		return nil, nil
+	}
 	home := &tp.pools[mode][s.kind]
 	// Before the build reads the catalogue: a change in between makes the tree too old.
 	epoch := e.idxMgr.CatalogEpoch()
 	t, _ := home.Get().(*readTree)
-	if t != nil && t.epoch != epoch {
+	if t != nil && (t.epoch != epoch || t.accounted != (mem != nil)) {
 		cmetrics.IncCounter("cypher.plan_tree.dropped", 1)
 		t = nil
 	}
@@ -423,7 +303,7 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 	}
 	built := t != nil
 	if !built {
-		t = &readTree{params: make(map[string]expr.Value, len(tp.params)), names: tp.params, home: home, epoch: epoch}
+		t = &readTree{params: make(map[string]expr.Value, len(tp.params)), names: tp.params, home: home, epoch: epoch, accounted: mem != nil}
 	}
 	life.tree, life.pv = t, ps
 	life.ctx = t.bind(ctx, e, &view, life.snap, params, now, mem)
@@ -437,7 +317,11 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 	}
 	cmetrics.IncCounter("cypher.plan_tree.builds", 1)
 	t.op, t.cols = op, cols
-	t.keep = t.inspect(tp, s.kind)
+	fit := t.inspect(tp, s.kind)
+	if !fit {
+		tp.refused[mode][s.kind].Store(true)
+	}
+	t.keep = fit && t.settled()
 	if t.keep && tp.seek != nil {
 		t.index = exec.NewPagedNodeIndex(&t.src, tp.label, tp.prop, nil)
 		if t.point != nil {
@@ -468,8 +352,8 @@ func (t *readTree) bind(ctx context.Context, e *Engine, view *lpg.ReadView[strin
 	return t.sc.readCtx.Bind(ctx, &t.src)
 }
 
-// setLeaf makes the leaf look for s. The operator is made whole again, so nothing of an earlier
-// seek stays in it.
+// setLeaf makes the leaf look for s, and gives the LIMIT, the SKIP and the ORDER BY their counts.
+// The leaf is made whole again, so nothing of an earlier seek stays in it.
 func (t *readTree) setLeaf(s *treeSeek) {
 	switch {
 	case t.point != nil:
@@ -477,6 +361,15 @@ func (t *readTree) setLeaf(s *treeSeek) {
 	case t.span != nil:
 		lo, hi := s.pred.seekBounds()
 		*t.span = *exec.NewNodeByIndexRangeScan(t.index, lo, hi)
+	}
+	if t.limit != nil {
+		planseam.SetRowCount(t.limit, s.counts.limit)
+	}
+	if t.skip != nil {
+		planseam.SetRowCount(t.skip, s.counts.skip)
+	}
+	if t.top != nil {
+		planseam.SetRowCount(t.top, s.counts.top)
 	}
 }
 
@@ -507,7 +400,21 @@ func (tp *typedPred) refresh(params map[string]expr.Value, reg expr.FunctionRegi
 	case typedPredCompare:
 		v, ok := columnarConstValue(tp.src, params, reg)
 		tp.cv = v
-		return ok && tp.op != startsWithOp
+		if _, isText := v.(expr.StringValue); tp.op == startsWithOp && !isText {
+			return false
+		}
+		return ok
+	case typedPredIn:
+		list, ok := tp.src.(*ast.ListLiteral)
+		if !ok || len(list.Elements) != len(tp.vals) {
+			return false
+		}
+		for i, el := range list.Elements {
+			if tp.vals[i], ok = columnarConstValue(el, params, reg); !ok {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -515,58 +422,82 @@ func (tp *typedPred) refresh(params map[string]expr.Value, reg expr.FunctionRegi
 // forget takes the constants out of tp.
 func (tp *typedPred) forget() {
 	tp.cv = nil
+	clear(tp.vals)
 	for i := range tp.kids {
 		tp.kids[i].forget()
 	}
 }
 
-// inspect reports whether the built tree is one that may be kept, and finds its leaf. Its
-// operators are those whose state ends with an execution: Init, Close and bind set every field
-// (TestReadTreeFields_4194 holds the list). A tree that it refuses is right all the same, as it
-// is bound, and runs once.
+// inspect reports whether the operators of the built tree are ones that may be kept, and finds
+// those that are set for each execution. Kept are the operators whose state ends with an
+// execution: Init, Close and bind set every field (TestReadTreeFields_4194 holds the list). A
+// tree that it refuses is right all the same, as it is bound, and runs once.
 func (t *readTree) inspect(tp *treePlan, kind treeKind) bool {
-	switch t.op.(type) {
-	case *exec.Project, *exec.ColumnarProject:
+	leaf := false
+	if !t.judge(t.op, tp, kind, &leaf) || !leaf {
+		return false
+	}
+	return (t.limit != nil) == (tp.limit != nil) && (t.skip != nil) == (tp.skip != nil) && (t.top != nil) == (tp.top != nil)
+}
+
+// judge is [readTree.inspect] for op and what is below it; leaf is set by the leaf of the tree.
+func (t *readTree) judge(op exec.Operator, tp *treePlan, kind treeKind, leaf *bool) bool {
+	once := func(slot *exec.Operator) bool {
+		first := *slot == nil
+		*slot = op
+		return first
+	}
+	switch o := op.(type) {
+	case *exec.Project, *exec.ColumnarProject, *exec.Sort, *exec.EagerAggregation, *exec.GlobalAggregateAdapter,
+		*exec.CountRows, *exec.Unwind, *exec.PagedExpand, *exec.OptionalApply:
+	case *exec.Filter:
+		t.filters++
+	case *exec.Limit, *exec.ColumnarLimit:
+		if !once(&t.limit) {
+			return false
+		}
+	case *exec.Skip:
+		if !once(&t.skip) {
+			return false
+		}
+	case *exec.Top:
+		if !once(&t.top) {
+			return false
+		}
+	case *exec.Argument:
+		return true
+	case *exec.SingleRow:
+		first := !*leaf
+		*leaf = true
+		return first && tp.seek == nil
+	case *exec.NodeByIndexSeek:
+		first := !*leaf
+		*leaf, t.point = true, o
+		return first && tp.seek != nil && kind == treeOfString
+	case *exec.NodeByIndexRangeScan:
+		first := !*leaf
+		*leaf, t.span = true, o
+		return first && tp.seek != nil && kind != treeOfString
 	default:
 		return false
 	}
-	at, filters := t.op, 0
-	for {
-		switch op := at.(type) {
-		case *exec.Project, *exec.ColumnarProject:
-			if at != t.op {
-				return false // it would keep its last row
-			}
-		case *exec.PagedExpand:
-		case *exec.Filter:
-			filters++
-		case *exec.SingleRow:
-			return tp.seek == nil && t.settled(filters)
-		case *exec.NodeByIndexSeek:
-			t.point = op
-			return tp.seek != nil && kind == treeOfString && t.settled(filters)
-		case *exec.NodeByIndexRangeScan:
-			t.span = op
-			return tp.seek != nil && kind != treeOfString && t.settled(filters)
-		default:
-			return false
-		}
-		parent, ok := at.(exec.PlanChildren)
-		if !ok {
-			return false
-		}
-		kids := parent.PlanChildren()
-		if len(kids) != 1 {
-			return false
-		}
-		at = kids[0]
+	parent, ok := op.(exec.PlanChildren)
+	if !ok {
+		return false
 	}
+	kids := parent.PlanChildren()
+	for _, kid := range kids {
+		if !t.judge(kid, tp, kind, leaf) {
+			return false
+		}
+	}
+	return len(kids) != 0
 }
 
 // settled reports whether each filter of the tree is a typed one whose constants can be set, and
 // nothing else of the build waits for an execution.
-func (t *readTree) settled(filters int) bool {
-	return filters == len(t.preds) && t.sc.evals == nil && t.sc.bopts.scanMem == nil && t.setConstants(t.params)
+func (t *readTree) settled() bool {
+	return t.filters == len(t.preds) && t.sc.evals == nil && t.sc.bopts.scanMem == nil && t.setConstants(t.params)
 }
 
 // idle takes everything of the execution that ended out of t. The view keeps its source, which
@@ -577,6 +508,7 @@ func (t *readTree) idle() {
 	t.sc.view = *t.sc.view.Raw().ReadAtBackendView(nil, &t.src)
 	t.sc.readCtx = readfail.Statement{}
 	t.sc.bopts.memStmt = nil
+	t.now.forget()
 	clear(t.params)
 	t.setLeaf(&treeSeek{})
 	for _, rp := range t.preds {

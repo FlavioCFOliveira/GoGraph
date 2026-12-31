@@ -45,6 +45,7 @@ func TestInListSeeks_4215(t *testing.T) {
 	params := map[string]expr.Value{
 		"i": expr.ListValue{expr.IntegerValue(5), expr.IntegerValue(7)}, "f": expr.ListValue{expr.FloatValue(5.5), expr.FloatValue(7)},
 		"s": expr.ListValue{expr.StringValue("key-5"), expr.StringValue("key-7")}, "x": expr.IntegerValue(5),
+		"nothing": expr.Null, "text": expr.StringValue("a"),
 		"one": expr.IntegerValue(5), "none": expr.ListValue{}, "long": long, "atMost": long[:100],
 		"mixed": expr.ListValue{expr.IntegerValue(5), expr.StringValue("a"), expr.Null, expr.BoolValue(true), expr.NewDate(2020, 1, 1)},
 		"map":   expr.ListValue{expr.IntegerValue(5), expr.MapValue{"a": expr.IntegerValue(1)}},
@@ -58,6 +59,9 @@ func TestInListSeeks_4215(t *testing.T) {
 		{"n.f IN [5.5, 7.5]", true}, {"n.f IN $f", true}, {"n.f = 5.5 OR n.f = 7.5", true},
 		{"n.s IN ['key-5', 'key-7']", true}, {"n.s IN $s", true}, {"n.s = 'key-5' OR n.s = 'key-7'", true},
 		{"n.k IN [5]", true}, {"n.k IN [5, null]", true}, {"n.k IN [null]", true}, {"n.k IN $none", true}, {"n.k IN []", true},
+		{"n.k IN [-1, 5]", true}, {"n.k IN [-1, -(5)]", true}, {"n.k IN [-$x, +5]", true}, {"n.k IN [- -5]", true},
+		{"n.k = -1 OR n.k = -$x", true}, {"n.f IN [-5.5, 7]", true}, {"n.k IN [-$one, -$nothing]", true},
+		{"n.k IN [-$text]", false}, {"n.k IN [5, -n.v]", false}, {"n.k IN [-(-9223372036854775808)]", false},
 		{"n.k IN $mixed", true}, {"n.k IN $atMost", true}, {"n.k IN $texts", true},
 
 		{"n.k IN $long", false}, {"n.k IN $one", false}, {"n.k IN $map", false}, {"n.k IN $lists", false},
@@ -89,6 +93,39 @@ func TestInListSeeks_4215(t *testing.T) {
 	q := "MATCH (n:N) USING INDEX n:N(k) WHERE n.k IN $long RETURN n.v AS v"
 	if plan, err := e.Explain(q, params); err != nil || !strings.Contains(plan, "NodeByIndexSeekSet") {
 		t.Errorf("%s: no seek (%v):\n%s", q, err, plan)
+	}
+}
+
+// TestSignedConstantsSeek_4215: a constant with a sign before it is a constant for the seek of one
+// equality and for the seek of a range too, and the rows are those of the scan.
+func TestSignedConstantsSeek_4215(t *testing.T) {
+	testfw.Begin(t)
+	g := lpgtest.StringFloat64(t)
+	e := NewEngine(g)
+	scans := NewEngineWithOptions(g, EngineOptions{DisableIndexSeek: true, DisableRangeIndexSeek: true, DisableBitmapIntersection: true})
+	for _, q := range []string{
+		"CREATE INDEX FOR (n:N) ON (n.k)",
+		"UNWIND range(-1000, 1000) AS i CREATE (:N {k: i, v: i})",
+	} {
+		if _, err := rows4171(t.Context(), e, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	params := map[string]expr.Value{"x": expr.IntegerValue(990), "f": expr.FloatValue(990)}
+	for _, where := range []string{
+		"n.k = -5", "n.k = -(5)", "n.k = -$x", "-$x = n.k", "n.k = -$f", "n.k = - -5", "n.k = +$x",
+		"n.k < -990", "n.k < -$x", "n.k <= -$f", "-$x > n.k", "n.k >= -$x AND n.k < -980",
+	} {
+		q := "MATCH (n:N) WHERE " + where + " RETURN n.v AS v"
+		plan, err := e.Explain(q, params)
+		if err != nil || strings.Contains(plan, "NodeByLabelScan") {
+			t.Errorf("%s: a scan (%v):\n%s", where, err, plan)
+		}
+		got, err := drain4171(e.Run(t.Context(), q, params))
+		want, werr := drain4171(scans.Run(t.Context(), q, params))
+		if err != nil || werr != nil || len(want) == 0 || !slices.Equal(got, want) {
+			t.Errorf("%s:\n seek %v (%v)\n scan %v (%v)", where, got, err, want, werr)
+		}
 	}
 }
 

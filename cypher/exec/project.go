@@ -109,7 +109,7 @@ type Project struct {
 	reads ReadReleaser // nil for none; see [Project.WithReads]
 
 	items    []ProjectionItem
-	outBuf   Row // reusable output backing slice; len = len(items); nil after [Project.giveRow]
+	outBuf   Row // reusable output backing slice; len = len(items); nil after [giveRowOf]
 	inputRow Row // reusable scratch header for the child's row (see Next)
 
 	// maxRowBytes and estimateValue bound the estimated size of a single
@@ -287,6 +287,27 @@ func (op *Project) rowCountHint() (int, bool) {
 	return 0, false
 }
 
-// giveRow leaves the last row to whoever reads it. An operator that is initialised again
-// writes into a row of its own.
-func (op *Project) giveRow() { op.outBuf, op.inputRow = nil, nil }
+// rowGiver is an operator that hands on a row it keeps, or the row of an operator below it.
+type rowGiver interface{ giveRow() }
+
+// giveRowOf makes op, the operator of a plan that was closed, let go of the last row of each
+// projection in it. The reader of the plan may still hold that row, straight from a Project or
+// through a Limit, and an idle plan must hold no value of an execution that ended. An operator that
+// is initialised again writes into a row of its own.
+func giveRowOf(op Operator) {
+	if g, ok := op.(rowGiver); ok {
+		g.giveRow()
+	}
+}
+
+func (op *Project) giveRow() {
+	op.outBuf, op.inputRow = nil, nil
+	giveRowOf(op.child)
+}
+
+func (op *Limit) giveRow()                  { giveRowOf(op.child) }
+func (op *Skip) giveRow()                   { giveRowOf(op.child) }
+func (op *Sort) giveRow()                   { giveRowOf(op.child) }
+func (op *Top) giveRow()                    { giveRowOf(op.child) }
+func (op *EagerAggregation) giveRow()       { giveRowOf(op.child) }
+func (op *GlobalAggregateAdapter) giveRow() { giveRowOf(op.child) }

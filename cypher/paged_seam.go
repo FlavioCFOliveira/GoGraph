@@ -229,7 +229,7 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 			if !found {
 				continue
 			}
-			pv, verr := pc.Value()
+			v, verr := propertyValue(pc)
 			if verr != nil {
 				return nil, verr
 			}
@@ -239,7 +239,7 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 					props[k] = expr.Null
 				}
 			}
-			props[name] = lpgPropToExpr(pv)
+			props[name] = v
 		}
 		return props, nil
 	}
@@ -258,11 +258,11 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 			props[name] = nodeKeyNamesPlaceholder
 			continue
 		}
-		pv, verr := pc.Value()
+		v, verr := propertyValue(pc)
 		if verr != nil {
 			return nil, verr
 		}
-		props[name] = lpgPropToExpr(pv)
+		props[name] = v
 	}
 	if err := pc.Err(); err != nil {
 		return nil, err
@@ -283,6 +283,36 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 		return pv, false, true, propertyReadError(key, id, err)
 	}
 	return pv, true, true, nil
+}
+
+// nodePropertyValue is [pagedRead.nodeProperty] returning what [lpgPropToExpr] makes of the
+// value.
+func (r pagedRead) nodePropertyValue(id uint64, key string) (v expr.Value, found bool, err error) {
+	pc, k := r.propertyCursor(id)
+	defer r.doneWith(pc, k)
+	if found, _, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
+		return nil, false, err
+	}
+	if v, err = propertyValue(pc); err != nil {
+		return nil, false, propertyReadError(key, id, err)
+	}
+	return v, true, nil
+}
+
+// propertyValue returns the value of the property that pc is on, as [lpgPropToExpr] makes it.
+// What [inlineScalar] decodes gets no [lpg.PropertyValue] around it, which would be read once
+// and dropped (rmp #4236).
+func propertyValue(pc *kernel.PropertyCursor) (expr.Value, error) {
+	if sv, ok := inlineScalar(pc.Entry()); ok {
+		if v, known := scalarToExpr(sv); known {
+			return v, nil
+		}
+	}
+	pv, err := pc.Value()
+	if err != nil {
+		return nil, err
+	}
+	return lpgPropToExpr(pv), nil
 }
 
 // propertyReadError returns err, the failure of the read of property key of node id, with what
@@ -484,17 +514,21 @@ func (r pagedRead) relProperty(relID uint64, key string) (lpg.PropertyValue, boo
 	return pv, true, nil
 }
 
-// relPropMode returns the property materialisation a relationship variable's
-// use needs: none when the use is proven to read only identity fields
-// (id/type/startNode/endNode, #1659), every property otherwise. Every other
-// use of the old engine's shaping (key names, presence placeholders) is a
-// subset of the full map's answer, so the full map is the correct value for it.
-func relPropMode(use *nodeScalarUse) propMode {
-	if use != nil && !use.needsWholeNode && !use.needsKeyNames &&
-		len(use.keys) == 0 && len(use.presenceKeys) == 0 {
-		return propsNone
+// relPropMode returns which properties the use of a relationship variable needs, and their
+// keys when it is some of them: none when the use reads only identity fields
+// (id/type/startNode/endNode, #1659), those that the expression names when it names them all
+// (rmp #4235), and every property otherwise. keys(r) reads all: the key names alone are
+// a subset of that answer.
+func relPropMode(use *nodeScalarUse) (propMode, []string) {
+	switch {
+	case use == nil || use.needsWholeNode || use.needsKeyNames:
+		return propsAll, nil
+	case len(use.keys)+len(use.presenceKeys) == 0:
+		return propsNone, nil
+	case len(use.prefetchKeys) == len(use.keys)+len(use.presenceKeys):
+		return propsKeys, use.prefetchKeys
 	}
-	return propsAll
+	return propsAll, nil // the use was not finished: which keys it names is not known
 }
 
 // pagedNodeValue is the paged buildNodeValueFromID: the whole node, or a deleted
@@ -717,17 +751,20 @@ func putPlainScalar(dst *exec.Chunk, col int, sv lpg.PropertyScalar) bool {
 // resolve: the row's endpoints, the declared type and no property.
 func pagedRelValue(ps exec.PagedSource, relID, rowSrc, rowDst uint64, declaredType string, use *nodeScalarUse) expr.RelationshipValue {
 	r := pagedReader(ps)
-	mode := relPropMode(use)
-	rv, ok, err := r.rel(relID, mode, nil)
+	mode, keys := relPropMode(use)
+	rv, ok, err := r.rel(relID, mode, keys)
 	if err != nil {
 		_ = r.fail(err) // recorded on the view, which fails the statement
 		ok = false
 	}
 	if ok {
-		if mode == propsNone {
-			rv = markPartialRel(rv)
+		if mode == propsAll {
+			return rv
 		}
-		return rv
+		if mode == propsKeys && rv.Properties == nil {
+			rv.Properties = use.absentProps // null under each key, which is not "not loaded"
+		}
+		return markPartialRel(rv)
 	}
 	if err == nil {
 		if rv, ok = r.deletedRel(relID); ok {
@@ -749,15 +786,12 @@ type pagedNodeResolver struct {
 // NodeProperty implements [expr.NodeResolver].
 func (r pagedNodeResolver) NodeProperty(id uint64, key string) (expr.Value, bool) {
 	rd := r.reads.reader(r.ps)
-	pv, found, _, err := rd.nodeProperty(id, key)
+	v, found, err := rd.nodePropertyValue(id, key)
 	if err != nil {
 		_ = rd.fail(err) // recorded on the view, which fails the statement
 		return nil, false
 	}
-	if !found {
-		return nil, false
-	}
-	return lpgPropToExpr(pv), true
+	return v, found
 }
 
 // HasNodeLabel implements [expr.NodeResolver].

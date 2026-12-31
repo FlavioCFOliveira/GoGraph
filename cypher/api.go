@@ -14569,8 +14569,10 @@ func extractEqFromAST(
 }
 
 // astLiteralToValue converts an AST leaf (string/int/float/bool literal or
-// parameter reference) to an expr.Value. Returns a non-nil error for any other
-// expression type.
+// parameter reference), or one with a sign before it, to an expr.Value. Returns a
+// non-nil error for any other expression type. The parser joins a minus to the number it
+// stands before, so a sign of its own is one before a parameter, as in -$x, or before
+// parentheses.
 func astLiteralToValue(e ast.Expression, params map[string]expr.Value) (expr.Value, error) {
 	switch v := e.(type) {
 	case *ast.StringLiteral:
@@ -14588,6 +14590,28 @@ func astLiteralToValue(e ast.Expression, params map[string]expr.Value) (expr.Val
 			}
 		}
 		return expr.Null, nil
+	case *ast.UnaryOp:
+		if v.Operator != "-" && v.Operator != "+" {
+			break
+		}
+		operand, err := astLiteralToValue(v.Operand, params)
+		if err != nil || operand == nil || expr.IsNull(operand) {
+			return operand, err
+		}
+		switch n := operand.(type) {
+		case expr.IntegerValue:
+			if v.Operator == "+" {
+				return n, nil
+			}
+			if n != math.MinInt64 { // else the evaluation of the predicate reports the overflow
+				return -n, nil
+			}
+		case expr.FloatValue:
+			if v.Operator == "+" {
+				return n, nil
+			}
+			return -n, nil
+		}
 	}
 	return nil, fmt.Errorf("not a literal: %T", e)
 }
@@ -15114,14 +15138,15 @@ type nodeScalarUse struct {
 	// [nodeScalarUse.finishPrefetch] when there is at least one — is the sorted
 	// set of keys they read (rmp #3336). A lazy node drawn from a pooled arena
 	// then reads all of them in one snapshot call ([nodePropPrefetch]), and a
-	// concrete partial node holds exactly them ([pagedRead.partialNode]). Read-only
+	// concrete partial node or relationship holds exactly them ([pagedRead.partialNode],
+	// [relPropMode]). Read-only
 	// once the analysis returns.
 	keyReads     int
 	prefetchKeys []string
 	// absentProps holds null under every one of prefetchKeys: the properties of a
-	// concrete partial node that has none of them (rmp #3831). Built once per
-	// analysis, so that such a row allocates no map, and read-only afterwards. nil
-	// for a variable that is never bound to a concrete partial value.
+	// concrete partial node or relationship that has none of them (rmp #3831, #4235).
+	// Built once per analysis, so that such a row allocates no map, and read-only
+	// afterwards. nil without prefetchKeys.
 	absentProps expr.MapValue
 	// nodeRefOnly is set by [analyseNodeScalarUse] for a variable read only for
 	// its identity by a subquery body (rmp #3198), whose seed row carries the id,
@@ -15512,7 +15537,7 @@ func (u *nodeScalarUse) otherwiseUnused() bool {
 // one batch read. A single read is served by a batch of one key, read on first
 // use through the slot's position memo (rmp #3346): the shared resolver would
 // resolve the key's interned id and binary-search a wide bag on every row. It
-// also sets absentProps, so it must run after the walk set the need flags.
+// also sets absentProps.
 func (u *nodeScalarUse) finishPrefetch() {
 	u.prefetchKeys, u.absentProps = nil, nil
 	if u.keyReads < 1 || len(u.keys)+len(u.presenceKeys) == 0 {
@@ -15529,9 +15554,6 @@ func (u *nodeScalarUse) finishPrefetch() {
 	}
 	slices.Sort(ks)
 	u.prefetchKeys = ks
-	if !u.hasScalarFnNeed() {
-		return
-	}
 	u.absentProps = make(expr.MapValue, len(ks))
 	for _, k := range ks {
 		u.absentProps[k] = expr.Null
@@ -18952,7 +18974,7 @@ type typedPred struct {
 	op      string         // typedPredCompare, typedPredRowDate
 	prop    string         // typedPredCompare, typedPredIn, typedPredRowDate
 	cv      expr.Value     // typedPredCompare: the pre-evaluated constant
-	src     ast.Expression // typedPredCompare: what cv is the value of ([typedPred.refresh])
+	src     ast.Expression // typedPredCompare, typedPredIn: what cv or vals are the values of ([typedPred.refresh])
 	vals    []expr.Value   // typedPredIn: the pre-evaluated constants
 	labels  []string       // typedPredLabel: a private copy of the AST's labels
 	kids    []typedPred    // typedPredAnd, typedPredOr
@@ -19058,7 +19080,7 @@ func parseTypedPredicate(
 			if !isConstList {
 				return typedPred{}, false
 			}
-			return typedPred{kind: typedPredIn, varName: varName, col: nodeCol, prop: propName, vals: vals}, true
+			return typedPred{kind: typedPredIn, varName: varName, col: nodeCol, prop: propName, vals: vals, src: e.Right}, true
 		case "<", "<=", ">", ">=", "=", "<>":
 			if propName, varName, nodeCol, isProp := resolve(e.Left); isProp {
 				if cv, isConst := columnarConstValue(e.Right, params, reg); isConst {

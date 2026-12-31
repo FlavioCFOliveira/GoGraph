@@ -1,8 +1,8 @@
 # Design: keep the built operators of a cached read statement
 
-Status: steps 1 to 3 are in use (`cypher/read_tree.go`; measured in
-[`benchmarks/engine-corrections-2026-12-31.md`](benchmarks/engine-corrections-2026-12-31.md)); steps 4 and 5
-are open. Task #4194, sprint 388. Sections 1, 3 and 4 describe the code before the change, read at
+Status: steps 1 to 4 are in use (`cypher/read_tree.go`, `cypher/read_tree_shape.go`; steps 1 to 3 are measured in
+[`benchmarks/engine-corrections-2026-12-31.md`](benchmarks/engine-corrections-2026-12-31.md)); step 5
+is open. Tasks #4194 and #4212, sprint 388. Sections 1, 3 and 4 describe the code before the change, read at
 commit `70f51273`. Symbols are cited as `file:symbol`, because lines move.
 
 The boundary between what belongs to a plan and what belongs to an execution was drawn in
@@ -65,12 +65,12 @@ By mechanism, for the whole read build. "In the tree" says how step 1 supplies i
 | Paged source (snapshot, kernel, first read failure) | `pagedOf(g)` at build time: `exec.PagedExpand.src`, `PagedNodeScan.src`, `PagedPropIndex.src`, the other `Paged*` operators; `nodeReads.ps`, `nodeLabelMemo.ps`, `seekSnapshot.paged`, the fetch closures of `paged_seek.go` | interface **value**: the view of one snapshot | the value is the address of a `treeSource` in the tree; the real view stands behind it |
 | Snapshot | operators take it in `Init`, readers for each read (`PagedSnapshot`). At build time only: `NewPagedNodeRanges`, `NewPagedLabelRanges` | value | the two are not admitted |
 | Parameters | closures of `newRowPredicate`, `buildIRProjection`, `unfusedProjEval`; `projRowBinder.params`, `readBuildScaffold.params`, `rowTypedPredicate.params` | map | the map belongs to the tree; `bind` copies the parameters into it |
-| **Values computed from parameters** | `NodeByIndexSeek.seek`; bounds and keys of range, set and relationship seeks; `typedPred.cv`, `.vals`; `resolveCountExpr` for `SKIP` and `LIMIT` | **value** | the seek of one equality, by string or number, and the constants of typed filters are set again; the rest is not admitted |
-| Function registry, `now()`, folded calls | `reg` in all evaluating closures; `nowAwareRegistry.sites` | pointer | the registry is in the tree and bound with `nowAwareRegistry.bind`; function calls are not admitted |
+| **Values computed from parameters** | `NodeByIndexSeek.seek`; bounds and keys of range, set and relationship seeks; `typedPred.cv`, `.vals`; `resolveCountExpr` for `SKIP` and `LIMIT` | **value** | the seek of one equality, by string or number, the counts, and the constants of typed filters are set again; the rest is not admitted |
+| Function registry, `now()`, folded calls | `reg` in all evaluating closures; `nowAwareRegistry.sites` | pointer | the registry is in the tree, bound with `nowAwareRegistry.bind` and emptied with `forget`; only functions of their arguments are admitted |
 | Context | `buildOpts.queryCtx`, `lpgLabelResolver.ctx`, `nodeLabelMemo.ctx`; field `ctx` of the operators, set by `Init` | value | a `readfail.Statement` of the tree, filled by `bind` |
-| Memory account | `buildOpts.memStmt`, `memtrack.FromContext` | pointer | set by `bind`; nothing admitted retains memory |
+| Memory account | `buildOpts.memStmt`, `memtrack.FromContext` | pointer | set by `bind`; operators that hold rows take it from the context in `Init` and let go of it in `Close` |
 | Evaluators of subqueries and patterns | `readBuildScaffold.evals`, made on first use | pointer, with memos | not admitted |
-| **State that lasts across rows** | `nodeReads.own` (the nodes read last and those of a seek), `nodeLabelMemo` (verdicts, candidates, account), `projRowBinder`, `typedScratch`, `readAhead`, `subqueryApply`, aggregates, sorts, hash tables | field | `ReleaseReads` empties the first, `restart` with `idle` the second, `ReleaseRow` the third; `Init` sets the batch sizes back; the rest is not admitted |
+| **State that lasts across rows** | `nodeReads.own` (the nodes read last and those of a seek), `nodeLabelMemo` (verdicts, candidates, account), `projRowBinder`, `typedScratch`, `readAhead`, `subqueryApply`, aggregates, sorts, hash tables | field | `ReleaseReads` empties the first, `restart` with `idle` the second, `ReleaseRow` the third; `Init` sets the batch sizes back; `Close` empties sorts and aggregates; the rest is not admitted |
 | **Choice of a path by cost** | `computeReorderSwaps`, `computeAnchorSwaps`, `rangeCountWinsFn`, `pickMinLabel`, `useParallelScan`, build side of a hash join | shape of the tree | the gate of a lookup by number is asked again before each use; the rest is not admitted |
 | Choice by catalogue | `coveringHashIndexes`, `selectionUncovered` | shape of the tree | `CatalogEpoch` |
 | Constant for the plan or the engine | options of `buildOpts`; layouts, `bindProgram`, `boundExprEntry`; items, columns, directions, types by name | any | kept: this is the gain |
@@ -137,7 +137,8 @@ the opening of the snapshot, all unchanged:
    scan never pays for the indirection.
 5. A number: ask the cost gate (`pagedNumericSeekWins`) for the value at this snapshot. It
    declines: build as always, without asking again; the tree goes back unused.
-6. Set the constants of the filters. One is null: build as always.
+6. Set the constants of the filters. One is null: build as always. (The counts of `SKIP` and `LIMIT`
+   were resolved in step 2; a value that is no count: build as always, which raises the error.)
 7. `bind`, and for a tree that exists `setLeaf`; else build into the new environment with the
    ordinary builder, and let `inspect` decide whether the tree may be kept.
 8. Run and read with the code that exists.
@@ -155,7 +156,7 @@ the `treeSource`, which is empty. A view without a source would make some reader
 (`pagedOf` returns nil); an empty source makes every read panic.
 
 **One change in `cypher/exec`:** `ResultSet.Close` lets go of the plan and the context, and the
-last operator of its row (`Project.giveRow`); `Project.Init` makes a new one. The last row of a
+last operator of its row (`giveRowOf`, for each `Project` of the plan); `Project.Init` makes a new one. The last row of a
 streamed result stays readable after the end, as before, and no later execution writes into it. A
 `Result` that the caller keeps for long neither holds a tree nor can reach one that is in use.
 
@@ -170,7 +171,7 @@ which is new for each execution; `drop` takes the operator out of it.
 |---|---|
 | Exclusive use | `sync.Pool.Get` hands a tree to one caller. It goes back once, from the single place that ends the statement |
 | The same statement many times at once | Each execution finds a tree or builds one. No lock, no wait, no shared cache line |
-| Bound of idle memory | At most as many trees for a statement as ran at the same time, and the collector removes unused ones within two cycles. A tree is small: at most 16 items, 8 hops and filters, id cells for 64 ids, one bind plan for each item. No value, page, cursor or snapshot. The entry's `cacheBytes` does not count them; their size is not measured yet |
+| Bound of idle memory | At most as many trees for a statement as ran at the same time, and the collector removes unused ones within two cycles. A tree is small: at most 16 items, 16 grouping keys and aggregates, 8 steps, id cells for 64 ids, one bind plan for each expression. No value, page, cursor or snapshot. The entry's `cacheBytes` does not count them; their size is not measured yet |
 | References of idle trees | View, context, account and parameters are cleared by `idle`; cursors, the snapshot of an expansion and kept nodes by `Close` (`PagedExpand.Close`, `nodeReads.ReleaseReads`); row buffers are handed over |
 | Schema and index changes | DDL empties the plan cache (`Engine.ClearPlanCache`), and the trees go with their entry. An execution that still holds the old entry compares the epoch. Should an index vanish after that, `PagedPropIndex` finds none at its snapshot and scans with a recheck: the rows are right, as today |
 | Choices by cost | For a string no cost is asked: the builder tries the hash seek before the set, range, label and parallel paths. For a number the one gate is asked again before each use. Every other plan with a choice by cost is not admitted |
@@ -186,31 +187,59 @@ which is new for each execution; `drop` takes the operator out of it.
 
 ## 6. What is admitted
 
-`newTreePlan` decides once, when the entry is made. All of this must hold:
+`newTreePlan` (`cypher/read_tree_shape.go`) decides once, when the entry is made. All of this must hold:
 
 * no write, hint, plan prefix, `IN TRANSACTIONS`, reorder candidate or anchor-swap candidate;
-* `ProduceResults` over one `Projection` of 1 to 16 items;
-* below it 0 to 8 expansions and filters. An expansion has no path variable and does not go into a bound
-  node;
+* `ProduceResults`, over a `LIMIT`, a `SKIP` and an `ORDER BY` or without them, over one `Projection`
+  of 1 to 16 items. A count is a number in the text or a parameter;
+* below it at most one aggregation, then at most one `UNWIND`;
+* below these 0 to 8 expansions, filters and `OPTIONAL MATCH`. An expansion has no path variable and
+  does not go into a bound node. The pattern of an `OPTIONAL MATCH` starts at a node of the row and has
+  expansions and filters only;
 * a filter is a test of labels, a comparison of a node property with a scalar constant or with
-  another node property, or an AND or OR of those;
-* the leaf is **either** a single row (nothing above it then) **or** a `Selection` whose predicate
+  another node property, a test for a prefix or for an element of a list of constants, or an AND or
+  OR of those;
+* the leaf is **either** a single row (no step above it then) **or** a `Selection` whose predicate
   is exactly one equality of a property with a constant, over a `NodeByLabelScan` with a label;
-* each item is a scalar literal, a parameter, a node of the row, or a property of one.
+* each item is a node of the row or a *computed value*: constants, parameters, columns and properties of
+  nodes under the operators and functions that `treeScope.scalar` lists. Sort keys, grouping keys, the
+  arguments of aggregates and the list of an `UNWIND` are computed values too. `count(n)` takes a
+  node, and a grouping key is never a variable alone;
+* an aggregate is `count`, `sum`, `avg`, `min`, `max` or `collect`, with or without `DISTINCT`.
 
 After the build, `inspect` accepts a tree of `SingleRow`, `NodeByIndexSeek` (string),
-`NodeByIndexRangeScan` (number), `PagedExpand`, `Filter`, and one `Project` or `ColumnarProject` at
-the top. Each `Filter` must have its typed form, whose constants can be set
-(`typedPred.refresh`). A tree that fails runs once, which is right because it is bound, and is not
-kept.
+`NodeByIndexRangeScan` (number), `PagedExpand`, `Filter`, `Project`, `ColumnarProject`, `Limit`,
+`ColumnarLimit`, `Skip`, `Sort`, `Top`, `EagerAggregation`, `GlobalAggregateAdapter`, `CountRows`,
+`Unwind`, `OptionalApply` and `Argument`. Each `Filter` must have its typed form, whose constants can
+be set (`typedPred.refresh`). A tree that fails runs once, which is right because it is bound, and is
+not kept. When it fails for its operators, the plan makes no further tree for that kind of seek
+(`treePlan.refused`).
+
+### What each addition of step 4 keeps, and who empties it
+
+| Part | State between two executions | Emptied or set by |
+|---|---|---|
+| `LIMIT`, `SKIP`, bound of `ORDER BY` | the count, a value of the parameters | `treePlan.countsFor`, `setLeaf` (`planseam.SetRowCount`). A value that is no count goes to the builder, which raises the error |
+| computed values | functions resolved for the statement, and calls folded to their value, in the registry | `nowAwareRegistry.forget` in `idle`, `bind` |
+| `Sort`, `Top`, `EagerAggregation` | rows, keys, groups | `Close`; `Init` sets the rest. The memory account is unbound by `Close` |
+| memory account | an operator that holds rows charges one only when the build had one | a tree serves only statements that agree with its build (`readTree.accounted`) |
+| last row of a `Project` below another operator | the values of that row, which the reader may hold behind a `LIMIT` | `giveRowOf` at the end of the result |
+| `Unwind`, `OptionalApply`, `Argument` | the row in hand and its list | `Close` |
+| a list in a filter | its values | `typedPred.refresh`, `forget` |
+
+### Examples
 
 | Served | Not served, and why |
 |---|---|
-| `RETURN 1`, `RETURN $x AS x` | function calls, arithmetic: step 4 |
+| `RETURN 1`, `RETURN size($x) + 1 AS x` | functions of time, `rand()`, functions of the host, `=~`, `CASE`, maps, comprehensions, patterns, subqueries: not judged, or they make evaluators with memos |
 | `MATCH (p:Person {name: $n}) RETURN p.age, p.firstName` | relationships as values, paths, variable length: their cells and memos are not judged |
-| the same with a number, when the cost gate chooses the index | a lookup in one `WHERE` with other conditions (`p.id = $i AND p.age > 3`): the leaf is not one equality |
-| hops, with the label of the far node, with `WHERE f.age > $x OR f.name = $n` | `IN`, `STARTS WITH`, dates, `NOT`, null tests: the typed form keeps a list or a memo, or there is none |
-| `RETURN p`, embedded and streamed | `LIMIT`, `ORDER BY`, `DISTINCT`, aggregates: step 4 |
+| the same with a number, when the cost gate chooses the index | a lookup among other conditions in one `WHERE` (`p.id = $i AND p.age > 3`): the builder answers it by a scan or by an intersection of indexes, a choice by cost |
+| | `p.id IN [$i, 1]` as the lookup: its keys are values, and its gate depends on them |
+| hops, with the label of the far node, with `WHERE f.age > $x OR f.name IN ['a', $n]` | `IN $list`, dates of the row, `NOT`, null tests in a filter: there is no typed form, or it keeps a memo |
+| `RETURN p`, embedded and streamed | |
+| `ORDER BY`, `SKIP`, `LIMIT` | a count that is computed (`LIMIT $a + 1`) |
+| `count(*)`, `count(p)`, `collect(f.name)`, `RETURN f.age, count(*)` | a node as the grouping key: its evaluator keeps the node of the last row (`newAggregationNodeKeyEval`); `collect(p)`: its list holds nodes that are read later; percentiles: a value of the build |
+| `UNWIND` over the last pattern, `OPTIONAL MATCH` from a bound node | `WITH`, `DISTINCT` of rows, `UNION`, a pattern after an `UNWIND`: not judged |
 
 ## 7. Cost of the change
 
@@ -250,7 +279,7 @@ turn; every one must fail a test.
 |---|---|
 | Same rows, values, order and errors as a new build | two runs in one; random histories; full TCK |
 | One snapshot for each execution, that of the execution | random histories with older open snapshots |
-| `now()` is one instant for each statement | function calls are not admitted; the registry is bound again all the same |
+| `now()` is one instant for each statement | functions of time are not admitted; the registry is bound again all the same |
 | No version is kept from the vacuum by an idle tree | reachability; `EndRead` is called as today, for each execution |
 | A failed read fails its own statement, and no later one | injected failures, then the same statement again |
 | No growth | reachability; pool empty after two collections |
@@ -262,14 +291,14 @@ turn; every one must fail a test.
 | **1** | Environment, pool, admission, the tests of section 9 | written |
 | 2 | Label of the far node (`nodeLabelMemo` emptied by `idle`); whole nodes, with a new cell for each streamed execution | written |
 | 3 | Lookup by number behind its cost gate; filters with constants that can be set | written |
-| 4 | Operators and pure functions, `LIMIT` and `SKIP` with the count set by `bind`, `count(*)`, a lookup among other conditions | open |
+| 4 | Operators and pure functions, `LIMIT`, `SKIP`, `ORDER BY`, aggregates, `UNWIND`, `OPTIONAL MATCH`, lists in filters (task #4212) | written |
 | 5 | Decide with new measurements whether the split into plan and cursor (`S6`) is still worth its price; the user decides | open |
 
 Each step is of use alone and can be taken back alone. Deleting `entry.trees` turns all off.
 
 ## 12. State of the evidence
 
-* The code and its tests build and pass `go vet`. Nothing was run.
+* The code of step 4 and its tests build and pass `go vet`. They have not been run yet.
 * The changes of the reads batch were judged: the kept nodes and the nodes of a seek
   (`nodeReads.own`, `soughtNodes`) are given back by `ReleaseReads`; the label test keeps verdicts,
   candidates and an account, which `restart`, `idle` and `bind` handle; `PagedExpand.cErr` and the

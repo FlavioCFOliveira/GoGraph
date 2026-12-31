@@ -311,8 +311,6 @@ func (rs *ResultSet) Close() error {
 	plan := rs.plan
 	rs.plan, rs.drive, rs.ctx = nil, nil, nil
 	err := plan.Close()
-	if p, ok := plan.(interface{ giveRow() }); ok {
-		p.giveRow()
-	}
+	giveRowOf(plan)
 	return err
 }

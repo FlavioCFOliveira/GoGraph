@@ -32,6 +32,9 @@
 //
 // Nothing in the module's normal operation reads the counters; the planner's behaviour
 // does not depend on their value. The one switch, [CheckKeptTrees], is off unless a test sets it.
+//
+// [SetRowCount] is no diagnostic: it is how the planner reaches an operator of cypher/exec that it
+// keeps for a later execution, without a new name in the public API.
 package planseam
 
 import "sync/atomic"

@@ -1159,7 +1159,8 @@ func numericBoundFor(propKey, op string, value expr.Value, mirrored bool) numeri
 }
 
 // numericOperand returns (float64, true) when e is an integer literal, a float
-// literal, or a parameter resolving to a numeric value. An integer and a float
+// literal, or a parameter resolving to a numeric value, or one of those with a sign
+// before it ([astLiteralToValue]). An integer and a float
 // map onto the same float64 numeric order. A finite numeric value is required:
 // a NaN operand declines (the range it would describe is empty under the total
 // order, and the scan+filter path yields the correct empty result). An
@@ -1168,28 +1169,21 @@ func numericBoundFor(propKey, op string, value expr.Value, mirrored bool) numeri
 // here, so the scan+filter path handles it. A parameter that is absent or
 // non-numeric declines.
 func numericOperand(e ast.Expression, params map[string]expr.Value) (expr.Value, bool) {
-	switch lit := e.(type) {
-	case *ast.IntLiteral:
-		return expr.IntegerValue(lit.Value), true
-	case *ast.FloatLiteral:
-		if math.IsNaN(lit.Value) {
+	var v expr.Value
+	switch x := e.(type) {
+	case *ast.IntLiteral, *ast.FloatLiteral, *ast.UnaryOp:
+		var err error
+		if v, err = astLiteralToValue(e, params); err != nil {
 			return nil, false
 		}
-		return expr.FloatValue(lit.Value), true
 	case *ast.Parameter:
-		v, ok := params[lit.Name]
-		if !ok || v == nil {
-			return nil, false
-		}
-		switch n := v.(type) {
-		case expr.IntegerValue:
-			return n, true
-		case expr.FloatValue:
-			if math.IsNaN(float64(n)) {
-				return nil, false
-			}
-			return n, true
-		}
+		v = params[x.Name]
+	}
+	switch n := v.(type) {
+	case expr.IntegerValue:
+		return n, true
+	case expr.FloatValue:
+		return n, !math.IsNaN(float64(n))
 	}
 	return nil, false
 }

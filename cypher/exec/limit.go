@@ -14,7 +14,26 @@ package exec
 import (
 	"context"
 	"fmt"
+
+	"github.com/FlavioCFOliveira/GoGraph/internal/planseam"
 )
+
+func init() {
+	planseam.RegisterRowCount(func(op any, n int64) {
+		switch o := op.(type) {
+		case *Limit:
+			o.n = n
+		case *ColumnarLimit:
+			o.n = n
+		case *Skip:
+			o.n = n
+		case *Top:
+			o.n = int(n) // from an int ([math.MaxInt] at most)
+		default:
+			panic(fmt.Sprintf("exec: %T has no row count", op))
+		}
+	})
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Limit
