@@ -235,11 +235,11 @@ func TestSoughtNodes_4144(t *testing.T) {
 	reads.BeginSeek()
 	sc.Scan(t.Context(), src.snap, 0, 0)
 	for sc.Next() {
-		v, ok := nodeseam.NodeVersion(sc)
-		if !ok {
+		var v nodeseam.Version
+		if !nodeseam.NodeVersion(sc, &v) {
 			t.Fatal("no version of a scanned node")
 		}
-		reads.TakeSought(sc.ID(), src.snap, v)
+		reads.TakeSought(sc.ID(), src.snap, &v)
 		p, _ := pagedNodeResolver{ps: src}.NodeProperty(sc.ID(), "a")
 		want[sc.ID()] = p.String()
 	}

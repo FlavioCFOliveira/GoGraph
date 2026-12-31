@@ -316,9 +316,22 @@ func (g *Graph[N, W]) bPropsByID(s *Snapshot, pv any, id graph.NodeID) map[strin
 	return out
 }
 
+// readerOf returns the backend reader for s without a call of the backend: pv when it is one, else
+// the view that s, opened by BeginRead, holds. It returns false for any other s, which
+// [Graph.bread] serves.
+func readerOf[N comparable](s *Snapshot, pv any) (BackendReader[N], bool) {
+	if pv == nil {
+		if st, ok := s.BackendState().(interface{ SnapshotReader() any }); ok {
+			pv = st.SnapshotReader()
+		}
+	}
+	r, ok := pv.(BackendReader[N])
+	return r, ok
+}
+
 // bProp is the lossy read of property key of the node keyed n.
 func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue, bool) {
-	if r, isReader := pv.(BackendReader[N]); isReader {
+	if r, isReader := readerOf[N](s, pv); isReader {
 		// A view is at hand: no closure, and so nothing of this frame on the heap.
 		v, found, err := bNodeProp(context.Background(), r, n, key)
 		if err != nil {
@@ -341,7 +354,7 @@ func (g *Graph[N, W]) bProp(s *Snapshot, pv any, n N, key string) (PropertyValue
 
 // bPropByID is the lossy read of property key of node id.
 func (g *Graph[N, W]) bPropByID(s *Snapshot, pv any, id graph.NodeID, key string) (PropertyValue, bool) {
-	if r, isReader := pv.(BackendReader[N]); isReader {
+	if r, isReader := readerOf[N](s, pv); isReader {
 		v, found, err := r.NodePropertyOf(context.Background(), id, key)
 		if err != nil {
 			return PropertyValue{}, false

@@ -1,8 +1,7 @@
 package cypher
 
-// node_cells_4249_test.go — the properties of a node that was read are found with one pass over its
-// block, and without a question for the snapshot or for a name (rmp #4249,
-// docs/design-property-cells.md).
+// node_keys_4249_test.go — the properties of a node that was read are found without a question for
+// the snapshot or for a name (rmp #4249, docs/design-property-cells.md).
 //
 // Layer: short.
 
@@ -19,11 +18,11 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestOnePassForEachRow_4249 counts what the expressions over a scan, a seek and an expansion do to
-// find the properties of a row: one pass over the block of each node, no search, and no question
+// TestOneReadForEachRow_4249 counts what the expressions over a scan, a seek and an expansion do to
+// find the properties of a row: one read of each node, no question for a name, and none
 // for the snapshot but the one that goes with each read of the store and, where the operators are
 // used again, one for the execution.
-func TestOnePassForEachRow_4249(t *testing.T) {
+func TestOneReadForEachRow_4249(t *testing.T) {
 	testfw.Begin(t)
 	const n = 60
 	e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{DisableParallelScan: true})
@@ -50,8 +49,8 @@ func TestOnePassForEachRow_4249(t *testing.T) {
 				t.Fatalf("%s: %d rows (%v)", tc.name, len(rows), err)
 			}
 			whole, handed := c.whole.Load(), c.handed.Load()
-			if whole < n || c.passes.Load() != whole || c.searches.Load() != 0 {
-				t.Errorf("%s: %d nodes read, %d passes over a block, %d searches", tc.name, whole, c.passes.Load(), c.searches.Load())
+			if whole < n || whole > 3*n {
+				t.Errorf("%s: %d reads of nodes", tc.name, whole)
 			}
 			// What a scan or a seek handed on costs no question. The question whether a node
 			// exists, which id(h) asks of a node that nothing else reads, costs one.
@@ -65,9 +64,9 @@ func TestOnePassForEachRow_4249(t *testing.T) {
 	}
 }
 
-// TestOnePassInWrites_4249: a statement that writes asks for the snapshot after a write only, and a
+// TestOneReadInWrites_4249: a statement that writes asks for the snapshot after a write only, and a
 // name that no node has is asked for once for each snapshot.
-func TestOnePassInWrites_4249(t *testing.T) {
+func TestOneReadInWrites_4249(t *testing.T) {
 	testfw.Begin(t)
 	counts := map[string][2]int64{}
 	for i, n := range []int{50, 500} {
@@ -85,8 +84,8 @@ func TestOnePassInWrites_4249(t *testing.T) {
 			if _, err := rows4171(t.Context(), e, q); err != nil {
 				t.Fatalf("%s: %v", q, err)
 			}
-			if whole := c.whole.Load(); whole != int64(n) || c.passes.Load() != whole || c.searches.Load() != 0 {
-				t.Errorf("%d nodes, %s: %d read, %d passes, %d searches", n, q, whole, c.passes.Load(), c.searches.Load())
+			if whole := c.whole.Load(); whole != int64(n) {
+				t.Errorf("%d nodes, %s: %d read", n, q, whole)
 			}
 			got := counts[q]
 			got[i] = c.snapshots.Load() + c.names.Load()
@@ -97,10 +96,10 @@ func TestOnePassInWrites_4249(t *testing.T) {
 	}
 }
 
-// TestCellsAgree_4249 compares the rows of random statements of an engine that keeps nodes, with
-// their cells, with those of one that keeps none and searches each block: nodes with few and with
+// TestKeptNodesAgree_4249 compares the rows of random statements of an engine that keeps nodes with
+// those of one that keeps none: nodes with few and with
 // many properties of every kind, deleted ones, chained rows, and writes between the reads.
-func TestCellsAgree_4249(t *testing.T) {
+func TestKeptNodesAgree_4249(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{DisableParallelScan: true})
@@ -216,10 +215,10 @@ func TestCellsAgree_4249(t *testing.T) {
 		if rows += len(got[0]); !slices.Equal(got[0], got[1]) {
 			for i := range min(len(got[0]), len(got[1])) {
 				if got[0][i] != got[1][i] {
-					t.Fatalf("%s:\n row %d with cells %s\n without         %s", strings.Join(qs, "\n"), i, got[0][i], got[1][i])
+					t.Fatalf("%s:\n row %d with kept nodes %s\n without              %s", strings.Join(qs, "\n"), i, got[0][i], got[1][i])
 				}
 			}
-			t.Fatalf("%s: %d rows with cells, %d without", strings.Join(qs, "\n"), len(got[0]), len(got[1]))
+			t.Fatalf("%s: %d rows with kept nodes, %d without", strings.Join(qs, "\n"), len(got[0]), len(got[1]))
 		}
 	}
 	e.disableKeptNodesForTest = false
@@ -228,9 +227,9 @@ func TestCellsAgree_4249(t *testing.T) {
 	}
 }
 
-// TestCellsFollowNewKeys_4249: a name that was no property key when it was first read is one as soon
+// TestKeysAreFollowed_4249: a name that was no property key when it was first read is one as soon
 // as the statement, or another one before the next execution, has written it.
-func TestCellsFollowNewKeys_4249(t *testing.T) {
+func TestKeysAreFollowed_4249(t *testing.T) {
 	testfw.Begin(t)
 	e := NewEngine(lpgtest.StringFloat64(t))
 	const read = "MATCH (n:P) RETURN n.b + 0 AS b, n.x2 AS x2, n.x3 AS x3"
@@ -252,9 +251,9 @@ func TestCellsFollowNewKeys_4249(t *testing.T) {
 	}
 }
 
-// TestCellsInKeptTrees_4249: an execution that uses the operators of the one before reads the node
+// TestKeysInKeptTrees_4249: an execution that uses the operators of the one before reads the node
 // again, whatever was written between.
-func TestCellsInKeptTrees_4249(t *testing.T) {
+func TestKeysInKeptTrees_4249(t *testing.T) {
 	testfw.Begin(t)
 	e := NewEngine(lpgtest.StringFloat64(t))
 	for _, q := range []string{
@@ -321,9 +320,9 @@ func TestSnapshotOfEachUse_4249(t *testing.T) {
 	}
 }
 
-// TestCellTable_4249: the positions of the names of a plan stay, whatever is added, and a full table
-// leaves a name to the search.
-func TestCellTable_4249(t *testing.T) {
+// TestKeyTable_4249: the positions of the names of a plan stay, whatever is added, and a full table
+// leaves a name to the token store.
+func TestKeyTable_4249(t *testing.T) {
 	testfw.Begin(t)
 	e := NewEngine(lpgtest.StringFloat64(t))
 	var set strings.Builder
@@ -339,11 +338,11 @@ func TestCellTable_4249(t *testing.T) {
 	var id uint64
 	pagedWalkLabel(ps, "L", func(n graph.NodeID) bool { id = uint64(n); return false })
 	uses := &nodeUses{keys: []string{"p3", "gone", "z"}}
-	uses.cells.Store(unaskedCells(uses.keys))
+	uses.table.Store(newKeyTable(uses.keys, [maxPropKeys]uint32{}))
 	c := countNodeReads(t, e)
 	for range 2 {
 		reads := newNodeReads(ps, 1)
-		reads.uses, reads.own.table = uses, uses.cells.Load()
+		reads.uses, reads.own.table = uses, uses.table.Load()
 		for round := range 2 {
 			for i := range 20 {
 				name := fmt.Sprintf("p%d", i)
@@ -356,8 +355,8 @@ func TestCellTable_4249(t *testing.T) {
 			}
 		}
 		for i, name := range uses.keys {
-			if at := reads.own.table.position(name, reads.bindCell(name)); at != i || int(reads.bindCell(name)) != i+1 {
-				t.Errorf("%s is at %d, bound to %d, want %d", name, at, reads.bindCell(name), i)
+			if at := reads.own.table.position(name, reads.bindKey(name)); at != i || int(reads.bindKey(name)) != i+1 {
+				t.Errorf("%s is at %d, bound to %d, want %d", name, at, reads.bindKey(name), i)
 			}
 		}
 		if got := len(reads.own.table.names); got != 16 {
@@ -365,17 +364,17 @@ func TestCellTable_4249(t *testing.T) {
 		}
 		reads.ReleaseReads()
 	}
-	if c.whole.Load() != 2 || c.searches.Load() == 0 {
-		t.Errorf("%d reads of one node by two builds, %d searches for the names without a place", c.whole.Load(), c.searches.Load())
+	if c.whole.Load() != 2 {
+		t.Errorf("%d reads of one node by two builds", c.whole.Load())
 	}
-	if got := uses.cells.Load(); !slices.Equal(got.names[:3], uses.keys) || len(got.keys) != 15 {
-		t.Errorf("the plan has the names %v and %d tokens", got.names, len(got.keys))
+	if got := uses.table.Load(); !slices.Equal(got.names[:3], uses.keys) || slices.Index(got.toks[:], 0) != 1 || slices.Contains(got.toks[2:], 0) {
+		t.Errorf("the plan has the names %v and the tokens %v", got.names, got.toks)
 	}
 	// A position of another table is not believed.
-	if at := uses.cells.Load().position("z", 1); at != 2 {
+	if at := uses.table.Load().position("z", 1); at != 2 {
 		t.Errorf("z was found at %d", at)
 	}
-	if at := noCells.position("z", 1); at != -1 {
+	if at := noKeys.position("z", 1); at != -1 {
 		t.Errorf("z was found at %d in the empty table", at)
 	}
 }

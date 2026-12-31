@@ -17,11 +17,12 @@ package cypher
 // searched for the node, its snapshot and the name of each property again, for each row. A
 // [scanTest] gives the comparisons to the scan, which decides them before it does any of that.
 //
-// The filter stays above the scan and decides each row that comes through. So the test may only
-// reject, and it does so only when a comparison is certain not to be TRUE. What it cannot
-// decide it leaves to the filter, with whatever error the predicate raises there.
+// The filter stays above the scan. It believes the test about a node of which every comparison
+// was TRUE, when these are the whole predicate, and does not decide it again. What the test
+// cannot decide it leaves to the filter, with whatever error the predicate raises there.
 
 import (
+	"math"
 	"slices"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
@@ -30,6 +31,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
+	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -43,7 +45,7 @@ type storedOperand struct {
 
 // operandOf returns the operand of an inline entry; ok is false for a value that must be read
 // boxed ([inlineScalar]).
-func operandOf(e record.PropEntry) (o storedOperand, ok bool) {
+func operandOf(e *record.PropEntry) (o storedOperand, ok bool) {
 	if e.Kind == record.KindString {
 		o.isText = true
 		o.text, ok = e.Text()
@@ -95,6 +97,11 @@ func (tp *typedPred) holdsFor(o *storedOperand) triState {
 		keep, decided := o.compare(tp.op, tp.cv)
 		return verdictOf(keep, decided)
 	}
+	if tp.set != nil {
+		if verdict, ok := tp.set.verdict(o); ok {
+			return verdict
+		}
+	}
 	verdict := triFalse
 	for _, c := range tp.vals {
 		switch keep, decided := o.compare("=", c); {
@@ -105,6 +112,69 @@ func (tp *typedPred) holdsFor(o *storedOperand) triState {
 		}
 	}
 	return verdict
+}
+
+// manyConstants is the length from which the constants of an IN are put in a [constSet].
+const manyConstants = 9
+
+// constSet holds the integers and the strings among the constants of an IN, so that a stored
+// value need not be compared with each of them. It is read-only once it is made.
+type constSet struct {
+	ints map[int64]struct{}
+	strs map[string]struct{}
+	n    int // of the constants, of every kind and with those that are there twice
+	// intCount and strCount count the constants of the two kinds in the same way.
+	intCount, strCount int
+}
+
+// newConstSet returns the set of vals, or nil when they are few.
+func newConstSet(vals []expr.Value) *constSet {
+	if len(vals) < manyConstants {
+		return nil
+	}
+	s := &constSet{n: len(vals)}
+	for _, v := range vals {
+		switch c := v.(type) {
+		case expr.IntegerValue:
+			if s.ints == nil {
+				s.ints = make(map[int64]struct{}, len(vals))
+			}
+			s.ints[int64(c)] = struct{}{}
+			s.intCount++
+		case expr.StringValue:
+			if s.strs == nil {
+				s.strs = make(map[string]struct{}, len(vals))
+			}
+			s.strs[string(c)] = struct{}{}
+			s.strCount++
+		}
+	}
+	return s
+}
+
+// verdict is the verdict of the comparisons of o with each constant ([typedPred.holdsFor]); ok is
+// false for a value that is neither an integer nor a string.
+func (s *constSet) verdict(o *storedOperand) (_ triState, ok bool) {
+	var found bool
+	var same int // constants of the kind of o; one of another kind is undecided
+	if o.isText {
+		_, found = s.strs[string(o.text)]
+		same = s.strCount
+	} else {
+		i, isInt := o.scalar.Int64()
+		if !isInt || o.scalar.Kind() != lpg.PropInt64 {
+			return triUndecided, false
+		}
+		_, found = s.ints[i]
+		same = s.intCount
+	}
+	switch {
+	case found:
+		return triTrue, true
+	case same == s.n:
+		return triFalse, true
+	}
+	return triUndecided, true
 }
 
 // verdictOf returns the truth value of a comparison of two values that are not null.
@@ -128,15 +198,24 @@ func (tp *typedPred) comparesConstants() bool {
 func (r pagedRead) testNodeProperty(id uint64, tp *typedPred) (triState, error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	e, found, _, err := r.findNodeProperty(pc, k, id, tp.prop, tp.cell)
-	if err != nil || !found {
+	e, _, err := r.findNodeProperty(pc, k, id, tp.prop, tp.key)
+	if err != nil || e == nil {
 		return triNull, err
 	}
+	verdict, err := tp.holdsForEntry(pc, e)
+	if err != nil {
+		return triNull, propertyReadError(tp.prop, id, err)
+	}
+	return verdict, nil
+}
+
+// holdsForEntry is [typedPred.holdsFor] for e, the entry that pc is on.
+func (tp *typedPred) holdsForEntry(pc *kernel.PropertyCursor, e *record.PropEntry) (triState, error) {
 	o, ok := operandOf(e)
 	if !ok {
-		pv, verr := propEntryValue(pc, e)
-		if verr != nil {
-			return triNull, propertyReadError(tp.prop, id, verr)
+		pv, err := pc.Value()
+		if err != nil {
+			return triNull, err
 		}
 		o = storedOperand{scalar: lpg.ScalarOf(pv)}
 	}
@@ -171,7 +250,7 @@ func (tp *typedPred) testChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		case exec.KeptAbsent:
 			return triNull
 		case exec.KeptValue:
-			if o, ok := operandOf(e); ok {
+			if o, ok := operandOf(&e); ok {
 				return tp.holdsFor(&o)
 			}
 		}
@@ -184,21 +263,18 @@ func (tp *typedPred) testChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 	return verdict
 }
 
-// bindCells gives the leaves of tp that compare with constants the positions of their properties
-// among the cells of reads.
-func (tp *typedPred) bindCells(reads *nodeReads) {
+// bindKeys gives the leaves of tp that compare with constants the positions of their properties
+// in the tables of reads.
+func (tp *typedPred) bindKeys(reads *nodeReads) {
 	if tp.comparesConstants() {
-		tp.cell = reads.bindCell(tp.prop)
+		tp.key = reads.bindKey(tp.prop)
 	}
 	for i := range tp.kids {
-		tp.kids[i].bindCells(reads)
+		tp.kids[i].bindKeys(reads)
 	}
 }
 
 // scanTest is the [nodeseam.Test] of the comparisons with constants in the filter over a scan.
-//
-// It looks for its properties in the one pass over the block that the kept node goes on with
-// (node_cells.go), when the build keeps nodes; so it uses the table of the build then.
 type scanTest struct {
 	leaves []*typedPred // of the predicate of the filter
 	keys   []string     // the properties of leaves, each once
@@ -206,12 +282,17 @@ type scanTest struct {
 	ps     exec.PagedSource
 	reads  *nodeReads // of the build; nil for none
 
-	// table is what the test looks for in this initialisation of the scan, and rank the place of
-	// each of keys in it, -1 for a name without a token. shared is the table of the build, nil
-	// for none, and own the last one that the test made for itself.
-	table, shared, own *cellTable
-	rank               [readseam.MaxPropCells]int8
-	cells              readseam.PropCells // of the node looked at last
+	// whole is that leaves are the whole predicate. holds is then set when every one of them is
+	// TRUE for the node looked at last, and taken back by the filter, which gets the row of that
+	// node next: a scan emits it at once, and nothing lies between the two ([scanTest.decided]).
+	whole, holds bool
+	// asked is that the scan has asked about a node since its initialisation. writes is what
+	// [nodeReads.writesNow] gave then, and counted that it knew.
+	asked, counted bool
+	writes         uint64
+
+	at  readseam.PropPlace // in the block of the node looked at
+	ent record.PropEntry   // the property looked at, in that block
 }
 
 var _ nodeseam.Test = (*scanTest)(nil)
@@ -219,20 +300,21 @@ var _ nodeseam.Test = (*scanTest)(nil)
 // newScanTest returns the test of the filter of rp over a scan of one node, whose id is column
 // 0 of the row, or nil when there is nothing to test. The whole predicate must be a comparison
 // with constants or a conjunction of those, in which label tests may stand too: these can
-// raise no error, and the filter decides them for each row that the scan lets through. A
-// comparison of one property more than the test can look for is left to the filter.
+// raise no error, and the filter decides them for each row that the scan lets through.
 func newScanTest(rp *rowTypedPredicate) *scanTest {
-	t := &scanTest{ps: rp.ps, reads: rp.reads}
+	t := &scanTest{ps: rp.ps, reads: rp.reads, whole: true}
 	add := func(tp *typedPred) bool {
-		if tp.col != 0 {
+		if tp.col != 0 || tp.rel {
 			return false
 		}
 		if !tp.comparesConstants() {
+			t.whole = false
 			return tp.kind == typedPredLabel
 		}
 		at := slices.Index(t.keys, tp.prop)
 		if at < 0 {
-			if at = len(t.keys); at == readseam.MaxPropCells {
+			if at = len(t.keys); at == math.MaxUint8 {
+				t.whole = false
 				return true
 			}
 			t.keys = append(t.keys, tp.prop)
@@ -259,94 +341,69 @@ func newScanTest(rp *rowTypedPredicate) *scanTest {
 
 // Keys implements [nodeseam.Test]. The scan asks at each initialisation, before the first node.
 func (t *scanTest) Keys() []string {
-	t.table, t.shared = nil, t.reads.askedTable()
+	t.asked, t.holds = false, false
 	return t.keys
-}
-
-// askedTable returns the table of the build with the tokens that its names have now, or nil when
-// the build keeps no nodes or the tokens cannot be read, which the next reader of a property
-// finds out. A nil receiver has none.
-func (n *nodeReads) askedTable() *cellTable {
-	if n == nil {
-		return nil
-	}
-	ks := n.idle.Swap(nil)
-	if ks == nil {
-		return nil
-	}
-	defer n.idle.Store(ks)
-	if !ks.table.absent {
-		return ks.table
-	}
-	r := n.reader(n.ps)
-	s, ok := n.current()
-	if !ok {
-		s = r.snapshot(true)
-	}
-	t, err := r.cellTable(s)
-	if err != nil {
-		return nil
-	}
-	return t
-}
-
-// look chooses the table for toks, the tokens of t.keys: the shared one when it has them all.
-func (t *scanTest) look(toks []uint32) {
-	if t.table = t.shared; t.table == nil || !t.finds(toks) {
-		if t.table = t.own; t.table == nil || !t.finds(toks) {
-			var by [readseam.MaxPropCells]uint32
-			copy(by[:], toks)
-			t.own = newCellTable(t.keys, &by)
-			t.table = t.own
-			t.finds(toks)
-		}
-	}
-}
-
-// finds sets the ranks of t.keys in t.table, and reports whether it has the tokens toks for them.
-func (t *scanTest) finds(toks []uint32) bool {
-	for i, name := range t.keys {
-		at := t.table.position(name, 0)
-		if at < 0 || t.table.token(at) != toks[i] {
-			return false
-		}
-		t.rank[i] = t.table.rank[at]
-	}
-	return true
 }
 
 // Rejects implements [nodeseam.Test]: one comparison that is FALSE or NULL drops the row.
 func (t *scanTest) Rejects(v *nodeseam.Version, toks []uint32) bool {
-	if t.table == nil {
-		t.look(toks)
+	if !t.asked {
+		t.asked = true
+		t.writes, t.counted = t.reads.writesNow()
 	}
-	t.cells.Begin(t.table.keys)
-	countNodeRead(t.ps, readPropPass)
+	t.at = readseam.PropPlace{}
 	for i, tp := range t.leaves {
 		verdict := triNull // of a property that the node does not hold
-		if rank := t.rank[t.key[i]]; rank >= 0 {
-			e, found, err := cellEntry(v.Props, &t.cells, int(rank))
+		if tok := toks[t.key[i]]; tok != 0 {
+			found, err := findProp(v.Props, &t.at, tok, &t.ent)
 			if err != nil {
 				return false // the filter reads the node again and reports the damage
 			}
 			if found {
-				o, ok := operandOf(e)
+				o, ok := operandOf(&t.ent)
 				if !ok {
-					break // read boxed: the filter decides
+					return false // read boxed: the filter decides
 				}
 				verdict = tp.holdsFor(&o)
 			}
 		}
-		if verdict == triUndecided {
-			break
-		}
-		if verdict != triTrue {
+		switch verdict {
+		case triUndecided:
+			return false
+		case triFalse, triNull:
 			countNodeRead(t.ps, readNodeRejected)
 			return true
 		}
 	}
-	v.Cells = &t.cells
+	t.holds = t.whole && t.counted
 	return false
+}
+
+// decided reports whether the test has found every comparison of the filter TRUE for the row that
+// the filter has just got, as the filter itself would. The filter reads at the snapshot of the
+// statement now, and the scan has read at that of its first row: a statement that has written
+// since decides again.
+func (t *scanTest) decided() bool {
+	if t == nil || !t.holds {
+		return false
+	}
+	t.holds = false
+	writes, _ := t.reads.writesNow()
+	return writes == t.writes
+}
+
+// writesNow counts what has moved the snapshot of the statement. known is false for a source of
+// which only an answer tells.
+func (n *nodeReads) writesNow() (count uint64, known bool) {
+	switch {
+	case n == nil:
+		return 0, false
+	case n.fixed:
+		return 0, true
+	case n.clock != nil:
+		return n.clock.Load(), true
+	}
+	return 0, false
 }
 
 // testInScan gives the scan child the comparisons of rp, the predicate of the filter over it. It
@@ -361,5 +418,6 @@ func testInScan(child exec.Operator, rp *rowTypedPredicate, bopts *buildOpts) {
 	}
 	if t := newScanTest(rp); t != nil {
 		nodeseam.SetTest(scan, t)
+		rp.scan = t
 	}
 }

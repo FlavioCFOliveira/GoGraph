@@ -652,7 +652,7 @@ func (c *Constraints) checkNode(ctx context.Context, cat *constraintCatalog, sc 
 			continue
 		}
 		if !read {
-			if block, err = nodePropBlock(ctx, x.chains, &body, id, &l.props); err != nil {
+			if block, err = nodePropBlock(ctx, x.chains, body, id, &l.props); err != nil {
 				return err
 			}
 			read = true

@@ -420,6 +420,7 @@ func (tp *typedPred) refresh(params map[string]expr.Value, reg expr.FunctionRegi
 				return false
 			}
 		}
+		tp.set = newConstSet(tp.vals)
 		return true
 	}
 	return false
@@ -427,8 +428,12 @@ func (tp *typedPred) refresh(params map[string]expr.Value, reg expr.FunctionRegi
 
 // forget takes the constants out of tp.
 func (tp *typedPred) forget() {
-	tp.cv = nil
-	clear(tp.vals)
+	tp.cv, tp.set = nil, nil
+	if _, own := tp.src.(*ast.ListLiteral); own {
+		clear(tp.vals)
+	} else {
+		tp.vals = nil // the list of a parameter, which is the caller's
+	}
 	for i := range tp.kids {
 		tp.kids[i].forget()
 	}

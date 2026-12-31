@@ -336,7 +336,7 @@ type tokenScan struct {
 	toks []uint32
 	// whole is set by ReadWhole; body is then the version of the current node, in lk, and
 	// read that there is one.
-	body  record.NodeBody
+	body  *record.NodeBody
 	whole bool
 	read  bool
 	// src is the read-ahead of the store, nil for none, and ahead the scan's own part of it,

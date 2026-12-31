@@ -47,6 +47,7 @@ type mergeMatch struct {
 	toks   []uint32               // scratch
 	rows   []Row
 	mem    *rowMemory
+	ver    nodeseam.Version // of the candidate looked at
 }
 
 // searchMergeNodesPaged is [searchMergeNodes] over src.
@@ -106,8 +107,8 @@ func (m *mergeMatch) scan(ctx context.Context, labels []uint32) error {
 		defer nc.Close()
 		nc.Scan(ctx, m.snap, 0, 0)
 		for n := 1; nc.Next(); n++ {
-			v, whole := nodeseam.NodeVersion(nc)
-			if err := m.take(ctx, n, nc.ID(), &v, whole); err != nil {
+			whole := nodeseam.NodeVersion(nc, &m.ver)
+			if err := m.take(ctx, n, nc.ID(), &m.ver, whole); err != nil {
 				return err
 			}
 		}
@@ -123,12 +124,11 @@ func (m *mergeMatch) scan(ctx context.Context, labels []uint32) error {
 		lc.ReadWhole()
 	}
 	for n := 1; lc.Next(); n++ {
-		var v nodeseam.Version
 		whole := len(m.props) == 0 // the scan has decided the whole pattern
 		if !whole {
-			v, whole = nodeseam.ScanVersion(lc)
+			whole = nodeseam.ScanVersion(lc, &m.ver)
 		}
-		if err := m.take(ctx, n, lc.ID(), &v, whole); err != nil {
+		if err := m.take(ctx, n, lc.ID(), &m.ver, whole); err != nil {
 			return err
 		}
 	}
@@ -152,8 +152,8 @@ func (m *mergeMatch) seek(ctx context.Context, p *PagedPropIndex, v lpg.Property
 	defer sc.Close()
 	sc.SeekEqual(ctx, m.snap, idx, v)
 	for n := 1; sc.Next(); n++ {
-		ver, whole := nodeseam.SeekVersion(sc)
-		if err := m.take(ctx, n, sc.ID(), &ver, whole); err != nil {
+		whole := nodeseam.SeekVersion(sc, &m.ver)
+		if err := m.take(ctx, n, sc.ID(), &m.ver, whole); err != nil {
 			return false, err
 		}
 	}

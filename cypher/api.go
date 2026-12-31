@@ -18135,7 +18135,7 @@ func tryBuildColumnarProjection(
 			return nil, false, nil
 		}
 		set[i] = scalarPropFillItem{g: g, reads: nodeReadsOf(bopts, g), eval: projItems[i].Eval, fused: fused, propName: propName, nodeCol: nodeCol}
-		set[i].cell = set[i].reads.bindCell(propName)
+		set[i].bound = set[i].reads.bindKey(propName)
 	}
 	cp, err := exec.NewColumnarProject(child, projItems, set.rowFillers())
 	if err != nil {
@@ -18640,7 +18640,7 @@ func buildScalarPassthroughChunkFiller(srcCol int) exec.ChunkColumnFiller {
 // row-at-a-time eval, matching [buildScalarPropertyFiller]'s fallback exactly.
 func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.ReadView[string, float64], reads *nodeReads, fallback func(exec.Row) (expr.Value, error)) exec.ChunkColumnFiller {
 	var boxScratch exec.Row // reused across calls for the rare fallback path
-	ps, cell := pagedOf(g), reads.bindCell(propName)
+	ps, bound := pagedOf(g), reads.bindKey(propName)
 	return func(src *exec.Chunk, srcRow int, dst *exec.Chunk, dstCol int) error {
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
@@ -18649,7 +18649,7 @@ func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.Re
 				}
 				id := graph.NodeID(id64)
 				// One property-cursor read (task 3452).
-				if handled, err := reads.reader(ps).fillScalarProperty(dst, dstCol, id, propName, cell); err != nil || handled {
+				if handled, err := reads.reader(ps).fillScalarProperty(dst, dstCol, id, propName, bound); err != nil || handled {
 					return err
 				}
 			}
@@ -18675,7 +18675,7 @@ type scalarPropFillItem struct {
 	fused    *projRowBinder
 	propName string
 	nodeCol  int
-	cell     uint8 // [nodeReads.bindCell] of propName
+	bound    uint8 // [nodeReads.bindKey] of propName
 }
 
 // fallback evaluates the item, which is at position i of the projection, row-at-a-time.
@@ -18739,7 +18739,7 @@ func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
 		if iv, isInt := row[it.nodeCol].(expr.IntegerValue); isInt {
 			id := graph.NodeID(iv)
 			// One property-cursor read (task 3452).
-			if handled, err := it.reads.reader(pagedOf(it.g)).fillScalarProperty(dst, col, id, it.propName, it.cell); err != nil || handled {
+			if handled, err := it.reads.reader(pagedOf(it.g)).fillScalarProperty(dst, col, id, it.propName, it.bound); err != nil || handled {
 				return err
 			}
 		}
@@ -18773,7 +18773,7 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 			}
 			id := graph.NodeID(id64)
 			// One property-cursor read (task 3452).
-			if handled, err := it.reads.reader(ps).fillScalarProperty(dst, dstCol, id, it.propName, it.cell); err != nil || handled {
+			if handled, err := it.reads.reader(ps).fillScalarProperty(dst, dstCol, id, it.propName, it.bound); err != nil || handled {
 				return err
 			}
 		}
@@ -18983,12 +18983,16 @@ type typedPred struct {
 	walkIdx int
 	op      string         // typedPredCompare, typedPredRowDate
 	prop    string         // typedPredCompare, typedPredIn, typedPredRowDate
-	cell    uint8          // of prop, with a constant only ([nodeReads.bindCell])
+	key     uint8          // of prop, with a constant only ([nodeReads.bindKey])
 	cv      expr.Value     // typedPredCompare: the pre-evaluated constant
 	src     ast.Expression // typedPredCompare, typedPredIn: what cv or vals are the values of ([typedPred.refresh])
-	vals    []expr.Value   // typedPredIn: the pre-evaluated constants
+	vals    []expr.Value   // typedPredIn: the pre-evaluated constants, read-only
+	set     *constSet      // typedPredIn: vals once more, when they are many; else nil
 	labels  []string       // typedPredLabel: a private copy of the AST's labels
 	kids    []typedPred    // typedPredAnd, typedPredOr
+	// rel is that the receiver is a relationship ([relPropAt]); of a comparison with constants, and
+	// for the row evaluator only.
+	rel bool
 	// The operand of typedPredRowDate and typedPredPropCmp: its variable, the
 	// property it reads of that node variable (empty for a scalar-column
 	// operand; rmp #3352), the variable's column and row-walk index, and the
@@ -19042,6 +19046,14 @@ func parseTypedPredicate(
 		}
 		return p, recv.Name, col, true
 	}
+	// resolveConst is resolve for a comparison with constants, which a relationship may stand in too.
+	resolveConst := func(e ast.Expression) (tp typedPred, ok bool) {
+		if tp.prop, tp.varName, tp.col, ok = resolve(e); !ok && anyCol && rowBound {
+			tp.prop, tp.varName, tp.col, ok = relPropAt(e, schema, bopts)
+			tp.rel = ok
+		}
+		return tp, ok
+	}
 	// resolveNodeCol reports whether e is a bare bound NODE variable and returns it
 	// and its column — the receiver shape a label test needs.
 	resolveNodeCol := func(e ast.Expression) (varName string, nodeCol int, ok bool) {
@@ -19083,7 +19095,7 @@ func parseTypedPredicate(
 			}
 			return parseTypedDisjunction(e, schema, params, reg, bopts, anyCol)
 		case "IN":
-			propName, varName, nodeCol, isProp := resolve(e.Left)
+			tp, isProp := resolveConst(e.Left)
 			if !isProp {
 				return typedPred{}, false
 			}
@@ -19091,16 +19103,19 @@ func parseTypedPredicate(
 			if !isConstList {
 				return typedPred{}, false
 			}
-			return typedPred{kind: typedPredIn, varName: varName, col: nodeCol, prop: propName, vals: vals, src: e.Right}, true
+			tp.kind, tp.vals, tp.set, tp.src = typedPredIn, vals, newConstSet(vals), e.Right
+			return tp, true
 		case "<", "<=", ">", ">=", "=", "<>":
-			if propName, varName, nodeCol, isProp := resolve(e.Left); isProp {
+			if tp, isProp := resolveConst(e.Left); isProp {
 				if cv, isConst := columnarConstValue(e.Right, params, reg); isConst {
-					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: e.Operator, prop: propName, cv: cv, src: e.Right}, true
+					tp.kind, tp.op, tp.cv, tp.src = typedPredCompare, e.Operator, cv, e.Right
+					return tp, true
 				}
 			}
-			if propName, varName, nodeCol, isProp := resolve(e.Right); isProp {
+			if tp, isProp := resolveConst(e.Right); isProp {
 				if cv, isConst := columnarConstValue(e.Left, params, reg); isConst {
-					return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: flipComparisonOp(e.Operator), prop: propName, cv: cv, src: e.Left}, true
+					tp.kind, tp.op, tp.cv, tp.src = typedPredCompare, flipComparisonOp(e.Operator), cv, e.Left
+					return tp, true
 				}
 			}
 			if rowBound {
@@ -19124,7 +19139,7 @@ func parseTypedPredicate(
 			// one kind for which the boxed evalStringOp can return TRUE. The leaf
 			// decides only a stored string ([compareStoredScalar]); any other stored
 			// kind is undecided and the boxed predicate answers it (NULL).
-			propName, varName, nodeCol, isProp := resolve(e.Left)
+			tp, isProp := resolveConst(e.Left)
 			if !isProp {
 				return typedPred{}, false
 			}
@@ -19135,7 +19150,8 @@ func parseTypedPredicate(
 			if _, isStr := cv.(expr.StringValue); !isStr {
 				return typedPred{}, false
 			}
-			return typedPred{kind: typedPredCompare, varName: varName, col: nodeCol, op: startsWithOp, prop: propName, cv: cv, src: e.Right}, true
+			tp.kind, tp.op, tp.cv, tp.src = typedPredCompare, startsWithOp, cv, e.Right
+			return tp, true
 		default:
 			return typedPred{}, false
 		}
@@ -19241,7 +19257,7 @@ func parseTypedJunction(
 // the kept nodes of the build ([nodeReads]).
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64], reads *nodeReads) exec.ChunkPredicate {
 	ps := pagedOf(g)
-	tp.bindCells(reads)
+	tp.bindKeys(reads)
 	// Paged engine (D575): every property and label is read through the
 	// paged seam at the statement's snapshot. The old engine's stores are
 	// empty there, and the view's backend routing is lossy (a storage
@@ -19384,6 +19400,7 @@ type rowTypedPredicate struct {
 	ps     exec.PagedSource
 	reads  *nodeReads     // of the build; nil for none
 	expr   ast.Expression // the whole predicate, for the rows it cannot decide
+	scan   *scanTest      // what the scan below decides of it; nil for nothing
 	// idle holds the per-row state ([typedScratch]) while no call holds it; it
 	// is nil when the predicate has no leaf that keeps any. own backs it.
 	idle atomic.Pointer[typedScratch]
@@ -19394,8 +19411,12 @@ type rowTypedPredicate struct {
 	boundEvals atomic.Int64
 }
 
-// filter is the [exec.FilterFn] of rp: a row that it cannot decide goes to the boxed form.
+// filter is the [exec.FilterFn] of rp: a row that it cannot decide goes to the boxed form, and one
+// that the scan below has decided is not decided again.
 func (rp *rowTypedPredicate) filter(row exec.Row) (expr.Value, error) {
+	if rp.scan.decided() {
+		return expr.BoolValue(true), nil
+	}
 	if v, decided, err := rp.eval(row); decided {
 		return v, err
 	}
@@ -19418,7 +19439,7 @@ func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[s
 		return nil, false
 	}
 	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg, ps: pagedOf(bp.g), reads: nodeReadsOf(bp.bopts, bp.g)}
-	rp.tp.bindCells(rp.reads)
+	rp.tp.bindKeys(rp.reads)
 	if leaves != 0 {
 		rp.own.leaves = make([]typedLeafScratch, leaves)
 		rp.idle.Store(&rp.own)
@@ -19432,7 +19453,8 @@ func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[s
 // bindWalk sets every leaf's walkIdx (and an operand leaf's opWalkIdx) to its
 // variable's entry in walk, reporting false when a variable has no entry at the
 // column the parse resolved. It numbers the [typedPredRowDate] leaves, which keep a
-// memo, in leaf and counts them in leaves, so the evaluator can size its scratch.
+// memo, and those of a relationship, which keep a token, in leaf and counts them in leaves, so
+// the evaluator can size its scratch.
 func (tp *typedPred) bindWalk(walk schemaWalk, leaves *int) bool {
 	if tp.kind == typedPredAnd || tp.kind == typedPredOr {
 		for i := range tp.kids {
@@ -19452,7 +19474,7 @@ func (tp *typedPred) bindWalk(walk schemaWalk, leaves *int) bool {
 			return false
 		}
 	}
-	if tp.kind == typedPredRowDate {
+	if tp.kind == typedPredRowDate || tp.rel {
 		tp.leaf = *leaves
 		*leaves++
 	}
@@ -19515,6 +19537,7 @@ func (rp *rowTypedPredicate) eval(row exec.Row) (v expr.Value, decided bool, err
 	c := rowEval{rp: rp, row: row, vars: rp.bp.resolved(), rd: rp.reads.reader(rp.ps), sc: sc}
 	verdict := rp.tp.evalRow(&c)
 	if sc != nil {
+		sc.closeRel()
 		rp.idle.Store(sc)
 	}
 	if c.err != nil {
@@ -19567,6 +19590,9 @@ func (tp *typedPred) evalRow(c *rowEval) triState {
 			}
 		}
 		return verdict
+	}
+	if tp.rel {
+		return c.testRel(tp)
 	}
 	id, ok := c.nodeID(&c.vars[tp.walkIdx])
 	if !ok {
@@ -19723,10 +19749,19 @@ func chainRowPredicates(preds []func(exec.Row) (expr.Value, error)) func(exec.Ro
 	}
 }
 
-// columnarConstList reports whether e is a list literal every element of which is a
-// plain scalar constant [columnarConstValue] accepts, returning those values. An
+// columnarConstList reports whether e is a list literal, or a parameter that is a list, every
+// element of which is a plain scalar constant [columnarConstValue] accepts, returning those
+// values. The list of a parameter is the caller's, and is not changed. An
 // empty list is rejected: `x IN []` is always FALSE and is not worth a predicate.
 func columnarConstList(e ast.Expression, params map[string]expr.Value, reg expr.FunctionRegistry) ([]expr.Value, bool) {
+	if p, isParam := e.(*ast.Parameter); isParam {
+		v, err := expr.Eval(p, expr.RowContext{}, params, reg)
+		list, isList := v.(expr.ListValue)
+		if err != nil || !isList || len(list) == 0 || slices.ContainsFunc(list, func(el expr.Value) bool { return !isPlainConst(el) }) {
+			return nil, false
+		}
+		return list, true
+	}
 	lit, isList := e.(*ast.ListLiteral)
 	if !isList || len(lit.Elements) == 0 {
 		return nil, false
@@ -19764,6 +19799,23 @@ func nodePropAtAnyCol(e ast.Expression, schema map[string]int, bopts *buildOpts)
 		return "", 0, false
 	}
 	return prop.Key, col, true
+}
+
+// relPropAt is [nodePropAtAnyCol] for a property of a relationship that an expansion binds.
+func relPropAt(e ast.Expression, schema map[string]int, bopts *buildOpts) (propName, varName string, col int, ok bool) {
+	prop, isProp := e.(*ast.Property)
+	if !isProp || prop.Key == "" || bopts == nil {
+		return "", "", 0, false
+	}
+	recv, isVar := prop.Receiver.(*ast.Variable)
+	if !isVar {
+		return "", "", 0, false
+	}
+	if _, isRel := bopts.edgeVarMeta[recv.Name]; !isRel {
+		return "", "", 0, false
+	}
+	col, ok = schema[recv.Name]
+	return prop.Key, recv.Name, col, ok
 }
 
 // nodePropAtCol0 reports whether e is `node.prop` on a bound NODE variable whose
@@ -19804,11 +19856,16 @@ func columnarConstValue(e ast.Expression, params map[string]expr.Value, reg expr
 	if err != nil || v == nil || expr.IsNull(v) {
 		return nil, false
 	}
+	return v, isPlainConst(v)
+}
+
+// isPlainConst reports whether v is of a kind that [compareStoredScalar] compares.
+func isPlainConst(v expr.Value) bool {
 	switch v.(type) {
 	case expr.IntegerValue, expr.FloatValue, expr.StringValue, expr.BoolValue:
-		return v, true
+		return true
 	}
-	return nil, false
+	return false
 }
 
 // compareStoredScalar decides `stored op cv` for a PRESENT stored property pv and
@@ -20056,13 +20113,13 @@ func isNonNodeVar(name string, bopts *buildOpts) bool {
 // NodeValue, a non-node integer, a NULL) falls back to the item's row-at-a-time
 // eval, which is byte-identical to the pre-change path.
 func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[string, float64], reads *nodeReads, fallback func(exec.Row) (expr.Value, error)) exec.ColumnFiller {
-	ps, cell := pagedOf(g), reads.bindCell(propName)
+	ps, bound := pagedOf(g), reads.bindKey(propName)
 	return func(row exec.Row, dst *exec.Chunk, col int) error {
 		if nodeCol < len(row) {
 			if iv, isInt := row[nodeCol].(expr.IntegerValue); isInt {
 				id := graph.NodeID(iv)
 				// One property-cursor read (task 3452).
-				if handled, err := reads.reader(ps).fillScalarProperty(dst, col, id, propName, cell); err != nil || handled {
+				if handled, err := reads.reader(ps).fillScalarProperty(dst, col, id, propName, bound); err != nil || handled {
 					return err
 				}
 			}

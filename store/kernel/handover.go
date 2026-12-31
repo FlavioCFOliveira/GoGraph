@@ -2,10 +2,7 @@ package kernel
 
 import (
 	"context"
-	"math"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
@@ -17,40 +14,39 @@ import (
 
 func init() {
 	nodeseam.RegisterKernel(nodeVersion, scanVersion, seekVersion, adoptVersion, labelCandidates)
-	readseam.Register(readseam.PropBlock, propBlockOf)
-	readseam.Register(readseam.PropEntryValue, propEntryValue)
+	readseam.Register(readseam.PropFound, propFound)
 }
 
-// nodeVersion returns the version of the current node of a node cursor.
-func nodeVersion(c *NodeCursor) (nodeseam.Version, bool) {
+// nodeVersion gives the version of the current node of a node cursor.
+func nodeVersion(c *NodeCursor, v *nodeseam.Version) bool {
 	if c.nodeCursor == nil || !c.positioned {
-		return nodeseam.Version{}, false
+		return false
 	}
 	c.inv.live("NodeCursor.PropBlock")
-	return nodeseam.VersionOf(&c.body)
+	return nodeseam.VersionOf(&c.body, v)
 }
 
-// scanVersion returns the version of the current node of a label scan after ReadWhole.
-func scanVersion(c *LabelScanCursor) (nodeseam.Version, bool) {
+// scanVersion gives the version of the current node of a label scan after ReadWhole.
+func scanVersion(c *LabelScanCursor, v *nodeseam.Version) bool {
 	if c.labelScan == nil || !c.open {
-		return nodeseam.Version{}, false
+		return false
 	}
 	c.inv.live("LabelScanCursor.PropBlock")
-	return nodeseam.TokenVersion(&c.tc)
+	return nodeseam.TokenVersion(&c.tc, v)
 }
 
-// seekVersion returns the version of the current node of an index seek.
-func seekVersion(c *IndexSeekCursor) (nodeseam.Version, bool) {
+// seekVersion gives the version of the current node of an index seek.
+func seekVersion(c *IndexSeekCursor, v *nodeseam.Version) bool {
 	if c.indexSeek == nil || !c.open {
-		return nodeseam.Version{}, false
+		return false
 	}
 	c.inv.access("IndexSeekCursor.ID")
-	return nodeseam.PropVersion(&c.pc)
+	return nodeseam.PropVersion(&c.pc, v)
 }
 
 // adoptVersion positions c on a version that another cursor has read.
-func adoptVersion(ctx context.Context, c *PropertyCursor, s mvcc.Snapshot, id uint64, v nodeseam.Version, labels []uint32) error { //nolint:gocritic // hugeParam: see nodeseam.Adopt
-	return c.adopt(ctx, s, id, &v, labels)
+func adoptVersion(ctx context.Context, c *PropertyCursor, s mvcc.Snapshot, id uint64, v *nodeseam.Version, labels []uint32) error {
+	return c.adopt(ctx, s, id, v, labels)
 }
 
 // labelCandidates lists the nodes that may carry label.
@@ -58,22 +54,11 @@ func labelCandidates(ctx context.Context, k *Kernel, label uint32, to uint64, fn
 	return nodeseam.TokenCandidates(ctx, k.idx.Labels(), label, to, fn)
 }
 
-// propBlockOf returns the property block of the version that c holds. It gives none that is too
-// long for the offsets of [readseam.PropCells].
-func propBlockOf(c *PropertyCursor) ([]byte, bool) {
-	c.inv.live("PropertyCursor.Find")
-	return c.block, c.ready && uint64(len(c.block)) < math.MaxUint32
-}
-
-// propEntryValue is [PropertyCursor.Value] for e, an entry of the block that c holds, on which c
-// need not be positioned.
-func propEntryValue(c *PropertyCursor, e record.PropEntry) (value.PropertyValue, error) {
-	c.inv.live("PropertyCursor.Value")
-	if !c.ready {
-		return value.PropertyValue{}, ErrNoPosition
+// propFound is [PropertyCursor.Find] that returns the entry in the memory of c, nil for a property
+// that the version does not hold.
+func propFound(c *PropertyCursor, key uint32) (*record.PropEntry, error) {
+	if found, err := c.Find(key); err != nil || !found {
+		return nil, err
 	}
-	if e.OutOfLine && c.snap.Ended() {
-		return value.PropertyValue{}, graph.ErrViewClosed // nothing keeps the chain any more
-	}
-	return e.Value(c.ctx, c.owner, c.k.chains)
+	return &c.ent, nil
 }

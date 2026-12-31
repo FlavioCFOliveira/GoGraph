@@ -289,7 +289,7 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 		if !ok || err != nil {
 			return false, err
 		}
-		op.version, ok = op.readVersion()
+		ok = op.readVersion()
 		if ok && op.tests() && op.test.Rejects(&op.version, op.testToks) {
 			op.rejected++
 			if op.rejected%pagedScanCheckEvery == 0 {
@@ -300,7 +300,7 @@ func (op *PagedNodeScan) Next(out *Row) (bool, error) {
 			continue
 		}
 		if ok && op.taker != nil {
-			op.taker.TakeScanned(id, op.snap, op.version)
+			op.taker.TakeScanned(id, op.snap, &op.version)
 		}
 		return op.emit(out, id, true, nil)
 	}
@@ -317,12 +317,13 @@ func (op *PagedNodeScan) emit(out *Row, id uint64, ok bool, err error) (bool, er
 	return true, nil
 }
 
-// readVersion returns the version of the current node, or false when it is not whole at hand.
-func (op *PagedNodeScan) readVersion() (nodeseam.Version, bool) {
+// readVersion sets version to that of the current node, or returns false when it is not whole at
+// hand.
+func (op *PagedNodeScan) readVersion() bool {
 	if op.labels == nil {
-		return nodeseam.NodeVersion(op.nc)
+		return nodeseam.NodeVersion(op.nc, &op.version)
 	}
-	return nodeseam.ScanVersion(op.lc)
+	return nodeseam.ScanVersion(op.lc, &op.version)
 }
 
 // NewOutputChunk returns a [Chunk] with one static integer column for the node

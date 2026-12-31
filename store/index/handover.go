@@ -14,20 +14,20 @@ func init() {
 	nodeseam.RegisterIndex(tokenVersion, propVersion, tokenCandidates)
 }
 
-// tokenVersion returns the version of the current node of a scan after ReadWhole.
-func tokenVersion(c *TokenCursor) (nodeseam.Version, bool) {
+// tokenVersion gives the version of the current node of a scan after ReadWhole.
+func tokenVersion(c *TokenCursor, v *nodeseam.Version) bool {
 	if c.tokenScan == nil || !c.read {
-		return nodeseam.Version{}, false
+		return false
 	}
-	return nodeseam.VersionOf(&c.body)
+	return nodeseam.VersionOf(c.body, v)
 }
 
-// propVersion returns the version of the current node of a seek.
-func propVersion(c *PropCursor) (nodeseam.Version, bool) {
-	if c.propScan == nil || c.lk == nil || !c.lk.hasNode {
-		return nodeseam.Version{}, false
+// propVersion gives the version of the current node of a seek.
+func propVersion(c *PropCursor, v *nodeseam.Version) bool {
+	if c.propScan == nil || c.lk == nil || c.lk.node == nil {
+		return false
 	}
-	return nodeseam.VersionOf(&c.lk.node)
+	return nodeseam.VersionOf(c.lk.node, v)
 }
 
 // tokenCandidates lists the bitsets of token and reads no record. A writer sets the bit of an

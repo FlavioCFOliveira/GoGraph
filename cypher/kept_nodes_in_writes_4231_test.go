@@ -132,13 +132,13 @@ func TestNothingKeptAtEveryOwnWrite_4231(t *testing.T) {
 	if !nc.Next() {
 		t.Fatal("no node")
 	}
-	v, ok := nodeseam.NodeVersion(nc)
-	if !ok {
+	var v nodeseam.Version
+	if !nodeseam.NodeVersion(nc, &v) {
 		t.Fatal("no version")
 	}
-	reads.TakeScanned(nc.ID(), src.snap, v)
+	reads.TakeScanned(nc.ID(), src.snap, &v)
 	reads.BeginSeek()
-	reads.TakeSought(nc.ID(), src.snap, v)
+	reads.TakeSought(nc.ID(), src.snap, &v)
 	c.reset()
 	for i := range int64(3) {
 		if _, ok := reads.NodeProperty(nc.ID(), "a"); !ok {

@@ -167,8 +167,7 @@ type PagerStats struct {
 	IOSlotsInUse int
 }
 
-// Stats returns a snapshot of the Pager's counters. It takes no lock that a page access
-// takes, but for the first ones of a goroutine (hitcount.go).
+// Stats returns a snapshot of the Pager's counters. It takes no lock.
 func (p *Pager) Stats() PagerStats {
 	return PagerStats{
 		Hits:              p.hits.load(),

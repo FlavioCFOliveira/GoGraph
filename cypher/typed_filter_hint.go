@@ -39,15 +39,17 @@ import (
 )
 
 // typedScratch is the state that one [rowTypedPredicate] keeps between rows: one entry per
-// [typedPredRowDate] leaf, indexed by [typedPred.leaf]. One goroutine holds it at a time
-// ([rowTypedPredicate.eval]).
+// leaf that keeps something, indexed by [typedPred.leaf], and the relationship that the leaves read
+// of the row (typed_rels.go). One goroutine holds it at a time ([rowTypedPredicate.eval]).
 type typedScratch struct {
 	leaves []typedLeafScratch
+	rel    scratchRel
 }
 
 // typedLeafScratch is the state of one typed leaf: for a [typedPredRowDate]
-// leaf, the memo of its operand.
+// leaf, the memo of its operand; for a property of a relationship, its token, 0 until it is known.
 type typedLeafScratch struct {
+	token uint32
 	// memoSet reports that memoDays and memoOK hold the operand computed for
 	// the cell value memoIn (a scalar-column operand) or for the stored day
 	// count memoKey (a node-property operand; rmp #3352).

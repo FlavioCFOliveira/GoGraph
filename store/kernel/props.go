@@ -8,6 +8,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -48,6 +49,7 @@ type propertyCursor struct {
 	ent   record.PropEntry
 	err   error
 	owner uint64
+	at    readseam.PropPlace // where Find stopped in block
 	// labels are those of the node InitNode read, in vb; hasLabels is that there are any
 	// to ask for. chain holds a chained list once it was read (chainRead).
 	labels    record.NodeLabels
@@ -74,6 +76,7 @@ func (c *propertyCursor) reset(ctx context.Context, s mvcc.Snapshot) {
 	c.labels, c.hasLabels, c.chainRead, c.isCopy = record.NodeLabels{}, false, false, false
 	c.ent = record.PropEntry{}
 	c.it = record.NewPropIter(nil)
+	c.at = readseam.PropPlace{}
 }
 
 // restart is reset for a call that reads at s ([nodeCursor.restart]).
@@ -279,6 +282,9 @@ func (c *propertyCursor) Rewind() {
 	c.inv.set(stateInitial)
 }
 
+// findProp is [record.FindProp] into the memory of a cursor, from where the last search stopped.
+var findProp = readseam.Func[func([]byte, *readseam.PropPlace, uint32, *record.PropEntry) (bool, error)](readseam.PropFind)
+
 // Find positions the cursor on the property of key and reports whether the
 // version holds it. It does not move the iteration of Next. It allocates
 // nothing.
@@ -293,16 +299,12 @@ func (c *propertyCursor) Find(key uint32) (bool, error) {
 		}
 		return false, ErrNoPosition
 	}
-	c.positioned = false
-	e, found, err := record.FindProp(c.block, key)
-	if err != nil {
-		return false, err
-	}
+	found, err := findProp(c.block, &c.at, key, &c.ent)
+	c.positioned = found
 	if found {
-		c.ent, c.positioned = e, true
 		c.inv.set(statePositioned)
 	}
-	return found, nil
+	return found, err
 }
 
 // Err returns the error that ended the last positioning or iteration, or

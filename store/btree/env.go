@@ -245,13 +245,13 @@ func (r *fref) waitFrame() waitFrame { return waitFrame{b: r.b, f: r.f} }
 // construction (callers bound offsets by PageSize).
 func (r *fref) load(i int) uint64 { return atomic.LoadUint64(&r.w[i]) }
 
-// header loads and decodes words 1–7.
-func (r *fref) header() node {
+// header loads words 1–7 and decodes them into n.
+func (r *fref) header(n *node) {
 	var w [8]uint64
 	for i := wTypeWord; i <= wLeftmost; i++ {
 		w[i] = r.load(i)
 	}
-	return decodeNode(&w)
+	decodeNode(&w, n)
 }
 
 // open makes page resident and opens it in mode: optimistic (version taken) or
@@ -599,12 +599,13 @@ func (pe *pageEdit) change() (pagecache.PageChange, error) {
 }
 
 // node decodes the B+tree header of the page as pe reads it.
-func (pe *pageEdit) node() node {
+func (pe *pageEdit) node() (n node) {
 	var w [8]uint64
 	for i := wTypeWord; i <= wLeftmost; i++ {
 		w[i] = le.Uint64(pe.view[8*i:])
 	}
-	return decodeNode(&w)
+	decodeNode(&w, &n)
+	return n
 }
 
 // Op helpers: each applies the op to the image and records it. The ops of one entry work on

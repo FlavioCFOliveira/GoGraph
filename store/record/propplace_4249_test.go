@@ -1,13 +1,12 @@
 package record
 
-// propcells_4249_test.go — the pass over a property block that goes on where it stopped finds what
-// a search from the start finds (rmp #4249).
+// propplace_4249_test.go — a search of a property block that goes on where the last one stopped finds
+// what a search from the start finds (rmp #4249).
 //
 // Layer: short.
 
 import (
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -16,15 +15,16 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
-// TestWalkPropsAgrees_4249 asks one pass for random keys in random order, over whole, cut and
+// TestFindPropFromPlace_4249 asks for random keys one after the other, in random order, over whole, cut and
 // changed blocks, and compares each answer with [FindProp].
-func TestWalkPropsAgrees_4249(t *testing.T) {
+func TestFindPropFromPlace_4249(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	values := []value.PropertyValue{
 		value.Int64Value(1 << 40), value.Float64Value(2.5), value.BoolValue(true), value.StringValue(""),
 		value.StringValue(strings.Repeat("x", 200)), value.ListValue([]value.PropertyValue{value.Int64Value(1), value.StringValue("a")}),
 	}
+	const maxKeys = 16
 	found, absent, damaged := 0, 0, 0
 	for range testfw.AtLeast(r, 600) {
 		var props []Prop
@@ -42,31 +42,18 @@ func TestWalkPropsAgrees_4249(t *testing.T) {
 		case damage < 7:
 			block[r.IntN(len(block))] ^= byte(1 + r.IntN(255))
 		}
-		keys := make([]uint32, 0, readseam.MaxPropCells)
-		for range 1 + r.IntN(readseam.MaxPropCells) {
+		keys := make([]uint32, 0, maxKeys)
+		for range 1 + r.IntN(maxKeys) {
 			keys = append(keys, uint32(1+r.IntN(220)))
 		}
-		slices.Sort(keys)
-		keys = slices.Compact(keys)
-		var c readseam.PropCells
-		for i := range c.At {
-			c.At[i] = 12345 // of another block
-		}
-		c.Begin(keys)
+		var at readseam.PropPlace
+		got := PropEntry{Data: []byte("of another block"), Chain: ChainRef{Total: 1}, OutOfLine: true}
 		for range 2 * len(keys) {
-			rank := r.IntN(len(keys))
-			want, wantOK, wantErr := FindProp(block, keys[rank])
-			var got PropEntry
-			gotOK := false
-			var gotErr error
-			if rank >= int(c.Done) {
-				gotErr = walkProps(block, &c, rank)
-			}
-			if gotErr == nil && c.At[rank] != 0 {
-				got, gotOK, gotErr = FindProp(block[c.At[rank]-1:], keys[rank])
-			}
-			if (gotErr != nil) != (wantErr != nil) || gotOK != wantOK || !reflect.DeepEqual(got, want) {
-				t.Fatalf("key %d of %v in %x:\n got  %+v %v (%v)\n want %+v %v (%v)", keys[rank], keys, block, got, gotOK, gotErr, want, wantOK, wantErr)
+			key := keys[r.IntN(len(keys))]
+			want, wantOK, wantErr := FindProp(block, key)
+			gotOK, gotErr := findProp(block, &at, key, &got)
+			if (gotErr != nil) != (wantErr != nil) || gotOK != wantOK || gotOK && !reflect.DeepEqual(got, want) {
+				t.Fatalf("key %d of %v in %x:\n got  %+v %v (%v)\n want %+v %v (%v)", key, keys, block, got, gotOK, gotErr, want, wantOK, wantErr)
 			}
 			switch {
 			case wantErr != nil:
@@ -83,28 +70,31 @@ func TestWalkPropsAgrees_4249(t *testing.T) {
 	}
 }
 
-// TestWalkPropsReadsOnce_4249: the pass never goes back, and stops at the property asked for.
-func TestWalkPropsReadsOnce_4249(t *testing.T) {
+// TestFindPropGoesOn_4249: searches in the order of the keys never go back, and each one stops at the
+// property asked for.
+func TestFindPropGoesOn_4249(t *testing.T) {
 	testfw.Begin(t)
 	var props []Prop
-	var keys []uint32
 	for key := uint32(1); key <= 10; key++ {
 		props = append(props, Prop{Key: key, Value: value.StringValue("value")})
-		keys = append(keys, key)
 	}
 	block, err := EncodeProps(t.Context(), nil, props, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry := len(block) / len(props)
-	var c readseam.PropCells
-	c.Begin(keys)
-	for i := range keys {
-		if err := walkProps(block, &c, i); err != nil {
-			t.Fatal(err)
+	var at readseam.PropPlace
+	var e PropEntry
+	for i := range props {
+		// What lies before the place is not read again.
+		if i > 0 {
+			clear(block[:i*entry-entry])
 		}
-		if int(c.Off) != i*entry || int(c.At[i]) != i*entry+1 || int(c.Done) != i+1 {
-			t.Errorf("key %d: at offset %d, cell %d, %d done", keys[i], c.Off, c.At[i], c.Done)
+		if ok, err := findProp(block, &at, props[i].Key, &e); err != nil || !ok || e.Key != props[i].Key {
+			t.Fatalf("key %d: %v (%v)", props[i].Key, ok, err)
+		}
+		if int(at.Off) != i*entry || at.Key != props[i].Key {
+			t.Errorf("key %d: at offset %d, key %d", props[i].Key, at.Off, at.Key)
 		}
 	}
 }

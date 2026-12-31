@@ -304,3 +304,147 @@ func TestScanTestLeavesDoubtToFilter_4218(t *testing.T) {
 		}
 	}
 }
+
+// TestScanDecidesForFilter_4218: the filter believes the scan about a row once, when the comparisons
+// are its whole predicate and the statement has not written since the scan began.
+func TestScanDecidesForFilter_4218(t *testing.T) {
+	testfw.Begin(t)
+	e := NewEngine(lpgtest.StringFloat64(t))
+	snap := e.g.BeginRead()
+	defer e.g.EndRead(snap)
+	ps := pagedOf(e.g.ReadAt(snap))
+	const a = 3
+	props := func(v int64) *nodeseam.Version {
+		b, err := record.EncodeProps(t.Context(), nil, []record.Prop{{Key: a, Value: value.Int64Value(v)}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &nodeseam.Version{Props: b}
+	}
+	is := typedPred{kind: typedPredCompare, prop: "a", op: "=", cv: expr.IntegerValue(1)}
+	labelled := typedPred{kind: typedPredAnd, kids: []typedPred{is, {kind: typedPredLabel, labels: []string{"L"}}}}
+	src := &treeSource{PagedSource: ps}
+	for _, tc := range []struct {
+		name  string
+		pred  typedPred
+		reads *nodeReads
+		value int64
+		write bool
+		want  bool
+	}{
+		{"holds", is, newNodeReads(ps, 1), 1, false, true},
+		{"holds, counted source", is, newNodeReads(src, 1), 1, false, true},
+		{"written since", is, newNodeReads(src, 1), 1, true, false},
+		{"a label is left", labelled, newNodeReads(ps, 1), 1, false, false},
+		{"rejected", is, newNodeReads(ps, 1), 2, false, false},
+		{"unknown source", is, newNodeReads(&movingSource{PagedSource: ps}, 1), 1, false, false},
+		{"no reads", is, nil, 1, false, false},
+	} {
+		test := newScanTest(&rowTypedPredicate{tp: tc.pred, ps: ps, reads: tc.reads})
+		test.Keys()
+		if rejected := test.Rejects(props(1), []uint32{a}); rejected {
+			t.Fatalf("%s: rejected", tc.name)
+		}
+		test.decided()
+		test.Rejects(props(tc.value), []uint32{a})
+		if tc.write {
+			src.uses.Add(1)
+		}
+		if got := test.decided(); got != tc.want {
+			t.Errorf("%s: decided %v, want %v", tc.name, got, tc.want)
+		}
+		if test.decided() {
+			t.Errorf("%s: decided for a second row", tc.name)
+		}
+	}
+	if (*scanTest)(nil).decided() {
+		t.Error("a filter without a test below it is decided")
+	}
+}
+
+// TestConstSet_4215 compares the verdict of an IN over many constants, which come as a set, with
+// that of the comparisons one after the other, and with the boxed evaluation of a statement.
+func TestConstSet_4215(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	one := func(kinds int) expr.Value {
+		n := r.IntN(12)
+		switch r.IntN(kinds) {
+		case 0:
+			return expr.IntegerValue(n)
+		case 1:
+			return expr.StringValue(fmt.Sprint("s", n))
+		case 2:
+			return expr.FloatValue(n)
+		}
+		return expr.BoolValue(n%2 == 0)
+	}
+	e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{DisableParallelScan: true})
+	const nodes = 40
+	for i := range nodes {
+		p := map[string]any{"i": i, "v": one(4)}
+		if _, err := drain4171(e.RunAny(t.Context(), "CREATE (:C {i: $i, v: $v})", p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[triState]int{}
+	for range testfw.AtLeast(r, 60) {
+		kinds := 1 + r.IntN(4)
+		list := make(expr.ListValue, manyConstants+r.IntN(10))
+		for i := range list {
+			list[i] = one(kinds)
+		}
+		if r.IntN(3) == 0 { // strings alone
+			for i := range list {
+				list[i] = expr.StringValue(fmt.Sprint("s", r.IntN(12)))
+			}
+		}
+		slow := typedPred{kind: typedPredIn, vals: list}
+		fast := typedPred{kind: typedPredIn, vals: list, set: newConstSet(list)}
+		if fast.set == nil {
+			t.Fatal("no set")
+		}
+		for range 20 {
+			var o storedOperand
+			switch v := one(4).(type) {
+			case expr.IntegerValue:
+				o.scalar = lpg.ScalarOf(lpg.Int64Value(int64(v)))
+			case expr.StringValue:
+				o.text, o.isText = []byte(v), true
+			case expr.FloatValue:
+				o.scalar = lpg.ScalarOf(lpg.Float64Value(float64(v)))
+			case expr.BoolValue:
+				o.scalar = lpg.ScalarOf(lpg.BoolValue(bool(v)))
+			}
+			want := slow.holdsFor(&o)
+			if got := fast.holdsFor(&o); got != want {
+				t.Fatalf("%+v IN %v: %v with the set, %v without", o, list, got, want)
+			}
+			seen[want]++
+		}
+		before := slices.Clone(list)
+		params := map[string]expr.Value{"list": list}
+		if r.IntN(8) == 0 {
+			params["list"] = append(slices.Clone(list), expr.Null)
+		}
+		for _, tail := range []string{" RETURN n.i AS i", " WITH n ORDER BY n.i RETURN n.i AS i, n.v AS v", " AND n.i > 3 RETURN count(*) AS c"} {
+			typed, err := drain4171(e.Run(t.Context(), "MATCH (n:C) WHERE n.v IN $list"+tail, params))
+			if err != nil {
+				t.Fatal(err)
+			}
+			boxed, err := drain4171(e.Run(t.Context(), "MATCH (n:C) WHERE coalesce(n.v) IN $list"+tail, params))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(typed, boxed) {
+				t.Fatalf("n.v IN %v%s:\n typed %v\n boxed %v", params["list"], tail, typed, boxed)
+			}
+		}
+		if !slices.Equal(list, before) {
+			t.Fatalf("the list of the caller has changed from %v to %v", before, list)
+		}
+	}
+	if seen[triTrue] == 0 || seen[triFalse] == 0 || seen[triUndecided] == 0 {
+		t.Errorf("the test shows little: %v", seen)
+	}
+}

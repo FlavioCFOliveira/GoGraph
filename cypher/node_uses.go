@@ -12,7 +12,6 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
-	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 )
 
 // nodeUsesKey is the key of the uses of a plan in the memo of its cache entry.
@@ -30,10 +29,10 @@ type nodeUses struct {
 	// which keeps no node.
 	places int
 	// keys are the names of the properties that the expressions read of these variables, at most
-	// readseam.MaxPropCells, and cells their table with what the executions add to it, which is
-	// the one part that changes (node_cells.go).
+	// maxPropKeys, and table has their tokens with what the executions add to it, which is the
+	// one part that changes (node_keys.go).
 	keys  []string
-	cells atomic.Pointer[cellTable]
+	table atomic.Pointer[keyTable]
 }
 
 // noNodeUses stands for the uses of a plan that is not known. Its table is not used.
@@ -110,11 +109,11 @@ func nodeUsesOf(plan ir.LogicalPlan) *nodeUses {
 	maps.Copy(u.read, w.first)
 	for _, p := range *w.props {
 		_, node := w.bound[p.of]
-		if _, renamed := w.alias[p.of]; (node || renamed) && len(u.keys) < readseam.MaxPropCells && !slices.Contains(u.keys, p.key) {
+		if _, renamed := w.alias[p.of]; (node || renamed) && len(u.keys) < maxPropKeys && !slices.Contains(u.keys, p.key) {
 			u.keys = append(u.keys, p.key)
 		}
 	}
-	u.cells.Store(unaskedCells(u.keys))
+	u.table.Store(newKeyTable(u.keys, [maxPropKeys]uint32{}))
 	return u
 }
 

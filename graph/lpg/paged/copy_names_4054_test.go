@@ -26,8 +26,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 )
 
-// cp4054 copies the tree src to dst as cp does. It syncs what it wrote when sync is set.
-func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, sync bool) {
+// cp4054 copies the tree src to dst as cp does. It syncs what it wrote when synced is set.
+func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, synced bool) {
 	t.Helper()
 	if err := d.MkdirAll(dst, 0); err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, sync bool) {
 		}
 		a, b := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		if e.IsDir() {
-			cp4054(t, d, a, b, sync)
+			cp4054(t, d, a, b, synced)
 			continue
 		}
 		x, err := d.ReadFile(a)
@@ -54,14 +54,14 @@ func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, sync bool) {
 			t.Fatal(err)
 		}
 		_, err = h.Write(x)
-		if sync {
+		if synced {
 			err = errors.Join(err, h.Sync())
 		}
 		if err := errors.Join(err, h.Close()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if sync {
+	if synced {
 		if err := errors.Join(d.DirSync(dst), d.DirSync(filepath.Dir(dst))); err != nil {
 			t.Fatal(err)
 		}
@@ -69,23 +69,23 @@ func cp4054(t *testing.T, d *simdisk.Disk, src, dst string, sync bool) {
 }
 
 // copied4054 is a store with commits, closed or left by a kill, that has just been copied.
-func copied4054(t *testing.T, env *testfw.Env, sync, noIdentity bool) *store4050 {
+func copied4054(t *testing.T, env *testfw.Env, synced, noIdentity bool) *store4050 {
 	t.Helper()
 	s := open4050(t, env)
 	s.noIdentity = noIdentity
 	for range 2 {
 		s.life(fault4050{})
 	}
-	s.copyTo("copy", sync)
+	s.copyTo("copy", synced)
 	return s
 }
 
-func (s *store4050) copyTo(name string, sync bool) {
+func (s *store4050) copyTo(name string, synced bool) {
 	src := s.dir
 	s.dir = filepath.Join(filepath.Dir(src), name)
-	cp4054(s.t, s.d, src, s.dir, sync)
+	cp4054(s.t, s.d, src, s.dir, synced)
 	s.fresh, s.refused, s.evicted = true, false, false
-	s.history = append(s.history, fmt.Sprintf("copied to %s, synced %t", name, sync))
+	s.history = append(s.history, fmt.Sprintf("copied to %s, synced %t", name, synced))
 }
 
 // names4054 returns which of the four directories were synced, as bits: none, only that with

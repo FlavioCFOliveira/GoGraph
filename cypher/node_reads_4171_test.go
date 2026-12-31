@@ -38,11 +38,11 @@ var nodeReadCounts sync.Map
 // snapshots those of a reader of nodes for the snapshot; passes counts the passes over a property
 // block, and searches the searches of one for a single property.
 type nodeReadCount struct {
-	whole, handed, existence, labels, rejected, names, snapshots, passes, searches atomic.Int64
+	whole, handed, existence, labels, rejected, names, snapshots atomic.Int64
 }
 
 func (c *nodeReadCount) reset() {
-	for _, n := range []*atomic.Int64{&c.whole, &c.handed, &c.existence, &c.labels, &c.rejected, &c.names, &c.snapshots, &c.passes, &c.searches} {
+	for _, n := range []*atomic.Int64{&c.whole, &c.handed, &c.existence, &c.labels, &c.rejected, &c.names, &c.snapshots} {
 		n.Store(0)
 	}
 }
@@ -74,10 +74,6 @@ func countNodeReads(t *testing.T, e *Engine) *nodeReadCount {
 			c.names.Add(1)
 		case readSnapshot:
 			c.snapshots.Add(1)
-		case readPropPass:
-			c.passes.Add(1)
-		case readPropSearch:
-			c.searches.Add(1)
 		}
 	}
 	nodeReadHook.CompareAndSwap(nil, &hook)

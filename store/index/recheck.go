@@ -33,10 +33,8 @@ type lookup struct {
 	props []byte
 	val   []byte
 	enc   []byte
-	// node is the version that value read last when it was a node's, in vb, and hasNode
-	// that it was.
-	node    record.NodeBody
-	hasNode bool
+	// node is the version that value read last when it was a node's, in vb, else nil.
+	node *record.NodeBody
 	// ring, when not nil, is what the pages of nodes are faulted through: that of a large
 	// scan of a label.
 	ring *pagecache.Ring
@@ -45,7 +43,7 @@ type lookup struct {
 // trim drops scratch buffers that grew past maxRetainedBytes, so a pooled
 // lookup does not pin the memory of one huge value, and forgets the node it read.
 func (l *lookup) trim() {
-	l.node, l.hasNode, l.ring = record.NodeBody{}, false, nil
+	l.node, l.ring = nil, nil
 	for _, b := range []*[]byte{&l.chain, &l.props, &l.val, &l.enc} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
@@ -127,13 +125,9 @@ func propEnc(ctx context.Context, chains *record.ChainStore, block []byte, owner
 
 // visibleNode returns the labels and properties of the version of node id visible to s
 // ([record.Visibility.NodePropsVia]: the relationships are not read), or
-// false when the node does not exist at s.
-func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (record.NodeBody, bool, error) {
-	body, ok, err := x.vis.NodePropsVia(ctx, l.ring, id, s, &l.vb)
-	if err != nil || !ok {
-		return record.NodeBody{}, false, err
-	}
-	return *body, true, nil
+// false when the node does not exist at s. The version lies in l.vb, until its next use.
+func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (*record.NodeBody, bool, error) {
+	return x.vis.NodePropsVia(ctx, l.ring, id, s, &l.vb)
 }
 
 // hasToken reports whether the version of entity id of kind e visible to s
@@ -189,7 +183,7 @@ func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64,
 // the version of entity id visible to s, and reports whether that version
 // exists, carries def's token and holds the property.
 func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64, s mvcc.Snapshot) (bool, error) {
-	l.hasNode = false
+	l.node = nil
 	if def.Entity == EntityRel {
 		rec, ok, err := x.vis.Rel(ctx, id, s, &l.vb)
 		if err != nil || !ok || rec.Slot.Type != def.Token {
@@ -210,10 +204,10 @@ func (l *lookup) value(ctx context.Context, x *Indexes, def *PropDef, id uint64,
 	if err != nil || !has {
 		return false, err
 	}
-	block, err := nodePropBlock(ctx, x.chains, &body, id, &l.props)
+	block, err := nodePropBlock(ctx, x.chains, body, id, &l.props)
 	if err != nil {
 		return false, err
 	}
-	l.node, l.hasNode = body, true
+	l.node = body
 	return propEnc(ctx, x.chains, block, id, def.PropKey, &l.val, &l.enc)
 }

@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 
@@ -83,6 +84,9 @@ type PagedPropIndex struct {
 	// the index entry; nil for none. Set before the first lookup.
 	taker nodeseam.Taker
 }
+
+// versionPool recycles the memory that a seek hands versions on in.
+var versionPool = sync.Pool{New: func() any { return new(nodeseam.Version) }}
 
 func init() {
 	nodeseam.RegisterOperators(func(op any, t nodeseam.Taker) {
@@ -195,6 +199,14 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 		taker.BeginSeek()
 	}
 	from := len(dst)
+	var ver *nodeseam.Version
+	if taker != nil {
+		ver, _ = versionPool.Get().(*nodeseam.Version)
+		defer func() {
+			*ver = nodeseam.Version{} // it aliases the cursor
+			versionPool.Put(ver)
+		}()
+	}
 	for sc.Next() {
 		id := sc.ID()
 		if nc != nil {
@@ -206,10 +218,8 @@ func (p *PagedPropIndex) appendSeek(ctx context.Context, eq bool, v lpg.Property
 				continue
 			}
 		}
-		if taker != nil {
-			if v, ok := nodeseam.SeekVersion(sc); ok {
-				taker.TakeSought(id, snap, v)
-			}
+		if taker != nil && nodeseam.SeekVersion(sc, ver) {
+			taker.TakeSought(id, snap, ver)
 		}
 		dst = append(dst, id)
 	}

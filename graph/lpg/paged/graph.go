@@ -443,6 +443,10 @@ type readState[N comparable, W any] struct {
 	snap     Snapshot
 }
 
+// SnapshotReader gives package lpg the view of the snapshot, so that a read at it needs no
+// closure for [Graph.ReadData].
+func (st *readState[N, W]) SnapshotReader() any { return &st.view }
+
 // pin registers a reader in the horizon, then reads the visible frontier
 // (register first: see mvcc.Horizon.EnterHolding), and returns its slot and
 // snapshot. The snapshot is bound to the slot (mvcc.Snapshot.WithSlot), so a

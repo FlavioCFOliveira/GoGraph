@@ -12,12 +12,13 @@ import (
 // ---- reading entries from a private image ----
 
 // imgNode decodes the header of an image.
-func imgNode(img *[PageSize]byte) node {
+func imgNode(img *[PageSize]byte) (n node) {
 	var w [8]uint64
 	for i := wTypeWord; i <= wLeftmost; i++ {
 		w[i] = le.Uint64(img[8*i:])
 	}
-	return decodeNode(&w)
+	decodeNode(&w, &n)
+	return n
 }
 
 // imgSlotted decodes and bounds-checks slot i of a SLOTTED image.

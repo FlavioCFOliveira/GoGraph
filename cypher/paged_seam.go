@@ -215,11 +215,11 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, k *keptNode, mode propMode
 	var props expr.MapValue
 	if mode == propsKeys {
 		for _, name := range keys {
-			e, found, err := r.property(pc, k, name, 0)
+			e, err := r.property(pc, k, name, 0)
 			if err != nil {
 				return nil, err
 			}
-			if !found {
+			if e == nil {
 				continue
 			}
 			v, verr := entryValue(pc, e)
@@ -269,11 +269,11 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, k *keptNode, mode propMode
 func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, found, exists bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	e, found, exists, err := r.findNodeProperty(pc, k, id, key, 0)
-	if err != nil || !found {
+	e, exists, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || e == nil {
 		return pv, false, exists, err
 	}
-	pv, err = propEntryValue(pc, e)
+	pv, err = pc.Value()
 	if err != nil {
 		return pv, false, true, propertyReadError(key, id, err)
 	}
@@ -285,8 +285,8 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 func (r pagedRead) nodePropertyValue(id uint64, key string) (v expr.Value, found bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	e, found, _, err := r.findNodeProperty(pc, k, id, key, 0)
-	if err != nil || !found {
+	e, _, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || e == nil {
 		return nil, false, err
 	}
 	if v, err = entryValue(pc, e); err != nil {
@@ -297,19 +297,20 @@ func (r pagedRead) nodePropertyValue(id uint64, key string) (v expr.Value, found
 
 // propertyValue is [entryValue] for the property that pc is on.
 func propertyValue(pc *kernel.PropertyCursor) (expr.Value, error) {
-	return entryValue(pc, pc.Entry())
+	e := pc.Entry()
+	return entryValue(pc, &e)
 }
 
-// entryValue returns the value of e, an entry of the block of pc, as [lpgPropToExpr] makes it.
+// entryValue returns the value of e, the entry that pc is on, as [lpgPropToExpr] makes it.
 // What [inlineScalar] decodes gets no [lpg.PropertyValue] around it, which would be read once
 // and dropped (rmp #4236).
-func entryValue(pc *kernel.PropertyCursor, e record.PropEntry) (expr.Value, error) {
+func entryValue(pc *kernel.PropertyCursor, e *record.PropEntry) (expr.Value, error) {
 	if sv, ok := inlineScalar(e); ok {
 		if v, known := scalarToExpr(sv); known {
 			return v, nil
 		}
 	}
-	pv, err := propEntryValue(pc, e)
+	pv, err := pc.Value()
 	if err != nil {
 		return nil, err
 	}
@@ -330,36 +331,37 @@ func propertyReadError(key string, id uint64, err error) error {
 func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	e, found, exists, err := r.findNodeProperty(pc, k, id, key, 0)
-	if err != nil || !found {
+	e, exists, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || e == nil {
 		return sv, false, exists, err
 	}
 	if sv, ok := inlineScalar(e); ok {
 		return sv, true, true, nil
 	}
-	pv, err := propEntryValue(pc, e)
+	pv, err := pc.Value()
 	if err != nil {
 		return sv, false, true, propertyReadError(key, id, err)
 	}
 	return lpg.ScalarOf(pv), true, true, nil
 }
 
-// findNodeProperty returns the entry of property key of node id, through pc, the cursor of k.
-// exists reports whether the node exists at the snapshot, found whether it holds the property.
-// The bytes of the entry are valid until pc moves; bound is as in [cellTable.position].
-func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string, bound uint8) (e record.PropEntry, found, exists bool, err error) {
+// findNodeProperty returns the entry of property key of node id, through pc, the cursor of k, or
+// nil when the node does not hold it; exists reports whether the node exists at the snapshot.
+// The entry is valid until the next call of pc, whose Value builds its value. bound is as in
+// [keyTable.position].
+func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string, bound uint8) (e *record.PropEntry, exists bool, err error) {
 	if exists, err = r.onNode(pc, k, id); err != nil || !exists {
-		return e, false, exists, err
+		return nil, exists, err
 	}
-	e, found, err = r.property(pc, k, key, bound)
-	return e, found, true, err
+	e, err = r.property(pc, k, key, bound)
+	return e, true, err
 }
 
 // inlineScalar returns what [lpg.ScalarOf] makes of the value of e, decoded in
 // place, when it is an inline int64, float64, bool, string or Date; ok is false
 // for every other value, which the caller reads boxed. Only a string allocates:
 // its bytes alias the entry and are copied.
-func inlineScalar(e record.PropEntry) (sv lpg.PropertyScalar, ok bool) {
+func inlineScalar(e *record.PropEntry) (sv lpg.PropertyScalar, ok bool) {
 	switch e.Kind {
 	case record.KindInt64:
 		if i, isInt := e.Int64(); isInt {
@@ -625,18 +627,18 @@ func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id g
 }
 
 // fillScalarProperty is [pagedFillScalarProperty] through r. bound is as in
-// [cellTable.position].
+// [keyTable.position].
 func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID, propName string, bound uint8) (handled bool, err error) {
 	pc, k := r.propertyCursor(uint64(id))
 	defer r.doneWith(pc, k)
-	e, found, exists, err := r.findNodeProperty(pc, k, uint64(id), propName, bound)
+	e, exists, err := r.findNodeProperty(pc, k, uint64(id), propName, bound)
 	if err != nil {
 		return false, r.fail(err)
 	}
 	if !exists {
 		return false, nil
 	}
-	if !found {
+	if e == nil {
 		dst.PutNull(col)
 		return true, nil
 	}
@@ -645,7 +647,7 @@ func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID,
 		putScalar(dst, col, sv)
 		return true, nil
 	}
-	pv, err := propEntryValue(pc, e)
+	pv, err := pc.Value()
 	if err != nil {
 		return false, r.fail(propertyReadError(propName, uint64(id), err))
 	}
@@ -667,7 +669,7 @@ func keptScalar(ps exec.PagedSource, reads *nodeReads, src *exec.Chunk, row, nod
 	e, st := src.KeptNodeProperty(row, key, reads.snapshotNow(ps))
 	if st == exec.KeptValue {
 		var ok bool
-		if sv, ok = inlineScalar(e); !ok {
+		if sv, ok = inlineScalar(&e); !ok {
 			st = exec.KeptUnknown
 		}
 	}

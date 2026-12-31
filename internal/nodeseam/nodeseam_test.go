@@ -23,15 +23,15 @@ func TestRegistration(t *testing.T) {
 		}()
 		f()
 	}
-	mustPanic("a call without a registration", func() { TokenVersion(new(int)) })
+	mustPanic("a call without a registration", func() { TokenVersion(new(int), new(Version)) })
 	reg := func() {
-		RegisterIndex(func(*int) (Version, bool) { return Version{}, true }, func(*string) (Version, bool) { return Version{}, false }, Candidates[int](nil))
+		RegisterIndex(func(*int, *Version) bool { return true }, func(*string, *Version) bool { return false }, Candidates[int](nil))
 	}
 	reg()
-	if _, ok := TokenVersion(new(int)); !ok {
+	if !TokenVersion(new(int), new(Version)) {
 		t.Error("the registered function was not called")
 	}
-	mustPanic("a call for another type", func() { TokenVersion(new(string)) })
+	mustPanic("a call for another type", func() { TokenVersion(new(string), new(Version)) })
 	mustPanic("a second registration", reg)
 }
 
@@ -55,7 +55,8 @@ func TestVersionOf(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		v, ok := VersionOf(&b)
+		var v Version
+		ok := VersionOf(&b, &v)
 		if ok != tc.want || v.Labels.Count() != len(tc.spec.Labels) {
 			t.Errorf("%s: %v with %d labels", tc.name, ok, v.Labels.Count())
 		}

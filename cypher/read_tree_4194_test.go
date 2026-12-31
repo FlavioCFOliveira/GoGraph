@@ -1032,18 +1032,19 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"of the tree": "bp bopts params reg", "constant": "owned fresh items itemsBuf",
 			"given back by ReleaseRow": "pooled ctx bound built",
 		}},
-		{scalarPropFillItem{}, map[string]string{"of the tree": "g reads", "constant": "eval fused propName nodeCol cell"}},
+		{scalarPropFillItem{}, map[string]string{"of the tree": "g reads", "constant": "eval fused propName nodeCol bound"}},
 		{nodeReads{}, map[string]string{
 			"of the tree": "ps clock", "constant": "scanned uses", "given back by ReleaseReads": "idle own",
 			"never set for the source of a tree": "fixed at",
 		}},
 		{rowTypedPredicate{}, map[string]string{
 			"set by refresh, emptied by forget": "tp", "of the tree": "bp params reg ps reads", "constant": "expr",
-			"empty, as no condition keeps a memo": "idle own", "a test reads it": "boundEvals",
+			"begins again with each Init of the scan":                     "scan",
+			"empty, or the token of a name, as no condition keeps a memo": "idle own", "a test reads it": "boundEvals",
 		}},
 		{typedPred{}, map[string]string{
-			"set by refresh, emptied by forget": "cv vals kids",
-			"constant":                          "kind varName col walkIdx op prop cell src labels opVar opProp opCol opWalkIdx opLayout",
+			"set by refresh, emptied by forget": "cv vals set kids",
+			"constant":                          "kind varName col walkIdx op prop key rel src labels opVar opProp opCol opWalkIdx opLayout",
 			"refused by refresh":                "shift leaf",
 		}},
 		{nodeLabelMemo{}, map[string]string{

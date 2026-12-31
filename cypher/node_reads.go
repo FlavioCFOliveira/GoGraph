@@ -51,8 +51,7 @@ package cypher
 // # What is kept
 //
 // Private copies of the labels and the property block, of one version each: no page stays
-// pinned, and every value handed out is copied from them. Beside the block stand the places of
-// the properties that the plan reads (node_cells.go). [exec.Project] and the scan give the
+// pinned, and every value handed out is copied from them. [exec.Project] and the scan give the
 // cursors back when they are closed.
 
 import (
@@ -65,7 +64,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
-	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 )
 
@@ -165,8 +163,8 @@ type keptNodes struct {
 	clock  uint32                      // counts the uses; it only chooses the place that is given up
 	places uint8                       // in use, at least one
 	// table has the properties that the build reads, and absentAt is the snapshot at which the
-	// names in it without a token were asked for last (node_cells.go).
-	table    *cellTable
+	// names in it without a token were asked for last (node_keys.go).
+	table    *keyTable
 	absentAt mvcc.Snapshot
 	// now is the snapshot that the source gave when the clock of [nodeReads] stood at nowAt.
 	now   mvcc.Snapshot
@@ -186,8 +184,6 @@ type keptNode struct {
 	// held is that the fields describe the node id at snap: exists, and when it does pc
 	// is on its properties.
 	held, exists bool
-	// cells are the places of properties in the block that pc holds.
-	cells readseam.PropCells
 }
 
 // at returns place i, below places.
@@ -237,7 +233,7 @@ func (ks *keptNodes) place(id uint64) *keptNode {
 // each place; 0 keeps none.
 func newNodeReads(ps exec.PagedSource, places int) *nodeReads {
 	n := &nodeReads{ps: ps}
-	n.own.table = noCells
+	n.own.table = noKeys
 	n.watch()
 	if places > 0 {
 		n.own.places = uint8(min(places, maxKeptNodes))
@@ -261,7 +257,7 @@ func nodeReadsOf(bopts *buildOpts, g *lpg.ReadView[string, float64]) *nodeReads 
 		n = newNodeReads(pagedOf(g), bopts.keptPlaces())
 		n.scanned = bopts.scannedNodes()
 		if u := bopts.nodeUses(); u != noNodeUses {
-			n.uses, n.own.table = u, u.cells.Load()
+			n.uses, n.own.table = u, u.table.Load()
 		}
 		bopts.nodeResolver = n
 	}
@@ -361,11 +357,10 @@ func (k *keptNode) hold(id uint64, s mvcc.Snapshot, exists bool) {
 }
 
 // drop makes k, which may be nil, hold no node. It comes before each read into the cursor,
-// so that a read that fails leaves nothing behind, and no cell of another block stays.
+// so that a read that fails leaves nothing behind.
 func (k *keptNode) drop() {
 	if k != nil {
 		k.held = false
-		k.cells.Begin(nil)
 	}
 }
 
@@ -516,10 +511,6 @@ const (
 	readKeyName
 	// readSnapshot asks the source of the statement for its snapshot.
 	readSnapshot
-	// readPropPass begins a pass over the property block of a node ([readseam.PropCells]).
-	readPropPass
-	// readPropSearch searches a property block for one property.
-	readPropSearch
 )
 
 // nodeReadHook, when set, is told of each node read of this package's row readers. Only

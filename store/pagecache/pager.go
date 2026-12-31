@@ -238,7 +238,7 @@ func NewPager(cfg *PagerConfig) (*Pager, error) {
 		wal:    cfg.WAL,
 		seed:   pagefile.SeedOf(cfg.StoreID),
 		acct:   cfg.Acct,
-		hits:   newHitCounter(),
+		hits:   new(hitCounter),
 	}
 	p.log, _ = cfg.WAL.(durableLog) // nil without the position
 	cfg.Frames.arena = cfg.Arena
@@ -489,8 +489,7 @@ func (p *Pager) Fault(ctx context.Context, k pagefile.FileKind, page uint64) (ui
 // or the Pager has failed: the caller then takes its fault, optimistic and
 // shared-latch path, which reports any error. It never waits, does no I/O and,
 // like a hit of Fault, does not check a context. first+len(dst) must not
-// exceed the page. Safe for concurrent use; allocates nothing, but for the few cells of
-// the hit counter.
+// exceed the page. Safe for concurrent use; allocates nothing.
 func (p *Pager) ReadResident(k pagefile.FileKind, page uint64, head []uint64, first int, dst []uint64) (frame uint32, v Version, ok bool) {
 	if page > MaxPageNo || p.failed.Load() != nil {
 		return UnmappedFrame, 0, false

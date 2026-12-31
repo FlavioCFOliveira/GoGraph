@@ -1507,7 +1507,8 @@ func (s *ChainStore) AppendChainedBlockChains(ctx context.Context, ref ChainRef,
 	var perr error
 	parse := func(final bool) bool {
 		for off < n && (final || n-off >= maxPropEntryBytes) {
-			e, m, err := parseEntry(win[off:n])
+			var e PropEntry
+			m, err := parseEntry(win[off:n], &e)
 			if err != nil {
 				perr = err
 				return false

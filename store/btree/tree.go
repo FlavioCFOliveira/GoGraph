@@ -351,7 +351,7 @@ func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode re
 			}
 			e.close(parent)
 		}
-		cur.n = cur.r.header()
+		cur.r.header(&cur.n)
 		cur.lsn = cur.r.load(wLSN)
 		if reason, ok := cur.n.conforms(t.desc, t.owner, expect); !ok {
 			if d == 0 && detached {
