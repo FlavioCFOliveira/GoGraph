@@ -125,7 +125,7 @@ func TestRunProfile(t *testing.T) {
 		t.Errorf("%d trace files, want one per execution of the target: %v", len(traces), traces)
 	}
 	for _, tr := range traces {
-		slice := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(tr), "trace_"), ".out")
+		slice, _, _ := strings.Cut(strings.TrimPrefix(filepath.Base(tr), "trace_"), "_")
 		if fi, err := os.Stat(tr); err != nil || fi.Size() == 0 {
 			t.Errorf("trace %s: %v", tr, err)
 		}
@@ -136,6 +136,60 @@ func TestRunProfile(t *testing.T) {
 	}
 	if _, ok := headerAnnotations(t, out)["profile"]; !ok {
 		t.Errorf("header.json lacks the profile annotation")
+	}
+}
+
+// TestTraceParallelTask: a target that runs many times in one slice (a
+// parallel block that emits no record per execution) gives one trace file per
+// traced execution, up to the bound of the run, and the header accounts for
+// every execution of the target. Profiling is process-wide, so this test is
+// not parallel.
+func TestTraceParallelTask(t *testing.T) {
+	const maxTraces = 100 // the bound that docs/benchmark-framework.md § 6.1 states
+	for _, tc := range []struct {
+		name          string
+		perWorker     int
+		workers       int
+		minFiles, max int
+	}{
+		{"several in one slice", 3, 2, 3, 6},
+		{"above the bound", maxTraces + 20, 1, maxTraces, maxTraces},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(testbin.TempDir(t), "par.bench")
+			src := fmt.Sprintf("seed = 1\n---\n[ { \"T\" SelfWork(n: 10) > : %d ] : %d\n", tc.perWorker, tc.workers)
+			if err := os.WriteFile(script, []byte(src), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(testbin.TempDir(t), "out")
+			prof := filepath.Join(testbin.TempDir(t), "prof")
+			if code, _, stderr := run("-data", t.TempDir(), "-out", out, "-prof", prof, "-trace", "SelfWork(n: 10)", script); code != cli.ExitOK {
+				t.Fatalf("exit %d: %s", code, stderr)
+			}
+			files, err := filepath.Glob(filepath.Join(prof, "trace_*.out"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) < tc.minFiles || len(files) > tc.max {
+				t.Errorf("%d trace files, want %d to %d", len(files), tc.minFiles, tc.max)
+			}
+			for _, f := range files {
+				if fi, err := os.Stat(f); err != nil || fi.Size() == 0 {
+					t.Errorf("trace %s is empty or missing: %v", f, err)
+				}
+			}
+			var a struct {
+				Traced    int `json:"traced"`
+				NotTraced int `json:"not_traced"`
+				Max       int `json:"max"`
+			}
+			if err := json.Unmarshal(headerAnnotations(t, out)["profile/trace"], &a); err != nil {
+				t.Fatal(err)
+			}
+			if a.Traced != len(files) || a.Traced+a.NotTraced != tc.perWorker*tc.workers || a.Max != maxTraces {
+				t.Errorf("header says %+v for %d files and %d executions", a, len(files), tc.perWorker*tc.workers)
+			}
+		})
 	}
 }
 

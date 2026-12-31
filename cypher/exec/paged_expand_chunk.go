@@ -26,7 +26,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
-	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // columnarPagedExpand presents a [PagedExpand] as a [ChunkProducer] and a
@@ -81,7 +80,8 @@ func (c columnarPagedExpand) NewOutputChunk(capacity int) *Chunk {
 // FillChunk implements [ChunkProducer]: it appends up to maxRows rows into dst
 // and returns how many (0 at end-of-stream). The per-source cursor persists
 // across calls, so a source whose relationships do not fit is resumed by the
-// next call; a short return means the child is exhausted.
+// next call; a short return means the child is exhausted, unless dst has the mark of
+// [Chunk.TakePartial].
 func (c columnarPagedExpand) FillChunk(dst *Chunk, maxRows int) (int, error) {
 	return c.fillChunk(dst, maxRows)
 }
@@ -107,18 +107,21 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 			}
 		}
 		if op.active {
-			for n < maxRows && op.tc.Next() {
+			for n < maxRows && op.step() {
 				op.slots++
-				rel := op.tc.RelID()
-				other := op.tc.Other()
+				rel, other := op.cur.rel, op.cur.other
 				if (op.intoOn && other != op.intoDst) ||
 					!op.passesRelMorphismChunk(int64(rel)) ||
 					(op.dstAdmit != nil && !op.dstAdmit(graph.NodeID(other))) {
 					op.rejected++
 					continue
 				}
-				op.appendChunkRow(dst, rel, other, op.tc.Dir() == record.DirIn)
+				op.appendChunkRow(dst, rel, other, op.cur.in)
 				n++
+				if op.far != nil && op.far.cut(n) {
+					dst.partial = true
+					return n, nil
+				}
 			}
 			if n == maxRows {
 				return n, nil

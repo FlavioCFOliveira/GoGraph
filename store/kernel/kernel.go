@@ -7,6 +7,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readahead"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
@@ -71,7 +72,8 @@ type Config struct {
 	Pager *pagecache.Pager
 	// Evictor is Pager's frame source.
 	Evictor *pagecache.Evictor
-	// Prefetcher, optional, serves the scan rings' read-ahead hints.
+	// Prefetcher, optional, serves the read-ahead hints of the scans and of the expansions
+	// above the kernel.
 	Prefetcher *pagecache.Prefetcher
 }
 
@@ -95,6 +97,7 @@ type Kernel struct {
 	pager *pagecache.Pager
 	ev    *pagecache.Evictor
 	pf    *pagecache.Prefetcher
+	ahead *readahead.Source // of nodes whose ids are known; nil without a prefetcher
 
 	entryBytes int
 	weightCopy bool
@@ -144,6 +147,7 @@ func New(cfg *Config) (*Kernel, error) {
 		entryBytes: cfg.Nodes.EntryBytes(),
 		weightCopy: cfg.Dense.WeightCopy(),
 	}
+	k.ahead = readahead.NewSource(k.pager, k.ev, k.pf, k.labelCount)
 	k.nodePool.New = func() any { return &nodeCursor{k: k} }
 	k.relPool.New = func() any { return &relCursor{k: k} }
 	k.travPool.New = func() any { return newRelTraversal(k) }

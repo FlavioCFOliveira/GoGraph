@@ -782,6 +782,7 @@ left the pool and were not returned.
 | --- | --- | --- |
 | `cypher.pool.node_id_chunk` | `cypher/exec` `nodeIDChunkPool` | Default-capacity node-id chunk handed out by the node scans. |
 | `cypher.pool.transpose_cursor` | `cypher/exec` `transposeCursorPool` | Per-vertex cursor of the transpose replay in a CSR pair build. |
+| `cypher.pool.path_arena` | `cypher/exec` `pathArenaPool` | Work arrays of one `allShortestPaths` operator: predecessor links, node levels and search levels. |
 | `search.pool.graph_buf_free_list` | `search/community` `graphBufFreeListPool` | Cross-call free list of Leiden's level graph buffers. |
 | `search.pool.agg_scratch` | `search/community` `aggScratchPool` | Leiden aggregation scratch. |
 | `search.pool.pagerank_scratch` | `search/centrality` `pageRankScratchPools` | One-shot PageRank scratch rank vector; one counter set across every capacity class. |

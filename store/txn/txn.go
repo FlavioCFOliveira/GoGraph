@@ -432,6 +432,9 @@ type Store[N comparable, W any] struct {
 	// construction, so it is read without synchronisation.
 	paged PagedBackend[N, W]
 
+	// opLists holds the buffers of ended transactions (*[]Op[N, W], oplist.go).
+	opLists sync.Pool
+
 	inflightCond *sync.Cond
 
 	// quiesceDone is the WRITER-ADMISSION GATE, and it is the whole of what
@@ -713,7 +716,9 @@ func (s *Store[N, W]) BeginCtx(ctx context.Context) (*Tx[N, W], error) {
 		metrics.IncCounter("store.txn.BeginCtx.errors", 1)
 		return nil, err
 	}
-	return &Tx[N, W]{store: s}, nil
+	t := &Tx[N, W]{store: s}
+	t.takeOps()
+	return t, nil
 }
 
 // Op is a single buffered mutation.
@@ -770,6 +775,7 @@ type Op[N comparable, W any] struct {
 type Tx[N comparable, W any] struct {
 	store *Store[N, W]
 	ops   []Op[N, W]
+	list  *[]Op[N, W] // the box ops goes back to the store in; nil: none yet (oplist.go)
 	// writerReleased records that this transaction's admitted-writer
 	// registration has been handed back, so [Store.exitWriter] runs exactly once
 	// per Tx no matter which of the three terminal paths gets there first.
@@ -1299,6 +1305,7 @@ func (t *Tx[N, W]) Rollback() error {
 		return ErrTxFinished
 	}
 	t.markFinished()
+	t.dropOps()
 	t.releaseWriter()
 	return nil
 }

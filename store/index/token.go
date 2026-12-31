@@ -8,6 +8,7 @@ import (
 	"math/bits"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readahead"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -338,27 +339,43 @@ type tokenScan struct {
 	body  record.NodeBody
 	whole bool
 	read  bool
+	// src is the read-ahead of the store, nil for none, and ahead the scan's own part of it,
+	// nil until the page cache is full (tokenahead.go).
+	src   *readahead.Source
+	ahead *tokenAhead
 }
 
 // Next advances to the next entity that carries the token at the snapshot
 // and reports whether there is one. It returns false at the end of the range
 // or on an error (see Err).
 func (c *tokenScan) Next() bool {
-	for !c.done {
+	for c.err == nil && (!c.done || c.ahead.queued()) {
 		if err := readable(c.ctx, c.s); err != nil {
 			return c.fail(err)
 		}
-		if c.bits == 0 {
-			if !c.advance() {
+		var id uint64
+		if c.ahead.takes() {
+			if !c.ahead.fill(c) {
 				return false
 			}
-			continue
-		}
-		b := uint64(bits.TrailingZeros64(c.bits)) //nolint:gosec // G115: a trailing-zero count is in [0, 63] for a non-zero word
-		c.bits &^= 1 << b
-		id := c.base | b
-		if id < c.from || id >= c.to {
-			continue
+			id = c.ahead.nodes.Pop()
+		} else {
+			if c.bits == 0 {
+				if !c.advance() {
+					return false
+				}
+				if c.ahead == nil && c.src.Crowded() {
+					c.startAhead()
+				}
+				continue
+			}
+			var in bool
+			if id, in = c.candidate(); !in {
+				continue
+			}
+			if c.ahead != nil {
+				c.ahead.nodes.Missed(id)
+			}
 		}
 		var ok bool
 		var err error
@@ -379,6 +396,15 @@ func (c *tokenScan) Next() bool {
 		}
 	}
 	return false
+}
+
+// candidate takes the next id out of the loaded bitset, which is not empty, and reports whether it
+// is in the range of the scan.
+func (c *tokenScan) candidate() (id uint64, in bool) {
+	b := uint64(bits.TrailingZeros64(c.bits)) //nolint:gosec // G115: a trailing-zero count is in [0, 63] for a non-zero word
+	c.bits &^= 1 << b
+	id = c.base | b
+	return id, id >= c.from && id < c.to
 }
 
 // advance loads the next bitset of the range: the token's next entry, or for
@@ -555,6 +581,7 @@ func (h *TokenCursor) Close() {
 		legs[i] = tokenLeg{}
 	}
 	toks := c.toks
+	c.ahead.close()
 	c.lk.trim()
 	x.lookups.Put(c.lk)
 	*c = tokenScan{legs: legs[:0], toks: toks[:0]}

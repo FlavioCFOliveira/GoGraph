@@ -5,8 +5,13 @@ import (
 	"encoding/binary"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
+
+// labelsVia is [record.Visibility.NodeLabels] through the ring of a scan, nil for none.
+var labelsVia = readseam.Func[func(context.Context, *record.Visibility, *pagecache.Ring, uint64, mvcc.Snapshot, *record.VisBuffer) (record.NodeLabels, bool, error)](readseam.NodeLabelsVia)
 
 // The D9a recheck: an index entry is a candidate; a reader keeps it only when
 // the version of its entity visible at the reader's snapshot still justifies
@@ -32,12 +37,15 @@ type lookup struct {
 	// that it was.
 	node    record.NodeBody
 	hasNode bool
+	// ring, when not nil, is what the pages of nodes are faulted through: that of a large
+	// scan of a label.
+	ring *pagecache.Ring
 }
 
 // trim drops scratch buffers that grew past maxRetainedBytes, so a pooled
 // lookup does not pin the memory of one huge value, and forgets the node it read.
 func (l *lookup) trim() {
-	l.node, l.hasNode = record.NodeBody{}, false
+	l.node, l.hasNode, l.ring = record.NodeBody{}, false, nil
 	for _, b := range []*[]byte{&l.chain, &l.props, &l.val, &l.enc} {
 		if cap(*b) > maxRetainedBytes {
 			*b = nil
@@ -118,10 +126,10 @@ func propEnc(ctx context.Context, chains *record.ChainStore, block []byte, owner
 }
 
 // visibleNode returns the labels and properties of the version of node id visible to s
-// ([record.Visibility.NodeProps]: the relationships are not read), or
+// ([record.Visibility.NodePropsVia]: the relationships are not read), or
 // false when the node does not exist at s.
 func (l *lookup) visibleNode(ctx context.Context, x *Indexes, id uint64, s mvcc.Snapshot) (record.NodeBody, bool, error) {
-	body, ok, err := x.vis.NodeProps(ctx, id, s, &l.vb)
+	body, ok, err := x.vis.NodePropsVia(ctx, l.ring, id, s, &l.vb)
 	if err != nil || !ok {
 		return record.NodeBody{}, false, err
 	}
@@ -141,7 +149,7 @@ func (l *lookup) hasToken(ctx context.Context, x *Indexes, e Entity, id uint64, 
 		}
 		return typ == token, nil
 	}
-	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
+	labels, ok, err := labelsVia(ctx, x.vis, l.ring, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -164,7 +172,7 @@ func (l *lookup) hasTokens(ctx context.Context, x *Indexes, e Entity, id uint64,
 		}
 		return true, nil
 	}
-	labels, ok, err := x.vis.NodeLabels(ctx, id, s, &l.vb)
+	labels, ok, err := labelsVia(ctx, x.vis, l.ring, id, s, &l.vb)
 	if err != nil || !ok {
 		return false, err
 	}

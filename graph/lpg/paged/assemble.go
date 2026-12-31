@@ -720,6 +720,11 @@ func (c *Components) assembleRecords(ctx context.Context, o *Options) error {
 	}); err != nil {
 		return fmt.Errorf("paged: synthetic-key counter: %w", err)
 	}
+	// The kernel hands it to its scans, which hint only once it is started (rmp #4227).
+	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen, Label: o.Label}); err != nil {
+		return fmt.Errorf("paged: prefetcher: %w", err)
+	}
+	c.add(func() error { c.Prefetch.Close(); return nil })
 	return c.assembleIndexes(ctx)
 }
 
@@ -815,7 +820,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 	if c.Kernel, err = kernel.New(&kernel.Config{
 		Vis: c.Vis, Nodes: c.Nodes, Rels: c.Rels, Dense: c.Dense, Chains: c.Chains,
 		NodeIDs: c.NodeIDs, RelIDs: c.RelIDs, FreeIDs: c.FreeIDs, Indexes: c.Indexes, Counts: c.Counts,
-		Pager: c.Pager, Evictor: c.Evictor,
+		Pager: c.Pager, Evictor: c.Evictor, Prefetcher: c.Prefetch,
 	}); err != nil {
 		return fmt.Errorf("paged: kernel: %w", err)
 	}
@@ -834,7 +839,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 }
 
 // assembleServices builds the background services: retention, purge,
-// prefetcher, checkpointer and the metrics publisher. None is started. The
+// checkpointer and the metrics publisher. None is started. The
 // checkpointer becomes the WAL's truncation hook (wal.Writer.Truncate writes
 // a CHECKPOINT record through it).
 func (c *Components) assembleServices(_ context.Context, o *Options) error {
@@ -842,10 +847,6 @@ func (c *Components) assembleServices(_ context.Context, o *Options) error {
 	if c.Retention, err = undo.NewRetention(&undo.RetentionConfig{Store: c.Undo, Horizon: c.Horizon, Clock: c.Clock, Bytes: o.UndoRetentionBytes}); err != nil {
 		return fmt.Errorf("paged: undo retention: %w", err)
 	}
-	if c.Prefetch, err = pagecache.NewPrefetcher(&pagecache.PrefetcherConfig{Pager: c.Pager, Workers: o.PrefetchWorkers, QueueLen: o.PrefetchQueueLen, Label: o.Label}); err != nil {
-		return fmt.Errorf("paged: prefetcher: %w", err)
-	}
-	c.add(func() error { c.Prefetch.Close(); return nil })
 	if c.Checkpoint, err = checkpoint.NewPaged(&checkpoint.PagedConfig{
 		WAL: c.WAL, Pager: c.Pager, Frames: c.Frames, Status: c.Status, Clock: c.Clock,
 		ATT: c.ATT, Counts: countFolder{c.Counts}, MaxAge: o.CheckpointInterval, WALBytes: o.CheckpointWALBytes,

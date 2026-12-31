@@ -153,6 +153,11 @@ type state struct {
 	expBSI [queryTable]bsiAnswer
 	bsi    atomic.Bool // the bit-sliced index exists
 
+	// lastU is the last Item.u IndexedWrite wrote to each item (0: none yet),
+	// so that every write changes the stored value, whatever block, round or
+	// pass wrote before.
+	lastU []atomic.Uint32
+
 	ids [3]atomic.Uint32 // schema id of nameNode, nameRel, nameWrite; 0 when absent
 	mu  sync.Mutex       // serialises schema changes
 }
@@ -184,6 +189,7 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 			s.items = append(s.items, uint64(i)+1)
 		}
 	}
+	s.lastU = make([]atomic.Uint32, len(s.items))
 	edges := make([]fixture.Edge, 0, n*degree)
 	srcItem := make([]bool, 0, n*degree)
 	dstItem := make([]bool, 0, n*degree)
@@ -743,9 +749,9 @@ func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 
 // newIndexedWrite sets Item.u on one Item node in its own transaction.
 // Setup (unmeasured) makes the index on Item.u present (indexes: true) or
-// absent (false); the write itself then maintains it or not. Each worker
-// writes nodes of its own residue class modulo the block width, so
-// concurrent writers never touch one node.
+// absent (false); the write itself then maintains it or not. Every write
+// changes the value of its node (state.writeU), so each one moves an entry of
+// the index when it is present.
 func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 	indexed, err := p.Bool("indexes")
 	if err != nil {
@@ -773,28 +779,46 @@ func (f *family) newIndexedWrite(p perf.Params) (perf.Task, error) {
 			return nil
 		},
 		do: func(ctx context.Context, rc *perf.RunContext, w perf.Worker) (perf.Result, error) {
-			// Worker Index owns items Index, Index+width, …: per of them, so
-			// concurrent writers never touch one node whatever the item count
-			// (the former (Iter·width + Index) mod len(items) collided across
-			// workers when len(items) is not a multiple of width).
-			width := int64(max(w.Width, 1))
-			per := int64(len(s.items)) / width
-			if per < 1 {
-				return perf.Result{}, fmt.Errorf("indexes: %d Item nodes cannot give each of %d workers its own node; raise %s", len(s.items), width, perf.PropScale)
+			id, u, err := s.writeU(ctx, rc.Round(), w)
+			if err != nil {
+				return perf.Result{}, err
 			}
-			slot := int(int64(w.Index) + (w.Iter%per)*width)
-			id := s.items[slot]
-			u := int64(mix(uint64(rc.Round())<<32^uint64(slot)) % 1024) //nolint:gosec // G115: bit patterns; < 1024
-			err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
-				return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(u))
-			})
 			wrote = id ^ uint64(u)
-			return perf.Result{Count: 1}, err
+			return perf.Result{Count: 1}, nil
 		},
 		verify: func(context.Context, *perf.RunContext, perf.Worker, perf.Result) (uint64, error) {
 			return mix(wrote), nil
 		},
 	}, nil
+}
+
+// valuesU is the number of distinct values IndexedWrite gives Item.u.
+const valuesU = 1024
+
+// writeU runs one IndexedWrite operation: it sets Item.u of the next node of
+// worker w to a value other than the one the node has, in its own
+// transaction, and returns the node and the value. Worker Index owns items
+// Index, Index+Width, …: concurrent writers of one block never touch one node,
+// whatever the item count.
+func (s *state) writeU(ctx context.Context, round int, w perf.Worker) (id uint64, u uint32, err error) {
+	width := int64(max(w.Width, 1))
+	per := int64(len(s.items)) / width
+	if per < 1 {
+		return 0, 0, fmt.Errorf("indexes: %d Item nodes cannot give each of %d workers its own node; raise %s", len(s.items), width, perf.PropScale)
+	}
+	slot := int64(w.Index) + (w.Iter%per)*width
+	id = s.items[slot]
+	// A step of 1 to valuesU-1 from the last value, so the value always
+	// changes. The first write to an item always changes it: it has no u.
+	step := 1 + mix(uint64(round)<<48^uint64(w.Iter/per)<<32^uint64(slot))%(valuesU-1) //nolint:gosec // G115: bit patterns
+	u = (s.lastU[slot].Load() + uint32(step)) % valuesU                                //nolint:gosec // G115: step < valuesU
+	if err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
+		return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(int64(u)))
+	}); err != nil {
+		return 0, 0, err
+	}
+	s.lastU[slot].Store(u)
+	return id, u, nil
 }
 
 // newVerify checks the index on Item.u against the store, when it exists:

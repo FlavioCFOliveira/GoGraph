@@ -610,6 +610,12 @@ func (s *UserKeyStore) KeyOf(ctx context.Context, id uint64, dst []byte) ([]byte
 	if err != nil {
 		return dst, false, err
 	}
+	return s.entryKey(ctx, &e, id, dst)
+}
+
+// entryKey appends the key that e, the KEY_BY_ID entry of id, holds to dst, as
+// [UserKeyStore.KeyOf] does.
+func (s *UserKeyStore) entryKey(ctx context.Context, e *keyByIDEntry, id uint64, dst []byte) ([]byte, bool, error) {
 	switch e.form {
 	case keyByIDInline:
 		return append(dst, e.inline...), true, nil
@@ -1454,12 +1460,6 @@ func (u *UserKeys[N]) KeyOf(ctx context.Context, id uint64) (N, bool, error) {
 	if err != nil || !found {
 		return zero, false, err
 	}
-	key, rest, err := u.codec.Decode(enc)
-	if err != nil {
-		return zero, false, fmt.Errorf("%w: KEY_BY_ID key does not decode: %w", ErrCorrupt, err)
-	}
-	if len(rest) != 0 {
-		return zero, false, corrupt("KEY_BY_ID key has bytes after the codec's value")
-	}
-	return key, true, nil
+	key, err := u.decode(enc)
+	return key, err == nil, err
 }

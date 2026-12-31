@@ -11,7 +11,9 @@ import (
 // idScan walks the ids [next, end) of one id-addressed record file (nodes.bin
 // or rels.bin) in ascending order, page by page (§5.3 places id/slotsPerPage
 // on page 2 + id/slotsPerPage). At every new page it checks the scan's
-// context and, half a ring ahead, hints the prefetcher (tasks 3403, 3404).
+// context and, once the page cache has had to evict pages, hints the
+// prefetcher half a ring ahead (tasks 3403, 3404): while the store fits in the
+// cache there is nothing to read ahead.
 // The cursor reads each record through the scan's BulkRead ring
 // (record.NodeStore.ReadVia, record.RelStore.ReadVia): the first read of a
 // page faults it into a frame the ring recycles, and the slot reads that
@@ -99,12 +101,11 @@ func (s *idScan) start(k *Kernel, kind pagefile.FileKind, from, to, hw uint64) e
 	if k.pager == nil {
 		return nil
 	}
-	r, err := pagecache.NewRing(&pagecache.RingConfig{
-		Pager:      k.pager,
-		Evictor:    k.ev,
-		Strategy:   pagecache.BulkRead,
-		Prefetcher: k.pf,
-	})
+	cfg := pagecache.RingConfig{Pager: k.pager, Evictor: k.ev, Strategy: pagecache.BulkRead}
+	if k.ahead.Crowded() {
+		cfg.Prefetcher = k.pf
+	}
+	r, err := pagecache.NewRing(&cfg)
 	if err != nil {
 		s.next = s.end
 		return err

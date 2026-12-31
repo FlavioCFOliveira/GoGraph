@@ -34,6 +34,10 @@ import (
 //   - one line of slices.tsv: the record and the cumulative runtime.MemStats
 //     counters at the end of the slice.
 //
+// With -trace, trace_<i>_<k>.out is the k-th execution trace of the run,
+// started in slice i. A slice can hold many executions of the target (a block
+// without records), so a run writes at most maxTraces of them.
+//
 // The last slice, "(end)", runs from the last record to the end of the run.
 // Writing the profiles is never inside a record's measured Do, but it is
 // inside the measured span of every enclosing sequence, and the profilers
@@ -55,6 +59,15 @@ func profileFile(dir, kind string, slice int, ext string) string {
 	return filepath.Join(dir, fmt.Sprintf("%s_%04d.%s", kind, slice, ext))
 }
 
+// maxTraces bounds the trace files of one run: a target inside a block without
+// records can run many thousand times.
+const maxTraces = 100
+
+// traceFile names the k-th trace of the run, started in the given slice.
+func traceFile(dir string, slice, k int) string {
+	return filepath.Join(dir, fmt.Sprintf("trace_%04d_%04d.out", slice, k))
+}
+
 // slicesHeader is the first line of slices.tsv.
 const slicesHeader = "slice\tend_s\tslice_s\tpath\ttask\tround\tworker\telapsed_ms\tuntimed\tcount\t" +
 	"heap_inuse\theap_sys\tsys\tnum_gc\tpause_total_ns\tgc_cpu_fraction\ttotal_alloc\tmallocs\tgoroutines\n"
@@ -74,7 +87,7 @@ type profiler struct {
 	tracing bool // a trace is being written to traceF
 	traceF  *os.File
 	traces  int // trace files written
-	skipped int // target executions not traced: another trace was active
+	skipped int // target executions not traced: another trace was active, or maxTraces written
 }
 
 // createFile creates a new profile file; the directory was empty, so a file
@@ -174,28 +187,30 @@ func (p *profiler) finish() error {
 	return err
 }
 
-// startTrace starts tracing a target execution, unless another one is being
-// traced (a target running on several workers at once).
-func (p *profiler) startTrace() error {
+// startTrace starts tracing a target execution and reports whether it did: it
+// does not when another execution is being traced (a target running on several
+// workers at once) or the run has written maxTraces traces.
+func (p *profiler) startTrace() (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.tracing {
+	if p.tracing || p.traces >= maxTraces {
 		p.skipped++
-		return nil
+		return false, nil
 	}
-	f, err := createFile(profileFile(p.dir, "trace", p.n, "out"))
+	f, err := createFile(traceFile(p.dir, p.n, p.traces))
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := trace.Start(f); err != nil {
-		return errors.Join(fmt.Errorf("profile: trace: %w", err), f.Close(), os.Remove(f.Name()))
+		return false, errors.Join(fmt.Errorf("profile: trace: %w", err), f.Close(), os.Remove(f.Name()))
 	}
 	p.tracing, p.traceF = true, f
 	p.traces++
-	return nil
+	return true, nil
 }
 
-// stopTrace stops the trace a target execution started.
+// stopTrace stops the active trace; only the execution whose startTrace
+// reported true calls it.
 func (p *profiler) stopTrace() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -341,10 +356,11 @@ func traceRegistry(reg *perf.Registry, tg *traceTarget, p *profiler) (*perf.Regi
 
 // tracedTask traces every execution of its inner task, from the end of a
 // successful Setup to the end of Teardown, outside the measured Do
-// boundaries.
+// boundaries. An instance belongs to one worker, as every perf.Task does.
 type tracedTask struct {
-	inner perf.Task
-	p     *profiler
+	inner  perf.Task
+	p      *profiler
+	traced bool // the current execution owns the active trace
 }
 
 // begin starts the trace after a successful setup; when it cannot start, the
@@ -353,7 +369,8 @@ func (t *tracedTask) begin(ctx context.Context, rc *perf.RunContext, setupErr er
 	if setupErr != nil {
 		return setupErr
 	}
-	if err := t.p.startTrace(); err != nil {
+	var err error
+	if t.traced, err = t.p.startTrace(); err != nil {
 		return errors.Join(err, t.inner.Teardown(ctx, rc, perf.Result{}))
 	}
 	return nil
@@ -372,6 +389,10 @@ func (t *tracedTask) Do(ctx context.Context, rc *perf.RunContext, w perf.Worker)
 // Teardown implements perf.Task.
 func (t *tracedTask) Teardown(ctx context.Context, rc *perf.RunContext, res perf.Result) error {
 	err := t.inner.Teardown(ctx, rc, res)
+	if !t.traced {
+		return err // the active trace, if any, is another worker's
+	}
+	t.traced = false
 	return errors.Join(err, t.p.stopTrace())
 }
 
@@ -462,6 +483,15 @@ type profileAnnotation struct {
 	MutexFraction int    `json:"mutex_fraction"`
 	Trace         string `json:"trace,omitempty"`
 	Notice        string `json:"notice"`
+}
+
+// traceAnnotation is the header annotation of a run with -trace, written at
+// its end: how many executions of the target have a trace file and how many
+// have none.
+type traceAnnotation struct {
+	Traced    int `json:"traced"`
+	NotTraced int `json:"not_traced"`
+	Max       int `json:"max"`
 }
 
 // profileNotice is recorded in a profiled run's header.

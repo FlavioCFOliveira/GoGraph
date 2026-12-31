@@ -169,6 +169,9 @@ type pagedPathSearch struct {
 	chainNxN  chargedLen
 	hopsN     chargedLen
 	framesN   chargedLen
+	// arena is set while links, levels, frontier and next came from the pool or go to it
+	// (paged_path_arena.go).
+	arena *pathArena
 }
 
 // newPagedPathSearch returns the search state of a shortest-path operator.
@@ -212,8 +215,9 @@ func (s *pagedPathSearch) begin(ctx context.Context) error {
 	return nil
 }
 
-// drop forgets every charged structure.
+// drop forgets every charged structure. The pooled ones go back to the pool.
 func (s *pagedPathSearch) drop() {
+	s.putArena()
 	s.pred, s.levels, s.branches = nil, nil, nil
 	s.links, s.frontier, s.next, s.chain, s.chainFr, s.chainNext, s.hops, s.frames = nil, nil, nil, nil, nil, nil, nil, nil
 	s.predN, s.levelsN, s.branchesN, s.linksN, s.frontierN, s.nextN = 0, 0, 0, 0, 0, 0
@@ -1990,6 +1994,7 @@ func (op *PagedAllShortestPaths) Init(ctx context.Context) error {
 	if err := op.s.begin(ctx); err != nil {
 		return err
 	}
+	op.s.takeArena()
 	op.pending = nil
 	op.pendingIdx = 0
 	op.pendingNull = false

@@ -37,6 +37,11 @@ package exec
 // relationship-record id (D6b), which every paged materialiser decodes. A row
 // whose source cell is not a node is skipped, or, for an OPTIONAL expansion,
 // NULL-extended.
+//
+// # Read-ahead
+//
+// The far nodes of a source are known before the operators above read them. Once the page cache
+// is full, the operator hints their pages (paged_expand_ahead.go).
 
 import (
 	"context"
@@ -45,6 +50,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readahead"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
@@ -109,6 +115,11 @@ type PagedExpand struct {
 	// noType is set when the hop names types and none of them exists: no
 	// relationship can match.
 	noType bool
+	// cur is the relationship that step came to; aheadSrc is the read-ahead of the store, and
+	// far the operator's own part of it, nil until the page cache is full.
+	cur      hopRel
+	aheadSrc *readahead.Source
+	far      *expandFar
 
 	inputRow Row
 	pull     Row
@@ -195,6 +206,11 @@ func (op *PagedExpand) startCursor(src, dst uint64, hasDst bool) {
 		return
 	}
 	op.tc.Init(op.ctx, op.snap, src, op.dir, op.types)
+	if op.far != nil {
+		op.far.ended = false
+	} else if op.intoCol < 0 && op.aheadSrc.Crowded() {
+		op.far = newExpandFar(op.aheadSrc)
+	}
 }
 
 // WithDstAdmit installs the far-endpoint predicate; see [DstAdmit].
@@ -219,6 +235,8 @@ func (op *PagedExpand) Init(ctx context.Context) error {
 		return err
 	}
 	op.snap = op.src.PagedSnapshot()
+	op.endFar() // the rows it holds are of the snapshot before
+	op.aheadSrc = kernelAhead(op.src.PagedKernel())
 	op.types = op.types[:0]
 	if len(op.cfg.Types) > 0 {
 		ts := op.src.PagedTokens()
@@ -277,6 +295,7 @@ func (op *PagedExpand) Next(out *Row) (bool, error) {
 // release gives the cursor back, with its page buffers. The end of the input does it too,
 // as [PagedNodeScan.release] says.
 func (op *PagedExpand) release() {
+	op.endFar()
 	if op.tc != nil {
 		op.tc.Close()
 		op.tc = nil
@@ -328,10 +347,9 @@ func (op *PagedExpand) nextRel(out *Row) (bool, error) {
 	if op.noType {
 		return false, nil
 	}
-	for op.tc.Next() {
+	for op.step() {
 		op.slots++
-		rel := op.tc.RelID()
-		other := op.tc.Other()
+		rel, other := op.cur.rel, op.cur.other
 		if op.intoOn && other != op.intoDst {
 			op.rejected++
 			continue
@@ -344,7 +362,7 @@ func (op *PagedExpand) nextRel(out *Row) (bool, error) {
 			op.rejected++
 			continue
 		}
-		op.buildRow(out, rel, other, op.tc.Dir() == record.DirIn)
+		op.buildRow(out, rel, other, op.cur.in)
 		op.emitted = true
 		return true, nil
 	}
