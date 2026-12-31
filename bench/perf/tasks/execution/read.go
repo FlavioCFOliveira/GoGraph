@@ -143,6 +143,7 @@ var readPackages = []string{"cypher", "cypher/exec", "cypher/expr", "graph/lpg",
 //
 // Concurrency: see the package documentation.
 type queryState struct {
+	from   querySource
 	q      *feed.List[feed.Query]
 	p      *feed.Gen[[]int64]
 	golden *goldenFile  // nil: results are not checked
@@ -151,6 +152,28 @@ type queryState struct {
 
 	prime    sync.Once
 	primeErr error
+}
+
+// querySource are the parameters of CypherQueries that a queryState was built from.
+type querySource struct {
+	dir, files, golden string
+	reps               int64
+}
+
+// queryInput is the one input that CypherQueries registers for a state: it rewinds the feeds of the
+// state in force, whichever CypherQueries has built it.
+type queryInput struct {
+	k  keys
+	rc *perf.RunContext
+}
+
+// Rewind implements perf.Input.
+func (i queryInput) Rewind() error {
+	qs, ok := i.k.queries.Get(i.rc)
+	if !ok {
+		return nil
+	}
+	return errors.Join(qs.q.Rewind(), qs.p.Rewind())
 }
 
 // primePlans compiles every query into e's plan cache once per state
@@ -349,13 +372,26 @@ func registerRead(reg *perf.Registry, k keys) error {
 		if reps < 1 || width < 0 {
 			return nil, fmt.Errorf("%w: CypherQueries reps %d, width %d", perf.ErrInvalidValue, reps, width)
 		}
+		from := querySource{dir: dir, files: files, golden: gpath, reps: reps}
 		return &task{do: func(_ context.Context, rc *perf.RunContext, _ perf.Worker) (perf.Result, error) {
+			// The same parameters again only bind the width again, as a sweep of the workers needs;
+			// other ones replace the state.
 			qs, ok := k.queries.Get(rc)
-			if !ok {
-				var err error
-				if qs, err = openQueries(rc, k, dir, files, gpath, reps); err != nil {
+			if !ok || qs.from != from {
+				next, err := openQueries(rc, k, from)
+				if err == nil && ok {
+					err = k.queries.Close(rc)
+				}
+				if err == nil {
+					err = k.queries.Put(rc, next)
+				}
+				if err != nil {
 					return perf.Result{}, err
 				}
+				if !ok {
+					rc.RegisterInput(queryInput{k: k, rc: rc})
+				}
+				qs = next
 			}
 			wd := width
 			if wd == 0 {
@@ -462,24 +498,24 @@ func newQueryTask(k keys, cold bool) perf.Task {
 	}
 }
 
-// openQueries builds and registers the CypherQueries state.
-func openQueries(rc *perf.RunContext, k keys, dir, files, gpath string, reps int64) (*queryState, error) {
+// openQueries builds the CypherQueries state of from.
+func openQueries(rc *perf.RunContext, k keys, from querySource) (*queryState, error) {
 	s, err := k.state(rc)
 	if err != nil {
 		return nil, err
 	}
-	qs := &queryState{}
-	if gpath != "" {
-		if qs.golden, err = readGolden(gpath); err != nil {
+	qs := &queryState{from: from}
+	if from.golden != "" {
+		if qs.golden, err = readGolden(from.golden); err != nil {
 			return nil, err
 		}
 	}
-	base, err := loadQueries(dir, files)
+	base, err := loadQueries(from.dir, from.files)
 	if err != nil {
 		return nil, err
 	}
-	all := make([]feed.Query, 0, len(base)*int(reps))
-	for range reps {
+	all := make([]feed.Query, 0, len(base)*int(from.reps))
+	for range from.reps {
 		all = append(all, base...)
 	}
 	qs.q = feed.NewQueries(slices.Clip(all))
@@ -496,10 +532,5 @@ func openQueries(rc *perf.RunContext, k keys, dir, files, gpath string, reps int
 		return nil, err
 	}
 	qs.base, qs.first = base, first[0]
-	if err := k.queries.Put(rc, qs); err != nil {
-		return nil, err
-	}
-	rc.RegisterInput(qs.q)
-	rc.RegisterInput(qs.p)
 	return qs, nil
 }

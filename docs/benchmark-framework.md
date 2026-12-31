@@ -161,6 +161,13 @@ Controls:
   `debug.FreeOSMemory`, and resets the record clock origin.
 * `ClearStats` discards the records kept so far (for example a warm-up).
 
+A task that opens a feed can run again in the same script:
+
+* `CypherQueries` and `FrontendCorpus` with the same parameters keep their feed and bind it to the width again, which a
+  sweep over `workers` needs. With other parameters (`width` does not count) they replace the feed: the tasks after
+  them draw from the new one, and `ResetInputs` rewinds the new one.
+* `BulkLoad` with another `degree` fails: `ResetSystem` comes before another feed.
+
 ## 5. Execution model and determinism contract
 
 * Every execution runs `Setup` (or `SetupWorker`), the timed `Do`, an
