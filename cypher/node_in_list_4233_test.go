@@ -87,20 +87,21 @@ func TestInComparesNodes_4233(t *testing.T) {
 }
 
 // TestInBuildsNoNode_4233: a filter `n IN list` reads no node beside the scan, and its
-// allocations do not follow the number of rows.
+// allocations do not follow the number of rows. A list that the filter itself writes is a new value
+// for each row: its elements and its header, and nothing else.
 func TestInBuildsNoNode_4233(t *testing.T) {
 	testfw.Begin(t)
 	const few, many = 200, 1800
-	queries := []string{
-		"MATCH (h:Hub) WITH collect(h) AS l MATCH (n:S) WHERE n IN l RETURN count(n) AS v",
-		"MATCH (h:Hub) MATCH (n:S) WHERE n IN [h, null] RETURN count(n) AS v",
+	queries := map[string]float64{ // with the objects for each row
+		"MATCH (h:Hub) WITH collect(h) AS l MATCH (n:S) WHERE n IN l RETURN count(n) AS v": 0,
+		"MATCH (h:Hub) MATCH (n:S) WHERE n IN [h, null] RETURN count(n) AS v":              2,
 	}
 	allocs := map[string][]float64{}
 	for _, n := range []int{few, many} {
 		e := NewEngineWithOptions(lpgtest.StringFloat64(t), EngineOptions{DisableParallelScan: true})
 		seed4218(t, e, n)
 		c := countNodeReads(t, e)
-		for _, q := range queries {
+		for q := range queries {
 			c.reset()
 			run := func() {
 				if rows, err := rows4171(t.Context(), e, q); err != nil || fmt.Sprint(rows) != "[[expr.IntegerValue:0]]" {
@@ -112,12 +113,14 @@ func TestInBuildsNoNode_4233(t *testing.T) {
 			if read := c.whole.Load() - c.handed.Load(); read > 1 {
 				t.Errorf("%s: %d nodes read for their ids", q, read)
 			}
-			allocs[q] = append(allocs[q], testing.AllocsPerRun(20, run))
+			if !raceOn { // the race detector drops what a pool is given
+				allocs[q] = append(allocs[q], testing.AllocsPerRun(20, run))
+			}
 		}
 	}
 	for q, a := range allocs {
-		if perRow := (a[1] - a[0]) / (many - few); perRow > 0.1 {
-			t.Errorf("%s: %.2f objects for each row (%v)", q, perRow, a)
+		if perRow := (a[1] - a[0]) / (many - few); perRow > queries[q]+0.1 {
+			t.Errorf("%s: %.2f objects for each row, want %v (%v)", q, perRow, queries[q], a)
 		}
 	}
 }

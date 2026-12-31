@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
@@ -52,9 +53,10 @@ func TestOnePassForEachRow_4249(t *testing.T) {
 			if whole < n || c.passes.Load() != whole || c.searches.Load() != 0 {
 				t.Errorf("%s: %d nodes read, %d passes over a block, %d searches", tc.name, whole, c.passes.Load(), c.searches.Load())
 			}
-			// What a scan or a seek handed on costs no question.
-			if got := c.snapshots.Load(); got < whole-handed || got > whole-handed+1 {
-				t.Errorf("%s: %d questions for the snapshot, %d nodes read by an expression", tc.name, got, whole-handed)
+			// What a scan or a seek handed on costs no question. The question whether a node
+			// exists, which id(h) asks of a node that nothing else reads, costs one.
+			if got, reads := c.snapshots.Load(), whole-handed+c.existence.Load(); got < reads || got > reads+1 {
+				t.Errorf("%s: %d questions for the snapshot, %d nodes read or looked for by an expression", tc.name, got, reads)
 			}
 			if got := c.names.Load(); !first && got != 0 || got > 8 {
 				t.Errorf("%s: %d questions for a name (first execution: %v)", tc.name, got, first)
@@ -295,6 +297,27 @@ func TestCellsInKeptTrees_4249(t *testing.T) {
 		if _, err := rows4171(t.Context(), e, write); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestSnapshotOfEachUse_4249: the snapshot that the kept nodes of a tree know is that of one use of
+// the tree, also when nothing has released them since.
+func TestSnapshotOfEachUse_4249(t *testing.T) {
+	testfw.Begin(t)
+	e := seed4194(t)
+	snap := e.g.BeginRead()
+	defer e.g.EndRead(snap)
+	view := *e.g.ReadAt(snap)
+	tree := &readTree{}
+	tree.bind(t.Context(), e, &view, snap, nil, time.Now(), nil)
+	n := newNodeReads(&tree.src, 1)
+	n.reader(&tree.src).snapshot(true)
+	if _, known := n.current(); !known {
+		t.Error("the snapshot of this use is asked for again")
+	}
+	tree.bind(t.Context(), e, &view, snap, nil, time.Now(), nil)
+	if s, known := n.current(); known {
+		t.Errorf("the next use reads at the snapshot %+v of the one before", s)
 	}
 }
 

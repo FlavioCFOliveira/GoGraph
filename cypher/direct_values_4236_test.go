@@ -296,7 +296,7 @@ func TestRelFiltersAgree_4235(t *testing.T) {
 	}
 	// A deleted relationship keeps its identity and its type, and a returned one everything.
 	got, err := rows4171(t.Context(), e, "MATCH (:A)-[r:R0 {i: 0}]->() DELETE r RETURN type(r) AS t")
-	if err != nil || fmt.Sprint(got) != "[[expr.StringValue:R0]]" {
+	if err != nil || fmt.Sprint(got) != `[[expr.StringValue:"R0"]]` {
 		t.Errorf("type of a deleted relationship: %v (%v)", got, err)
 	}
 }

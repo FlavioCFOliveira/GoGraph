@@ -84,7 +84,8 @@ func wilson(share, n float64) (low, high float64) {
 	d := 1 + z2/n
 	mid := (share + z2/(2*n)) / d
 	half := math.Sqrt(z2*(share*(1-share)/n+z2/(4*n*n))) / d
-	return max(mid-half, 0), min(mid+half, 1)
+	// Rounding must not leave share itself outside, as it does with a share of 0 or 1.
+	return max(min(mid-half, share), 0), min(max(mid+half, share), 1)
 }
 
 // effectiveSize returns the number of relationships drawn one by one that a sample of n is worth

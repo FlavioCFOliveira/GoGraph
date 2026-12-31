@@ -36,7 +36,12 @@ func newHubGraph(t *testing.T, cacheBytes int64, far int) *hubGraph {
 		t.Fatal(err)
 	}
 	h := &hubGraph{g: g, far: far}
-	pad := []paged.Property{{Key: "pad", Value: value.StringValue(strings.Repeat("x", 1200))}}
+	// The body of each far node is long and holds its values: one longer value would lie in a
+	// chain of its own, and the slots of all nodes, with their short bodies, fit in the cache.
+	pad := make([]paged.Property, 10)
+	for i := range pad {
+		pad[i] = paged.Property{Key: fmt.Sprintf("pad%d", i), Value: value.StringValue(strings.Repeat("x", 120))}
+	}
 	if err := g.Update(ctx, func(tx *paged.Tx[string, float64]) error {
 		var err error
 		h.hub, err = tx.CreateNode(ctx, []string{"Hub"}, nil)

@@ -174,20 +174,21 @@ func TestLeftTransactionIsReleased_4147(t *testing.T) {
 	}
 }
 
-// syncExitBackend ends the goroutine that leads a sync of the log.
-type syncExitBackend struct{}
+// writeExitBackend ends the goroutine that takes a page for the undo records of a write.
+type writeExitBackend struct{}
 
-func (syncExitBackend) IncCounter(name string, _ uint64) {
-	if name == "store.wal.SyncGroup.leader" {
+func (writeExitBackend) IncCounter(name string, _ uint64) {
+	if name == "undo.pages.allocated" {
 		runtime.Goexit()
 	}
 }
-func (syncExitBackend) ObserveLatency(string, time.Duration) {}
-func (syncExitBackend) SetGauge(string, float64)             {}
+func (writeExitBackend) ObserveLatency(string, time.Duration) {}
+func (writeExitBackend) SetGauge(string, float64)             {}
 
 // TestGoexitInAStatement_4147: the backend ends the goroutine inside a statement of an explicit
-// transaction, which reserves keys for its nodes, and the caller leaves the handle. As after a panic
-// there, the transaction is rolled back, and the store closes.
+// transaction, in the middle of a write, and the caller leaves the handle. As after a panic
+// there, the transaction is rolled back, and the store closes. (A statement that creates nodes
+// reserves no keys and so does not sync the log since rmp #3015.)
 func TestGoexitInAStatement_4147(t *testing.T) {
 	testfw.Begin(t)
 	defer internalmetrics.SetBackend(nil)
@@ -196,7 +197,7 @@ func TestGoexitInAStatement_4147(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	internalmetrics.SetBackend(syncExitBackend{})
+	internalmetrics.SetBackend(writeExitBackend{})
 	returned := false
 	done := make(chan struct{})
 	go func() {
@@ -207,7 +208,7 @@ func TestGoexitInAStatement_4147(t *testing.T) {
 	<-done
 	internalmetrics.SetBackend(nil)
 	if returned {
-		t.Error("the statement did not sync the log")
+		t.Error("the statement took no page for its undo records")
 	}
 	if n := count4147(t, eng); n != 0 {
 		t.Errorf("%d nodes are stored", n)

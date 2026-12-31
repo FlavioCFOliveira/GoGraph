@@ -57,13 +57,22 @@ func checkReusedContexts(t *testing.T, r *rand.Rand, texts []string) {
 	pool := &sync.Pool{New: func() any { made++; return new(gen.Contexts) }}
 	want, got := make([]outcome, len(texts)), make([]outcome, len(texts))
 	accepted, failed, refused, cancelled := 0, 0, 0, 0
+	reused, unfinished := 0, 0 // the parses that took their contexts from the pool, and those of them without an AST
+	parsePooled := func(ctx context.Context, text string, opts Options) outcome {
+		o := parseWith(ctx, text, opts, pool)
+		reused++
+		if o.err != nil {
+			unfinished++
+		}
+		return o
+	}
 	for _, i := range r.Perm(len(texts)) {
 		text := texts[i]
 		want[i] = parseWith(t.Context(), text, Options{}, nil)
 		switch r.IntN(4) {
 		case 0: // the text ends too early
 			cut := text[:r.IntN(len(text)+1)]
-			w, g := parseWith(t.Context(), cut, Options{}, nil), parseWith(t.Context(), cut, Options{}, pool)
+			w, g := parseWith(t.Context(), cut, Options{}, nil), parsePooled(t.Context(), cut, Options{})
 			if !reflect.DeepEqual(w, g) {
 				t.Fatalf("%q:\n  used contexts: %v, %v\n  new contexts:  %v, %v", cut, g.tree, g.err, w.tree, w.err)
 			}
@@ -72,7 +81,7 @@ func checkReusedContexts(t *testing.T, r *rand.Rand, texts []string) {
 			}
 		case 1: // over a limit
 			opts := Options{Limits: Limits{MaxExpressionDepth: 1 + r.IntN(3), MaxSteps: 1 + r.IntN(4)}}
-			w, g := parseWith(t.Context(), text, opts, nil), parseWith(t.Context(), text, opts, pool)
+			w, g := parseWith(t.Context(), text, opts, nil), parsePooled(t.Context(), text, opts)
 			if !reflect.DeepEqual(w, g) {
 				t.Fatalf("%q under %+v:\n  used contexts: %v, %v\n  new contexts:  %v, %v", text, opts.Limits, g.tree, g.err, w.tree, w.err)
 			}
@@ -83,7 +92,7 @@ func checkReusedContexts(t *testing.T, r *rand.Rand, texts []string) {
 			ctx, left := doneAfter(1 << 30)
 			_ = parseWith(ctx, text, Options{}, nil)
 			ctx, _ = doneAfter(r.IntN(int(1<<30 - left.Load())))
-			g := parseWith(ctx, text, Options{}, pool)
+			g := parsePooled(ctx, text, Options{})
 			switch {
 			case errors.Is(g.err, context.Canceled) && g.tree == nil:
 				cancelled++
@@ -91,7 +100,7 @@ func checkReusedContexts(t *testing.T, r *rand.Rand, texts []string) {
 				t.Fatalf("%q: a parse whose context is done gave %v, %v", text, g.tree, g.err)
 			}
 		}
-		got[i] = parseWith(t.Context(), text, Options{}, pool)
+		got[i] = parsePooled(t.Context(), text, Options{})
 		if got[i].err == nil {
 			accepted++
 		}
@@ -113,8 +122,8 @@ func checkReusedContexts(t *testing.T, r *rand.Rand, texts []string) {
 	}
 	// An unfinished parse costs a set, and under the race detector a pool drops a fourth of
 	// what it gets.
-	if most := failed + refused + cancelled + accepted/2 + len(texts) - accepted; len(texts) >= 100 && made > most {
-		t.Errorf("%d sets of contexts: they were hardly used again", made)
+	if most := unfinished + (reused-unfinished)/2; len(texts) >= 100 && made > most {
+		t.Errorf("%d sets of contexts for %d parses, %d of them unfinished: they were hardly used again", made, reused, unfinished)
 	}
 }
 

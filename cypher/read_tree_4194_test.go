@@ -99,7 +99,10 @@ var shapes4194 = []string{
 	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.name AS n ORDER BY f.age DESC, n SKIP 1",
 	"MATCH (p:Person {name: 'n5'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n, $n AS m ORDER BY f.age % 4, n SKIP 2 LIMIT $i",
 	"MATCH (p:Person {name: 'n5'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n, $n AS m ORDER BY f.age LIMIT 3",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.name AS n, $n AS m ORDER BY f.age, n",
 	// Aggregates.
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN max($n) AS h, min(f.name) AS l",
+	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN f.age % 3 AS k, max($n) AS h ORDER BY k",
 	"MATCH (p:Person {id: $i}) RETURN count(p) AS c",
 	"MATCH (p:Person {id: $i})-[:KNOWS]-(f:Vip) RETURN count(*) AS c",
 	"MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN count(f) AS c, sum(f.age) AS s, avg(f.age) AS v, min(f.name) AS l, max(f.age + $i) AS h",
@@ -620,7 +623,10 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 	pool := memtrack.NewPool(64 << 20)
 	for _, q := range shapes4194 {
 		for _, streamed := range []bool{false, true} {
-			entry := entry4194(t, e, q)
+			entry, taken, err := e.parseAndAnalyseContext(t.Context(), q) // taken: the literals that left the text
+			if err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
 			// use runs q with a context, a name and a cell of its own, and returns the idle tree.
 			use := func() (tree *readTree, ctxs, texts weak.Pointer[[1 << 10]byte], cell weak.Pointer[entityCell]) {
 				inCtx, text := new([1 << 10]byte), new([1 << 10]byte)
@@ -628,6 +634,7 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 				p := params4194(7)
 				p["n"] = expr.StringValue(unsafe.String(&text[0], 2)) //nolint:gosec // G103: the string points into text, whose bytes do not change
 				p["unread"] = p["n"]
+				p = mergeAutoParams(p, taken)
 				life := &stmtLife{g: e.g}
 				life.own(e.g.BeginReadRevocable())
 				defer life.release()
@@ -658,6 +665,9 @@ func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 					}
 					if n := map[string]expr.Value{"i": expr.Null, "n": expr.Null}; needsConstant4194(&rp.tp) && rp.tp.refresh(n, rp.reg) {
 						t.Errorf("%s: a filter takes null for a constant", q)
+					}
+					if n := map[string]expr.Value{"n": expr.IntegerValue(7)}; rp.tp.op == startsWithOp && rp.tp.refresh(n, rp.reg) {
+						t.Errorf("%s: a filter takes a number for a prefix", q)
 					}
 					_ = rp.tp.refresh(p, rp.reg)
 				}
@@ -959,7 +969,9 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"set by Init":                   "ctx types noType inputRow active emitted cRow cScratchLen cScanDone ahead",
 			"set for each source node":      "intoOn intoDst srcVal srcID",
 			"given back by Close":           "tc snap intoSeeks intoSeeksRev",
-			"ids, written before a read":    "pull outBuf",
+			"set by Init, of the store":     "aheadSrc",
+			"dropped by Init and Close":     "far",
+			"ids, written before a read":    "pull outBuf cur",
 			"cells never written twice":     "box",
 			"PROFILE only":                  "slots rejected",
 			"nil, as no chunk is asked for": "cScratch",

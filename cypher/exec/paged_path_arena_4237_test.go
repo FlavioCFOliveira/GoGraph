@@ -3,10 +3,12 @@ package exec
 // paged_path_arena_4237_test.go — the pooled arrays of allShortestPaths (rmp #4237).
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
@@ -45,7 +47,21 @@ func TestAllShortestPathsReusesArrays_4237(t *testing.T) {
 	testfw.Begin(t)
 	n, edges := layered(6, 8)
 	tg := newTreeGraph(t, n, edges, []string{"R"})
-	input := []Row{pairRow(tg.ids[0], tg.ids[n-8]), pairRow(tg.ids[0], tg.ids[n-1])}
+	// The ids of the nodes do not follow the order in which they were made.
+	view, ok := tg.ps.(interface {
+		NodeIDOf(ctx context.Context, key string) (graph.NodeID, bool, error)
+	})
+	if !ok {
+		t.Fatalf("%T finds no node by its key", tg.ps)
+	}
+	id := func(i int) uint64 {
+		id, found, err := view.NodeIDOf(t.Context(), fmt.Sprintf("n%04d", i))
+		if err != nil || !found {
+			t.Fatalf("node %d: %v, %v", i, found, err)
+		}
+		return uint64(id)
+	}
+	input := []Row{pairRow(id(0), id(n-8)), pairRow(id(0), id(n-1))}
 	var first []expr.Value
 	var want string
 	for range 50 { // under the race detector a sync.Pool drops some of what it is given
