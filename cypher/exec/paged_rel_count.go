@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -65,7 +64,7 @@ func (op *PagedRelCount) Init(ctx context.Context) error {
 			continue // a type never created has no relationship; one named twice counts once
 		}
 		counted.add(tok)
-		n, exact, err := counts.Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
+		n, exact, err := counts.Relationships(ctx, tok)
 		if err != nil {
 			return fmt.Errorf("exec: paged relationship count: %w", err)
 		}

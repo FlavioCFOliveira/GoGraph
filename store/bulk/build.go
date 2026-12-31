@@ -502,12 +502,11 @@ func resolveOptions(opts *BuildOptions) (*buildConfig, error) {
 	if c.sample == 0 {
 		c.sample = DefaultStatsSampleNodes
 	}
-	// Three sorts may hold their buffers at once (adjacency, index streams,
-	// triple counts). Of the shared memory without the frame table, whose size is
+	// Two sorts hold their buffers at once (adjacency, index streams). Of the shared memory without the frame table, whose size is
 	// known, a quarter stays for the dictionaries, the count aggregation and the rest
 	// of the page-cache metadata.
 	frames := uint32(min(c.cache/pagefile.PageSize, math.MaxUint32))
-	chunk := (c.memory - c.cache - pagecache.FrameTableBytes(frames)) * 3 / 4 / 3
+	chunk := (c.memory - c.cache - pagecache.FrameTableBytes(frames)) * 3 / 4 / 2
 	if chunk < minFanIn*readerBufBytes {
 		return nil, fmt.Errorf("%w: %d bytes outside the page cache leave sort buffers of %d bytes", ErrBuildBudget, c.memory-c.cache, chunk)
 	}

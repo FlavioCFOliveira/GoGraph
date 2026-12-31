@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeeditseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
@@ -91,9 +90,7 @@ func (t *Tx[N, W]) editNode(ctx context.Context, id uint64, e *nodeeditseam.Edit
 			}
 			return !had
 		})
-		if err := t.relabelCounts(ctx, id); err != nil {
-			return err
-		}
+		t.deltas.AddRelabel(oldL, t.scratch.newLbl)
 	}
 	// A value that is new under a label the node had, then every value under a new label: each
 	// index entry once.
@@ -111,56 +108,4 @@ func (t *Tx[N, W]) editNode(ctx context.Context, id uint64, e *nodeeditseam.Edit
 		}
 	}
 	return nil
-}
-
-// addRelabelledEnd adds delta to the D and T counters of one relationship of type rt that
-// name a label of changed: labels that a node, one end of it, gained or lost. other are the
-// labels of the other end, and out reports that the node is the source. A relationship from the
-// node to itself is for [Tx.addRelabelledLoop].
-func (t *Tx[N, W]) addRelabelledEnd(changed, other []uint32, rt uint32, out bool, delta int64) {
-	dir := count.DirIn
-	if out {
-		dir = count.DirOut
-	}
-	for _, typ := range [2]uint32{rt, count.AnyType} {
-		for _, a := range changed {
-			t.deltas.Add(count.DegreeSumKey(a, typ, dir), delta)
-			for _, b := range other {
-				if out {
-					t.deltas.Add(count.TripleKey(a, typ, b), delta)
-				} else {
-					t.deltas.Add(count.TripleKey(b, typ, a), delta)
-				}
-			}
-		}
-	}
-}
-
-// addRelabelledLoop is addRelabelledEnd for a relationship from the node to itself, whose two
-// ends change together. labels are all labels of the node on the side of the change that delta
-// counts, and changed those the other side does not have, both ascending.
-func (t *Tx[N, W]) addRelabelledLoop(changed, labels []uint32, rt uint32, delta int64) {
-	for _, typ := range [2]uint32{rt, count.AnyType} {
-		for _, a := range changed {
-			t.deltas.Add(count.DegreeSumKey(a, typ, count.DirOut), delta)
-			t.deltas.Add(count.DegreeSumKey(a, typ, count.DirIn), delta)
-			for _, b := range labels {
-				t.deltas.Add(count.TripleKey(a, typ, b), delta)
-				if _, both := slices.BinarySearch(changed, b); !both { // else b has its own turn
-					t.deltas.Add(count.TripleKey(b, typ, a), delta)
-				}
-			}
-		}
-	}
-}
-
-// labelsOnlyIn returns the labels of a that b does not hold; both are ascending.
-func labelsOnlyIn(a, b []uint32) []uint32 {
-	var out []uint32
-	for _, l := range a {
-		if _, found := slices.BinarySearch(b, l); !found {
-			out = append(out, l)
-		}
-	}
-	return out
 }

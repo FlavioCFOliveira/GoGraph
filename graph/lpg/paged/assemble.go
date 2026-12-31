@@ -148,9 +148,6 @@ type Components struct {
 
 	// commitHooks is Options.CommitHooks (test seam, D591).
 	commitHooks *commithold.Hooks
-	// countRead, when set, is called for each node that a transaction reads for its count
-	// deltas or their check (countreads.go). Test seam, set before the first transaction.
-	countRead func(id uint64)
 	// admit is the write-admission gate of the graph built over these
 	// components (admission.go, task 3522).
 	admit *admission

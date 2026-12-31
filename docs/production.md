@@ -355,7 +355,7 @@ the [CHANGELOG](../CHANGELOG.md). Identifiers from `id()` change.
 | Changes of one transaction | bounded by its undo records and by the counters it changes; do a large delete in parts | [operations-larger-than-ram.md](operations-larger-than-ram.md#per-transaction-limits) |
 | Text of a statement | 1 MiB; 20,000 steps; 2,000 levels of an expression | [cypher.md](cypher.md#statement-size) |
 | Result of a statement | 10,000,000 rows, 1 GiB | [cypher.md](cypher.md#resource-budgets) |
-| Labels of one node | 65,535; more than 32 cost the planner its exact counts | [cypher.md](cypher.md#nodes-with-more-than-32-labels) |
+| Labels of one node | 65,535 | [cypher.md](cypher.md) |
 | Label, type, property name | 65,535 bytes | [bolt.md](bolt.md#common-error-codes) |
 | Constraints and indexes | one label and one property; no relationship constraints; 4,080 indexes and UNIQUE constraints together | [cypher.md](cypher.md) |
 | Names in a schema statement | shorter than the names of data | [cypher.md](cypher.md#create-index) |

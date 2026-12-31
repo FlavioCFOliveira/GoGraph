@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/storeerr"
@@ -46,8 +45,6 @@ type scratch struct {
 	rels   []uint64
 	weight []byte
 	key    []byte // a user key, encoded ([Tx.cachedNode])
-	srcLbl []uint32
-	dstLbl []uint32
 }
 
 // init pre-sizes the scratch for the common record.
@@ -70,8 +67,8 @@ func (s *scratch) trim() {
 	if cap(s.rels)*8 > maxRetainedScratch {
 		s.rels = nil
 	}
-	if cap(s.oldLbl)*4 > maxRetainedScratch || cap(s.srcLbl)*4 > maxRetainedScratch || cap(s.dstLbl)*4 > maxRetainedScratch {
-		s.oldLbl, s.newLbl, s.otherLbl, s.srcLbl, s.dstLbl = nil, nil, nil, nil, nil
+	if cap(s.oldLbl)*4 > maxRetainedScratch {
+		s.oldLbl, s.newLbl, s.otherLbl = nil, nil, nil
 	}
 	if cap(s.props) > 1024 {
 		s.props = nil
@@ -235,7 +232,7 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	if e.op != opDelete && !labelsGo { // those violate nothing
 		t.written.nodes.add(id)
 	}
-	return true, t.ownLabelWrite(id, sc.oldLbl, sc.newLbl)
+	return true, nil
 }
 
 // sameNodeVersion reports whether the slot cur holds the record version read
@@ -843,9 +840,7 @@ func (t *Tx[N, W]) AddLabel(ctx context.Context, id uint64, label string) (_ boo
 	if err != nil || !changed {
 		return false, err
 	}
-	if err := t.relabelCounts(ctx, id); err != nil {
-		return true, err
-	}
+	t.relabelCounts()
 	if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, tok, id); err != nil {
 		return true, err
 	}
@@ -872,9 +867,7 @@ func (t *Tx[N, W]) AddLabels(ctx context.Context, id uint64, labels []string) (_
 		_, had := slices.BinarySearch(t.scratch.oldLbl, l)
 		return had
 	})
-	if err := t.relabelCounts(ctx, id); err != nil {
-		return len(added), err
-	}
+	t.relabelCounts()
 	for _, l := range added {
 		if err := t.g.c.Indexes.Labels().Add(ctx, &t.iw, l, id); err != nil {
 			return len(added), err
@@ -901,7 +894,8 @@ func (t *Tx[N, W]) RemoveLabel(ctx context.Context, id uint64, label string) (_ 
 	if err != nil || !changed {
 		return false, err
 	}
-	return true, t.relabelCounts(ctx, id)
+	t.relabelCounts()
+	return true, nil
 }
 
 // RemoveLabels removes labels from node id as one record version and returns the number of
@@ -936,7 +930,8 @@ func (t *Tx[N, W]) RemoveLabels(ctx context.Context, id uint64, labels []string)
 			n++
 		}
 	}
-	return n, t.relabelCounts(ctx, id)
+	t.relabelCounts()
+	return n, nil
 }
 
 // SetNodeProperty sets property key of node id to v. The installed schema
@@ -1135,59 +1130,9 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 	return out, err == nil, err
 }
 
-// relabelCounts moves the counters of node id from its old label set to its new
-// one (t.scratch.oldLbl → newLbl): the node's own, and the D and T counters of
-// each of its relationships (§12.7). A relationship changes the counters that name a label
-// the node lost or gained and no others: those of the labels it keeps, and those that name
-// only the other end, are the same before and after. It reads the node's relationships
-// at the transaction's snapshot: O(degree). A node that was and stays wide has no part in
-// D and T, so its relationships are not read.
-func (t *Tx[N, W]) relabelCounts(ctx context.Context, id uint64) error {
-	oldL := append([]uint32(nil), t.scratch.oldLbl...)
-	newL := append([]uint32(nil), t.scratch.newLbl...)
-	t.deltas.AddRelabel(oldL, newL)
-	// A wide node counts as one without labels, so one that becomes wide loses them all here.
-	from, to := count.Narrow(oldL), count.Narrow(newL)
-	lost, gained := labelsOnlyIn(from, to), labelsOnlyIn(to, from)
-	if len(from)+len(to) == 0 {
-		return nil
-	}
-	cur := t.g.c.Kernel.RelTraversalCursor()
-	defer cur.Close()
-	cur.Init(ctx, t.Snapshot(), id, record.Both, nil)
-	var other []uint32
-	for cur.Next() {
-		src, dst, rt := cur.Source(), cur.Target(), cur.Type()
-		if src == dst {
-			t.addRelabelledLoop(lost, from, rt, -1)
-			t.addRelabelledLoop(gained, to, rt, 1)
-		} else {
-			var ok bool
-			var err error
-			nb := dst
-			if dst == id {
-				nb = src
-			}
-			if other, ok, err = t.countLabelsOf(ctx, nb, other[:0]); err != nil {
-				return err
-			} else if !ok {
-				return fmt.Errorf("%w: endpoint %d of relationship %d", ErrNodeNotFound, nb, cur.RelID())
-			}
-			t.addRelabelledEnd(lost, count.Narrow(other), rt, src == id, -1)
-			t.addRelabelledEnd(gained, count.Narrow(other), rt, src == id, 1)
-		}
-		if err := t.deltasErr(); err != nil {
-			return err
-		}
-	}
-	if err := cur.Err(); err != nil {
-		return err
-	}
-	// The relationships just read are the node's adjacency at the snapshot;
-	// a dense insert or delete does not claim the node header, so rule on the
-	// dense entries now that the relabel is written (D593): one written by a
-	// transaction in flight, or committed after the snapshot, refuses this
-	// transaction. An insert that runs after this check reads the node's
-	// labels and is refused at its own commit (validateCountReads).
-	return t.claims.CheckDenseDelete(ctx, id)
+// relabelCounts moves the counters of a node from its old label set to its new one, which
+// writeNode left in t.scratch.oldLbl and newLbl (§12.7). No counter depends on the labels of
+// both a node and its relationships, so it reads nothing.
+func (t *Tx[N, W]) relabelCounts() {
+	t.deltas.AddRelabel(t.scratch.oldLbl, t.scratch.newLbl)
 }

@@ -197,7 +197,7 @@ func TestCountsExactOrNothing(t *testing.T) {
 func TestCountsReplay(t *testing.T) {
 	ctx := context.Background()
 	r := newRig(t)
-	a, b := count.NodesByLabelKey(1), count.TripleKey(1, 2, 3)
+	a, b := count.NodesByLabelKey(1), count.EdgesKey(2)
 	r.apply(t, 0, 10, a, 5)
 	r.apply(t, 0, 10, b, 1)
 	r.apply(t, 0, 20, a, 2)

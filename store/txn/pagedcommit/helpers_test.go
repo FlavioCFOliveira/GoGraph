@@ -292,7 +292,7 @@ func checkCounts(t *testing.T, g *pGraph, st *state) {
 	}
 	n, ok, err := cc.Nodes(ctx, count.AnyLabel)
 	check("nodes", n, ok, err, st.nodes)
-	r, ok, err := cc.Relationships(ctx, count.AnyLabel, count.AnyType, count.AnyLabel)
+	r, ok, err := cc.Relationships(ctx, count.AnyType)
 	check("relationships", r, ok, err, st.rels)
 	for _, l := range slices.Sorted(maps.Keys(st.byLabel)) {
 		tok, found, err := g.Tokens().Lookup(ctx, record.TokenLabel, l)
@@ -307,7 +307,7 @@ func checkCounts(t *testing.T, g *pGraph, st *state) {
 		if err != nil || !found {
 			t.Fatalf("type token %q: %v (found %v)", ty, err, found)
 		}
-		n, ok, err := cc.Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
+		n, ok, err := cc.Relationships(ctx, tok)
 		check("type "+ty, n, ok, err, st.byType[ty])
 	}
 }

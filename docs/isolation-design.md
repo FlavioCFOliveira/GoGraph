@@ -42,9 +42,8 @@ All kinds share these properties, proved below:
   not have read (§7).
 - **Durable before visible.** No reader sees a commit whose COMMIT record is
   not durable (§11).
-- **Write skew is not prevented.** Read sets are not tracked, except the
-  label reads of count deltas (§7.4) and UNIQUE checks, which read the
-  present state (§10).
+- **Write skew is not prevented.** Read sets are not tracked, except by
+  UNIQUE checks, which read the present state (§10).
 
 ## 3. The commit-status table
 
@@ -95,7 +94,7 @@ registers; it is not stored in versions.
 
 1. `CommitStatus.MarkCommitting` sets the committing bit; the state stays
    ACTIVE.
-2. `Tx.validateCountReads`, `count.Store.Prepare`,
+2. `count.Counts.Prepare`,
    `CommitStatus.AwaitCommitSlot` (advisory back-pressure).
 3. `Clock.AllocateFor(t.info, false)` allocates commit ts `c` and registers
    the stream's `CommitInfo` as its owner. `ready` is false, so no helper ever
@@ -293,13 +292,22 @@ the transaction is refused with that same conflict (`Claimant.Check`,
 `Tx.checkUsable`), and `Tx.CommitTS` rolls a doomed transaction back. The
 error is `*mvcc.Conflict` wrapping `mvcc.ErrSerializationConflict`.
 
-### 7.4 Count-read re-check
+### 7.4 Counters add no conflict
 
-Relationship counters derived from labels a transaction reads but does not
-write are a read dependency. `Tx.validateCountReads`
-(`graph/lpg/paged/countreads.go`, decision D593) re-checks at commit that
-every recorded node still carries the labels the delta was computed from;
-otherwise the commit is refused with a serialization conflict.
+A transaction changes the counters of the store (storage format §12.7) by deltas, which
+commute. Each delta follows from the record that the transaction writes: the labels of a
+node before and after, and the type of a relationship. No delta follows from a record that
+the transaction only read, so no commit is refused because of a counter (rmp #4247). In
+particular these pairs of transactions both commit:
+
+- one changes the labels of one end of a relationship, the other those of the other end;
+- one changes the labels of a node, the other creates or deletes a relationship whose entry
+  at that node is dense, because a dense entry does not claim the node (§7.2).
+
+A new relationship and a delete of one of its ends never both commit. That follows from
+the claims: an inline entry claims the node; after a dense entry is written the writer reads the
+node again (`DenseStore.recheckNode`), and after the delete stamp is written the delete rules on
+the dense entries (`Claims.CheckDenseDelete`), so one of the two sees the other.
 
 ### 7.5 Waiting, retry and fairness
 

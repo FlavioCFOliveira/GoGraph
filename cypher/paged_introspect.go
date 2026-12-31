@@ -14,8 +14,8 @@ package cypher
 //   - a property key is in use when a visible node or relationship carries
 //     it: one scan of nodes then relationships, stopped as soon as every
 //     property-key token has been seen;
-//   - a triple (start label, type, end label) is in use when its counter is
-//     positive; where a counter declines, one scan of the relationships finds them.
+//   - a triple (start label, type, end label) is in use when a visible
+//     relationship of the type has the labels at its ends: one scan of the relationships.
 //
 // Names come in token-id order. The snapshot is revocable and validated at
 // the end, so a long property-key scan never holds undo beyond the retention
@@ -27,7 +27,6 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
@@ -101,7 +100,7 @@ func (p pagedIntrospect) relationshipTypes(ctx context.Context) ([]string, error
 
 func (p pagedIntrospect) relationshipTypesAt(ctx context.Context, s mvcc.Snapshot) ([]record.Token, error) {
 	return p.inUse(ctx, s, record.TokenRelType, func(cc kernel.CountCursor, id uint32) (int64, bool, error) {
-		return cc.Relationships(ctx, count.AnyLabel, id, count.AnyLabel)
+		return cc.Relationships(ctx, id)
 	}, func(c *kernel.LabelScanCursor, id uint32) { c.InitRelType(ctx, s, id, 0, 0) })
 }
 
@@ -125,12 +124,7 @@ func (p pagedIntrospect) schemaGraph(ctx context.Context) (labels []string, rels
 		if err != nil {
 			return nil, err
 		}
-		cc := p.pg.Kernel().Counts(s, nil)
-		triples, exact, err := countedTriples(ctx, cc, labelToks, typeToks)
-		if err == nil && !exact {
-			triples, err = p.scannedTriples(ctx, s, labelToks, typeToks)
-		}
-		rels = triples
+		rels, err = p.triplesAt(ctx, s, labelToks, typeToks)
 		return tokenNames(labelToks), err
 	})
 	if err != nil {
@@ -139,86 +133,67 @@ func (p pagedIntrospect) schemaGraph(ctx context.Context) (labels []string, rels
 	return labels, rels, nil
 }
 
-// countedTriples reads the triples from the counters of cc. The label at each end is
-// asked for first, so a pair is looked up only when both occur with the type. exact is
-// false when a counter declines.
-func countedTriples(ctx context.Context, cc kernel.CountCursor, labels, types []record.Token) (out [][3]string, exact bool, err error) {
-	for _, t := range types {
-		var starts, ends []record.Token
-		for _, l := range labels {
-			n, okOut, err := cc.Relationships(ctx, l.ID, t.ID, count.AnyLabel)
-			if err != nil {
-				return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-			}
-			if n > 0 {
-				starts = append(starts, l)
-			}
-			n, okIn, err := cc.Relationships(ctx, count.AnyLabel, t.ID, l.ID)
-			if err != nil {
-				return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-			}
-			if n > 0 {
-				ends = append(ends, l)
-			}
-			if !okOut || !okIn {
-				return nil, false, nil
-			}
-		}
-		for _, a := range starts {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
-			}
-			for _, b := range ends {
-				n, ok, err := cc.Relationships(ctx, a.ID, t.ID, b.ID)
-				if err != nil {
-					return nil, false, fmt.Errorf("cypher: count relationships of %q: %w", t.Name, err)
-				}
-				if !ok {
-					return nil, false, nil
-				}
-				if n > 0 {
-					out = append(out, [3]string{a.Name, t.Name, b.Name})
-				}
-			}
-		}
-	}
-	return out, true, nil
-}
+// tripleBytes approximates what one entry of a set of triples holds.
+const tripleBytes = 32
 
-// scannedTriples reads the triples from every relationship visible at s and the labels
-// of its nodes.
-func (p pagedIntrospect) scannedTriples(ctx context.Context, s mvcc.Snapshot, labels, types []record.Token) ([][3]string, error) {
-	k := p.pg.Kernel()
-	nc := k.NodeCursor()
-	defer nc.Close()
-	labelsOf := func(id uint64, dst []uint32) ([]uint32, error) {
-		if ok, err := nc.Single(ctx, s, id); err != nil || !ok {
-			return dst[:0], err
-		}
-		return nc.Labels(dst[:0])
+// triplesAt reads the triples from every relationship visible at s and the labels of its
+// nodes, in one scan: only the relationships that are there tell which triples are in use, and
+// each must be looked at to know that no other is (rmp #4247). The labels of a relationship
+// are paired once for each type and two label sets, and the memory is charged to the
+// statement, so it is bounded by its limit and by the triples that the answer holds.
+func (p pagedIntrospect) triplesAt(ctx context.Context, s mvcc.Snapshot, labels, types []record.Token) ([][3]string, error) {
+	if len(labels) == 0 || len(types) == 0 {
+		return nil, nil
 	}
-	seen := map[[3]uint32]bool{} // type, start label, end label
+	k := p.pg.Kernel()
+	sets := newLabelSets(ctx, k, s)
+	defer sets.close()
+	paired := map[[3]uint32]struct{}{} // type, set of the start, set of the end
+	seen := map[[3]uint32]struct{}{}   // type, start label, end label
+	pair := func(t, src, dst uint32) error {
+		if err := sets.mem.Grow(tripleBytes); err != nil {
+			return err
+		}
+		paired[[3]uint32{t, src, dst}] = struct{}{}
+		for _, a := range sets.sets[src] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for _, b := range sets.sets[dst] {
+				x := [3]uint32{t, a, b}
+				if _, ok := seen[x]; ok {
+					continue
+				}
+				if err := sets.mem.Grow(tripleBytes); err != nil {
+					return err
+				}
+				seen[x] = struct{}{}
+			}
+		}
+		return nil
+	}
 	rc := k.RelCursor()
 	defer rc.Close()
 	rc.Scan(ctx, s, 0, 0)
-	var src, dst []uint32
 	for i := 0; rc.Next(); i++ {
 		if i%introspectCheckEvery == introspectCheckEvery-1 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		var err error
-		if src, err = labelsOf(rc.Source(), src); err != nil {
-			return nil, fmt.Errorf("cypher: labels of node %d: %w", rc.Source(), err)
+		src, err := sets.of(ctx, rc.Source())
+		if err != nil {
+			return nil, err
 		}
-		if dst, err = labelsOf(rc.Target(), dst); err != nil {
-			return nil, fmt.Errorf("cypher: labels of node %d: %w", rc.Target(), err)
+		dst, err := sets.of(ctx, rc.Target())
+		if err != nil {
+			return nil, err
 		}
-		for _, a := range src {
-			for _, b := range dst {
-				seen[[3]uint32{rc.Type(), a, b}] = true
-			}
+		if _, ok := paired[[3]uint32{rc.Type(), src, dst}]; ok {
+			continue
+		}
+		if err := pair(rc.Type(), src, dst); err != nil {
+			return nil, err
 		}
 	}
 	if err := rc.Err(); err != nil {

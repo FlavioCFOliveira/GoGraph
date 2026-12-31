@@ -22,7 +22,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index"
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	sindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -172,7 +171,7 @@ func pagedRelRangeSelective(ctx context.Context, ps exec.PagedSource, relType, p
 	if !ok {
 		return false
 	}
-	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, tok, count.AnyLabel)
+	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, tok)
 	if err != nil {
 		planReadFailed(ps, err)
 		return false

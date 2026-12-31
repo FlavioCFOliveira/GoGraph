@@ -10,7 +10,7 @@ import (
 
 // txLinearMax is the number of distinct counters a TxDeltas keeps in its slice
 // alone; beyond it an index map is built. Most transactions touch a handful of
-// counters (one node count, one label count, a few E/D/T cells), for which a
+// counters (one node count, one label count, a few E cells), for which a
 // linear scan of 32-byte entries beats hashing.
 const txLinearMax = 16
 
@@ -35,7 +35,7 @@ const advice = "split the work into transactions that change less, for example d
 
 // ErrTooManyDeltas reports a transaction that changes more than [MaxTxDeltas]
 // distinct counters.
-var ErrTooManyDeltas = fmt.Errorf("count: a transaction changes more than %d distinct counters (one for each label, relationship type and combination of them that it adds to or removes from the graph): %s", MaxTxDeltas, advice)
+var ErrTooManyDeltas = fmt.Errorf("count: a transaction changes more than %d distinct counters (one for each label and relationship type that it adds to or removes from the graph, and for each type at a node with many relationships): %s", MaxTxDeltas, advice)
 
 type txEntry struct {
 	key   Key
@@ -69,8 +69,6 @@ type TxDeltas struct {
 	// reserved is the memory reservation [Counts.Prepare] took for this
 	// transaction's publication.
 	reserved int64
-	// wide reports that a WIDE counter was touched.
-	wide bool
 }
 
 // BindStatement charges the growth of t to st as well, the statement that runs in
@@ -108,9 +106,6 @@ func (t *TxDeltas) find(k Key) int {
 func (t *TxDeltas) Add(k Key, delta int64) {
 	if delta == 0 || t.refused != nil {
 		return
-	}
-	if k.Kind() == CounterWide {
-		t.wide = true
 	}
 	if i := t.find(k); i >= 0 {
 		t.entries[i].delta += delta

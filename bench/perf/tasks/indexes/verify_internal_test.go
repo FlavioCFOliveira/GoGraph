@@ -53,7 +53,7 @@ func TestSeeksMatchTheNaiveAnswers(t *testing.T) {
 		if q.nodes {
 			n, exact, err = cc.Nodes(ctx, q.label)
 		} else {
-			n, exact, err = cc.Relationships(ctx, q.start, s.rLink, q.end)
+			n, exact, err = cc.Relationships(ctx, s.rLink)
 		}
 		if err != nil || !exact || n != q.expected {
 			t.Fatalf("count %+v = %d (exact %v, %v), naive %d", q, n, exact, err, q.expected)

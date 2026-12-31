@@ -170,7 +170,7 @@ func TestBoundEnd_RowsOfWrittenOrder(t *testing.T) {
 			stmts = append(stmts, fmt.Sprintf(`MATCH %s, %s CREATE (a)-[:%s {i: %d}]->(b)`, from, to, []string{"R", "R", "S"}[rnd.IntN(3)], i))
 		}
 		g := buildAnchorGraph(t, stmts...)
-		on := NewEngine(g)
+		on := swapEngine(t, g)
 		off := NewEngineWithOptions(g, EngineOptions{DisableAnchorSwap: true})
 		id := sortedRows(t, off, `MATCH (v:V {i: 3}) RETURN id(v)`)[0]
 		for i, s := range statements {
@@ -202,7 +202,7 @@ func TestBoundEnd_RowsOfWrittenOrder(t *testing.T) {
 // written plan reads keeps the written plan.
 func TestBoundEnd_Accesses(t *testing.T) {
 	testfw.Begin(t)
-	e := NewEngine(buildAnchorGraph(t,
+	e := swapEngine(t, buildAnchorGraph(t,
 		`CREATE INDEX FOR (v:V) ON (v.k)`,
 		`CREATE (v:V {k: 1}) WITH v UNWIND range(1, 3) AS i CREATE (:C {i: i})-[:R]->(v)`,
 		`UNWIND range(1, 500) AS i CREATE (:C {i: -i})-[:R]->(:V {k: -i})`,

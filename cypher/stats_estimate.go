@@ -4,7 +4,7 @@ package cypher
 // / #2098, design docs/statistics-design.md). It turns the best-effort NDV / MCV
 // / equi-depth-histogram statistics maintained in graph/index/stats into
 // estimate-provenance values (estimate.go), exactly as count_estimate.go does for
-// the exact E/D/T counts.
+// the relationships by label.
 //
 // It is the layer that owns the openCypher value semantics the pure stats package
 // deliberately does not: the orderability comparator (expr.Compare, whose

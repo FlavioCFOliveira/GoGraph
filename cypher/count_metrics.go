@@ -18,15 +18,13 @@ import (
 
 const (
 
-	// countMetricLookup counts each estExact-provider consultation of the store
-	// (a counter): every rel/degree/triple cardinality estimate that reaches a
-	// present store increments it once.
+	// countMetricLookup counts the relationship estimates requested by label and type
+	// ([pagedRelCountEstimate]).
 	countMetricLookup = "cypher.countstore.lookup"
 
-	// countMetricLookupVeto counts the subset of provider lookups that a dirty
-	// X-scoped family forces to estFallback (a counter) — the trustworthiness
-	// veto that keeps the planner on its default plan rather than acting on a
-	// non-exact degree/triple statistic.
+	// countMetricLookupVeto counts the subset that fell back (estFallback), which keeps the
+	// planner on its default plan: no fresh statistic, a counter that declined, or a read
+	// that failed.
 	countMetricLookupVeto = "cypher.countstore.lookup.veto"
 )
 

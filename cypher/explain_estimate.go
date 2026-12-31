@@ -27,8 +27,8 @@ package cypher
 // [Engine.liveEstimateView], a fresh read snapshot, because EXPLAIN is a
 // diagnostic that executes nothing — there is no query the numbers must be
 // consistent WITH (see the comment in [Engine.Explain]).
-// Each provider read is individually lock-free and tear-free (the count store's
-// atomics, the statistics Collector's atomic-pointer snapshot, the label index
+// Each provider read is individually lock-free and tear-free (the relationship
+// statistics' atomic pointer, the statistics Collector's atomic-pointer snapshot, the label index
 // cardinality, and the count store's node counter). The Run path consults the same
 // providers through its statement's read view ([Engine.buildReadPhysicalNotes]).
 
@@ -278,12 +278,13 @@ func mirrorStatsOp(op stats.Op) stats.Op {
 	}
 }
 
-// expandEstimate returns the estimate for an Expand: the exact
-// count-store degree D(label, relType, dir) — the expected total number of rows
+// expandEstimate returns the estimate for an Expand: the
+// degree D(label, relType, dir) — the expected total number of rows
 // the expansion emits when driven by every node of the source label — when the
 // expand has exactly one relationship type, a directed traversal (outgoing or
-// incoming), and a resolvable source label. A dirty D cell yields estFallback
-// (omitted), and any unresolvable shape (multi-type, undirected, unknown source
+// incoming), and a resolvable source label. It comes from the statistics of the last
+// refresh (estStats), or is an exact zero; without either it is estFallback
+// (omitted). Any unresolvable shape (multi-type, undirected, unknown source
 // label) yields no annotation.
 func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, annot string, ok bool) {
 	if labelSrc == nil || len(exp.RelTypes) != 1 {
@@ -303,7 +304,7 @@ func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, a
 	if !okLabel {
 		return estimate{}, "", false
 	}
-	e := degreeCardinalityEstimate(labelSrc, label, exp.RelTypes[0], dir)
+	e := degreeCardinalityEstimate(labelSrc, label, exp.RelTypes[0], dir).estimate
 	return e, estimateAnnotation(e), true
 }
 

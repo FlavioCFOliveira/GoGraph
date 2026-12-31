@@ -141,7 +141,7 @@ func TestAnchorSwap_Differential_AnonymousHeadRandomGraphs(t *testing.T) {
 	fired := 0
 	for seed := range uint64(5) {
 		g := buildAnchorGraph(t, randomHubGraph(t, seed+1)...)
-		on := NewEngine(g)
+		on := swapEngine(t, g)
 		off := NewEngineWithOptions(g, EngineOptions{DisableAnchorSwap: true})
 		for _, q := range queries {
 			t.Run(fmt.Sprintf("seed%d/%s", seed, q), func(t *testing.T) {

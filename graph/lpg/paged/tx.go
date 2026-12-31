@@ -101,10 +101,7 @@ type txWork[N comparable, W any] struct {
 	// ([Tx.CountDeltas]) and may still hold them when the transaction has ended.
 	deltas     *count.TxDeltas
 	deltasLent atomic.Bool
-	// creads is the read set of the count deltas, re-checked at commit
-	// (countreads.go, D593).
-	creads   countReads
-	prepared bool
+	prepared   bool
 	// writeErr is the first write failure that left a part of its change in
 	// the transaction; settled is utx.Writes() at the end of the last write
 	// that left none ([Tx.endWrite]).
@@ -164,7 +161,6 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
 	t.g.c.Counts.Bind(t.deltas)
-	t.creads.reset()
 	t.schema = t.schema[:0]
 	t.createdIDs = t.createdIDs[:0]
 	t.written.reset(t.g.c.Constraints.Generation())
@@ -822,11 +818,6 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 	if err := t.checkConstraints(ctx); err != nil {
 		// The check reads the store, so it can also meet a failure that stops it.
 		return 0, t.g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
-	}
-	// The labels and adjacency the count deltas were computed from must
-	// still hold (D593): refused with a serialization conflict otherwise.
-	if err := t.validateCountReads(ctx); err != nil {
-		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	g := t.g
 	txid := t.txid.Load()

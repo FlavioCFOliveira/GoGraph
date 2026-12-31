@@ -559,7 +559,10 @@ deprecated before.
 - `cypher/ir.NamedPath.Reversed`: the plan below walks the path from its last node (rmp #3897).
 - `CALL db.schema.visualization()` returns the schema of the data: one row with a virtual node for each label and a
   virtual relationship for each combination of start label, type and end label that exists. It returned no row.
-  `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271).
+  `cypher/procs.BuiltinSources.SchemaGraph` supplies it (rmp #3271). A call reads every relationship once (rmp #4247).
+- The planner turns a relationship pattern round, to walk it from its cheaper end, by statistics of the relationships
+  that `Engine.RefreshStatistics` and `db.stats.refresh()` collect. They are in memory: an engine that has not refreshed
+  them walks a pattern as it is written (rmp #4247).
 - `store.ErrNoWriteSlot` (`graph/lpg/paged.ErrNoWriteSlot`), `paged.DefaultAdmissionWait` (5 s) and the metric
   `paged.admission.refused`: a write is refused when open transactions hold every write slot of the store and none has
   ended for 5 s; over Bolt it is `Neo.TransientError.Transaction.MaximumTransactionLimitReached`. While write

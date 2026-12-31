@@ -1,16 +1,12 @@
 package cypher
 
-// paged_estimate.go — the relationship count estimates on the paged engine
-// (D575).
+// paged_estimate.go — the planner's estimate of D(label, type, direction), the relationships
+// of a type at the nodes with a label.
 //
-// The count-estimate providers (count_estimate.go) read the in-memory engine's
-// relationship count store, keyed by the in-memory label registry. A
-// store-backed engine maintains neither: its relationship counters E, D and T
-// live in the paged store's durable count store, keyed by the store's label and
-// relationship-type tokens, and are read at a snapshot through the kernel's
-// count cursor. Read through the in-memory store, every relationship estimate
-// on a paged graph was a fabricated exact zero. The providers therefore read the
-// paged counters whenever their resolver reads a paged view.
+// The store has exact counters of the relationships of a type and of the nodes with a label,
+// and none of the two together (docs/storage-format-v1.md §12.7). So the answer is exact only
+// where one of the two counters is zero. Otherwise it comes from the statistics of the engine's
+// last refresh (rel_stats.go), and an engine without them has no estimate.
 
 import (
 	"context"
@@ -38,47 +34,79 @@ func pagedSeamOf(src any) exec.PagedSource {
 	return nil
 }
 
-// pagedRelCountEstimate returns the paged relationship counter
-// (:start)-[:relType]->(:end) at ps's snapshot: E(relType) with both labels
-// empty, the degree sum of the one named endpoint, or T(start, relType, end). A
-// label or type the store never tokenised has no relationship, so the count is
-// an exact zero. A counter that declines (D24) yields estFallback, which keeps
-// the planner on its default plan. So does a read failure, which ends the
-// statement ([planReadFailed]).
-func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, start, relType, end string) estimate {
+// relStatisticsSource is the optional capability of an estimate source that belongs to an
+// engine: the relationship statistics of its last refresh, or nil.
+type relStatisticsSource interface {
+	relStatistics() *relStatistics
+}
+
+// relStatistics implements [relStatisticsSource].
+func (s *lpgLabelResolver) relStatistics() *relStatistics {
+	if s.eng == nil {
+		return nil
+	}
+	return s.eng.relStats.Load()
+}
+
+// relEstimate is an estimate of a number of relationships and its error, which is 0 for one
+// that is exact.
+type relEstimate struct {
+	estimate
+	absErr float64
+}
+
+// low and high are the ends of the interval that holds the number. A decision for another
+// plan than the written one takes the end that speaks against it.
+func (e relEstimate) low() float64  { return max(e.rows-e.absErr, 0) }
+func (e relEstimate) high() float64 { return e.rows + e.absErr }
+
+// pagedRelCountEstimate estimates the relationships of type relType that leave (count.Out) or
+// reach (count.In) the nodes with label, at ps's snapshot. It is an exact zero when the
+// store has no such node or relationship, or never tokenised a name. Otherwise it is estStats
+// from st, and estFallback, which keeps the planner on its default plan, when st is nil or
+// does not know, and when a counter declines (D24). So it is after a read failure, which ends
+// the statement ([planReadFailed]).
+func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, st *relStatistics, label, relType string, dir count.Direction) relEstimate {
 	cmetrics.IncCounter(countMetricLookup, 1) // observability (#2087)
-	ts := ps.PagedTokens()
-	resolve := func(kind record.TokenKind, name string) (tok uint32, exists bool, err error) {
-		if name == "" {
-			return count.AnyLabel, true, nil
+	none := relEstimate{estimate: estimate{source: estExact}}
+	fallback := relEstimate{estimate: estimate{source: estFallback}}
+	failed := func(err error) relEstimate {
+		planReadFailed(ps, err)
+		return fallback
+	}
+	k := relEndKey{dir: dir}
+	var ok bool
+	var err error
+	if k.label, ok, err = ps.PagedTokens().Lookup(ctx, record.TokenLabel, label); err != nil {
+		return failed(err)
+	} else if !ok {
+		return none
+	}
+	if k.relType, ok, err = ps.PagedTokens().Lookup(ctx, record.TokenRelType, relType); err != nil {
+		return failed(err)
+	} else if !ok {
+		return none
+	}
+	cc := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas())
+	rels, exactRels, err := cc.Relationships(ctx, k.relType)
+	if err != nil {
+		return failed(err)
+	}
+	if exactRels && rels == 0 {
+		return none
+	}
+	nodes, exactNodes, err := cc.Nodes(ctx, k.label)
+	if err != nil {
+		return failed(err)
+	}
+	if exactNodes && nodes == 0 {
+		return none
+	}
+	if st != nil && exactRels && exactNodes {
+		if rows, absErr, ok := st.ends(k, nodes, rels); ok {
+			return relEstimate{estimate: estimate{rows: rows, source: estStats}, absErr: absErr}
 		}
-		return ts.Lookup(ctx, kind, name)
 	}
-	s, okS, err := resolve(record.TokenLabel, start)
-	if err != nil {
-		planReadFailed(ps, err)
-		return estimate{source: estFallback}
-	}
-	e, okE, err := resolve(record.TokenLabel, end)
-	if err != nil {
-		planReadFailed(ps, err)
-		return estimate{source: estFallback}
-	}
-	t, okT, err := ts.Lookup(ctx, record.TokenRelType, relType)
-	if err != nil {
-		planReadFailed(ps, err)
-		return estimate{source: estFallback}
-	}
-	if !okS || !okE || !okT {
-		return estimate{rows: 0, source: estExact}
-	}
-	n, exact, err := ps.PagedKernel().Counts(ps.PagedSnapshot(), ps.PagedCountDeltas()).Relationships(ctx, s, t, e)
-	if err != nil {
-		planReadFailed(ps, err)
-	}
-	if err != nil || !exact {
-		cmetrics.IncCounter(countMetricLookupVeto, 1) // observability (#2087)
-		return estimate{source: estFallback}
-	}
-	return estimate{rows: float64(n), source: estExact}
+	cmetrics.IncCounter(countMetricLookupVeto, 1) // observability (#2087)
+	return fallback
 }

@@ -161,12 +161,12 @@ func TestExplainEstimate_RangeStatsWithError(t *testing.T) {
 	}
 }
 
-// TestExplainEstimate_ExpandDegreeExact asserts an Expand over a single
-// relationship type in a directed traversal carries the exact count-store degree
-// D(label, relType, dir). The graph is built through the engine so the count
-// store is maintained. The assertion is robust to the anchor-swap peephole:
+// TestExplainEstimate_ExpandDegree asserts an Expand over a single
+// relationship type in a directed traversal carries the degree
+// D(label, relType, dir) of the statistics, marked as such, and no figure before the
+// first refresh. The assertion is robust to the anchor-swap peephole:
 // D(Person,KNOWS,Out) == D(Person,KNOWS,In) == 3 for this symmetric fixture.
-func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
+func TestExplainEstimate_ExpandDegree(t *testing.T) {
 	t.Parallel()
 	g := lpgtest.StringFloat64(t)
 	e := NewEngine(g)
@@ -177,13 +177,20 @@ func TestExplainEstimate_ExpandDegreeExact(t *testing.T) {
 		t.Fatalf("CREATE: %v", err)
 	}
 
-	plan, err := e.ExplainLogical(`MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, r, m`, nil)
-	if err != nil {
-		t.Fatalf("Explain: %v", err)
-	}
-	exp := planLineContaining(t, plan, "Expand")
-	if !strings.Contains(exp, "(est. rows=3, exact)") {
-		t.Errorf("Expand line = %q, want it to contain %q\nfull plan:\n%s", exp, "(est. rows=3, exact)", plan)
+	for _, want := range []string{"", "(est. rows~3, stats)"} {
+		if want != "" {
+			if err := e.RefreshStatistics(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		plan, err := e.ExplainLogical(`MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, r, m`, nil)
+		if err != nil {
+			t.Fatalf("Explain: %v", err)
+		}
+		exp := planLineContaining(t, plan, "Expand")
+		if !strings.Contains(exp, want) || want == "" && strings.Contains(exp, "est. rows") {
+			t.Errorf("Expand line = %q, want the estimate %q\nfull plan:\n%s", exp, want, plan)
+		}
 	}
 }
 

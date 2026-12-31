@@ -5,28 +5,10 @@ import (
 	"slices"
 )
 
-// WideLabels is the largest number of labels a node can carry and still be
-// counted by D and T (docs/storage-format-v1.md §12.7). A node with more is
-// wide.
-//
-// T holds one counter for each pair of labels of the two ends of a relationship,
-// so without a limit one relationship between two nodes with 3,000 labels
-// changes 18 million counters. With it, one relationship changes at most
-// 2,178 counters besides its dense degrees.
-//
-// The value is part of the on-disk format: a store counted with another value
-// holds other D and T counters.
+// WideLabels is the largest number of labels a node can carry without being wide
+// (docs/storage-format-v1.md §12.7). The value is part of the on-disk format: a store
+// counted with another value holds other WIDE counters.
 const WideLabels = 32
-
-// Narrow returns the labels under which D and T count a relationship end: the
-// labels of the node, or none for a wide node. Everything that derives D or T
-// from labels goes through it.
-func Narrow(labels []uint32) []uint32 {
-	if len(labels) > WideLabels {
-		return nil
-	}
-	return labels
-}
 
 // NodeKeys returns the counters a node with the given distinct labels
 // contributes 1 to: the node count, the node count of each label and, for a
@@ -64,44 +46,18 @@ func wideKeys(labels []uint32) iter.Seq[Key] {
 	}
 }
 
-// RelKeys returns the counters a relationship of type t from a node with labels
-// src to a node with labels dst contributes 1 to: E(t), E(any), D(a, t|any,
-// OUT) for a in src, D(b, t|any, IN) for b in dst, and T(a, t|any, b). A wide
-// end counts as an end without labels ([Narrow]). withEdges selects the E
-// counters, which a label change leaves unchanged.
-func RelKeys(src []uint32, t uint32, dst []uint32, withEdges bool) iter.Seq[Key] {
-	src, dst = Narrow(src), Narrow(dst)
-	return func(yield func(Key) bool) {
-		for _, rt := range [2]uint32{t, AnyType} {
-			if withEdges && !yield(EdgesKey(rt)) {
-				return
-			}
-			for _, a := range src {
-				if !yield(DegreeSumKey(a, rt, DirOut)) {
-					return
-				}
-			}
-			for _, b := range dst {
-				if !yield(DegreeSumKey(b, rt, DirIn)) {
-					return
-				}
-			}
-			for _, a := range src {
-				for _, b := range dst {
-					if !yield(TripleKey(a, rt, b)) {
-						return
-					}
-				}
-			}
-		}
-	}
-}
-
 // AddNode adds delta to every counter of a node with the given labels.
 func (t *TxDeltas) AddNode(labels []uint32, delta int64) {
 	for k := range NodeKeys(labels) {
 		t.Add(k, delta)
 	}
+}
+
+// AddRel adds delta to the counters of a relationship of type rt, E(rt) and E(any). The
+// DEGREE counters of its ends follow the dense adjacency (store/record).
+func (t *TxDeltas) AddRel(rt uint32, delta int64) {
+	t.Add(EdgesKey(rt), delta)
+	t.Add(EdgesKey(AnyType), delta)
 }
 
 // AddRelabel moves the node counters of a node whose sorted label set changes

@@ -104,6 +104,9 @@ func newScopeTarget(t *testing.T, g *cyphergen.ScopeGraph) *scopeTarget {
 			}
 		}
 	}
+	if err := eng.RefreshStatistics(ctx); err != nil { // a walk from a bound node is chosen by them
+		t.Fatal(err)
+	}
 	return &scopeTarget{t: t, eng: eng, graph: g, limit: scopeLimit}
 }
 

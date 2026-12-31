@@ -177,7 +177,8 @@ func mirrorBoundEnd(s *anchorSite) ir.LogicalPlan {
 //     [anchorSwapNodeCost]. An outer arm that selects by a constant key is expected to
 //     keep one node of average degree, any other to keep all.
 //
-// A count that is not exact keeps the written plan.
+// The numbers of relationships are estimates: each is taken at the end of its error interval that
+// speaks for the written plan ([relEstimate]). One that is not known keeps the written plan.
 func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 	written, walked := count.Out, count.In
 	switch s.exp.Direction {
@@ -194,20 +195,20 @@ func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 	bound := labelCardinalityEstimate(labelSrc, s.toLabel)
 	writtenRels := degreeCardinalityEstimate(labelSrc, s.fromLabel, s.relType, written)
 	walkedRels := degreeCardinalityEstimate(labelSrc, s.toLabel, s.relType, walked)
-	if scanned.source != estExact || planStaysDefault(bound, writtenRels, walkedRels) {
+	if scanned.source != estExact || planStaysDefault(bound, writtenRels.estimate, walkedRels.estimate) {
 		return false
 	}
-	if walkedRels.rows > scanned.rows+writtenRels.rows {
+	if walkedRels.high() > scanned.rows+writtenRels.low() {
 		return false
 	}
-	starts, hops := bound.rows, walkedRels.rows
+	starts, hops := bound.rows, walkedRels.high()
 	if s.end.selective && starts > 1 {
 		starts, hops = 1, hops/starts
 	}
 	perHop := float64(anchorSwapEdgeCost)
 	if walked == count.In {
-		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.rows)
+		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.high())
 	}
 	cost := anchorSwapEdgeCost*starts + perHop*hops
-	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.rows
+	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.low()
 }

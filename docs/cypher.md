@@ -2088,21 +2088,24 @@ planning when `ctx` is cancelled or its deadline passes; it then returns no plan
 and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
 `ExplainCtx` with `context.Background()`.
 
-### Nodes with more than 32 labels
+### Where a pattern starts
 
-The planner reads exact counts of the relationships of a type, of those with a label at one
-end, and of those with a label at both ends. The counts with labels leave out nodes that
-carry more than 32 labels. While one such node exists, the counts that involve any of its
-labels, with any type, give no answer, in the whole store. Results are not affected. The
-planner then uses its default plan for a choice that needs such a count, which can be a
-slower plan: it can start a pattern at the larger of two labels, and
-`db.schema.visualization` reads every relationship. One node with 33 labels among a million
-is enough for that, for its 33 labels.
+A relationship pattern can be walked from either end. The planner turns a pattern round when
+the other end has far fewer relationships of the type. For that it needs the number of
+relationships of a type at the nodes with a label, which the store does not count. It
+estimates the number from statistics of the relationships that `Engine.RefreshStatistics` and
+`CALL db.stats.refresh()` collect.
 
-`Explain` then shows a derived estimate or none in place of an exact count, and the counter
-`cypher.countstore.lookup.veto` grows. Counts without a label, and the count of the nodes of
-a label, stay exact. When the last such node loses its labels or is deleted, the counts
-answer again. Put values that differ from node to node in a property, not in labels.
+* Refresh after a bulk load, and again when the number of relationships of a type or of nodes
+  with a label has changed by a tenth.
+* The statistics are in memory, for each `Engine`. An engine that has not refreshed them, a new
+  one over an old store included, walks each pattern as it is written.
+* Results are not affected, only the plan. `ExplainLogical` shows the estimate as
+  `est. rows~42, stats`, or none when there are no fresh statistics, and the counter
+  `cypher.countstore.lookup.veto` counts the decisions without an answer.
+
+The counts of the relationships of a type and of the nodes with a label are always exact.
+`db.schema.visualization` reads every relationship once.
 
 ### `Engine.ExplainLogical` — what the planner thought
 

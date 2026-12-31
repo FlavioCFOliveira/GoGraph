@@ -120,7 +120,7 @@ func TestManyLabels_AnswersAndPlans(t *testing.T) {
 func TestManyTypes_RefusedDeleteSaysWhatToDo(t *testing.T) {
 	testfw.Begin(t).Parallel()
 	g := lpgtest.StringFloat64(t)
-	types := 3000
+	types := 8000 // two counters each, one of the type and one of the dense degree
 	limit := int64(1 << 20)
 	if testfw.Layer() >= testfw.Soak {
 		types = 70_000

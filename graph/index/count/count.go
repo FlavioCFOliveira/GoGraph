@@ -3,7 +3,7 @@
 //
 //   - [Counts], the durable count store of the paged engine and the one the
 //     engine opens or builds (graph/lpg/paged, store/kernel, store/recovery,
-//     store/bulk): node, node-by-label, E, D, T and dense DEGREE counters kept
+//     store/bulk): node, node-by-label, E, WIDE and dense DEGREE counters kept
 //     in the COUNTS B+tree (docs/storage-format-v1.md §12.7), fed by the count
 //     deltas of COMMIT records, folded by the checkpoint, replayed by recovery
 //     and answered exactly or not at all at any snapshot. See "Durable count

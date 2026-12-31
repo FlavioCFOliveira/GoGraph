@@ -116,10 +116,9 @@ type rng struct{ lo, hi int64 }
 
 // countQuery is one count-store question and its naive answer.
 type countQuery struct {
-	nodes      bool   // Nodes(label) when true, else Relationships(start, LINK, end)
-	label      uint32 // Nodes: the label (count.AnyLabel for all)
-	start, end uint32 // Relationships: endpoint labels (count.AnyLabel for any)
-	expected   int64
+	nodes    bool   // Nodes(label) when true, else Relationships(LINK)
+	label    uint32 // Nodes: the label (count.AnyLabel for all)
+	expected int64
 }
 
 // state is the run state. Safe for concurrent use (see the package
@@ -191,15 +190,12 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 	}
 	s.lastU = make([]atomic.Uint32, len(s.items))
 	edges := make([]fixture.Edge, 0, n*degree)
-	srcItem := make([]bool, 0, n*degree)
-	dstItem := make([]bool, 0, n*degree)
 	for i := range n {
 		for range degree {
 			d, w := r.IntN(n), r.Int64N(maxW)
 			edges = append(edges, fixture.Edge{Src: nodes[i].Key, Dst: nodes[d].Key, Type: relLink,
 				Properties: map[string]lpg.PropertyValue{propW: lpg.Int64Value(w)}})
 			s.relW = append(s.relW, w)
-			srcItem, dstItem = append(srcItem, s.item[i]), append(dstItem, s.item[d])
 		}
 	}
 	fx, err := fixture.OpenRecords(ctx, nodes, edges)
@@ -210,7 +206,7 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 	if err := s.tokens(ctx); err != nil {
 		return nil, errors.Join(err, fx.Close())
 	}
-	s.queries(r, srcItem, dstItem)
+	s.queries(r)
 	return s, nil
 }
 
@@ -239,7 +235,7 @@ func (s *state) tokens(ctx context.Context) error {
 
 // queries draws the fixed query tables and computes their naive answers from
 // the generated records.
-func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
+func (s *state) queries(r *rand.Rand) {
 	for q := range queryTable {
 		s.eqVals[q] = r.Int64N(s.card)
 		lo := r.Int64N(s.card)
@@ -277,27 +273,7 @@ func (s *state) queries(r *rand.Rand, srcItem, dstItem []bool) {
 		{nodes: true, label: s.lItem, expected: items},
 		{nodes: true, label: s.lOther, expected: int64(s.n) - items},
 	}
-	labels := []struct {
-		id   uint32
-		item bool
-	}{{s.lItem, true}, {s.lOther, false}}
-	add := func(start, end uint32, match func(j int) bool) {
-		q := countQuery{start: start, end: end}
-		for j := range s.relW {
-			if match(j) {
-				q.expected++
-			}
-		}
-		s.countQ = append(s.countQ, q)
-	}
-	add(count.AnyLabel, count.AnyLabel, func(int) bool { return true })
-	for _, a := range labels {
-		add(a.id, count.AnyLabel, func(j int) bool { return srcItem[j] == a.item })
-		add(count.AnyLabel, a.id, func(j int) bool { return dstItem[j] == a.item })
-		for _, b := range labels {
-			add(a.id, b.id, func(j int) bool { return srcItem[j] == a.item && dstItem[j] == b.item })
-		}
-	}
+	s.countQ = append(s.countQ, countQuery{expected: int64(len(s.relW))})
 }
 
 // pick returns the query index of worker w's next execution of a task salted
@@ -698,7 +674,7 @@ func (f *family) newLabelScan(perf.Params) (perf.Task, error) {
 }
 
 // newCountLookup reads one count-store answer (kernel.CountCursor: node counts
-// per label, relationship counts per endpoint labels) at a pinned snapshot;
+// per label, the relationship count of a type) at a pinned snapshot;
 // the answer must be exact and equal the naive one.
 func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 	var (
@@ -727,7 +703,7 @@ func (f *family) newCountLookup(perf.Params) (perf.Task, error) {
 			if q.nodes {
 				n, exact, err = cc.Nodes(ctx, q.label)
 			} else {
-				n, exact, err = cc.Relationships(ctx, q.start, s.rLink, q.end)
+				n, exact, err = cc.Relationships(ctx, s.rLink)
 			}
 			if err != nil {
 				return perf.Result{}, err

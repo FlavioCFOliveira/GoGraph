@@ -189,8 +189,9 @@ func (c *checker) checkDegrees() error {
 }
 
 // checkCounts compares the count store with a recount of the live graph
-// (§12.7): nodes, nodes by label, WIDE(label), E(type), D(label, type, dir) and
-// T(labelA, type, labelB), the last three also under the any-type wildcard.
+// (§12.7): nodes, nodes by label, WIDE(label), and E(type) with its any-type wildcard. The
+// retired counters that a store of an earlier revision holds are not compared: nothing
+// reads or updates them ([count.Key.Retired]).
 func (c *checker) checkCounts() error {
 	x := c.s3
 	want := map[count.Key]uint64{}
@@ -203,20 +204,12 @@ func (c *checker) checkCounts() error {
 		if err := c.tick(); err != nil {
 			return err
 		}
-		var src, dst []uint32
-		if n, ok := x.nodes[r.slot.Src]; ok {
-			src = n.labels
-		}
-		if n, ok := x.nodes[r.slot.Dst]; ok {
-			dst = n.labels
-		}
-		for k := range count.RelKeys(src, r.slot.Type, dst, true) {
-			want[k]++
-		}
+		want[count.EdgesKey(r.slot.Type)]++
+		want[count.EdgesKey(count.AnyType)]++
 	}
 	stored := c.counts()
 	for k, v := range stored {
-		if k.Kind() == count.CounterDegree {
+		if k.Kind() == count.CounterDegree || k.Retired() {
 			continue
 		}
 		if w := want[k]; w != v.count {

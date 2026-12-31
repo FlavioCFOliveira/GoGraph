@@ -564,7 +564,7 @@ func (g *Graph[N, W]) byToken(ctx context.Context, pd index.PropDef) (bool, erro
 		if pd.Entity == index.EntityNode {
 			return cc.Nodes(ctx, token)
 		}
-		return cc.Relationships(ctx, count.AnyLabel, token, count.AnyLabel)
+		return cc.Relationships(ctx, token)
 	}
 	carriers, exact, err := read(pd.Token)
 	if err != nil || !exact {

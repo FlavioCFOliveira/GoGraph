@@ -166,13 +166,13 @@ func (e *env) assemble(ctx context.Context, cfg *buildConfig) error {
 // pool cannot hold the build's fixed reservations beside the page cache's
 // bookkeeping (frame table, page table, evictor, pager I/O buffers), which
 // paged.NewCache has just reserved from it. The fixed reservations are those
-// held together at the peak of step 3: the three sort buffers (index stream,
-// adjacency, triple counts), the count aggregation and one node's adjacency
+// held together at the peak of step 3: the two sort buffers (index stream,
+// adjacency), the count aggregation and one node's adjacency
 // buffer. It runs before step 1, so a budget too small for the build fails
 // without reading the input (task 3501, NOTE 5161); what remains after it is
 // for the token dictionary and page-table growth, which depend on the input.
 func checkFixedReservations(budget *memtrack.Budget, cfg *buildConfig) error {
-	need := 3*int64(cfg.sortChunk) + int64(cfg.aggEntries)*aggEntryCharge + int64(cfg.adjEntries)*adjEntryCharge
+	need := 2*int64(cfg.sortChunk) + int64(cfg.aggEntries)*aggEntryCharge + int64(cfg.adjEntries)*adjEntryCharge
 	pool := budget.Pool()
 	cache := budget.MetadataUsed()
 	if free := pool.Limit() - pool.Used(); need > free {

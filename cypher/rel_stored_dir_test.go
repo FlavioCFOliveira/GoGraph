@@ -755,8 +755,8 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 	}
 
 	const q = `MATCH (n:N)-[r:HAS]->(t:Tag) RETURN r.w AS w, startNode(r).k AS sk, endNode(r).k AS ek`
+	eng := swapEngine(t, g)
 	before := anchorSwapBuildCount.Load()
-	eng := NewEngine(g)
 	got := relDirRunRows(t, eng, q)
 	swapped := anchorSwapBuildCount.Load() - before
 	// The endpoints are the STORED ones: n7 -> t, whichever end the plan

@@ -35,7 +35,6 @@ type builder struct {
 	env       *env
 	ix        *sorter // tagged streams of every index.bin tree
 	adj       *sorter // adjacency entries
-	tri       *sorter // T(labelA, type, labelB) halves
 	agg       *countAgg
 	propIdx   [3]map[tokenProp][]uint16 // entity → (token, key) → backing tree ids
 	uniqIdx   [3]map[tokenProp][]uint16 // entity → (token, key) → unique-check ordinals
@@ -829,7 +828,7 @@ func findProp(props []record.Prop, k uint32) (record.Prop, bool) {
 }
 
 // spoolNode is one node of the spool: what step 3 needs to write its record
-// and step 4 its statistics and triple counts. The property block is kept
+// and step 4 its statistics. The property block is kept
 // unchained even when the record references its chain.
 type spoolNode struct {
 	labels        []uint32

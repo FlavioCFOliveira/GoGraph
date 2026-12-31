@@ -54,10 +54,12 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 // Statistics built here DO change plans, as of rmp #2766. The disjoint-component
 // reorder ([computeReorderSwaps]) reads them to estimate how many rows a filtered
 // component emits — `(a:A {x: 1})` as an arm of a Cartesian — and drives the join
-// with the cheaper side accordingly. That is the only consumer today; every other
-// planner decision still ignores them, and the EXPLAIN / PROFILE renderers read
-// them for display only. A refresh can therefore change the drive order of a
-// disjoint join, never a result. It honours context cancellation, returning
+// with the cheaper side accordingly. A refresh also samples the relationships by type and
+// label of their ends ([buildRelStatistics]). The anchor swap ([computeAnchorSwaps]) needs
+// that to walk a relationship from its cheaper end, so without a refresh by this engine it
+// plans the written order; this part is not persisted. The EXPLAIN / PROFILE renderers read
+// all of them for display only. A refresh can therefore change the drive order of a
+// disjoint join and the end a relationship is walked from, never a result. It honours context cancellation, returning
 // ctx.Err() without publishing a partial snapshot. Once the store began to close
 // it is refused with an error matching [lpg.ErrClosed].
 func (e *Engine) RefreshStatistics(ctx context.Context) error {

@@ -10,10 +10,9 @@ package cypher
 // cases that must re-root and did NOT fire for the veto cases (a balanced cost,
 // a suppressed order), so the test cannot silently pass by never triggering.
 //
-// The graphs are built through a seed engine's write path so the count-store's
-// exact D(label,relType,dir) cells are populated exactly as production maintains
-// them; both the ON and OFF engines are then constructed fresh on the shared
-// graph, each recomputing an identical, clean count-store at construction.
+// The graphs are built through a seed engine's write path; both the ON and OFF
+// engines are then constructed fresh on the shared graph, and the ON engine refreshes
+// its statistics, without which it plans the written order.
 
 import (
 	"context"
@@ -42,8 +41,7 @@ func runWrite(t *testing.T, e *Engine, q string) {
 }
 
 // buildAnchorGraph creates an in-memory graph and populates it by running the
-// given write statements through a seed engine (so the count-store is maintained
-// exactly as production does), then returns the graph for the ON/OFF engines to
+// given write statements through a seed engine, then returns the graph for the ON/OFF engines to
 // share.
 func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64] {
 	t.Helper()
@@ -55,13 +53,24 @@ func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64]
 	return g
 }
 
+// swapEngine returns an engine over g whose statistics are those of g now, so that the anchor
+// swap knows the degrees it decides by.
+func swapEngine(tb testing.TB, g *lpg.Graph[string, float64]) *Engine {
+	tb.Helper()
+	e := NewEngine(g)
+	if err := e.RefreshStatistics(context.Background()); err != nil {
+		tb.Fatal(err)
+	}
+	return e
+}
+
 // assertAnchorIdentical runs q on an anchor-swap-ENABLED and a -DISABLED engine
 // over g and asserts identical results (sorted bag when ordered==false, exact
 // sequence when ordered==true). wantTrigger asserts whether the enabled run
 // actually re-rooted a single-edge pattern.
 func assertAnchorIdentical(t *testing.T, g *lpg.Graph[string, float64], q string, wantTrigger, ordered bool) {
 	t.Helper()
-	on := NewEngine(g)
+	on := swapEngine(t, g)
 	off := NewEngineWithOptions(g, EngineOptions{DisableAnchorSwap: true})
 
 	before := anchorSwapBuildCount.Load()

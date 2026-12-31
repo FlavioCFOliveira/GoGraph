@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlavioCFOliveira/GoGraph/graph/codec"
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
@@ -19,6 +20,8 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store"
+	"github.com/FlavioCFOliveira/GoGraph/store/index"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
@@ -259,17 +262,17 @@ func nodesLabelled(t *testing.T, pg *paged.Graph[int, int64], label string) int6
 	return n
 }
 
-// panicErrCtx is a context whose Err raises the injected panic through p:
-// paged.Tx.CommitTS's first context use is its commit-time count-read check
-// (validateCountReads), which runs before the commit timestamp is allocated.
-type panicErrCtx struct {
-	context.Context //nolint:containedctx // the type IS a context: it wraps its parent to override Err
-	p               *panicOnce
+// panicCodec is the codec of int keys whose Decode raises the injected panic through p.
+// paged.Tx.CommitTS decodes the key of a node that violates a constraint, for the error,
+// before the commit timestamp is allocated.
+type panicCodec struct {
+	codec.Codec[int]
+	p *panicOnce
 }
 
-func (c panicErrCtx) Err() error {
+func (c panicCodec) Decode(b []byte) (key int, rest []byte, err error) {
 	c.p.fire()
-	return c.Context.Err()
+	return c.Codec.Decode(b)
 }
 
 // TestCommitPanicBeforeTimestampRollsBack is the D653 gate for the other side
@@ -278,7 +281,10 @@ func (c panicErrCtx) Err() error {
 // writer, and leaves the store serving and closable.
 func TestCommitPanicBeforeTimestampRollsBack(t *testing.T) {
 	ctx := context.Background()
-	pg, err := paged.OpenInMemory(ctx, intConfig(), &paged.Options{})
+	p := &panicOnce{}
+	cfg := intConfig()
+	cfg.Codec = panicCodec{codec.Int(), p}
+	pg, err := paged.OpenInMemory(ctx, cfg, &paged.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,21 +305,26 @@ func TestCommitPanicBeforeTimestampRollsBack(t *testing.T) {
 		ids = append(ids, id)
 	}
 
+	if _, err := pg.CreateConstraint(ctx, paged.ConstraintSpec{Name: "req", Token: "Req", PropKey: "p", Entity: record.SchemaNodes, Kind: index.ConstraintNotNull}); err != nil {
+		t.Fatal(err)
+	}
+
 	tx, err := pg.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A relationship between committed nodes records count reads of both.
 	if _, err := tx.CreateRel(ctx, ids[0], ids[1], "R", 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	p := &panicOnce{}
+	if _, _, err := tx.CreateKeyedNode(ctx, 4, []string{"Req"}, nil); err != nil {
+		t.Fatal(err)
+	}
 	p.armed.Store(true)
-	recovered := commitRecovering(panicErrCtx{Context: ctx, p: p}, tx)
+	recovered := commitRecovering(ctx, tx)
 	p.armed.Store(false)
 
 	if !p.fired.Load() {
-		t.Fatal("the injected panic never fired: the commit did not reach its count-read check")
+		t.Fatal("the injected panic never fired: the commit did not report the violated constraint")
 	}
 	if recovered != commitPanicValue {
 		t.Fatalf("Commit raised %v, want the injected panic re-raised to the caller", recovered)

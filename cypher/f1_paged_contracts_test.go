@@ -283,13 +283,16 @@ func TestF1RowNodeIDRefusesAViewWithoutASnapshot(t *testing.T) {
 	}
 }
 
-// TestF1DegreeEstimateReadsThePagedCounters: FINDING 5785. The anchor swap's
-// degree estimate D(label, type, dir) is the paged store's exact counter, and a
+// TestF1DegreeEstimateReadsThePagedStore: FINDING 5785. The anchor swap's
+// degree estimate D(label, type, dir) comes from the paged store, and a
 // source without a paged store falls back.
-func TestF1DegreeEstimateReadsThePagedCounters(t *testing.T) {
+func TestF1DegreeEstimateReadsThePagedStore(t *testing.T) {
 	t.Parallel()
 	eng := NewEngine(lpgtest.StringFloat64(t))
 	if err := f1Exec(eng, `CREATE (a:A)-[:R]->(:B), (a)-[:R]->(:B), (:A)-[:R]->(:B)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RefreshStatistics(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	src := f1PinnedResolver(t, eng)
@@ -303,8 +306,8 @@ func TestF1DegreeEstimateReadsThePagedCounters(t *testing.T) {
 		{"A", count.In, 0},
 	} {
 		e := degreeCardinalityEstimate(src, c.label, "R", c.dir)
-		if e.source != estExact || e.rows != c.want {
-			t.Errorf("D(%s, R, %v) = %+v, want an exact %v", c.label, c.dir, e, c.want)
+		if e.source != estStats || e.rows != c.want || e.absErr != 0 {
+			t.Errorf("D(%s, R, %v) = %+v, want %v of the statistics, without an error", c.label, c.dir, e, c.want)
 		}
 	}
 	if e := degreeCardinalityEstimate(fmt.Stringer(nil), "A", "R", count.Out); e.source != estFallback {

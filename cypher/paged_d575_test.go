@@ -61,16 +61,16 @@ func d575Rows(t *testing.T, eng *cypher.Engine, q string) []string {
 	return rows
 }
 
-// estOf returns the "(est. rows=N, exact)" figure on the first plan line naming
-// op, or -1 when the line is absent or carries no exact estimate.
+// estOf returns the "(est. rows=N, exact)" or "(est. rows~N, stats)" figure on the first plan
+// line naming op, or -1 when the line is absent or carries neither.
 func estOf(plan, op string) int {
-	re := regexp.MustCompile(`est\. rows=(\d+), exact`)
+	re := regexp.MustCompile(`est\. rows(?:=(\d+), exact|~(\d+), stats\))`)
 	for _, line := range strings.Split(plan, "\n") {
 		if !strings.Contains(line, op) {
 			continue
 		}
 		if m := re.FindStringSubmatch(line); m != nil {
-			n, err := strconv.Atoi(m[1])
+			n, err := strconv.Atoi(m[1] + m[2]) // one of them is empty
 			if err != nil {
 				return -1
 			}
@@ -89,6 +89,9 @@ func TestPagedD575_ExplainEstimatesFromPagedStore(t *testing.T) {
 		`MATCH (a:Pkg), (b:Lib) WHERE a.name = 'pkg-' + toString(toInteger(substring(b.name, 4)) * 2) CREATE (a)-[:USES]->(b)`,
 		`CREATE INDEX FOR (n:Pkg) ON (n.name) OPTIONS {indexType:'btree'}`,
 	)
+	if err := eng.RefreshStatistics(t.Context()); err != nil { // for the degree
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name, query, op string
 		want            int
@@ -107,7 +110,7 @@ func TestPagedD575_ExplainEstimatesFromPagedStore(t *testing.T) {
 				t.Fatalf("ExplainLogical: %v", err)
 			}
 			if got := estOf(plan, tc.op); got != tc.want {
-				t.Fatalf("%s estimate = %d, want %d exact\n%s", tc.op, got, tc.want, plan)
+				t.Fatalf("%s estimate = %d, want %d\n%s", tc.op, got, tc.want, plan)
 			}
 			if got := len(d575Rows(t, eng, tc.query)); got != tc.want {
 				t.Fatalf("rows = %d, want %d (fixture)", got, tc.want)

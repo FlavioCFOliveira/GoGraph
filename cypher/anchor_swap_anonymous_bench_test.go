@@ -21,7 +21,7 @@ import (
 )
 
 // benchAnchorGraph is [buildAnchorGraph] for a benchmark: the statements run
-// through a seed engine, so the count store is maintained as in production.
+// through a seed engine.
 func benchAnchorGraph(b *testing.B, stmts ...string) *lpg.Graph[string, float64] {
 	b.Helper()
 	g := lpgtest.StringFloat64(b)
@@ -55,7 +55,7 @@ func BenchmarkAnchorSwapAnonymousHead(b *testing.B) {
 				"UNWIND range(1,50) AS i CREATE (:Leaf {i:i})",
 				"MATCH (h:Hub),(l:Leaf {i:1}) CREATE "+dir.leaf,
 			)
-			e := NewEngine(g)
+			e := swapEngine(b, g)
 			for _, arm := range []struct{ name, q string }{
 				{"named", "MATCH (a:Hub)" + dir.arrow + "(b:Leaf) RETURN count(*)"},
 				{"anonymous", "MATCH (:Hub)" + dir.arrow + "(b:Leaf) RETURN count(*)"},

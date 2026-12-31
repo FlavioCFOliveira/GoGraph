@@ -267,6 +267,10 @@ type seed struct {
 
 func newEngine(t *testing.T, s *storetest.Store[string, float64], o *cypher.EngineOptions) *cypher.Engine {
 	eng := cypher.NewEngineWithOptions(s.Opened().Graph(), *o)
+	// The anchor swap and the join reorder decide by the statistics of the engine.
+	if err := eng.RefreshStatistics(context.Background()); err != nil {
+		t.Fatalf("refresh of the statistics: %v", err)
+	}
 	t.Cleanup(func() {
 		if err := eng.Close(); err != nil {
 			t.Errorf("engine close: %v", err)

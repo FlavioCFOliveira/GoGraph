@@ -48,9 +48,7 @@ func TestRelabelChangesOnlyTheCountersOfTheLabel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// The node count of D. Then, for the type and for any type: D(D, out), D(D, in), T(D, C),
-	// T(C, D), and of the loops T(D, D), T(D, A), T(A, D), T(D, B), T(B, D).
-	const want = 1 + 2*9
+	const want = 1 // the node count of D: no counter of a relationship depends on a label
 	for _, gain := range []bool{true, false} {
 		if err := g.Update(ctx, func(tx *Tx[float64, float64]) error {
 			change := tx.AddLabel

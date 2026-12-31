@@ -1257,18 +1257,19 @@ type EngineOptions struct {
 	// hatch.
 	DisableJoinReorder bool
 
-	// DisableAnchorSwap turns OFF the count-store-gated single-edge anchor-swap
+	// DisableAnchorSwap turns OFF the statistics-gated single-edge anchor-swap
 	// peephole (#2090). When false (the default) the planner may re-root a
 	// single-edge pattern onto its other endpoint — flipping a written DirIn
-	// expand into a DirOut expand — when the count-store's exact D(label,relType,
-	// dir) degree statistics say that examines fewer edges (`MATCH (a:A)<-[:R]-(b:B)`
+	// expand into a DirOut expand — when the D(label,relType,
+	// dir) statistics of [Engine.RefreshStatistics] say that examines fewer edges (`MATCH (a:A)<-[:R]-(b:B)`
 	// re-rooted onto b). The swap is result-identical (it is the plan for the
 	// openCypher-mirror pattern; only emission order changes, proven unobserved by
 	// SuppressReorder) and, per the #2089a reverse-expand measurement, fires ONLY
 	// in the OUT-ward direction so it never introduces a reverse expand whose
 	// per-edge cost the aggregate counts cannot see — see anchor_swap_plan.go and
-	// docs/reordering-design.md §5.1. It is admitted only when every count is exact
-	// and non-dirty (a relabel-dirtied D cell vetoes) and the reorder is order-safe.
+	// docs/reordering-design.md §5.1. It is admitted only when every count is known
+	// and fresh and the reorder is order-safe: an engine that has not refreshed its
+	// statistics plans the written order.
 	// Setting it true forces the written-order plan; it exists for the differential
 	// test that proves both plans return an identical result multiset, and as an
 	// operational escape hatch.
@@ -1759,7 +1760,7 @@ type Engine struct {
 	// The trustworthiness veto over both is unchanged.
 	joinReorderEnabled bool
 
-	// anchorSwapEnabled gates the count-store-gated single-edge anchor-swap
+	// anchorSwapEnabled gates the statistics-gated single-edge anchor-swap
 	// peephole (#2090). True by default; set false by EngineOptions.DisableAnchorSwap.
 	// When false the planner always builds the written-order single-edge plan.
 	anchorSwapEnabled bool
@@ -1813,6 +1814,10 @@ type Engine struct {
 	// engine whose statistics account could not be opened (the planner then
 	// runs without statistics).
 	pagedStats *stats.Store[expr.Value]
+	// relStats are the statistics of relationships by the label of an end
+	// ([relStatistics]), in memory only: nil until [Engine.RefreshStatistics] publishes them
+	// after the set of statsCollector.
+	relStats atomic.Pointer[relStatistics]
 	// pagedDDL serialises the schema statements of a store-backed engine
 	// (capacity 1; the wait honours ctx): the name checks, the store's online
 	// build and the catalogue registration of one statement form one step
@@ -2778,8 +2783,7 @@ func (e *Engine) runReadMode(ctx context.Context, query string, params map[strin
 // [lpg.Graph.ReadAt]): every read the operator tree binds resolves at its start
 // timestamp. The cost gates do NOT all read at that instant: label counts and the
 // node total ([liveNodeTotal], the count store's node counter) resolve at the
-// snapshot, but the count-store degree cells are read from the present, each
-// cell by one atomic load. A skewed gate input
+// snapshot, but the statistics are those of the last refresh. A skewed gate input
 // can only choose between plans with identical results. (This used to say "must
 // already hold the graph's read barrier"; rmp #2344 removed lpg.Graph.View and a
 // read takes no barrier at all.)
@@ -2983,11 +2987,9 @@ func (e *Engine) buildReadPhysicalNotes(
 	bopts.seekHint = entry.pushedSeekHints
 	// Single-edge anchor-swap gating (#2090): when the Engine permits it and
 	// the plan has memoised order-safe single-edge sites, apply the live
-	// count-store cost gate. Its inputs do NOT come from one instant, and no
-	// barrier makes them: N(label) resolves at this query's snapshot through
-	// labelSrc, while every D(label,relType,dir) cell and its dirty flag are read
-	// from the PRESENT count store, each cell by one atomic load, with writers
-	// committing concurrently (graph/index/count). A skewed input can only choose
+	// cost gate. Its inputs do NOT come from one instant: N(label) resolves at
+	// this query's snapshot through labelSrc, while D(label,relType,dir) is an
+	// estimate from the last refresh (rel_stats.go). A skewed input can only choose
 	// between two plans with identical results, so it costs performance, never
 	// correctness. The swap re-roots the pattern
 	// onto its other endpoint (OUT-ward only) with an identical multiset;

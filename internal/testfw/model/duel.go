@@ -692,7 +692,7 @@ func (d *duel[N, W]) engineCountStore(ctx context.Context) error {
 			}
 			id = tid
 		}
-		n, exact, err := cc.Relationships(ctx, count.AnyLabel, id, count.AnyLabel)
+		n, exact, err := cc.Relationships(ctx, id)
 		if err != nil {
 			return fmt.Errorf("count rels :%s: %w", t, err)
 		}

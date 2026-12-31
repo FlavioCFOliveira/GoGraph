@@ -236,7 +236,7 @@ func (v *ReadView[N, W]) Size(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	s := v.Snapshot()
-	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyLabel, count.AnyType, count.AnyLabel)
+	n, exact, err := v.g.c.Kernel.Counts(s, v.PagedCountDeltas()).Relationships(ctx, count.AnyType)
 	if err != nil {
 		return 0, v.readErr(err)
 	}

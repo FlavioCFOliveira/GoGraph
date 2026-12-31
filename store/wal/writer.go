@@ -594,7 +594,11 @@ func openSegmented(ctx context.Context, walPath string, fsys walFS, dirFsync fun
 		w.closeFiles()
 		return nil, err
 	}
-	if opts.RenewControl && version == PagedVersion {
+	// Without the flag an earlier revision would still open the store and believe counters that
+	// this one lets go stale. The first open of a copy publishes the file with its
+	// end-of-recovery checkpoint, before any commit; until then it keeps its mark of a copy.
+	unmarked := w.ctl.Incompat&featureNoPairCounts == 0 && !opts.Copied
+	if version == PagedVersion && (opts.RenewControl || unmarked) {
 		c := w.ctl
 		if err := w.publishControl(&c, "wal.control.tmp-written-pre-rename", "wal.control.renamed-pre-dirfsync"); err != nil {
 			w.closeFiles()

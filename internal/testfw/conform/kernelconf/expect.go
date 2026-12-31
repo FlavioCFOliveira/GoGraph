@@ -201,28 +201,18 @@ func (c *checker) counts() {
 			}
 			ttok = tok
 		}
-		for _, sl := range ls {
-			for _, el := range ls {
-				// The count store keeps T(start, type, end) only for a known
-				// type; any-type triples are not asked.
-				if typ == anyName && sl != anyName && el != anyName {
-					continue
-				}
-				want := 0
-				for _, id := range c.v.RelIDs() {
-					rel, _ := c.v.Rel(id)
-					if (typ == anyName || rel.Type == typ) && has(rel.Src, sl) && has(rel.Dst, el) {
-						want++
-					}
-				}
-				got, exact, err := cc.Relationships(c.ctx, labelTok(sl), ttok, labelTok(el))
-				if err != nil {
-					c.t.Fatalf("kernelconf: CountCursor.Relationships(%q, %q, %q): %v", sl, typ, el, err)
-				}
-				if exact && got != int64(want) {
-					c.t.Errorf("kernelconf: CountCursor.Relationships(:%s, :%s, :%s) = %d, want %d (recount)", sl, typ, el, got, want)
-				}
+		want := 0
+		for _, id := range c.v.RelIDs() {
+			if rel, _ := c.v.Rel(id); typ == anyName || rel.Type == typ {
+				want++
 			}
+		}
+		got, exact, err := cc.Relationships(c.ctx, ttok)
+		if err != nil {
+			c.t.Fatalf("kernelconf: CountCursor.Relationships(%q): %v", typ, err)
+		}
+		if exact && got != int64(want) {
+			c.t.Errorf("kernelconf: CountCursor.Relationships(%q) = %d, want %d (recount)", typ, got, want)
 		}
 	}
 }
