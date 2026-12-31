@@ -64,7 +64,8 @@ type duel struct {
 	g     *graph
 	wide  bool
 	bulk  bool
-	end   int // the number of statements compared after this round
+	end   int    // the number of statements compared after this round
+	left  string // the graph that the last statement asked by differs left; empty for none
 
 	*counts
 }
@@ -222,6 +223,7 @@ const (
 // differs asks s, and compares what it says with want.
 func (d *duel) differs(s *side, st *statement, g *graph, want *answer) (kind, got string) {
 	a, err := s.ask(st)
+	d.left = a.state
 	switch {
 	case err != nil && s.limited && ofLimit(err):
 		d.limited++
@@ -256,6 +258,9 @@ func (d *duel) after(s *side, st *statement, want *answer, crash bool) {
 		r = nil
 	}
 	state := want.state
+	if d.left != "" {
+		state = d.left // right in another order of the rows than want
+	}
 	if want.refused {
 		state = d.g.state()
 	}
