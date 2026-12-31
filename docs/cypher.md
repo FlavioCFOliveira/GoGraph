@@ -990,9 +990,9 @@ on the stored string without materialising a value per row (rmp #2246).
 **A range keeps the index whatever its number of conditions.** The planner reads
 every comparison on the property in the `AND` chain and seeks the tightest
 interval they state: `n.p >= 'a' AND n.p < 'b' AND n.p <> 'ax'` seeks `['a', 'b']`
-and applies the whole predicate to the rows it returns (rmp #2245). It does not
-seek when the chain contains a `NOT`, `OR` or `XOR`, or range comparisons on two
-different properties (served by the conjunction composition below instead).
+and applies the whole predicate to the rows it returns (rmp #2245). A chain that
+contains a `NOT`, `OR` or `XOR`, or range comparisons on two different properties, is
+served by the two rules for conjunctions below instead.
 
 The rewrite applies to `n.p STARTS WITH <literal>` only. A negated prefix
 (`NOT n.p STARTS WITH 'abc'`) selects the *complement* of the interval and is
@@ -1075,7 +1075,9 @@ supplied at runtime (`UNWIND $keys AS k …`).
 
 **Such a key can still be sought, once per row.** The index nested-loop join seeks
 the index for each outer row, whatever the kind of the key, when the label has at
-least 64 nodes and the number of outer rows is known or can be estimated. Without an
+least 64 nodes and the number of outer rows is known or can be estimated. When that number,
+the length of a list or all nodes of another label, is more than a third of the number of nodes, one
+read of the label under a `HashJoin` costs less and is the plan. Without an
 index on the property, or when the index holds only lists, the plan is a label scan
 under a `HashJoin`.
 
@@ -1104,6 +1106,15 @@ scanned label first, then the others in written order — and keeps a posting on
 the pattern, so the seek alone answers the pattern. When no pattern label has an
 index on `p`, the labels are served set-at-a-time (see below) and the property
 equality remains a filter.
+
+**One indexed condition of a conjunction is enough.** `WHERE n.k = $x AND n.v > 3` finds
+its nodes through the index on `k`, and the whole condition stays as the filter above the
+seek, whatever the order in which it is written. The condition for the index can be an equality, a key set or a
+range; of several, the one with the fewest index entries is taken, and it must clear the cost
+gate of a range seek. The other conditions must be of forms that cannot fail: comparisons,
+string tests, `IN` and `IS NULL` over properties of the node and constants, and `NOT`, `AND`,
+`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them the plan is a label
+scan, because the scan reports their errors on every node.
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
@@ -2096,13 +2107,14 @@ relationships of a type at the nodes with a label, which the store does not coun
 estimates the number from a sample:
 
 * The first statement that has such a choice samples the type itself: all relationships of a type
-  with up to 128, else about 128 from the whole range of ids. A statement without such a choice,
-  a read or write of one node for example, takes no sample.
+  with up to 128, else 8 from the whole range of ids, and then more, up to 128, as long as these
+  leave the choice open. A statement whose choice the exact counts settle, or that has none, a read or
+  write of one node for example, takes no sample.
 * The engine keeps the sample in memory for all statements. The next statement that has the choice
   takes a new one after the number of relationships of the type, or of nodes with the label, has
-  changed by about a tenth. Until then the plans stay the same. A new `Engine` begins without samples.
-* A share of the sample stands for an interval, that of two standard errors: about 9 points of 100
-  to each side at most, and wider when the relationships drawn lie close together. The planner turns the
+  changed by about a tenth, or takes a larger one when the kept one leaves its choice open. A new `Engine` begins without samples.
+* A share of the sample stands for an interval, that of two standard errors: with 128 relationships about
+  9 points of 100 to each side at most, with 8 about 33, and wider when the relationships drawn lie close together. The planner turns the
   pattern round only when that pays at the ends of the intervals that speak against it. With a
   sample of 128, the written end needs about 12 in 100 of the relationships of the type for that.
 * `Engine.RefreshStatistics` and `CALL db.stats.refresh()` take a larger sample, of up to some
@@ -2114,7 +2126,8 @@ estimates the number from a sample:
   without an answer, and `cypher.relsample.drawn` the samples.
 
 The counts of the relationships of a type and of the nodes with a label are always exact.
-`db.schema.visualization` reads every relationship once.
+`db.schema.visualization` reads every relationship once, and keeps the result in memory: a later call
+reads no relationship until a commit creates or deletes a relationship or changes the labels of a node.
 
 ### `Engine.ExplainLogical` — what the planner thought
 

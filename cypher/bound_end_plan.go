@@ -178,7 +178,7 @@ func mirrorBoundEnd(s *anchorSite) ir.LogicalPlan {
 //     keep one node of average degree, any other to keep all.
 //
 // The numbers of relationships are estimates: each is taken at the end of its error interval that
-// speaks for the written plan ([relEstimate]). One that is not known keeps the written plan.
+// speaks for the written plan ([relTypeCount.decide]). One that is not known keeps the written plan.
 func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 	written, walked := count.Out, count.In
 	switch s.exp.Direction {
@@ -196,22 +196,20 @@ func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 	if scanned.source != estExact || planStaysDefault(bound) {
 		return false // before the degrees, which can cost a sample
 	}
-	writtenRels := degreeCardinalityEstimate(labelSrc, s.fromLabel, s.relType, written)
-	walkedRels := degreeCardinalityEstimate(labelSrc, s.toLabel, s.relType, walked)
-	if planStaysDefault(writtenRels.estimate, walkedRels.estimate) {
-		return false
-	}
-	if walkedRels.high > scanned.rows+writtenRels.low {
-		return false
-	}
-	starts, hops := bound.rows, walkedRels.high
-	if s.end.selective && starts > 1 {
-		starts, hops = 1, hops/starts
-	}
-	perHop := float64(anchorSwapEdgeCost)
-	if walked == count.In {
-		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.high)
-	}
-	cost := anchorSwapEdgeCost*starts + perHop*hops
-	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.low
+	rels := countRelType(labelSrc, s.relType)
+	return rels.decide(relEnd{s.fromLabel, written, &scanned}, relEnd{s.toLabel, walked, &bound}, func(writtenRels, walkedRels float64) bool {
+		if walkedRels > scanned.rows+writtenRels {
+			return false
+		}
+		starts, hops := bound.rows, walkedRels
+		if s.end.selective && starts > 1 {
+			starts, hops = 1, hops/starts
+		}
+		perHop := float64(anchorSwapEdgeCost)
+		if walked == count.In {
+			perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels)
+		}
+		cost := anchorSwapEdgeCost*starts + perHop*hops
+		return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels
+	})
 }

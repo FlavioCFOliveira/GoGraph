@@ -71,7 +71,7 @@ package cypher
 // ([lpgLabelResolver.ResolveLabelCountPlan]); the degrees come from the paged
 // statistics of the engine's last refresh, or else a sample that the engine takes when it is first
 // asked, scaled to the relationships of the type at the same
-// snapshot ([degreeCardinalityEstimate]). A type of which neither knows keeps the written plan. The
+// snapshot ([relTypeCount.decide]). A type of which neither knows keeps the written plan. The
 // inputs affect the plan choice only, never the answer: the swap is
 // result-identical ([mirrorAnchorSite]).
 //
@@ -540,7 +540,6 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 		// all.
 		return nil
 	}
-	cs := labelSrc
 	var swaps map[*ir.Expand]string
 	for i := range sites {
 		s := &sites[i]
@@ -562,44 +561,35 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			continue // before the degrees, which can cost a sample
 		}
 
-		var written, candidate float64
+		rels := countRelType(labelSrc, s.relType)
+		var win bool
 		switch s.exp.Direction {
 		case ir.DirectionIncoming:
 			// OUT-ward (shipped, §5.1). Written (anchor-from, Incoming): scan N(from)
 			// + walk D(from, R, IN). Candidate (anchor-to, Outgoing): scan N(to) +
 			// walk D(to, R, OUT).
-			dFromIn := degreeCardinalityEstimate(cs, s.fromLabel, s.relType, count.In)
-			dToOut := degreeCardinalityEstimate(cs, s.toLabel, s.relType, count.Out)
-			// §1 trustworthiness veto: any input that is not known keeps written order.
-			if planStaysDefault(nFrom, nTo, dFromIn.estimate, dToOut.estimate) {
-				continue
-			}
+			//
 			// The WRITTEN side is the reverse one here, and its probe term is
 			// deliberately NOT modelled: leaving it out understates the written cost,
 			// so the modelled win stays a lower bound on the real win.
-			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromIn.low
-			candidate = anchorSwapNodeCost*nTo.rows + anchorSwapEdgeCost*dToOut.high
+			win = rels.decide(relEnd{s.fromLabel, count.In, &nFrom}, relEnd{s.toLabel, count.Out, &nTo}, func(dFromIn, dToOut float64) bool {
+				return anchorSwapPays(anchorSwapNodeCost*nFrom.rows+anchorSwapEdgeCost*dFromIn,
+					anchorSwapNodeCost*nTo.rows+anchorSwapEdgeCost*dToOut)
+			})
 
 		case ir.DirectionOutgoing:
 			// IN-ward (#2150). Written (anchor-from, Outgoing): scan N(from) + walk
 			// D(from, R, OUT). Candidate (anchor-to, Incoming): scan N(to) + walk
 			// D(to, R, IN), where every in-edge additionally probes the forward range
 			// of ITS SOURCE — a from-label node — so the probe depth is keyed on the
-			// from side.
-			dFromOut := degreeCardinalityEstimate(cs, s.fromLabel, s.relType, count.Out)
-			dToIn := degreeCardinalityEstimate(cs, s.toLabel, s.relType, count.In)
-			// The veto covers dFromOut, which this direction needs TWICE — for the
-			// written cost and as the probe-depth input. That is the extra
-			// trustworthiness condition the reverse-introducing direction requires:
-			// without the from-side out-degree the probe depth is
-			// unknown and the candidate is not costable.
-			if planStaysDefault(nFrom, nTo, dFromOut.estimate, dToIn.estimate) {
-				continue
-			}
-			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromOut.low
-			candidate = anchorSwapNodeCost*nTo.rows +
-				(anchorSwapEdgeCost+anchorSwapProbeBase+
-					anchorSwapProbeCost*probeDepthEstimate(dFromOut.high))*dToIn.high
+			// from side. D(from, R, OUT) is needed TWICE, for the written cost and as the
+			// probe-depth input.
+			win = rels.decide(relEnd{s.fromLabel, count.Out, &nFrom}, relEnd{s.toLabel, count.In, &nTo}, func(dFromOut, dToIn float64) bool {
+				return anchorSwapPays(anchorSwapNodeCost*nFrom.rows+anchorSwapEdgeCost*dFromOut,
+					anchorSwapNodeCost*nTo.rows+
+						(anchorSwapEdgeCost+anchorSwapProbeBase+
+							anchorSwapProbeCost*probeDepthEstimate(dFromOut))*dToIn)
+			})
 
 		default:
 			// Undirected (Both): the mirror is also Both, so the swap would re-anchor
@@ -607,10 +597,7 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			// cell. Vetoed.
 			continue
 		}
-
-		// Strict win under the margin. Equal (or near-equal) costs keep the
-		// written order, so the swap never merely reshuffles a tie.
-		if candidate*anchorSwapMargin <= written && candidate < written {
+		if win {
 			if swaps == nil {
 				swaps = make(map[*ir.Expand]string, len(sites))
 			}
@@ -618,6 +605,12 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 		}
 	}
 	return swaps
+}
+
+// anchorSwapPays reports a strict win under the margin. Equal (or near-equal) costs keep the
+// written order, so the swap never merely reshuffles a tie.
+func anchorSwapPays(written, candidate float64) bool {
+	return candidate*anchorSwapMargin <= written && candidate < written
 }
 
 // probeDepthEstimate returns the modelled binary-search depth of ONE in-edge's

@@ -121,15 +121,17 @@ func TestRangeSeekSpine(t *testing.T) {
 			func(_ int, s string) bool { return s < "name00100" || s >= "name02900" }},
 		{"OR of ranges", `p.name >= "name02990" OR p.name < "name00010"`, false,
 			func(_ int, s string) bool { return s >= "name02990" || s < "name00010" }},
-		{"NOT on the spine", `p.name >= "name00100" AND p.name < "name00200" AND NOT p.name = "name00150"`, false,
+
+		// One condition of a conjunction finds the nodes, whatever the others are (rmp #4256).
+		{"NOT on the spine", `p.name >= "name00100" AND p.name < "name00200" AND NOT p.name = "name00150"`, true,
 			func(_ int, s string) bool { return s >= "name00100" && s < "name00200" && s != "name00150" }},
-		{"OR on the spine", `p.name >= "name00100" AND p.name < "name00200" AND (p.name = "name00150" OR p.age = 160)`, false,
+		{"OR on the spine", `p.name >= "name00100" AND p.name < "name00200" AND (p.name = "name00150" OR p.age = 160)`, true,
 			func(i int, s string) bool {
 				return s >= "name00100" && s < "name00200" && (s == "name00150" || i == 160)
 			}},
-		{"mixed-property string", `p.name >= "name00100" AND p.name < "name00200" AND p.note < "name00150"`, false,
+		{"mixed-property string", `p.name >= "name00100" AND p.name < "name00200" AND p.note < "name00150"`, true,
 			func(_ int, s string) bool { return s >= "name00100" && s < "name00150" }},
-		{"mixed-property numeric", `p.age >= 100 AND p.age < 200 AND p.note < "name00150"`, false,
+		{"mixed-property numeric", `p.age >= 100 AND p.age < 200 AND p.note < "name00150"`, true,
 			func(i int, _ string) bool { return i >= 100 && i < 150 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

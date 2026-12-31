@@ -1135,4 +1135,5 @@ func (t *Tx[N, W]) labelsOf(ctx context.Context, id uint64, dst []uint32) ([]uin
 // both a node and its relationships, so it reads nothing.
 func (t *Tx[N, W]) relabelCounts() {
 	t.deltas.AddRelabel(t.scratch.oldLbl, t.scratch.newLbl)
+	t.reshaped = true
 }

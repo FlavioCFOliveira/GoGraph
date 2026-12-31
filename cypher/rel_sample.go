@@ -10,8 +10,10 @@ package cypher
 // # The size
 //
 // A type with at most relSampleSize (128) relationships is read whole, and its answers are
-// exact at that instant. Of a larger one about 128 are read, with the labels of their ends: a
-// few hundred reads of pages that are most often in the cache.
+// exact at that instant. Of a larger one 8 are read, with the labels of their ends, then two more at a time and
+// later a quarter more, up to 128, until they decide the question ([relTypeCount.decide]): most often the first
+// ones do, some thirty reads of pages that are most often in the cache. The sample is kept as it is. A later question that it
+// leaves open is answered from a new one of at least twice the size, so a type is drawn a few times at most.
 //
 // # The error
 //
@@ -26,11 +28,12 @@ package cypher
 // # The choice
 //
 // The sample covers the whole range of ids: it is cut into as many equal parts as blocks are
-// drawn, and each part gives one block at a random place. Every relationship is as likely as any
-// other, old or new. Where the type has a quarter of the ids or more, a block is one id, whose record
-// tells the type. Where it has fewer, the token index of the type first says which parts of the range
-// hold none ([relDraw.narrow]), so relationships that were loaded together are found, and if the
-// rest is still sparse, a block is as many ids as hold one relationship on average.
+// drawn, and each part gives one block at a random place, in an order that spreads any number of the
+// first ones over the range. Every relationship is as likely as any
+// other, old or new. Where the type has a sixteenth of the ids or more, a block is one id, whose record
+// tells the type. Where it has fewer, a block is as many ids as hold one relationship on average. When
+// the first blocks find few, the relationships lie together, and the token index says which
+// parts of the range hold none ([relDraw.narrow]): the draw begins again in the others.
 //
 // # When
 //
@@ -41,6 +44,7 @@ package cypher
 
 import (
 	"context"
+	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -59,11 +63,20 @@ const (
 	// relSampleMost ends a draw whose blocks hold far more than expected: the relationships are too
 	// unevenly spread to say anything of the type in this time.
 	relSampleMost = 4 * relSampleSize
-	// relSampleDense: a type with at least one id in relSampleDense is drawn id by id.
-	relSampleDense = 4
+	// relSampleDense: a type with at least one id in relSampleDense is drawn id by id. A record of another type
+	// costs the look at one page, a block of ids some four and what it holds, and the relationships of a
+	// block count for one where they are alike.
+	relSampleDense = 16
 	// relSampleParts and relSampleRounds bound the search for the ids of a sparse type.
 	relSampleParts  = 16
 	relSampleRounds = 4
+	// relSampleFirst is the effective size from which a sample answers, and at which a draw asks first
+	// whether it does.
+	relSampleFirst = 8
+	// relSampleTry is the number of blocks of a sparse type after which a draw judges whether it has to
+	// narrow the range first, and relSampleHits the number of them that must hold a relationship.
+	relSampleTry  = 16
+	relSampleHits = 4
 	// relSampleLabels bounds the labels that a sample holds, over its distinct sets of labels.
 	relSampleLabels = 1 << 14
 	// relSampleNodes is the number of nodes whose labels a draw remembers.
@@ -77,17 +90,38 @@ const (
 // relSample is what one draw found of a type. It is safe for concurrent use.
 type relSample struct {
 	sets  [][]uint32 // the distinct label sets of the ends, each ascending
-	ends  []setEnds  // of each set
+	pairs []setPair  // the pairs of sets that the relationships join
 	share relShare   // without the number of one label
 	at    uint64     // timestamp of the snapshot it was drawn at
 	known bool       // false when the draw says nothing of the type
+	full  bool       // no draw would say more: it reached relSampleSize, read all or gave up
 
 	nodes   sync.Map // label to the number of nodes with it at that snapshot, an int64
 	counted atomic.Int32
 }
 
-// setEnds is how many relationships of a sample start and end at nodes with one label set.
-type setEnds struct{ out, in int64 }
+// setPair is how many relationships of a sample go from a node with one label set to one with another.
+type setPair struct {
+	src, dst uint32
+	n        int64
+}
+
+// holds returns for each label set whether it has label.
+func (x *relSample) holds(buf []bool, label uint32) []bool {
+	for _, set := range x.sets {
+		_, has := slices.BinarySearch(set, label)
+		buf = append(buf, has)
+	}
+	return buf
+}
+
+// at reports whether the relationships of p are at the nodes that k names, whose sets has tells.
+func (p *setPair) at(k *relEndKey, has []bool) bool {
+	if k.dir == count.In {
+		return has[p.dst]
+	}
+	return has[p.src]
+}
 
 // estimate estimates the relationships of k's direction at the nodes with k's label, for a statement
 // that sees rels of the type.
@@ -95,26 +129,55 @@ func (x *relSample) estimate(k relEndKey, rels int64) (relEstimate, bool) {
 	if !x.known {
 		return relEstimate{}, false
 	}
+	var buf [16]bool
+	has := x.holds(buf[:0], k.label)
 	n := int64(0)
-	for i, set := range x.sets {
-		if _, has := slices.BinarySearch(set, k.label); !has {
-			continue
-		}
-		if k.dir == count.In {
-			n += x.ends[i].in
-		} else {
-			n += x.ends[i].out
+	for i := range x.pairs {
+		if x.pairs[i].at(&k, has) {
+			n += x.pairs[i].n
 		}
 	}
 	return x.share.estimate(n, rels, estSample), true
 }
 
-// fresh reports whether the sample serves a state with rels relationships of the type and nodes nodes
-// with label.
-func (x *relSample) fresh(ctx context.Context, k *kernel.Kernel, label uint32, nodes, rels int64) (bool, error) {
+// apart estimates how many relationships are at a and not at b, and how many at b and not at a.
+func (x *relSample) apart(a, b relEndKey, rels int64) (onlyA, onlyB relEstimate) {
+	var bufA, bufB [16]bool
+	hasA, hasB := x.holds(bufA[:0], a.label), x.holds(bufB[:0], b.label)
+	nA, nB := int64(0), int64(0)
+	for i := range x.pairs {
+		p := &x.pairs[i]
+		switch atA, atB := p.at(&a, hasA), p.at(&b, hasB); {
+		case atA && !atB:
+			nA += p.n
+		case atB && !atA:
+			nB += p.n
+		}
+	}
+	return x.share.estimate(nA, rels, estSample), x.share.estimate(nB, rels, estSample)
+}
+
+// labelNodes is a label and the number of nodes with it that a statement sees.
+type labelNodes struct {
+	label uint32
+	nodes int64
+}
+
+// freshAll reports whether the sample serves a state with rels relationships of the type and these nodes.
+func (x *relSample) freshAll(ctx context.Context, k *kernel.Kernel, at []labelNodes, rels int64) (bool, error) {
 	if !relCountFresh(rels, x.share.total) {
 		return false, nil
 	}
+	for _, l := range at {
+		if fresh, err := x.fresh(ctx, k, l.label, l.nodes); err != nil || !fresh {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// fresh reports whether the number of nodes with label is now about what it was at the sample.
+func (x *relSample) fresh(ctx context.Context, k *kernel.Kernel, label uint32, nodes int64) (bool, error) {
 	if then, ok := x.nodes.Load(label); ok {
 		return relCountFresh(nodes, then.(int64)), nil //nolint:forcetypeassert // only int64 is stored
 	}
@@ -146,24 +209,30 @@ func (r *relSampler) get(relType uint32) *relSample {
 	return nil
 }
 
-// ends estimates k for a statement that sees nodes nodes with the label and rels relationships of the
-// type. It draws a sample when the kept one is not fresh. ok is false when there is no estimate. An error
-// is that of a read, or of ctx; the draw then leaves nothing.
-func (r *relSampler) ends(ctx context.Context, pg *paged.Graph[string, float64], k relEndKey, nodes, rels int64) (est relEstimate, ok bool, err error) {
+// take returns a sample of the type for a statement that sees rels relationships of it and the nodes of
+// at. It is the kept one when that is fresh and full, or enough says that it will do; otherwise it draws
+// one. It returns nil when there is none that is fresh for the statement. An error is that of a read, or
+// of ctx; the draw then leaves nothing.
+func (r *relSampler) take(ctx context.Context, pg *paged.Graph[string, float64], relType uint32, rels int64, at []labelNodes, enough func(*relSample) bool) (*relSample, error) {
 	for waited := false; ; {
-		x := r.get(k.relType)
+		x := r.get(relType)
+		least := float64(relSampleFirst)
 		if x != nil {
-			if fresh, err := x.fresh(ctx, pg.Kernel(), k.label, nodes, rels); err != nil {
-				return relEstimate{}, false, err
-			} else if fresh {
-				est, ok = x.estimate(k, rels)
-				return est, ok, nil
+			fresh, err := x.freshAll(ctx, pg.Kernel(), at, rels)
+			if err != nil {
+				return nil, err
+			}
+			if fresh {
+				if x.full || enough(x) {
+					return x, nil
+				}
+				least = 2 * x.share.effective
 			}
 		}
-		if due, err := r.due(ctx, pg, x, k); err != nil || !due {
-			return relEstimate{}, false, err
+		if due, err := r.due(ctx, pg, x, relType, at, least > relSampleFirst); err != nil || !due {
+			return nil, err
 		}
-		done, mine := r.claim(k.relType, x)
+		done, mine := r.claim(relType, x)
 		switch {
 		case done == nil:
 			continue // another draw has just ended
@@ -171,42 +240,44 @@ func (r *relSampler) ends(ctx context.Context, pg *paged.Graph[string, float64],
 			select {
 			case <-done:
 			case <-ctx.Done():
-				return relEstimate{}, false, ctx.Err()
+				return nil, ctx.Err()
 			}
 			waited = true
 			continue
 		}
 		// Whoever waited once and found nothing, because that draw failed or was cancelled, draws
 		// for itself and waits no more.
-		if x, err = r.draw(ctx, pg, k.relType, done, mine); err != nil {
-			return relEstimate{}, false, err
+		x, err := r.draw(ctx, pg, relType, least, enough, done, mine)
+		if err != nil {
+			return nil, err
 		}
-		fresh, err := x.fresh(ctx, pg.Kernel(), k.label, nodes, rels)
-		if err != nil || !fresh {
-			return relEstimate{}, false, err
+		if fresh, err := x.freshAll(ctx, pg.Kernel(), at, rels); err != nil || !fresh {
+			return nil, err
 		}
-		est, ok = x.estimate(k, rels)
-		return est, ok, nil
+		return x, nil
 	}
 }
 
 // due reports whether the newest committed state asks for another sample than x, which is nil when there is
-// none. A statement whose own snapshot or own writes x does not fit does not ask for one: the next
-// statement would have to draw again.
-func (r *relSampler) due(ctx context.Context, pg *paged.Graph[string, float64], x *relSample, k relEndKey) (bool, error) {
+// none; larger says that x serves the statement and is too small. A statement whose own snapshot or own
+// writes x does not fit does not ask for one: the next statement would have to draw again.
+func (r *relSampler) due(ctx context.Context, pg *paged.Graph[string, float64], x *relSample, relType uint32, at []labelNodes, larger bool) (bool, error) {
 	cc := pg.Kernel().Counts(mvcc.Snapshot{StartTS: pg.Components().Clock.ReadTS()}, nil)
-	rels, exact, err := cc.Relationships(ctx, k.relType)
+	rels, exact, err := cc.Relationships(ctx, relType)
 	if err != nil || !exact || rels == 0 {
 		return false, err
 	}
-	nodes, exact, err := cc.Nodes(ctx, k.label)
-	if err != nil || !exact || nodes == 0 {
-		return false, err
+	now := make([]labelNodes, len(at))
+	for i, l := range at {
+		if l.nodes, exact, err = cc.Nodes(ctx, l.label); err != nil || !exact || l.nodes == 0 {
+			return false, err
+		}
+		now[i] = l
 	}
-	if x == nil {
+	if x == nil || larger {
 		return true, nil
 	}
-	fresh, err := x.fresh(ctx, pg.Kernel(), k.label, nodes, rels)
+	fresh, err := x.freshAll(ctx, pg.Kernel(), now, rels)
 	return !fresh, err
 }
 
@@ -229,9 +300,9 @@ func (r *relSampler) claim(relType uint32, x *relSample) (done chan struct{}, mi
 	return done, true
 }
 
-// draw takes a sample of relType at the newest committed state and keeps it. mine says that done is the
+// draw takes a sample of relType at the newest committed state and keeps it ([drawRelSample]). mine says that done is the
 // channel of this draw, which its end closes, a panic included.
-func (r *relSampler) draw(ctx context.Context, pg *paged.Graph[string, float64], relType uint32, done chan struct{}, mine bool) (*relSample, error) {
+func (r *relSampler) draw(ctx context.Context, pg *paged.Graph[string, float64], relType uint32, least float64, enough func(*relSample) bool, done chan struct{}, mine bool) (*relSample, error) {
 	if mine {
 		defer func() {
 			r.mu.Lock()
@@ -242,7 +313,7 @@ func (r *relSampler) draw(ctx context.Context, pg *paged.Graph[string, float64],
 	}
 	snap := pg.BeginRead()
 	defer pg.EndRead(snap)
-	x, err := drawRelSample(ctx, pg, relType, mvcc.Snapshot{StartTS: snap.StartTS()})
+	x, err := drawRelSample(ctx, pg, relType, mvcc.Snapshot{StartTS: snap.StartTS()}, least, enough)
 	if err != nil {
 		return nil, err
 	}
@@ -277,23 +348,28 @@ type relDraw struct {
 	out     *relSample
 	ranges  []idRange // that hold every relationship of the type
 	relType uint32
-	labels  int   // of the sets met
+	labels  int // of the first counted sets met
+	counted int
 	squares int64 // sum of the squares of what the blocks held
+
+	least  float64               // the effective size at which enough is asked next
+	enough func(*relSample) bool // nil for a full draw
 }
 
-// drawRelSample draws a sample of relType at s.
-func drawRelSample(ctx context.Context, pg *paged.Graph[string, float64], relType uint32, s mvcc.Snapshot) (*relSample, error) {
+// drawRelSample draws a sample of relType at s. It ends when enough says that the sample will do, which it
+// asks at an effective size of least and again after each two more, later each quarter more; for a nil enough it goes on to the full size.
+func drawRelSample(ctx context.Context, pg *paged.Graph[string, float64], relType uint32, s mvcc.Snapshot, least float64, enough func(*relSample) bool) (*relSample, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	k := pg.Kernel()
-	x := &relSample{at: s.StartTS}
+	x := &relSample{at: s.StartTS, full: true}
 	total, exact, err := k.Counts(s, nil).Relationships(ctx, relType)
 	if err != nil || !exact || total == 0 {
 		return x, err
 	}
 	x.share.total = total
-	d := &relDraw{ctx: ctx, s: s, rc: k.RelCursor(), ids: k.LabelScanCursor(), sets: newLabelSets(ctx, k, s, relSampleNodes), out: x, relType: relType}
+	d := &relDraw{ctx: ctx, s: s, rc: k.RelCursor(), ids: k.LabelScanCursor(), sets: newLabelSets(ctx, k, s, relSampleNodes), out: x, relType: relType, least: least, enough: enough}
 	defer d.rc.Close()
 	defer d.ids.Close()
 	defer d.sets.close()
@@ -302,17 +378,43 @@ func drawRelSample(ctx context.Context, pg *paged.Graph[string, float64], relTyp
 		x.share.complete = x.share.sampled == total
 	} else {
 		d.ranges = []idRange{{lo: 1, hi: pg.Components().RelIDs.HighWater()}}
-		if err = d.narrow(uint64(total)); err == nil {
-			err = d.spread(uint64(total), rand.New(rand.NewPCG(s.StartTS, uint64(relType)))) //nolint:gosec // G115: a count is not negative, G404: sampling, not security
+		rng := rand.New(rand.NewPCG(s.StartTS, uint64(relType))) //nolint:gosec // G404: sampling, not security
+		var clustered bool
+		if clustered, err = d.spread(uint64(total), rng, true); err == nil && clustered {
+			if err = d.narrow(uint64(total)); err == nil {
+				d.squares, x.share.sampled = 0, 0
+				x.pairs = x.pairs[:0]
+				_, err = d.spread(uint64(total), rng, false)
+			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.settle()
+	return x, nil
+}
+
+// settle makes the sample say what was drawn so far.
+func (d *relDraw) settle() {
+	x := d.out
 	x.sets = d.sets.sets
 	x.share.effective = effectiveSize(x.share.sampled, d.squares)
-	x.known = !d.over() && x.share.known()
-	return x, nil
+	x.known = !d.over() && (x.share.complete || x.share.effective >= relSampleFirst)
+}
+
+// decided reports whether the draw can end before its full size.
+func (d *relDraw) decided() bool {
+	if d.enough == nil || effectiveSize(d.out.share.sampled, d.squares) < d.least {
+		return false
+	}
+	d.settle()
+	if d.out.known && d.enough(d.out) {
+		d.out.full = false
+		return true
+	}
+	d.least = max(d.least+2, d.least*1.25)
+	return false
 }
 
 // over reports whether the draw met more than a sample may hold.
@@ -376,51 +478,72 @@ func (d *relDraw) narrow(total uint64) error {
 	return nil
 }
 
-// spread draws blocks at random places, one from each of as many equal parts of the ranges.
-func (d *relDraw) spread(total uint64, rng *rand.Rand) error {
+// spread draws blocks at random places, one from each of as many equal parts of the ranges, until all
+// are drawn or the draw is decided. Where try is set and the type is sparse, it ends early and reports
+// true when the first blocks find that the relationships lie together.
+func (d *relDraw) spread(total uint64, rng *rand.Rand, try bool) (clustered bool, err error) {
 	size := d.size()
 	if size == 0 {
-		return nil // nothing was found: the draw says nothing
+		return false, nil // nothing was found: the draw says nothing
 	}
 	block, blocks := uint64(1), (relSampleSize*size+total-1)/total
 	if total*relSampleDense < size {
 		block, blocks = size/total, relSampleSize
+	} else {
+		try = false
 	}
 	units := (size + block - 1) / block
 	blocks = min(blocks, units)
-	for i := range blocks {
-		if i%16 == 0 {
+	// The parts are taken in the order of their bits read backwards, so that the first ones, however
+	// many are drawn, come from all of the range.
+	shift := bits.LeadingZeros64(blocks - 1)
+	n, hits := uint64(0), 0
+	for turn := uint64(0); n < blocks; turn++ {
+		i := uint64(0)
+		if blocks > 1 {
+			i = bits.Reverse64(turn) >> shift
+		}
+		if i >= blocks {
+			continue
+		}
+		if n%16 == 0 {
 			if err := d.ctx.Err(); err != nil {
-				return err
+				return false, err
 			}
 		}
+		n++
 		from, to := i*units/blocks, (i+1)*units/blocks
 		r := d.at((from + rng.Uint64N(to-from)) * block)
-		n := int64(0)
+		held := int64(0)
 		if block == 1 {
 			found, err := d.rc.Single(d.ctx, d.s, r.lo)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if found && d.rc.Type() == d.relType {
-				n = 1
+				held = 1
 				if err := d.take(); err != nil {
-					return err
+					return false, err
 				}
 			}
 		} else {
 			r.hi = min(r.hi, r.lo+block)
-			var err error
-			if n, err = d.block(r); err != nil {
-				return err
+			if held, err = d.block(r); err != nil {
+				return false, err
 			}
 		}
-		d.squares += n * n
-		if d.over() {
-			return nil
+		d.squares += held * held
+		if held > 0 {
+			hits++
+		}
+		if try && n == relSampleTry && hits < relSampleHits {
+			return true, nil
+		}
+		if d.over() || held > 0 && d.decided() {
+			return false, nil
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // block takes the relationships of the type with ids in r, all of them for the zero r, and returns
@@ -453,12 +576,15 @@ func (d *relDraw) take() error {
 	if err != nil {
 		return err
 	}
-	for n := len(d.out.ends); n < len(d.sets.sets); n++ {
-		d.labels += len(d.sets.sets[n])
-		d.out.ends = append(d.out.ends, setEnds{})
+	for ; d.counted < len(d.sets.sets); d.counted++ {
+		d.labels += len(d.sets.sets[d.counted])
 	}
-	d.out.ends[src].out++
-	d.out.ends[dst].in++
+	i := slices.IndexFunc(d.out.pairs, func(p setPair) bool { return p.src == src && p.dst == dst })
+	if i < 0 {
+		i = len(d.out.pairs)
+		d.out.pairs = append(d.out.pairs, setPair{src: src, dst: dst})
+	}
+	d.out.pairs[i].n++
 	d.out.share.sampled++
 	return nil
 }

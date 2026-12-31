@@ -100,7 +100,7 @@ func newLabEngine(tb testing.TB) *Engine {
 var (
 	labSinkEntry *planCacheEntry
 	labSinkErr   error
-	labSinkMap   []parser.AutoParam
+	labSinkMap   hoistedLiterals
 	labSinkSema  *sema.SemanticError
 	labSinkNames []string
 )
@@ -125,7 +125,7 @@ func BenchmarkPrepareCold(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				k := s.Text
 				if stripped, hoisted, ok := parser.StripLiterals(k); ok {
-					k, labSinkMap = stripped, hoisted
+					k, labSinkMap = stripped, hoistedLiterals{params: hoisted}
 				}
 				labSinkEntry, labSinkErr = e.compilePlanCacheEntry(k)
 			}

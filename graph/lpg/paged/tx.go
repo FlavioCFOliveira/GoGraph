@@ -102,6 +102,10 @@ type txWork[N comparable, W any] struct {
 	deltas     *count.TxDeltas
 	deltasLent atomic.Bool
 	prepared   bool
+	// reshaped reports that the transaction created or deleted a relationship or changed the labels
+	// of a node, which its commit records ([mvcc.Clock.NoteTopologyCommit]). The counters cannot tell:
+	// a label that moves from one node to another changes none.
+	reshaped bool
 	// writeErr is the first write failure that left a part of its change in
 	// the transaction; settled is utx.Writes() at the end of the last write
 	// that left none ([Tx.endWrite]).
@@ -156,7 +160,7 @@ func (t *Tx[N, W]) start(flags uint64, inherited mvcc.WaitQueue) {
 	t.claims.Reset(&t.claimant)
 	t.cid.Store(1)
 	t.info, t.utx, t.prepared, t.pastLimit = nil, nil, false, false
-	t.began, t.tokens, t.keyKnown = false, false, false
+	t.began, t.tokens, t.keyKnown, t.reshaped = false, false, false, false
 	t.ukw = record.UserKeyWrite{Claims: &t.claimant, Starter: (*keyStarter[N, W])(t)}
 	t.writeErr, t.settled = nil, 0
 	t.deltas.Reset()
@@ -987,6 +991,9 @@ func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
 	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
 	t.prepared = false
 	raise(&g.committed, ts) // before the publication ([Tx.endEmpty])
+	if t.reshaped {
+		g.c.Clock.NoteTopologyCommit(ts) // before it too
+	}
 	g.c.Clock.PublishCommit(t.info, ts)
 	t.utx.Release()
 	t.utx = nil

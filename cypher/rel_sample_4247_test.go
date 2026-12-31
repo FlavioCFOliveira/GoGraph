@@ -46,8 +46,8 @@ func TestRelSample_Layouts(t *testing.T) {
 	}{
 		{"few", []string{other(500), old(40), other(500), late(60)}, 40, 60, true},
 		{"alone", []string{old(1500), late(1500)}, 1500, 1500, false},
-		{"together, and one far off", []string{other(3000), old(300), late(300), other(6000), late(1)}, 300, 301, false},
-		{"in two places", []string{old(400), other(8000), late(400)}, 400, 400, false},
+		{"together, and one far off", []string{other(6000), old(300), late(300), other(12000), late(1)}, 300, 301, false},
+		{"in two places", []string{old(400), other(16000), late(400)}, 400, 400, false},
 		{"among others", []string{mixed("Old", 250), mixed("Late", 250)}, 250, 250, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -217,7 +217,10 @@ func TestRelSample_Concurrent(t *testing.T) {
 				err error
 			}
 			ask := func(ctx context.Context) (a answer) {
-				a.est, a.ok, a.err = e.relSamples.ends(ctx, pg, k, 1000, 1000)
+				x, err := e.relSamples.take(ctx, pg, k.relType, 1000, []labelNodes{{k.label, 1000}}, roughly)
+				if a.err = err; x != nil {
+					a.est, a.ok = x.estimate(k, 1000)
+				}
 				return a
 			}
 			held := &heldCtx{Context: t.Context(), r: &e.relSamples, entered: make(chan struct{}), release: make(chan struct{}), end: end}
@@ -306,10 +309,64 @@ func BenchmarkRelSample(b *testing.B) {
 			defer g.EndRead(snap)
 			b.ReportAllocs()
 			for b.Loop() {
-				if x, err := drawRelSample(b.Context(), pg, relType, mvcc.Snapshot{StartTS: snap.StartTS()}); err != nil || !x.known {
+				if x, err := drawRelSample(b.Context(), pg, relType, mvcc.Snapshot{StartTS: snap.StartTS()}, relSampleFirst, nil); err != nil || !x.known {
 					b.Fatal(x, err)
 				}
 			}
 		})
+	}
+}
+
+// degreeCardinalityEstimate returns D(label, relType, dir) at the snapshot src reads
+// ([relTypeCount.at]), from a full sample when it comes from one.
+func degreeCardinalityEstimate(src any, label, relType string, dir count.Direction) relEstimate {
+	t := countRelType(src, relType)
+	return t.at(relEnd{label: label, dir: dir}, func(*relSample) bool { return false })
+}
+
+// TestRelSample_AsLargeAsNeeded: a decision draws no more relationships than answer it, none where the counts do, and
+// one that the kept sample leaves open draws a larger sample, until it is full.
+func TestRelSample_AsLargeAsNeeded(t *testing.T) {
+	testfw.Begin(t)
+	e := NewEngine(lpgtest.StringFloat64(t))
+	// Of 4000 relationships, one in four starts at a :Quarter, all at an :All.
+	runWrite(t, e, "UNWIND range(1, 1000) AS i CREATE (:All:Quarter)-[:T]->(:End), (:All)-[:T]->(:End), (:All)-[:T]->(:End), (:All)-[:T]->(:End)")
+	src := resolver4247(t, e)
+	rels := countRelType(src, "T")
+	exact := func(label string) relEnd {
+		n := labelCardinalityEstimate(src, label)
+		return relEnd{label: label, nodes: &n, dir: count.Out}
+	}
+	// more reports whether a has more than factor times the relationships of b.
+	more := func(factor float64) func(a, b float64) bool {
+		return func(a, b float64) bool { return a > factor*b }
+	}
+	size := func() float64 {
+		if x := e.relSamples.get(rels.relType); x != nil {
+			return float64(x.share.sampled)
+		}
+		return 0
+	}
+	if rels.decide(exact("All"), exact("Quarter"), func(a, _ float64) bool { return a > 1e6 }) || size() != 0 {
+		t.Errorf("a question that the counts answer took a sample of %v", size())
+	}
+	if rels.decide(exact("Quarter"), exact("All"), more(1)) || size() < relSampleFirst || size() > 2*relSampleFirst {
+		t.Errorf("a clear question took a sample of %v, want about %d", size(), relSampleFirst)
+	}
+	first := size()
+	if got := rels.decide(exact("All"), exact("Quarter"), more(2)); !got || size() <= first {
+		t.Errorf("a closer question: %v from a sample of %v, the first one had %v", got, size(), first)
+	}
+	rels.decide(exact("All"), exact("Quarter"), more(4))
+	if size() < relSampleSize {
+		t.Errorf("a question that no sample answers was asked of %v", size())
+	}
+	n := e.relSamples.drawn.Load()
+	for range 5 {
+		rels.decide(exact("All"), exact("Quarter"), more(4))
+		rels.decide(exact("Quarter"), exact("All"), more(1))
+	}
+	if again := e.relSamples.drawn.Load(); again != n || n > 5 {
+		t.Errorf("%d samples, and %d after the same questions", n, again)
 	}
 }

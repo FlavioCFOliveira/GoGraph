@@ -13,17 +13,9 @@ package cypher
 //	hash join              Θ(N+B)      — #1506 / #2228
 //	index nested-loop join Θ(B·log N)  — this file
 //
-// The last two do not order. #2228's decision record
-// (docs/benchmarks/write-path-hash-join-2026-07-27.md §6) chose the hash join and
-// recorded WHY the index nested-loop join was deferred rather than rejected: at
-// the bulk-load harness shape (B=5000, N=20000) Θ(N+B) ≈ 25 000 beats
-// Θ(B log N) ≈ 71 500, so shipping the seek unconditionally would have REGRESSED
-// the 957× that task delivered. At B=500 the arithmetic reverses — 7 150 against
-// 20 500 — and small-batch incremental ingest is the common regime.
-//
-// So the substitution is admitted only where the estimate says it wins. That gate
-// is the substance of this change; the operator without it would be a regression
-// dressed as an optimisation.
+// The last two do not order: a small batch must not read the whole label, and a batch as
+// large as the label must not go down the index once for each of its rows. So the
+// substitution is admitted only where the estimate says it wins ([indexNestedLoopWins]).
 //
 // # Why this is a new operator rather than a wider rewrite
 //
@@ -74,10 +66,8 @@ var indexNestedLoopBuildCount atomic.Uint64
 // indexNestedLoopMinPopulation is the inner-population floor below which the seek
 // is not attempted at all.
 //
-// It exists for the same reason [hashJoinSizeFloor] does: below it the asymptotic
-// argument stops paying for its constant factor, and the log N term is small
-// enough that the gate's arithmetic is dominated by noise. It is also the point
-// below which a full label scan is a handful of cache lines.
+// It exists for the same reason [hashJoinSizeFloor] does: below it a scan of the label
+// reads a page or two, and no other plan repays its set-up.
 const indexNestedLoopMinPopulation = 64
 
 // tryBuildIndexNestedLoopJoin attempts to build an [exec.IndexNestedLoopJoin] for
@@ -200,6 +190,7 @@ func tryBuildIndexNestedLoopJoin(
 	// scope facts are those of that arm, as in tryBuildHashJoin. Only the names each
 	// key can read are bound, each whole (rmp #3326, [nodeRefsUse]).
 	probeKeyPlan := newRefsRowBindPlan(nil, newRowSchema(columnsFor(schema, outerKeyExpr)), bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	probeProp := nodeKeyOf(outerKeyExpr, schema, bopts, g)
 
 	innerSchema := map[string]int{}
 	outerFacts := bopts.beginArm()
@@ -219,6 +210,9 @@ func tryBuildIndexNestedLoopJoin(
 	}
 
 	outerKeyFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := probeProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, probeKeyPlan)
 		return evalRow(bopts, outerKeyExpr, rc, params, reg)
 	}
@@ -300,54 +294,31 @@ func pagedIndexHoldsKeys(ctx context.Context, ps exec.PagedSource, idx *exec.Pag
 	return false
 }
 
-// indexSeekLevelsPerHashRow is how many btree levels cost what ONE hash-join row
-// costs. It is the constant that makes Θ(B·log₂N) and Θ(N+B) comparable, and it
-// is measured, not assumed.
+// indexNestedLoopRowsPerSeek is how many rows of the label the hash join builds in the time
+// that one seek takes more than one probe of its table. The seek wins while the label has
+// that many rows, or more, for each row of the batch.
 //
-// #2228's decision record compared the two plans as raw UNIT counts — build rows
-// against tree levels — on the implicit assumption that a unit of each costs about
-// the same. It does not, and the difference is an order of magnitude. Fitting
-// bench/r4audit's TestIndexNestedLoopCrossover at N=20000 (six batch sizes from
-// B=500 to B=500000, each plan forced):
+// Measured on the paged index (rmp #4216, Apple M4, `UNWIND $rows AS r MATCH (n:N {key: r.id})
+// RETURN n.v`, one node for each key, keys in order and at random). The figure is the time of
+// the seeks over that of the hash join, at a batch of B keys for a label of N nodes:
 //
-//	one btree level         ≈  30 ns   — a bounded search inside a cached node
-//	one hash build row      ≈ 550 ns   — allocates and copies a whole row
-//	one hash probe row      ≈ 450 ns
+//	B/N       0.05       0.2        0.25       0.35       0.5        1
+//	integers  0.21-0.50  0.71-0.81  0.83-0.95  0.97-1.22  1.17-1.57  1.69-2.28
+//	strings   0.15-0.52  0.51-0.73  0.61-0.79  0.77-0.93  0.99-1.18  1.33-1.75
 //
-// so a level is worth roughly 1/15 of a row. That single constant explains the
-// whole measured table, including the two cells the unit model got backwards: at
-// N=20000 it puts 30·log₂N ≈ 429 ns below the 450 ns a probe alone costs, so the
-// seek's per-row price is under the hash join's BEFORE the N-row build is counted
-// — which is why the seek measured faster at every ratio up to B = 25·N, by 40.2×
-// at B=500 and still 1.15× at B=500000.
-//
-// It is deliberately ONE round number rather than three separate nanosecond
-// figures. The absolute times are machine-specific and would rot; the ratio is a
-// property of the two algorithms' inner loops (a cache-resident comparison against
-// an allocation plus a row copy) and travels much better. Re-derive it with
-// TestIndexNestedLoopCrossover before changing it.
-const indexSeekLevelsPerHashRow = 15
+// for N of 500, 5000 and 20000 and nodes of three and nine properties. The ratio does not follow the
+// depth of the index: a level of it is a search in a page that is in the cache, small beside the
+// recheck of the node (1.0 to 1.6 µs for a seek in all, some 0.35 µs for a build row and for a probe). An
+// integer goes down the index twice, for the integers and for the floats that equal it, so it crosses at
+// one third and a string at one half. The planner does not know the kind of the keys and takes the lower one.
+// Keys at random in a label larger than the cache cross earlier, because a seek reads a page of the
+// index and one of the nodes from the disk; a store sizes its cache to its data, so the rule is not set by that.
+const indexNestedLoopRowsPerSeek = 3
 
-// indexNestedLoopWins reports whether the seek plan beats the hash join for the
-// given estimates.
-//
-// The comparison is B·log₂N levels against [indexSeekLevelsPerHashRow]·(N+B)
-// level-equivalents. It remains a REGIME test rather than a cost model — there is
-// no attempt to predict a time — and it stays biased towards the incumbent: ties
-// go to the hash join, which is what ships today and which needs no index.
-//
-// The regime where the hash join wins is real but distant: the seek's advantage
-// narrows as B grows (40.2× at B=500 down to 1.15× at B=500000, N=20000) and the
-// crossover moves out with the index depth, reaching B ≈ 1.1M for N=80000. This
-// gate exists to hold that boundary, and to hold it against a graph deep enough
-// that log₂N stops being small — not to second-guess the measured range.
+// indexNestedLoopWins reports whether outerRows seeks cost less than the hash join over a label of
+// innerRows nodes ([indexNestedLoopRowsPerSeek]).
 func indexNestedLoopWins(outerRows, innerRows int) bool {
-	if outerRows <= 0 || innerRows <= 0 {
-		return false
-	}
-	seekLevels := float64(outerRows) * math.Log2(float64(innerRows))
-	hashLevels := indexSeekLevelsPerHashRow * (float64(innerRows) + float64(outerRows))
-	return seekLevels < hashLevels
+	return outerRows > 0 && outerRows <= innerRows/indexNestedLoopRowsPerSeek
 }
 
 // propertyKeyOf returns the property key when e is exactly `nodeVar.<key>`, the
@@ -377,7 +348,11 @@ func propertyKeyOf(e ast.Expression, nodeVar string) (string, bool) {
 //     task targets — the batch size is the one number the caller always knows.
 //     An UNWIND over a literal list is equally exact.
 //   - Otherwise the arm's leading scan cardinality, the same estimate the hash
-//     join's size floor uses for its build arm.
+//     join's size floor uses for its build arm. Where the arm hands on each node of that
+//     scan, it is B. Where it filters or expands them, it is no estimate: a constant key can leave
+//     one row of a million nodes. Then B counts as 1, which takes the seek, because the two mistakes do
+//     not weigh the same: seeks for all nodes of the scan take some three times the time of the hash
+//     join at the most, and a hash join for one row reads the whole label.
 //
 // An UNWIND whose list is neither (a computed expression, a subquery) has no
 // bind-time length, so it returns false rather than substituting a default: a
@@ -386,7 +361,28 @@ func estimateOuterRows(arm, lead ir.LogicalPlan, labelSrc labelResolverIface, pa
 	if n, ok := unwindRowCount(arm, params); ok {
 		return n, true
 	}
-	return estimateLeadingScanRows(lead, labelSrc)
+	n, ok := estimateLeadingScanRows(lead, labelSrc)
+	if ok && !handsOnRows(arm, lead) {
+		n = min(n, 1)
+	}
+	return n, ok
+}
+
+// handsOnRows reports whether arm gives one row for each row of lead, the leaf it starts from.
+func handsOnRows(arm, lead ir.LogicalPlan) bool {
+	for arm != lead {
+		switch p := arm.(type) {
+		case *ir.Projection:
+			arm = p.Child
+		case *ir.Eager:
+			arm = p.Child
+		case *ir.Sort:
+			arm = p.Child
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // unwindRowCount returns the exact row count of an UNWIND-rooted arm whose list

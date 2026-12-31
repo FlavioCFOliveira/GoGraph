@@ -1505,6 +1505,8 @@ type Engine struct {
 	// one parse between them rather than N. See [planBuildGroup]; it holds no
 	// state between builds and is not a second cache.
 	planBuilds *planBuildGroup
+	// rewrites remembers the texts without their literals, which are the keys of cache.
+	rewrites *rewriteMemo
 	// literalExtractionOff disables plan-cache literal extraction (rmp #2399),
 	// so every statement is keyed on its raw text. It is a TEST seam only — the
 	// differential tests compare results with extraction on and off — and is
@@ -2033,6 +2035,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 		procReg:                procs.NewRegistry(),
 		cache:                  newPlanCache(opts.PlanCacheCapacity),
 		planBuilds:             newPlanBuildGroup(),
+		rewrites:               newRewriteMemo(),
 		maxResultRows:          resolveMaxResultRows(opts.MaxResultRows),
 		maxResultBytes:         resolveMaxResultBytes(opts.MaxResultBytes),
 		maxDeferred:            resolveMaxDeferredResults(opts.MaxDeferredResults),
@@ -2065,7 +2068,7 @@ func NewEngineWithOptions(g *lpg.Graph[string, float64], opts EngineOptions) *En
 	var labelsCtx, relTypesCtx, propKeysCtx func(context.Context) ([]string, error)
 	var schemaGraph func(context.Context) ([]string, [][3]string, error)
 	if pg != nil {
-		pi := pagedIntrospect{g: g, pg: pg}
+		pi := pagedIntrospect{g: g, pg: pg, kept: new(atomic.Pointer[schemaTriples])}
 		labelsCtx, relTypesCtx, propKeysCtx = pi.labels, pi.relationshipTypes, pi.propertyKeys
 		schemaGraph = pi.schemaGraph
 	}
@@ -5217,33 +5220,33 @@ func analyseNodeScalarUseFor(bopts *buildOpts, x ast.Expression) (map[string]*no
 // every query entry point planning through here refuses too; a semantically
 // invalid (but parseable) query yields a cache entry whose semaErr field is set,
 // and parseAndAnalyse returns (entry, nil).
-func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, []parser.AutoParam, error) {
+func (e *Engine) parseAndAnalyse(query string) (*planCacheEntry, hoistedLiterals, error) {
 	return e.parseAndAnalyseContext(context.Background(), query)
 }
 
 // entryToExplain is [Engine.parseAndAnalyseContext] for the callers that render the
 // plan of a statement semantic analysis refused: the entry they get has its plan,
 // built for them alone.
-func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEntry, hoistedLiterals, error) {
 	entry, autoParams, err := e.parseAndAnalyseContext(ctx, query)
 	if err != nil || entry.semaErr == nil {
 		return entry, autoParams, err
 	}
 	tree, _, mem, err := e.parse(ctx, query)
 	if err != nil {
-		return nil, nil, fmt.Errorf("cypher: parse: %w", err)
+		return nil, hoistedLiterals{}, fmt.Errorf("cypher: parse: %w", err)
 	}
 	defer mem.release()
 	e.markHostCalls(tree)
 	plan, err := ir.FromASTReserved(ctx, tree, mem.columns(ctx))
 	if err != nil {
-		return nil, nil, fmt.Errorf("cypher: translate: %w", err)
+		return nil, hoistedLiterals{}, fmt.Errorf("cypher: translate: %w", err)
 	}
 	return &planCacheEntry{
 		plan: plan, semaErr: entry.semaErr, paramRefs: sema.CollectParamNames(tree), planMode: entry.planMode,
 		containsWrite: ir.ContainsWrite(plan), deleteNodeVars: nodeVarsOfDelete(plan),
 		inTx: ir.FindInTransactions(plan), memRetains: planRetainsMemory(plan) || subqueryRetainsMemory(tree),
-	}, nil, nil
+	}, hoistedLiterals{}, nil
 }
 
 // parseAndAnalyseContext is [Engine.parseAndAnalyse] whose parse and translation
@@ -5271,16 +5274,16 @@ func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEn
 // Each call records exactly ONE plan-cache hit or miss: the outcome of the
 // lookup that finally serves the statement. A lookup that only finds a marker is
 // not counted, so the hit ratio describes statements, not probes.
-func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*planCacheEntry, hoistedLiterals, error) {
 	if err := e.failStopped(); err != nil {
-		return nil, nil, err
+		return nil, hoistedLiterals{}, err
 	}
 	// A store-backed engine first catches up with schema changes made through
 	// other engines over the same store (task 3458): one atomic load when
 	// there are none.
 	e.syncPagedSchema(ctx)
 	if !e.literalExtractionOff {
-		if stripped, hoisted, ok := parser.StripLiterals(query); ok {
+		if stripped, hoisted, ok := e.rewrites.strip(query); ok {
 			if v, hit := e.cache.lookup(stripped); hit {
 				if !v.literalSensitive {
 					e.cache.recordHit()
@@ -5295,7 +5298,7 @@ func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*pla
 				// has waited for it once.
 				if ctx.Err() != nil || errors.Is(err, ErrMemoryPoolExhausted) {
 					e.cache.recordMiss()
-					return nil, nil, err
+					return nil, hoistedLiterals{}, err
 				}
 				// The rewrite does not compile. Remember that for the shape, then
 				// key the statement on its raw text: the scanner may forgo an
@@ -5319,17 +5322,17 @@ func (e *Engine) parseAndAnalyseContext(ctx context.Context, query string) (*pla
 // caller even when it is marked literalSensitive — a flag that concerns only
 // statements whose REWRITE is that text; one stored because that text did not
 // compile returns the same error compiling it again would.
-func (e *Engine) rawEntry(ctx context.Context, query string) (*planCacheEntry, []parser.AutoParam, error) {
+func (e *Engine) rawEntry(ctx context.Context, query string) (*planCacheEntry, hoistedLiterals, error) {
 	if v, hit := e.cache.lookup(query); hit {
 		e.cache.recordHit()
 		if v.compileErr != nil {
-			return nil, nil, v.compileErr
+			return nil, hoistedLiterals{}, v.compileErr
 		}
-		return v, nil, nil
+		return v, hoistedLiterals{}, nil
 	}
 	e.cache.recordMiss()
 	entry, err := e.buildPlanCacheEntryContext(ctx, query)
-	return entry, nil, err
+	return entry, hoistedLiterals{}, err
 }
 
 // buildPlanCacheEntry parses, analyses and translates query, then publishes the

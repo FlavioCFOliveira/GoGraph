@@ -316,6 +316,21 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		op.haveOuter = true
 		return nil
 	}
+	// The paged index holds the values of every kind, so no key needs a scan, and its seek
+	// has compared the value that the snapshot sees with the key (D9a).
+	if p, ok := op.idx.(PagedNumericPoint); ok {
+		var ids []uint64
+		if f, exact := exactFloat64Key(key); exact {
+			ids, err = p.LookupAppendContext(op.ctx, f, op.idbuf[:0]) // the key needs no memory
+		} else {
+			ids, err = p.lookupValue(op.ctx, key, op.idbuf[:0])
+		}
+		if err != nil {
+			return err
+		}
+		op.ids, op.verifySeekHits, op.haveOuter = ids, !seekIsExact(key), true
+		return nil
+	}
 	f, exact := exactFloat64Key(key)
 	if !exact {
 		// Not a numeric key the companion can represent.
@@ -328,15 +343,6 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 		if op.provenNumericCoverage && !isOversizedInteger(key) {
 			op.ids = op.ids[:0]
 			op.haveOuter = true
-			return nil
-		}
-		// The paged index holds the values of every kind: no scan is needed.
-		if p, ok := op.idx.(PagedNumericPoint); ok {
-			ids, err := p.lookupValue(op.ctx, key, op.idbuf[:0])
-			if err != nil {
-				return err
-			}
-			op.ids, op.verifySeekHits, op.haveOuter = ids, true, true
 			return nil
 		}
 		// Serve this row from the inner arm — the nested loop, for one row.
@@ -373,6 +379,18 @@ func (op *IndexNestedLoopJoin) advanceOuter() error {
 	op.verifySeekHits = ambiguousSeekKey(f)
 	op.haveOuter = true
 	return nil
+}
+
+// seekIsExact reports whether the paged index finds for key the nodes whose value equals it
+// under openCypher `=` and no others: a number, a string and a boolean have one order and
+// one equality in the index and in the language ([index.PropIndex.SeekEqual]). The join
+// compares the values of the other kinds itself.
+func seekIsExact(key expr.Value) bool {
+	switch key.(type) {
+	case expr.IntegerValue, expr.FloatValue, expr.StringValue, expr.BoolValue:
+		return true
+	}
+	return false
 }
 
 // ambiguousSeekKey reports whether the posting list under seek key f can hold a

@@ -95,6 +95,7 @@ func (t *Tx[N, W]) CreateRel(ctx context.Context, src, dst uint64, relType strin
 		}
 	}
 	t.deltas.AddRel(tok, 1)
+	t.reshaped = true
 	return id, nil
 }
 
@@ -192,6 +193,7 @@ func (t *Tx[N, W]) deleteRel(ctx context.Context, id uint64) error {
 		return err
 	}
 	t.deltas.AddRel(rt, -1)
+	t.reshaped = true
 	return nil
 }
 

@@ -142,7 +142,7 @@ func TestBatchWritesAgree_4216(t *testing.T) {
 	for _, set := range []string{"SET n.w = r.v", "SET n.s = r.to", "REMOVE n.s", "CREATE (:N {s: r.to})"} {
 		var states [2][]string
 		for arm := range states {
-			e := indexed4215(t, 100)
+			e := indexed4215(t, 180)
 			e.disableIndexNestedLoopForTest = arm == 1
 			built := indexNestedLoopBuildCount.Load()
 			if _, err := drain4171(e.RunAny(t.Context(), "UNWIND $rows AS r MATCH (n:N {s: r.id}) "+set, map[string]any{"rows": rows})); err != nil {

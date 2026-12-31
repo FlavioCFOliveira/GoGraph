@@ -33,6 +33,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
+	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
 // inljFixture seeds n :P nodes with an indexed numeric `age` and an `id`, then
@@ -325,14 +326,9 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 		wantHash bool
 	}{
 		{"small batch against a large population: seek", 2000, 50, true, false},
-		// MEASURED, not derived: the unit-count model #2228 recorded said the hash
-		// join led here (25 000 units against 71 500), and the A/B in
-		// docs/benchmarks/index-nested-loop-join-2026-07-28.md puts the seek 6.8×
-		// AHEAD. The gate's constant is calibrated from that measurement, so this
-		// cell now takes the seek. If it ever flips back, re-run
-		// TestIndexNestedLoopCrossover before changing the constant.
-		{"large batch against the same population: still the seek", 2000, 500, true, false},
-		{"batch as large as the population: still the seek", 400, 400, true, false},
+		{"a third as many rows as nodes: still the seek", 400, 133, true, false},
+		{"more rows than a third of the nodes: hash join", 400, 134, false, true},
+		{"batch as large as the population: hash join", 400, 400, false, true},
 		// Below indexNestedLoopMinPopulation neither substitution is offered: the
 		// seek has its own floor and the hash join's (hashJoinSizeFloor) is the same
 		// 64, so this is the plain nested loop — the correct plan for a population
@@ -342,7 +338,7 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 	const q = `UNWIND $rows AS r MATCH (b:P) WHERE b.age = r.a RETURN count(*) AS n`
 
 	// One indexed graph per population, shared by the cases that use it: the two
-	// 2 000-node cases differ only in B, and each fixture node costs a few ms to write
+	// 400-node cases differ only in B, and each fixture node costs a few ms to write
 	// under -race (rmp #3623); TestIndexNestedLoopWins has the measured sizes. Each case still gets a FRESH Engine, so no
 	// plan or statistics cache of an earlier case can decide its plan.
 	graphs := make(map[int]*lpg.Graph[string, float64], len(cases))
@@ -385,8 +381,35 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 	}
 }
 
-// TestIndexNestedLoopWins pins the gate's arithmetic directly, including the two
-// figures #2228's decision record recorded.
+// TestIndexNestedLoopJoin_OuterArm: where the outer arm hands on every node of its scan, their number is that of
+// the seeks; where it filters them, it can leave one, and the join seeks.
+func TestIndexNestedLoopJoin_OuterArm(t *testing.T) {
+	testfw.Begin(t)
+	e := indexed4215(t, 400)
+	for _, tc := range []struct {
+		q    string
+		seek bool
+		rows int
+	}{
+		{"MATCH (a:N) MATCH (b:N) WHERE b.k = a.v RETURN b.k AS k", false, 400},
+		{"MATCH (a:N) WITH a.v AS v MATCH (b:N) WHERE b.k = v RETURN b.k AS k", false, 400},
+		{"MATCH (a:N) WHERE a.k = 5 MATCH (b:N) WHERE b.s = a.s RETURN b.k AS k", true, 1},
+		{"MATCH (a:N) WHERE a.v = 5 MATCH (b:N) WHERE b.k = a.v RETURN b.k AS k", true, 1},
+	} {
+		seeks, hashes := indexNestedLoopBuildCount.Load(), hashJoinBuildCount.Load()
+		rows, err := drain4171(e.Run(t.Context(), tc.q, nil))
+		if err != nil || len(rows) != tc.rows {
+			t.Fatalf("%s: %d rows (%v), want %d", tc.q, len(rows), err, tc.rows)
+		}
+		seek, hash := indexNestedLoopBuildCount.Load() > seeks, hashJoinBuildCount.Load() > hashes
+		if seek != tc.seek || hash == tc.seek {
+			t.Errorf("%s: seek %v, hash join %v, want seek %v", tc.q, seek, hash, tc.seek)
+		}
+	}
+}
+
+// TestIndexNestedLoopWins pins the gate's arithmetic directly. The measurement is in
+// [indexNestedLoopRowsPerSeek].
 func TestIndexNestedLoopWins(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -394,27 +417,19 @@ func TestIndexNestedLoopWins(t *testing.T) {
 		outer, pop int
 		want       bool
 	}{
-		{"B=500, N=20000: seek, by a measured 40.2×", 500, 20000, true},
-		// The cell the unit model got backwards. Measured 2.051ms for the seek
-		// against 13.851ms for the hash join — 6.8× — so the calibrated gate must
-		// award it to the seek.
-		{"B=5000, N=20000: seek, by a measured 6.8×", 5000, 20000, true},
-		{"B == N: seek, by a measured 2.4×", 20000, 20000, true},
-		{"B = 25×N: seek, by a measured 1.15× — still ahead", 500000, 20000, true},
 		{"a single outer row against a large population", 1, 80000, true},
-		// The far side of the boundary the gate exists to hold. Beyond it the seek's
-		// narrowing advantage is projected to invert; it is outside the measured
-		// range, which is exactly why a gate is kept rather than removed.
-		{"B far beyond the measured range against a deep index: hash join", 40_000_000, 80000, false},
+		{"a batch of 100", 100, 20000, true},
+		{"a third of the population", 6666, 20000, true},
+		{"one row more", 6667, 20000, false},
+		{"the whole population", 20000, 20000, false},
+		{"a count at the limit of an int", math.MaxInt, math.MaxInt, false},
 		{"zero rows is never a win", 0, 20000, false},
 		{"an empty population is never a win", 500, 0, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := indexNestedLoopWins(tc.outer, tc.pop); got != tc.want {
-				t.Fatalf("indexNestedLoopWins(%d, %d) = %v, want %v (seek %.0f vs hash %d)",
-					tc.outer, tc.pop, got, tc.want,
-					float64(tc.outer)*math.Log2(math.Max(float64(tc.pop), 1)), tc.pop+tc.outer)
+				t.Fatalf("indexNestedLoopWins(%d, %d) = %v, want %v", tc.outer, tc.pop, got, tc.want)
 			}
 		})
 	}

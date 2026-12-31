@@ -19,7 +19,7 @@ import (
 const (
 
 	// countMetricLookup counts the relationship estimates requested by label and type
-	// ([pagedRelCountEstimate]).
+	// ([relTypeCount]).
 	countMetricLookup = "cypher.countstore.lookup"
 
 	// countMetricLookupVeto counts the subset that fell back (estFallback), which keeps the

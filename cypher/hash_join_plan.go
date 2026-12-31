@@ -101,6 +101,40 @@ type equiJoinKey struct {
 	innerKey ast.Expression
 }
 
+// nodeKey reads a join key that is one property of a node of the row: that property alone, where the
+// evaluation of the expression makes a value of the whole node, with its labels and all of its properties, for
+// each row of the join (rmp #4216). The zero value reads nothing. It is immutable.
+type nodeKey struct {
+	ps    exec.PagedSource
+	reads *nodeReads
+	prop  string
+	col   int
+}
+
+// nodeKeyOf returns the nodeKey of e over the rows of schema. It is called while the scope facts of
+// bopts are those of the rows.
+func nodeKeyOf(e ast.Expression, schema map[string]int, bopts *buildOpts, g *lpg.ReadView[string, float64]) nodeKey {
+	prop, col, ok := nodePropAtAnyCol(e, schema, bopts)
+	ps := pagedOf(g)
+	if !ok || ps == nil {
+		return nodeKey{}
+	}
+	return nodeKey{ps: ps, reads: nodeReadsOf(bopts, g), prop: prop, col: col}
+}
+
+// read returns the key of row. ok is false for a cell that is no node by its id and for a node without the
+// property, which the caller evaluates as any other expression.
+func (k *nodeKey) read(row exec.Row) (v expr.Value, ok bool, err error) {
+	if k.ps == nil || k.col >= len(row) {
+		return nil, false, nil
+	}
+	id, isID := row[k.col].(expr.IntegerValue)
+	if !isID {
+		return nil, false, nil
+	}
+	return k.reads.reader(k.ps).nodePropertyValue(uint64(id), k.prop)
+}
+
 // tryBuildHashJoin attempts to build an [exec.HashJoin] for a Selection over a
 // plain Apply. It returns (op, true, nil) when the structural trigger and all
 // guards hold and the operator was built; (nil, false, nil) when the pattern is
@@ -189,6 +223,7 @@ func tryBuildHashJoin(
 	// bound, each whole (rmp #3326, [nodeRefsUse]).
 	probeKeySchema := newRowSchema(columnsFor(schema, outerKeyExpr))
 	probeKeyPlan := newRefsRowBindPlan(nil, probeKeySchema, bopts, g, nodeRefsUseFor(bopts, outerKeyExpr))
+	probeProp := nodeKeyOf(outerKeyExpr, schema, bopts, g)
 
 	// Build the inner (build) arm with a fresh schema, then merge with the
 	// outer offset — identical bookkeeping to the *ir.Apply case in
@@ -206,16 +241,23 @@ func tryBuildHashJoin(
 	innerWidth := bopts.columns(innerSchema)
 	buildKeySchema := newRowSchema(columnsFor(innerSchema, innerKeyExpr))
 	buildKeyPlan := newRefsRowBindPlan(nil, buildKeySchema, bopts, g, nodeRefsUseFor(bopts, innerKeyExpr))
+	buildProp := nodeKeyOf(innerKeyExpr, innerSchema, bopts, g)
 	bopts.endArm(outerFacts, outerWidth)
 	for k, v := range innerSchema {
 		schema[k] = v + outerWidth
 	}
 
 	buildFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := buildProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, buildKeyPlan)
 		return evalRow(bopts, innerKeyExpr, rc, params, reg)
 	}
 	probeFn := func(row exec.Row) (expr.Value, error) {
+		if v, ok, err := probeProp.read(row); ok || err != nil {
+			return v, err
+		}
 		rc := buildRowCtx(row, probeKeyPlan)
 		return evalRow(bopts, outerKeyExpr, rc, params, reg)
 	}

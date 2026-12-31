@@ -4,7 +4,7 @@ package cypher
 // rendering (task #2099, design docs/optimizer-activation-design.md §2.1 and
 // docs/statistics-design.md). It turns the estimate-provenance providers that
 // shipped INERT in #2076 / #2083 / #2097 / #2098 (labelCardinalityEstimate,
-// degreeCardinalityEstimate, statsEqualityEstimate, statsRangeEstimate) into a
+// relTypeCount, statsEqualityEstimate, statsRangeEstimate) into a
 // USEFUL, OBSERVABLE planner signal by annotating each operator line of
 // [Engine.Explain]'s rendered plan with an estimated row count and its
 // provenance tag (exact / stats / heuristic).
@@ -306,7 +306,8 @@ func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, a
 	if !okLabel {
 		return estimate{}, "", false
 	}
-	e := degreeCardinalityEstimate(labelSrc, label, exp.RelTypes[0], dir).estimate
+	rels := countRelType(labelSrc, exp.RelTypes[0])
+	e := rels.at(relEnd{label: label, dir: dir}, roughly).estimate
 	return e, estimateAnnotation(e), true
 }
 
@@ -330,6 +331,16 @@ func expandFromLabel(exp *ir.Expand) (string, bool) {
 			return "", false
 		}
 	}
+}
+
+// withinSeekBudget reports whether the gate of the range seeks admits n entries for the label of sel.
+func withinSeekBudget(sel *ir.Selection, g *lpg.ReadView[string, float64], n int64) bool {
+	scan, ok := sel.Child.(*ir.NodeByLabelScan)
+	if !ok {
+		return false
+	}
+	budget, ok := rangeSeekBudget(context.Background(), g, scan.Label)
+	return ok && n >= 0 && uint64(n) <= budget
 }
 
 // rangeSeekInRangeCount recomputes the EXACT in-range index count for a Selection
@@ -409,7 +420,9 @@ func rangeSeekInRangeCount(sel *ir.Selection, idxMgr *index.Manager, g *lpg.Read
 // NodeByIndexRangeScan leaf as an estExact estimate, or the empty string when the
 // count cannot be recovered.
 func rangeSeekLeafEstimate(sel *ir.Selection, idxMgr *index.Manager, g *lpg.ReadView[string, float64], params map[string]expr.Value, prefixSeek bool) (est estimate, annot string, ok bool) {
-	if cnt, okCnt := rangeSeekInRangeCount(sel, idxMgr, g, params, prefixSeek); okCnt {
+	// A range that the gate declines is not what the leaf reads: the seek is that of another
+	// condition ([tryConjunctSeek]), or one that a hint asked for.
+	if cnt, okCnt := rangeSeekInRangeCount(sel, idxMgr, g, params, prefixSeek); okCnt && withinSeekBudget(sel, g, cnt) {
 		e := estimate{rows: float64(cnt), source: estExact}
 		return e, estimateAnnotation(e), true
 	}

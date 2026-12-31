@@ -1,6 +1,7 @@
 package cypher
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -233,8 +234,15 @@ func inList(e ast.Expression) (*ast.BinaryOp, bool) {
 // found by the count ([pagedPostingCountWithinBudget]).
 func seekSetKeys(keys []expr.Value) (distinct []expr.Value, vals []lpg.PropertyValue, ok bool) {
 	distinct, vals = make([]expr.Value, 0, len(keys)), make([]lpg.PropertyValue, 0, len(keys))
-	seen := make(map[string]struct{}, len(keys))
-	var enc []byte
+	// The encodings of the keys so far lie one after the other in enc. A few are compared one by one.
+	const few = 8
+	var seen map[string]struct{}
+	if len(keys) > few {
+		seen = make(map[string]struct{}, len(keys))
+	}
+	var encBuf [128]byte
+	var endBuf [few]int
+	enc, ends := encBuf[:0], endBuf[:0]
 	for _, k := range keys {
 		if k == nil || k.Kind() == expr.KindNull {
 			continue
@@ -244,13 +252,31 @@ func seekSetKeys(keys []expr.Value) (distinct []expr.Value, vals []lpg.PropertyV
 			return nil, nil, false
 		}
 		var err error
-		if enc, err = sindex.AppendKey(enc[:0], v); err != nil {
+		if seen != nil {
+			enc = enc[:0]
+		}
+		from := len(enc)
+		if enc, err = sindex.AppendKey(enc, v); err != nil {
 			return nil, nil, false // the store refuses the value
 		}
-		if _, dup := seen[string(enc)]; dup {
-			continue
+		if seen != nil {
+			if _, dup := seen[string(enc)]; dup {
+				continue
+			}
+			seen[string(enc)] = struct{}{}
+		} else {
+			start := 0
+			dup := slices.ContainsFunc(ends, func(end int) bool {
+				one := enc[start:end]
+				start = end
+				return bytes.Equal(one, enc[from:])
+			})
+			if dup {
+				enc = enc[:from]
+				continue
+			}
+			ends = append(ends, len(enc))
 		}
-		seen[string(enc)] = struct{}{}
 		distinct, vals = append(distinct, k), append(vals, v)
 	}
 	return distinct, vals, true
@@ -305,30 +331,35 @@ func countOrDisjuncts(e ast.Expression) (int, bool) {
 // maxSeekSetDisjuncts caps the disjunction width countOrDisjuncts will count.
 const maxSeekSetDisjuncts = 1 << 20
 
-// pagedPostingCountWithinBudget is the posting half of the gate: the entries of each of the
+// pagedPostingCountWithinBudget is the posting half of the gate ([pagedPostingCount]).
+func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, vals []lpg.PropertyValue, budget uint64) bool {
+	_, ok := pagedPostingCount(ctx, ps, label, prop, vals, budget)
+	return ok
+}
+
+// pagedPostingCount returns the number of index entries of a key set: the entries of each of the
 // distinct vals in the paged node index on (label, prop) at the reader's snapshot, old
 // versions included ([exec.PagedPropIndex.CountRange]), and the running total stops past
 // budget. The keys are on one property, so their sum is an upper bound of the
-// merged result's size, and the number of entries the seek reads. It declines, which leaves
+// merged result's size, and the number of entries the seek reads. ok is false, which leaves
 // the answer to the scan, for an index that the store cannot serve at the snapshot and for a
 // key that the index does not seek ([sindex.ErrUnsupportedSeek]): each such key would read the
 // whole label. A read failure ends the statement ([planReadFailed]).
-func pagedPostingCountWithinBudget(ctx context.Context, ps exec.PagedSource, label, prop string, vals []lpg.PropertyValue, budget uint64) bool {
+func pagedPostingCount(ctx context.Context, ps exec.PagedSource, label, prop string, vals []lpg.PropertyValue, budget uint64) (total uint64, ok bool) {
 	idx := exec.NewPagedNodeIndex(ps, label, prop, nil)
-	var total uint64
 	for _, v := range vals {
 		b := &sindex.Bound{Value: v}
 		n, exact, err := idx.CountRange(ctx, b, b, budget-total)
 		if err != nil && !errors.Is(err, sindex.ErrUnsupportedSeek) {
 			planReadFailed(ps, err)
-			return false
+			return 0, false
 		}
 		if err != nil || !exact {
-			return false
+			return 0, false
 		}
 		total += n
 	}
-	return true
+	return total, true
 }
 
 // pagedLabelBudget is the population half of the seek gates on the paged
@@ -365,7 +396,8 @@ func extractKeySetFromAST(
 	if in, isIn := inList(predExpr); isIn {
 		return inListKeys(in, nodeVar, params)
 	}
-	disjuncts := orDisjuncts(predExpr)
+	var buf [8]ast.Expression
+	disjuncts := orDisjuncts(buf[:0], predExpr)
 	if len(disjuncts) < 2 {
 		return "", nil, false
 	}
@@ -447,14 +479,14 @@ func nullKeyEquality(e ast.Expression, nodeVar string) (propKey string, ok bool)
 	return "", false
 }
 
-// orDisjuncts flattens a chain of OR into its operands. A predicate that is not
-// an OR yields itself, so callers need no special case.
-func orDisjuncts(e ast.Expression) []ast.Expression {
+// orDisjuncts appends the operands of a chain of OR to dst. A predicate that is not
+// an OR is its own operand, so callers need no special case.
+func orDisjuncts(dst []ast.Expression, e ast.Expression) []ast.Expression {
 	binOp, ok := e.(*ast.BinaryOp)
 	if !ok || (binOp.Operator != "OR" && binOp.Operator != "or") {
-		return []ast.Expression{e}
+		return append(dst, e)
 	}
-	return append(orDisjuncts(binOp.Left), orDisjuncts(binOp.Right)...)
+	return orDisjuncts(orDisjuncts(dst, binOp.Left), binOp.Right)
 }
 
 // seekClaimsHint reports whether some index access path would claim sel, the

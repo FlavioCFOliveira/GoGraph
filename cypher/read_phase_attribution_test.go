@@ -67,7 +67,7 @@ func TestReadPhasePrefixMatchesRunRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.hoists {
-				if _, auto, err := eng.parseAndAnalyse(tc.query); err != nil || len(auto) == 0 {
+				if _, auto, err := eng.parseAndAnalyse(tc.query); err != nil || len(auto.params) == 0 {
 					t.Fatalf("parseAndAnalyse hoisted %v (err %v); the case needs at least one "+
 						"auto-parameter to guard the merge", auto, err)
 				}

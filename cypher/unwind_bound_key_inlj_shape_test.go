@@ -302,16 +302,12 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 		n, b int
 		soak bool
 	}
-	// The grid spans both sides of the population floor. The cost gate admits
-	// every B for N below 2^indexSeekLevelsPerHashRow = 32768 (see
-	// TestIndexNestedLoopCrossover and the threshold check in this file), so no
-	// cell here reaches its decline side; the short layer covers B up to 10N with
-	// {400, 4000}. {2000, 200000} covers B = 100N, which only a change to the gate
-	// above B = 10N would distinguish; it costs 16 s under -race, so it runs in the
-	// soak layer (rmp #3152).
+	// The grid spans both sides of the population floor and both sides of the cost gate,
+	// which declines a batch of more than a third of the population. {2000, 200000} covers
+	// B = 100N; it costs 16 s under -race, so it runs in the soak layer (rmp #3152).
 	cells := []cell{
 		{40, 4, false}, {40, 20, false}, {63, 20, false}, {64, 20, false},
-		{400, 20, false}, {400, 400, false}, {400, 4000, false},
+		{400, 20, false}, {400, 133, false}, {400, 134, false}, {400, 4000, false},
 		{2000, 1, false}, {2000, 20, false}, {2000, 2000, false},
 		{2000, 200000, true},
 	}
@@ -508,55 +504,6 @@ func inljFixtureKeyed(t *testing.T, n, mod int, stringKey bool) *Engine {
 	eng := NewEngine(g)
 	mustCreateIndex(t, eng)
 	return eng
-}
-
-// TestUnwindBoundKey_CostGateCannotDeclineBelow32768 pins the analytic reach of
-// the cost gate, which is the finding that rules it out as an explanation.
-//
-// The gate is B·log₂N < [indexSeekLevelsPerHashRow]·(N+B). Since
-// indexSeekLevelsPerHashRow is 15, log₂N < 15 makes B·log₂N < 15·B ≤ 15·(N+B) for
-// EVERY positive B: the gate cannot decline at all below N = 2¹⁵ = 32768. So no
-// choice of batch size can be the reason the seek is skipped on a population
-// smaller than that — which covers the whole regime #2813's report describes.
-//
-// This is a pure function of two integers, so exercising it directly IS the
-// measurement; no fixture can make it more true.
-func TestUnwindBoundKey_CostGateCannotDeclineBelow32768(t *testing.T) {
-	t.Parallel()
-	// 2^indexSeekLevelsPerHashRow is the first population at which log₂N reaches
-	// the constant. Derived from the constant rather than written as 32768, so the
-	// case follows the constant if it is ever recalibrated.
-	threshold := 1
-	for i := 0; i < indexSeekLevelsPerHashRow; i++ {
-		threshold *= 2
-	}
-	if threshold != 32768 {
-		t.Fatalf("indexSeekLevelsPerHashRow = %d puts the threshold at N = %d, not 32768; the "+
-			"finding recorded on #2813 was measured against 32768 and must be restated",
-			indexSeekLevelsPerHashRow, threshold)
-	}
-	// Below the threshold, no B declines. The batch sizes span nine orders of
-	// magnitude, including absurd ones, precisely to show the gate is insensitive
-	// to B in this regime.
-	for _, n := range []int{64, 400, 2000, 20000, threshold - 1} {
-		for _, b := range []int{1, 20, 500, 5000, 500000, 40_000_000, 1_000_000_000} {
-			if !indexNestedLoopWins(b, n) {
-				t.Errorf("indexNestedLoopWins(B=%d, N=%d) = false, but log₂N < %d makes the "+
-					"comparison hold for every positive B", b, n, indexSeekLevelsPerHashRow)
-			}
-		}
-	}
-	// At and above the threshold a decline becomes reachable, and the B it needs is
-	// B ≥ 15N/(log₂N − 15) — enormous, and the reason the gate is a boundary guard
-	// rather than an everyday decision.
-	if indexNestedLoopWins(1_000_000_000, 80000) {
-		t.Error("the gate admitted B=1e9 against N=80000; it must decline beyond the measured " +
-			"range, which is the whole reason it is kept")
-	}
-	if !indexNestedLoopWins(500, 80000) {
-		t.Error("the gate declined a small batch against a deep index; the seek's advantage is " +
-			"largest exactly there")
-	}
 }
 
 // TestUnwindBoundKey_RenderingAgreesWithTheCounter pins the rendering of each regime.

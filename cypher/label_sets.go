@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"unsafe"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/memtrack"
@@ -55,6 +56,14 @@ func newLabelSets(ctx context.Context, k *kernel.Kernel, s mvcc.Snapshot, rememb
 func (l *labelSets) close() {
 	l.nc.Close()
 	l.mem.Close()
+}
+
+// remember makes l remember the sets of many nodes when the statement has the memory for it, else of few.
+func (l *labelSets) remember(few, many uint64) {
+	if many <= few || !l.mem.TryGrow(int64(many)*int64(unsafe.Sizeof(nodeLabelSet{}))) {
+		many = few
+	}
+	l.recent = make([]nodeLabelSet, many)
 }
 
 // of returns the number of the label set of node.

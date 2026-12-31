@@ -94,10 +94,11 @@ func TestSchemaTriples_RandomWrites(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := p.triplesAt(t.Context(), s, ls, ts)
+		x, err := p.triplesAt(t.Context(), s, ls, ts)
 		if err != nil {
 			t.Fatal(err)
 		}
+		got := x.names(ls, ts)
 		want := naiveTriples(t, p, s)
 		total += len(want)
 		slices.SortFunc(got, func(a, b [3]string) int { return slices.Compare(a[:], b[:]) })
@@ -130,6 +131,62 @@ func TestSchemaTriples_RandomWrites(t *testing.T) {
 	}
 	if total == 0 {
 		t.Error("no graph had a triple: the comparison proves nothing")
+	}
+}
+
+// TestSchemaTriples_Kept: the triples of the last call serve the next one while no commit can change them, and only
+// then: a call after a write gives what a scan of its own gives, whatever the write did.
+func TestSchemaTriples_Kept(t *testing.T) {
+	env := testfw.Begin(t)
+	env.Parallel()
+	r := env.Rand()
+	g := randomPathGraph(t, r.IntN)
+	e := NewEngine(g)
+	keeps := pagedIntrospect{g: g, pg: pagedGraphOf(g), kept: new(atomic.Pointer[schemaTriples])}
+	reads := pagedIntrospect{g: g, pg: pagedGraphOf(g)}
+	call := func(when string) *schemaTriples {
+		t.Helper()
+		labels, rels, err := keeps.schemaGraph(t.Context())
+		wantLabels, want, werr := reads.schemaGraph(t.Context())
+		if err != nil || werr != nil || !slices.Equal(labels, wantLabels) || !slices.Equal(rels, want) {
+			t.Fatalf("%s: %v %v (%v), want %v %v (%v)", when, labels, rels, err, wantLabels, want, werr)
+		}
+		return keeps.kept.Load()
+	}
+	runWrite(t, e, `CREATE (:L {i: 100})-[:A]->(:M {i: 101}), ({i: 102})`)
+	last := call("the first call")
+	labels, types := []string{"L", "M", "N"}, []string{"A", "B", "C"}
+	moved := 0
+	for i := range 40 {
+		l, x := labels[r.IntN(3)], types[r.IntN(3)]
+		w := []struct {
+			q    string
+			same bool // no triple can change
+		}{
+			{fmt.Sprintf(`MATCH (n {i: %d}) SET n.x = %d`, r.IntN(11), i), true},
+			{`MATCH ()-[r]->() WITH r LIMIT 1 SET r.x = 1`, true},
+			{fmt.Sprintf(`CREATE (:%s {i: %d})`, l, 200+i), true},
+			{fmt.Sprintf(`MATCH (n:%s) WITH n LIMIT 1 MATCH (m) WHERE NOT m:%s WITH n, m LIMIT 1 REMOVE n:%s SET m:%s`, l, l, l, l), false}, // no counter changes
+			{fmt.Sprintf(`MATCH (n {i: %d}) SET n:%s`, r.IntN(11), l), false},
+			{fmt.Sprintf(`MATCH (a {i: %d}), (b {i: %d}) CREATE (a)-[:%s]->(b)`, r.IntN(11), r.IntN(11), x), false},
+			{`MATCH (a)-[r]->(b) WITH a, b, r LIMIT 1 DELETE r CREATE (b)-[:C]->(a)`, false},
+			{fmt.Sprintf(`MATCH (n {i: %d}) DETACH DELETE n CREATE (:%s {i: %d})`, r.IntN(11), l, r.IntN(11)), false},
+		}[r.IntN(8)]
+		runWrite(t, e, w.q)
+		x2 := call(w.q)
+		if w.same && x2 != last {
+			t.Errorf("%s: the triples were read again", w.q)
+		}
+		if x2 != last {
+			moved++
+		}
+		if again := call("again"); again != x2 {
+			t.Errorf("a second call after %s read the triples again", w.q)
+		}
+		last = x2
+	}
+	if moved == 0 {
+		t.Error("no write changed the triples: the comparison proves nothing")
 	}
 }
 

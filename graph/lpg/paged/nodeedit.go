@@ -91,6 +91,7 @@ func (t *Tx[N, W]) editNode(ctx context.Context, id uint64, e *nodeeditseam.Edit
 			return !had
 		})
 		t.deltas.AddRelabel(oldL, t.scratch.newLbl)
+		t.reshaped = true
 	}
 	// A value that is new under a label the node had, then every value under a new label: each
 	// index entry once.

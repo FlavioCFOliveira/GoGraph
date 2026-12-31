@@ -309,7 +309,9 @@ func tryBuildRangeSeekChild(
 	}
 	op, ok := tryNumericRangeSeek(ctx, sel, idxMgr, g, lblScan, nodeVar, params, hint)
 	if !ok {
-		return nil, false
+		if op, ok = tryConjunctSeek(ctx, sel, idxMgr, g, lblScan.Label, nodeVar, params, prefixSeek, hint); !ok {
+			return nil, false
+		}
 	}
 	hints.claim(hintIdx)
 	return op, true
