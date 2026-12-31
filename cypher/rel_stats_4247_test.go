@@ -45,9 +45,9 @@ func degree4247(t *testing.T, e *Engine, label, relType string, dir count.Direct
 	return n
 }
 
-// TestRelStatistics_Degrees: without a refresh only a zero is known; after one every degree of a
-// store that the sample covers is that of a scan; what is created later stays inside the error;
-// and a store that changed much has no estimate.
+// TestRelStatistics_Degrees: every degree of a small store is that of a scan, from a sample of the
+// planner and, after a refresh, from the statistics; what is created later stays inside the interval; and
+// once a store changed much the planner samples again.
 func TestRelStatistics_Degrees(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
@@ -67,11 +67,18 @@ func TestRelStatistics_Degrees(t *testing.T) {
 		}
 	}
 	absent := func(l, x string) bool { return l == "None" || x == "NONE" }
-	each(func(l, x string, dir count.Direction, got relEstimate, _ float64) {
-		if want := map[bool]estSource{true: estExact, false: estFallback}[absent(l, x)]; got.source != want || got.rows != 0 {
-			t.Errorf("without statistics D(%s, %s, %v) = %+v, want %v", l, x, dir, got, want)
+	each(func(l, x string, dir count.Direction, got relEstimate, want float64) {
+		source := estSample
+		if absent(l, x) {
+			source = estExact
+		}
+		if got.source != source || math.Abs(got.rows-want) > 1e-6 || got.low != got.rows || got.high != got.rows {
+			t.Errorf("without a refresh D(%s, %s, %v) = %+v, want %v and %v", l, x, dir, got, source, want)
 		}
 	})
+	if n := e.relSamples.drawn.Load(); n != 2 {
+		t.Errorf("%d samples for two types, want one of each", n)
+	}
 	if err := e.RefreshStatistics(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +87,7 @@ func TestRelStatistics_Degrees(t *testing.T) {
 		if absent(l, x) {
 			source = estExact
 		}
-		if got.source != source || math.Abs(got.rows-want) > 1e-6 || got.absErr != 0 {
+		if got.source != source || math.Abs(got.rows-want) > 1e-6 || got.low != got.rows || got.high != got.rows {
 			t.Errorf("D(%s, %s, %v) = %+v, want %v and %v", l, x, dir, got, source, want)
 		}
 	})
@@ -89,14 +96,14 @@ func TestRelStatistics_Degrees(t *testing.T) {
 		if x != "A" || absent(l, x) {
 			return
 		}
-		if got.source != estStats || want < got.low()-1e-6 || want > got.high()+1e-6 {
-			t.Errorf("after 2 more relationships D(%s, %s, %v) = %+v, want %v inside its error", l, x, dir, got, want)
+		if got.source != estStats || want < got.low-1e-6 || want > got.high+1e-6 {
+			t.Errorf("after 2 more relationships D(%s, %s, %v) = %+v, want %v inside its interval", l, x, dir, got, want)
 		}
 	})
 	runWrite(t, e, `UNWIND range(1, 60) AS i CREATE (:L {i: 500 + i})-[:A]->(:L {i: 600 + i})`)
-	each(func(l, x string, dir count.Direction, got relEstimate, _ float64) {
-		if x == "A" && l == "L" && got.source != estFallback {
-			t.Errorf("of a store that grew by half D(%s, %s, %v) = %+v, want estFallback", l, x, dir, got)
+	each(func(l, x string, dir count.Direction, got relEstimate, want float64) {
+		if x == "A" && l == "L" && (got.source != estSample || !near4247(got, int(want))) {
+			t.Errorf("of a store that grew by half D(%s, %s, %v) = %+v, want about %v of a sample", l, x, dir, got, want)
 		}
 	})
 	runWrite(t, e, `MATCH ()-[r:B]->() DELETE r`)
@@ -132,13 +139,13 @@ func TestRelStatistics_Sample(t *testing.T) {
 		FOREACH (x IN CASE WHEN atHub THEN [] ELSE [1] END | CREATE (:Q)-[:R]->(:Q))`, strings.Join(ends, ",")))
 	snap := g.BeginRead()
 	defer g.EndRead(snap)
-	const pages = 6
+	const pages = 20 // of 25; a page counts as one relationship drawn
 	st, err := buildRelStatistics(t.Context(), pagedGraphOf(g), mvcc.Snapshot{StartTS: snap.StartTS()}, pages)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.complete {
-		t.Fatal("a bound of 6 pages covers the store: the test shows nothing")
+	if st.types[relType4247(t, e, "R")].complete {
+		t.Fatal("a bound of 20 pages covers the store: the test shows nothing")
 	}
 	e.relStats.Store(st)
 	src := resolver4247(t, e)
@@ -148,8 +155,7 @@ func TestRelStatistics_Sample(t *testing.T) {
 		want  int
 	}{{"Hub", count.Out, hub}, {"Hub", count.In, 0}, {"Q", count.Out, rels - hub}, {"Q", count.In, rels}, {"P", count.Out, 0}} {
 		got := degreeCardinalityEstimate(src, c.label, "R", c.dir)
-		// The error is two standard errors or more; twice that is met by chance once in 15 000 runs.
-		if got.source != estStats || got.absErr <= 0 || math.Abs(got.rows-float64(c.want)) > 2*got.absErr {
+		if got.source != estStats || !near4247(got, c.want) {
 			t.Errorf("D(%s, R, %v) = %+v, want about %d", c.label, c.dir, got, c.want)
 		}
 	}
@@ -165,68 +171,63 @@ func TestRelStatistics_Sample(t *testing.T) {
 	}
 }
 
+// near4247 reports whether want lies in the interval of got made twice as wide. It is four standard
+// errors to each side, which a right estimate misses once in some 15 000 draws.
+func near4247(got relEstimate, want int) bool {
+	w := float64(want)
+	if got.low == got.high {
+		return w == got.rows
+	}
+	return w >= got.rows-2*(got.rows-got.low) && w <= got.rows+2*(got.high-got.rows)
+}
+
+func relType4247(t *testing.T, e *Engine, name string) uint32 {
+	t.Helper()
+	id, ok, err := pagedGraphOf(e.g).Tokens().Lookup(t.Context(), record.TokenRelType, name)
+	if err != nil || !ok {
+		t.Fatalf("type %s: %v, %v", name, ok, err)
+	}
+	return id
+}
+
 // TestRelStatistics_Bounds: what the statistics do not know has no estimate.
 func TestRelStatistics_Bounds(t *testing.T) {
 	testfw.Begin(t)
 	k := relEndKey{label: 1, relType: 2, dir: count.Out}
-	mk := func(change func(st *relStatistics)) *relStatistics {
-		st := &relStatistics{
-			cells: map[relEndKey]int64{k: 50}, types: map[uint32]relTypeSample{2: {sampled: 200, total: 2000}}, labels: map[uint32]int64{1: 10, 3: 10},
-		}
-		change(st)
-		return st
+	mk := func(h relShare, capped bool) *relStatistics {
+		return &relStatistics{cells: map[relEndKey]int64{k: 50}, types: map[uint32]relShare{2: h}, labels: map[uint32]int64{1: 10, 3: 10}, capped: capped}
 	}
+	sample := relShare{sampled: 200, total: 2000, effective: 200}
+	whole := relShare{sampled: 200, total: 200, complete: true}
+	// The intervals are those of the published formula: share 1/4 and 0 of 200, and 1/4 of 16.
+	low, high := 2000*0.19407023, 2000*0.31573369
 	for _, c := range []struct {
-		name        string
-		st          *relStatistics
-		k           relEndKey
-		nodes, rels int64
-		rows, err   float64
-		ok          bool
+		name            string
+		st              *relStatistics
+		k               relEndKey
+		nodes, rels     int64
+		rows, low, high float64
+		ok              bool
 	}{
-		{"sample", mk(func(*relStatistics) {}), k, 10, 2000, 500, 2000 / math.Sqrt(200), true},
-		{"complete", mk(func(st *relStatistics) { st.complete = true }), k, 10, 2000, 500, 0, true},
-		{"grown a little", mk(func(st *relStatistics) { st.complete = true }), k, 10, 2100, 525, 100, true},
-		{"no relationship met", mk(func(*relStatistics) {}), relEndKey{label: 3, relType: 2}, 10, 2000, 0, 2000 / math.Sqrt(200), true},
-		{"not counted", mk(func(st *relStatistics) { st.capped = true }), relEndKey{label: 3, relType: 2}, 10, 2000, 0, 0, false},
-		{"grown much", mk(func(*relStatistics) {}), k, 10, 2300, 0, 0, false},
-		{"shrunk much", mk(func(*relStatistics) {}), k, 10, 1700, 0, 0, false},
-		{"other nodes", mk(func(*relStatistics) {}), k, 12, 2000, 0, 0, false},
-		{"few in the sample", mk(func(st *relStatistics) { st.types[2] = relTypeSample{sampled: 99, total: 2000} }), k, 10, 2000, 0, 0, false},
-		{"new label", mk(func(*relStatistics) {}), relEndKey{label: 9, relType: 2}, 10, 2000, 0, 0, false},
-		{"new type", mk(func(*relStatistics) {}), relEndKey{label: 1, relType: 9}, 10, 2000, 0, 0, false},
+		{"sample", mk(sample, false), k, 10, 2000, 500, low, high, true},
+		{"grown a little", mk(sample, false), k, 10, 2100, 525, 1.05*low - 100, 1.05*high + 100, true},
+		{"no relationship met", mk(sample, false), relEndKey{label: 3, relType: 2}, 10, 2000, 0, 0, 2000 * 4.0 / 204, true},
+		{"complete", mk(whole, false), k, 10, 200, 50, 50, 50, true},
+		{"complete, grown a little", mk(whole, false), k, 10, 210, 52.5, 42.5, 62.5, true},
+		{"not counted", mk(sample, true), relEndKey{label: 3, relType: 2}, 10, 2000, 0, 0, 0, false},
+		{"grown much", mk(sample, false), k, 10, 2300, 0, 0, 0, false},
+		{"shrunk much", mk(sample, false), k, 10, 1700, 0, 0, 0, false},
+		{"other nodes", mk(sample, false), k, 12, 2000, 0, 0, 0, false},
+		{"worth little", mk(relShare{sampled: 200, total: 2000, effective: 15.9}, false), k, 10, 2000, 0, 0, 0, false},
+		{"new label", mk(sample, false), relEndKey{label: 9, relType: 2}, 10, 2000, 0, 0, 0, false},
+		{"new type", mk(sample, false), relEndKey{label: 1, relType: 9}, 10, 2000, 0, 0, 0, false},
 	} {
-		rows, absErr, ok := c.st.ends(c.k, c.nodes, c.rels)
-		if ok != c.ok || math.Abs(rows-c.rows) > 1e-9 || math.Abs(absErr-c.err) > 1e-9 {
-			t.Errorf("%s: %v ± %v, %v, want %v ± %v, %v", c.name, rows, absErr, ok, c.rows, c.err, c.ok)
+		got, ok := c.st.ends(c.k, c.nodes, c.rels)
+		if ok != c.ok || math.Abs(got.rows-c.rows) > 1e-6 || math.Abs(got.low-c.low) > 0.01 || math.Abs(got.high-c.high) > 0.01 {
+			t.Errorf("%s: %+v, %v, want %v in [%v, %v], %v", c.name, got, ok, c.rows, c.low, c.high, c.ok)
 		}
 	}
-}
-
-// TestAnchorSwap_NeedsStatistics: the written order stays until the engine refreshed, and the swap
-// comes with the refresh, with the same rows.
-func TestAnchorSwap_NeedsStatistics(t *testing.T) {
-	testfw.Begin(t)
-	g := seedHubGraph(t)
-	const q = "MATCH (a:Hub)<-[:R]-(b:Leaf) RETURN a.tag AS at, b.i AS bi"
-	e := NewEngine(g)
-	run := func() (rows []string, swapped bool) {
-		before := anchorSwapBuildCount.Load()
-		rows = drainRows(t, e, q)
-		return rows, anchorSwapBuildCount.Load() > before
-	}
-	written, swapped := run()
-	if swapped {
-		t.Error("the pattern was turned round without statistics")
-	}
-	if err := e.RefreshStatistics(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	turned, swapped := run()
-	if !swapped {
-		t.Error("the pattern was not turned round after the refresh")
-	}
-	if len(written) != 1 || fmt.Sprint(written) != fmt.Sprint(turned) {
-		t.Errorf("%v as written, %v turned round", written, turned)
+	if got := effectiveSize(10, 3*3+3*3+4*4); math.Abs(got-100.0/34) > 1e-9 {
+		t.Errorf("three blocks of 3, 3 and 4 are worth %v", got)
 	}
 }

@@ -571,10 +571,6 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 		t.Fatalf("CREATE: %v", err)
 	}
 
-	if err := e.RefreshStatistics(ctx); err != nil {
-		t.Fatal(err)
-	}
-
 	for _, arm := range []struct {
 		name     string
 		query    string
@@ -595,7 +591,7 @@ func TestProfileEstimate_EveryEstimatedNodeShapeReachesThePhysicalPlan(t *testin
 		{
 			name: "Expand", query: "MATCH (n:Person)-[:KNOWS]->(m) RETURN n, m",
 			operator: "Expand", want: "~3",
-			why: "the degree D(Person, KNOWS, Out) of the statistics — the rows the " +
+			why: "the degree D(Person, KNOWS, Out) of a sample — the rows the " +
 				"expansion emits when driven by every Person",
 		},
 		{

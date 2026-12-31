@@ -91,9 +91,6 @@ func benchAnchorSwap(b *testing.B, enabled bool) {
 		MaxResultRows:     cypher.MaxResultRowsUnlimited,
 	})
 	ctx := context.Background()
-	if err := engine.RefreshStatistics(ctx); err != nil { // the swap decides by them
-		b.Fatal(err)
-	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -132,9 +129,6 @@ func TestAnchorSwapBench_ResultsMatch(t *testing.T) {
 	g := buildAnchorSwapBenchGraph(t)
 	on := cypher.NewEngineWithOptions(g, cypher.EngineOptions{MaxResultRows: cypher.MaxResultRowsUnlimited})
 	off := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: true, MaxResultRows: cypher.MaxResultRowsUnlimited})
-	if err := on.RefreshStatistics(context.Background()); err != nil { // the swap decides by them
-		t.Fatal(err)
-	}
 	count := func(e *cypher.Engine) int {
 		res, err := e.Run(context.Background(), anchorSwapBenchQuery, nil)
 		if err != nil {

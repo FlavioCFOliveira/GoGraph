@@ -365,6 +365,8 @@ func toPlanEstimate(e estimate, _ string, ok bool) exec.PlanEstimate {
 		return exec.PlanEstimate{Rows: estRows(e.rows), Source: exec.EstimateExact}
 	case estStats:
 		return exec.PlanEstimate{Rows: estRows(e.rows), Source: exec.EstimateStats}
+	case estSample:
+		return exec.PlanEstimate{Rows: estRows(e.rows), Source: exec.EstimateSample}
 	case estHeuristic:
 		return exec.PlanEstimate{Rows: estRows(e.rows), Source: exec.EstimateHeuristic}
 	case estBound:

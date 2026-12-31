@@ -99,7 +99,7 @@ func TestAnchorSwapAnonymous_SourceAnonymousKeepsTheRows(t *testing.T) {
 	} {
 		t.Run(fx.name, func(t *testing.T) {
 			g := fx.seed(t)
-			e := swapEngine(t, g)
+			e := NewEngine(g)
 
 			for _, tc := range []struct {
 				name string
@@ -250,7 +250,7 @@ func TestAnchorSwapAnonymous_TCKMatch2Shape(t *testing.T) {
 				stmts = append(stmts, tc.extra)
 			}
 			g := buildAnchorGraph(t, stmts...)
-			e := swapEngine(t, g)
+			e := NewEngine(g)
 
 			before := anchorSwapBuildCount.Load()
 			got := anchorScalar(t, e, tc.q)

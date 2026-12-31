@@ -71,6 +71,8 @@ func estimateAnnotation(e estimate) string {
 		// A stats estimate without an explicit error term still prints its tag;
 		// callers with the certified error use estimateAnnotationWithError.
 		return fmt.Sprintf(" (est. rows~%d, stats)", estRows(e.rows))
+	case estSample:
+		return fmt.Sprintf(" (est. rows~%d, sample)", estRows(e.rows))
 	case estHeuristic:
 		return fmt.Sprintf(" (est. rows~%d, heuristic)", estRows(e.rows))
 	default: // estFallback — absent or stale statistic; omit rather than fabricate.
@@ -283,8 +285,8 @@ func mirrorStatsOp(op stats.Op) stats.Op {
 // the expansion emits when driven by every node of the source label — when the
 // expand has exactly one relationship type, a directed traversal (outgoing or
 // incoming), and a resolvable source label. It comes from the statistics of the last
-// refresh (estStats), or is an exact zero; without either it is estFallback
-// (omitted). Any unresolvable shape (multi-type, undirected, unknown source
+// refresh (estStats) or from a sample (estSample), or is an exact zero; without any it is
+// estFallback (omitted). Any unresolvable shape (multi-type, undirected, unknown source
 // label) yields no annotation.
 func expandEstimate(exp *ir.Expand, labelSrc *lpgLabelResolver) (est estimate, annot string, ok bool) {
 	if labelSrc == nil || len(exp.RelTypes) != 1 {

@@ -11,8 +11,8 @@ package cypher
 // a suppressed order), so the test cannot silently pass by never triggering.
 //
 // The graphs are built through a seed engine's write path; both the ON and OFF
-// engines are then constructed fresh on the shared graph, and the ON engine refreshes
-// its statistics, without which it plans the written order.
+// engines are then constructed fresh on the shared graph. Nobody refreshes their
+// statistics: the ON engine samples the relationships itself.
 
 import (
 	"context"
@@ -53,24 +53,13 @@ func buildAnchorGraph(t *testing.T, stmts ...string) *lpg.Graph[string, float64]
 	return g
 }
 
-// swapEngine returns an engine over g whose statistics are those of g now, so that the anchor
-// swap knows the degrees it decides by.
-func swapEngine(tb testing.TB, g *lpg.Graph[string, float64]) *Engine {
-	tb.Helper()
-	e := NewEngine(g)
-	if err := e.RefreshStatistics(context.Background()); err != nil {
-		tb.Fatal(err)
-	}
-	return e
-}
-
 // assertAnchorIdentical runs q on an anchor-swap-ENABLED and a -DISABLED engine
 // over g and asserts identical results (sorted bag when ordered==false, exact
 // sequence when ordered==true). wantTrigger asserts whether the enabled run
 // actually re-rooted a single-edge pattern.
 func assertAnchorIdentical(t *testing.T, g *lpg.Graph[string, float64], q string, wantTrigger, ordered bool) {
 	t.Helper()
-	on := swapEngine(t, g)
+	on := NewEngine(g)
 	off := NewEngineWithOptions(g, EngineOptions{DisableAnchorSwap: true})
 
 	before := anchorSwapBuildCount.Load()

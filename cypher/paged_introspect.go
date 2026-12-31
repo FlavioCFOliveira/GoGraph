@@ -146,7 +146,7 @@ func (p pagedIntrospect) triplesAt(ctx context.Context, s mvcc.Snapshot, labels,
 		return nil, nil
 	}
 	k := p.pg.Kernel()
-	sets := newLabelSets(ctx, k, s)
+	sets := newLabelSets(ctx, k, s, labelSetNodes)
 	defer sets.close()
 	paired := map[[3]uint32]struct{}{} // type, set of the start, set of the end
 	seen := map[[3]uint32]struct{}{}   // type, start label, end label

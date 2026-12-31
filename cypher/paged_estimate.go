@@ -6,7 +6,8 @@ package cypher
 // The store has exact counters of the relationships of a type and of the nodes with a label,
 // and none of the two together (docs/storage-format-v1.md §12.7). So the answer is exact only
 // where one of the two counters is zero. Otherwise it comes from the statistics of the engine's
-// last refresh (rel_stats.go), and an engine without them has no estimate.
+// last refresh (rel_stats.go) while they are fresh, and else from a small sample that the engine takes
+// when a plan needs it (rel_sample.go).
 
 import (
 	"context"
@@ -34,39 +35,32 @@ func pagedSeamOf(src any) exec.PagedSource {
 	return nil
 }
 
-// relStatisticsSource is the optional capability of an estimate source that belongs to an
-// engine: the relationship statistics of its last refresh, or nil.
-type relStatisticsSource interface {
-	relStatistics() *relStatistics
+// engineSource is the optional capability of an estimate source that belongs to an engine: the
+// engine, which holds the statistics of relationships, or nil.
+type engineSource interface {
+	engine() *Engine
 }
 
-// relStatistics implements [relStatisticsSource].
-func (s *lpgLabelResolver) relStatistics() *relStatistics {
-	if s.eng == nil {
-		return nil
-	}
-	return s.eng.relStats.Load()
-}
+// engine implements [engineSource].
+func (s *lpgLabelResolver) engine() *Engine { return s.eng }
 
-// relEstimate is an estimate of a number of relationships and its error, which is 0 for one
-// that is exact.
+// relEstimate is an estimate of a number of relationships. low and high are the ends of the
+// interval that holds the number, some 95 times in 100 when it comes from a sample. A decision for
+// another plan than the written one takes the end that speaks against it.
 type relEstimate struct {
 	estimate
-	absErr float64
+	low, high float64
 }
 
-// low and high are the ends of the interval that holds the number. A decision for another
-// plan than the written one takes the end that speaks against it.
-func (e relEstimate) low() float64  { return max(e.rows-e.absErr, 0) }
-func (e relEstimate) high() float64 { return e.rows + e.absErr }
-
 // pagedRelCountEstimate estimates the relationships of type relType that leave (count.Out) or
-// reach (count.In) the nodes with label, at ps's snapshot. It is an exact zero when the
+// reach (count.In) the nodes with label, at ps's snapshot. For no label that is the exact number of
+// all relationships of the type. It is an exact zero when the
 // store has no such node or relationship, or never tokenised a name. Otherwise it is estStats
-// from st, and estFallback, which keeps the planner on its default plan, when st is nil or
-// does not know, and when a counter declines (D24). So it is after a read failure, which ends
-// the statement ([planReadFailed]).
-func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, st *relStatistics, label, relType string, dir count.Direction) relEstimate {
+// from the last refresh of e, or estSample from a sample of the type, which it may take first
+// ([relSampler.ends]). It is estFallback, which keeps the planner on its default plan, when neither
+// knows, when e is nil and when a counter declines (D24). So it is after a read failure and a
+// cancellation, which end the statement ([planReadFailed]).
+func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, e *Engine, label, relType string, dir count.Direction) relEstimate {
 	cmetrics.IncCounter(countMetricLookup, 1) // observability (#2087)
 	none := relEstimate{estimate: estimate{source: estExact}}
 	fallback := relEstimate{estimate: estimate{source: estFallback}}
@@ -77,10 +71,12 @@ func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, st *relStat
 	k := relEndKey{dir: dir}
 	var ok bool
 	var err error
-	if k.label, ok, err = ps.PagedTokens().Lookup(ctx, record.TokenLabel, label); err != nil {
-		return failed(err)
-	} else if !ok {
-		return none
+	if label != "" {
+		if k.label, ok, err = ps.PagedTokens().Lookup(ctx, record.TokenLabel, label); err != nil {
+			return failed(err)
+		} else if !ok {
+			return none
+		}
 	}
 	if k.relType, ok, err = ps.PagedTokens().Lookup(ctx, record.TokenRelType, relType); err != nil {
 		return failed(err)
@@ -95,6 +91,14 @@ func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, st *relStat
 	if exactRels && rels == 0 {
 		return none
 	}
+	if label == "" {
+		if !exactRels {
+			cmetrics.IncCounter(countMetricLookupVeto, 1) // observability (#2087)
+			return fallback
+		}
+		n := float64(rels)
+		return relEstimate{estimate: estimate{rows: n, source: estExact}, low: n, high: n}
+	}
 	nodes, exactNodes, err := cc.Nodes(ctx, k.label)
 	if err != nil {
 		return failed(err)
@@ -102,9 +106,22 @@ func pagedRelCountEstimate(ctx context.Context, ps exec.PagedSource, st *relStat
 	if exactNodes && nodes == 0 {
 		return none
 	}
-	if st != nil && exactRels && exactNodes {
-		if rows, absErr, ok := st.ends(k, nodes, rels); ok {
-			return relEstimate{estimate: estimate{rows: rows, source: estStats}, absErr: absErr}
+	if e != nil && exactRels && exactNodes {
+		if st := e.relStats.Load(); st != nil {
+			if est, ok := st.ends(k, nodes, rels); ok {
+				return est
+			}
+		}
+		// A statement that has failed already takes no sample.
+		v, isErr := ps.(pagedViewErr)
+		if pg := pagedGraphOf(e.g); pg != nil && (!isErr || v.Err() == nil) {
+			est, ok, err := e.relSamples.ends(ctx, pg, k, nodes, rels)
+			if err != nil {
+				return failed(err)
+			}
+			if ok {
+				return est
+			}
 		}
 	}
 	cmetrics.IncCounter(countMetricLookupVeto, 1) // observability (#2087)

@@ -56,8 +56,8 @@ func (e *Engine) RefreshStatisticsLocked(ctx context.Context) error {
 // component emits — `(a:A {x: 1})` as an arm of a Cartesian — and drives the join
 // with the cheaper side accordingly. A refresh also samples the relationships by type and
 // label of their ends ([buildRelStatistics]). The anchor swap ([computeAnchorSwaps]) needs
-// that to walk a relationship from its cheaper end, so without a refresh by this engine it
-// plans the written order; this part is not persisted. The EXPLAIN / PROFILE renderers read
+// that to walk a relationship from its cheaper end; without a fresh one it takes a sample of its own,
+// which is smaller (rel_sample.go). This part is not persisted. The EXPLAIN / PROFILE renderers read
 // all of them for display only. A refresh can therefore change the drive order of a
 // disjoint join and the end a relationship is walked from, never a result. It honours context cancellation, returning
 // ctx.Err() without publishing a partial snapshot. Once the store began to close

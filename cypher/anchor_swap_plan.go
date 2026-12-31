@@ -69,8 +69,9 @@ package cypher
 // A swap is admitted only when ALL hold. The node counts come from the query's
 // label resolver, read at the snapshot the build pinned
 // ([lpgLabelResolver.ResolveLabelCountPlan]); the degrees come from the paged
-// statistics of the engine's last refresh, scaled to the relationships of the type at the same
-// snapshot ([degreeCardinalityEstimate]). An engine without them keeps the written plan. The
+// statistics of the engine's last refresh, or else a sample that the engine takes when it is first
+// asked, scaled to the relationships of the type at the same
+// snapshot ([degreeCardinalityEstimate]). A type of which neither knows keeps the written plan. The
 // inputs affect the plan choice only, never the answer: the swap is
 // result-identical ([mirrorAnchorSite]).
 //
@@ -81,7 +82,7 @@ package cypher
 //   - Every cost input trustworthy. Both node counts N(fromLabel), N(toLabel), plus
 //     the two degrees the direction needs: D(fromLabel,R,IN) and D(toLabel,R,OUT)
 //     for an OUT-ward swap, or D(fromLabel,R,OUT) and D(toLabel,R,IN) for an
-//     IN-ward one. A degree without fresh statistics is EstFallback, which the
+//     IN-ward one. A degree that neither the statistics nor a sample know is EstFallback, which the
 //     trustworthiness veto rejects.
 //
 //     The IN-ward direction needs D(fromLabel,R,OUT) TWICE — as the written cost
@@ -557,6 +558,9 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 		}
 		nFrom := labelCardinalityEstimate(labelSrc, s.fromLabel)
 		nTo := labelCardinalityEstimate(labelSrc, s.toLabel)
+		if planStaysDefault(nFrom, nTo) {
+			continue // before the degrees, which can cost a sample
+		}
 
 		var written, candidate float64
 		switch s.exp.Direction {
@@ -573,8 +577,8 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			// The WRITTEN side is the reverse one here, and its probe term is
 			// deliberately NOT modelled: leaving it out understates the written cost,
 			// so the modelled win stays a lower bound on the real win.
-			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromIn.low()
-			candidate = anchorSwapNodeCost*nTo.rows + anchorSwapEdgeCost*dToOut.high()
+			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromIn.low
+			candidate = anchorSwapNodeCost*nTo.rows + anchorSwapEdgeCost*dToOut.high
 
 		case ir.DirectionOutgoing:
 			// IN-ward (#2150). Written (anchor-from, Outgoing): scan N(from) + walk
@@ -592,10 +596,10 @@ func computeAnchorSwaps(sites []anchorSite, labelSrc labelResolverIface) map[*ir
 			if planStaysDefault(nFrom, nTo, dFromOut.estimate, dToIn.estimate) {
 				continue
 			}
-			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromOut.low()
+			written = anchorSwapNodeCost*nFrom.rows + anchorSwapEdgeCost*dFromOut.low
 			candidate = anchorSwapNodeCost*nTo.rows +
 				(anchorSwapEdgeCost+anchorSwapProbeBase+
-					anchorSwapProbeCost*probeDepthEstimate(dFromOut.high()))*dToIn.high()
+					anchorSwapProbeCost*probeDepthEstimate(dFromOut.high))*dToIn.high
 
 		default:
 			// Undirected (Both): the mirror is also Both, so the swap would re-anchor

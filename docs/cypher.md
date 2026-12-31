@@ -2093,16 +2093,25 @@ and an error that matches `ctx.Err()` under `errors.Is`. `Explain` is
 A relationship pattern can be walked from either end. The planner turns a pattern round when
 the other end has far fewer relationships of the type. For that it needs the number of
 relationships of a type at the nodes with a label, which the store does not count. It
-estimates the number from statistics of the relationships that `Engine.RefreshStatistics` and
-`CALL db.stats.refresh()` collect.
+estimates the number from a sample:
 
-* Refresh after a bulk load, and again when the number of relationships of a type or of nodes
-  with a label has changed by a tenth.
-* The statistics are in memory, for each `Engine`. An engine that has not refreshed them, a new
-  one over an old store included, walks each pattern as it is written.
-* Results are not affected, only the plan. `ExplainLogical` shows the estimate as
-  `est. rows~42, stats`, or none when there are no fresh statistics, and the counter
-  `cypher.countstore.lookup.veto` counts the decisions without an answer.
+* The first statement that has such a choice samples the type itself: all relationships of a type
+  with up to 128, else about 128 from the whole range of ids. A statement without such a choice,
+  a read or write of one node for example, takes no sample.
+* The engine keeps the sample in memory for all statements. The next statement that has the choice
+  takes a new one after the number of relationships of the type, or of nodes with the label, has
+  changed by about a tenth. Until then the plans stay the same. A new `Engine` begins without samples.
+* A share of the sample stands for an interval, that of two standard errors: about 9 points of 100
+  to each side at most, and wider when the relationships drawn lie close together. The planner turns the
+  pattern round only when that pays at the ends of the intervals that speak against it. With a
+  sample of 128, the written end needs about 12 in 100 of the relationships of the type for that.
+* `Engine.RefreshStatistics` and `CALL db.stats.refresh()` take a larger sample, of up to some
+  32,000 relationships. It is used while it is fresh, and tells smaller differences apart. No
+  plan needs it.
+* Results are not affected, only the plan. `Explain` and `ExplainLogical` show the estimate with its
+  source, `est. rows~42, sample` or `est. rows~42, stats`, and none where the relationships of a type are
+  too unevenly spread for a sample. The counter `cypher.countstore.lookup.veto` counts the decisions
+  without an answer, and `cypher.relsample.drawn` the samples.
 
 The counts of the relationships of a type and of the nodes with a label are always exact.
 `db.schema.visualization` reads every relationship once.
@@ -2110,7 +2119,7 @@ The counts of the relationships of a type and of the nodes with a label are alwa
 ### `Engine.ExplainLogical` — what the planner thought
 
 Returns the **logical** plan with each operator's cardinality **estimate** and its
-provenance (`exact` / `stats` / `heuristic`):
+provenance (`exact` / `stats` / `sample` / `heuristic`):
 
 ```
 ProduceResults

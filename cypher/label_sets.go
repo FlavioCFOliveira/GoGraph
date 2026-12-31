@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	// labelSetNodes is how many nodes a labelSets remembers. The ends of consecutive
-	// relationships repeat, and those of a node with many relationships most of all.
+	// labelSetNodes is how many nodes the labelSets of a long pass remembers. The ends of
+	// consecutive relationships repeat, and those of a node with many relationships most of all.
 	labelSetNodes = 1 << 12
 	// labelSetBytes approximates what one set holds beside its labels: a map entry, a string
 	// and a slice header.
@@ -45,8 +45,9 @@ type nodeLabelSet struct {
 	set  uint32
 }
 
-func newLabelSets(ctx context.Context, k *kernel.Kernel, s mvcc.Snapshot) *labelSets {
-	l := &labelSets{nc: k.NodeCursor(), ids: map[string]uint32{}, recent: make([]nodeLabelSet, labelSetNodes), s: s}
+// newLabelSets returns a labelSets that remembers the sets of up to remember nodes.
+func newLabelSets(ctx context.Context, k *kernel.Kernel, s mvcc.Snapshot, remember int) *labelSets {
+	l := &labelSets{nc: k.NodeCursor(), ids: map[string]uint32{}, recent: make([]nodeLabelSet, remember), s: s}
 	l.mem.Bind(memtrack.FromContext(ctx))
 	return l
 }
@@ -58,7 +59,7 @@ func (l *labelSets) close() {
 
 // of returns the number of the label set of node.
 func (l *labelSets) of(ctx context.Context, node uint64) (uint32, error) {
-	r := &l.recent[node%labelSetNodes]
+	r := &l.recent[node%uint64(len(l.recent))]
 	if r.node == node {
 		return r.set, nil
 	}

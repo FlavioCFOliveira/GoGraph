@@ -23,9 +23,13 @@ const (
 	countMetricLookup = "cypher.countstore.lookup"
 
 	// countMetricLookupVeto counts the subset that fell back (estFallback), which keeps the
-	// planner on its default plan: no fresh statistic, a counter that declined, or a read
-	// that failed.
+	// planner on its default plan: a type that no sample can tell of, a counter that declined,
+	// or a read that failed.
 	countMetricLookupVeto = "cypher.countstore.lookup.veto"
+
+	// relSampleMetric counts the samples of a relationship type that plannings took
+	// (rel_sample.go).
+	relSampleMetric = "cypher.relsample.drawn"
 )
 
 // CountStoreCells reports the number of distinct live relationship count-store

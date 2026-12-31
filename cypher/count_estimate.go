@@ -10,16 +10,17 @@ import (
 )
 
 // degreeCardinalityEstimate returns D(label, relType, dir) at the snapshot src reads
-// ([pagedRelCountEstimate]): from the statistics of the engine of src, an exact 0 where there
-// can be no such relationship, and estFallback when neither knows or src reads no paged store.
+// ([pagedRelCountEstimate]): from the statistics or a sample of the engine of src, an exact 0
+// where there can be no such relationship, and estFallback when neither knows or src reads no
+// paged store. It can take a sample, so only a decision that uses the number asks for it.
 func degreeCardinalityEstimate(src any, label, relType string, dir count.Direction) relEstimate {
 	ps := pagedSeamOf(src)
 	if ps == nil {
 		return relEstimate{estimate: estimate{source: estFallback}}
 	}
-	var st *relStatistics
-	if s, ok := src.(relStatisticsSource); ok {
-		st = s.relStatistics()
+	var e *Engine
+	if s, ok := src.(engineSource); ok {
+		e = s.engine()
 	}
-	return pagedRelCountEstimate(resolverContext(src), ps, st, label, relType, dir)
+	return pagedRelCountEstimate(resolverContext(src), ps, e, label, relType, dir)
 }

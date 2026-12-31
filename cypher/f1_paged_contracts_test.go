@@ -292,9 +292,6 @@ func TestF1DegreeEstimateReadsThePagedStore(t *testing.T) {
 	if err := f1Exec(eng, `CREATE (a:A)-[:R]->(:B), (a)-[:R]->(:B), (:A)-[:R]->(:B)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.RefreshStatistics(t.Context()); err != nil {
-		t.Fatal(err)
-	}
 	src := f1PinnedResolver(t, eng)
 	for _, c := range []struct {
 		label string
@@ -306,9 +303,12 @@ func TestF1DegreeEstimateReadsThePagedStore(t *testing.T) {
 		{"A", count.In, 0},
 	} {
 		e := degreeCardinalityEstimate(src, c.label, "R", c.dir)
-		if e.source != estStats || e.rows != c.want || e.absErr != 0 {
-			t.Errorf("D(%s, R, %v) = %+v, want %v of the statistics, without an error", c.label, c.dir, e, c.want)
+		if e.source != estSample || e.rows != c.want || e.low != c.want || e.high != c.want {
+			t.Errorf("D(%s, R, %v) = %+v, want %v of a sample, without an error", c.label, c.dir, e, c.want)
 		}
+	}
+	if e := degreeCardinalityEstimate(src, "", "R", count.Out); e.source != estExact || e.rows != 3 {
+		t.Errorf("D of no label = %+v, want the exact 3 of the type", e)
 	}
 	if e := degreeCardinalityEstimate(fmt.Stringer(nil), "A", "R", count.Out); e.source != estFallback {
 		t.Errorf("D over a source without a paged store = %+v, want estFallback", e)

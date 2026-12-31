@@ -55,7 +55,7 @@ func BenchmarkAnchorSwapAnonymousHead(b *testing.B) {
 				"UNWIND range(1,50) AS i CREATE (:Leaf {i:i})",
 				"MATCH (h:Hub),(l:Leaf {i:1}) CREATE "+dir.leaf,
 			)
-			e := swapEngine(b, g)
+			e := NewEngine(g)
 			for _, arm := range []struct{ name, q string }{
 				{"named", "MATCH (a:Hub)" + dir.arrow + "(b:Leaf) RETURN count(*)"},
 				{"anonymous", "MATCH (:Hub)" + dir.arrow + "(b:Leaf) RETURN count(*)"},

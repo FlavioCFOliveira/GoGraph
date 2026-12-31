@@ -163,8 +163,8 @@ func TestExplainEstimate_RangeStatsWithError(t *testing.T) {
 
 // TestExplainEstimate_ExpandDegree asserts an Expand over a single
 // relationship type in a directed traversal carries the degree
-// D(label, relType, dir) of the statistics, marked as such, and no figure before the
-// first refresh. The assertion is robust to the anchor-swap peephole:
+// D(label, relType, dir) with its source: a sample, and after a refresh the
+// statistics. The assertion is robust to the anchor-swap peephole:
 // D(Person,KNOWS,Out) == D(Person,KNOWS,In) == 3 for this symmetric fixture.
 func TestExplainEstimate_ExpandDegree(t *testing.T) {
 	t.Parallel()
@@ -177,8 +177,8 @@ func TestExplainEstimate_ExpandDegree(t *testing.T) {
 		t.Fatalf("CREATE: %v", err)
 	}
 
-	for _, want := range []string{"", "(est. rows~3, stats)"} {
-		if want != "" {
+	for _, want := range []string{"(est. rows~3, sample)", "(est. rows~3, stats)"} {
+		if strings.Contains(want, "stats") {
 			if err := e.RefreshStatistics(ctx); err != nil {
 				t.Fatal(err)
 			}
@@ -188,7 +188,7 @@ func TestExplainEstimate_ExpandDegree(t *testing.T) {
 			t.Fatalf("Explain: %v", err)
 		}
 		exp := planLineContaining(t, plan, "Expand")
-		if !strings.Contains(exp, want) || want == "" && strings.Contains(exp, "est. rows") {
+		if !strings.Contains(exp, want) {
 			t.Errorf("Expand line = %q, want the estimate %q\nfull plan:\n%s", exp, want, plan)
 		}
 	}

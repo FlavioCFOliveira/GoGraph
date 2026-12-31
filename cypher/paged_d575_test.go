@@ -61,10 +61,10 @@ func d575Rows(t *testing.T, eng *cypher.Engine, q string) []string {
 	return rows
 }
 
-// estOf returns the "(est. rows=N, exact)" or "(est. rows~N, stats)" figure on the first plan
+// estOf returns the "(est. rows=N, exact)" or "(est. rows~N, sample)" figure on the first plan
 // line naming op, or -1 when the line is absent or carries neither.
 func estOf(plan, op string) int {
-	re := regexp.MustCompile(`est\. rows(?:=(\d+), exact|~(\d+), stats\))`)
+	re := regexp.MustCompile(`est\. rows(?:=(\d+), exact|~(\d+), sample\))`)
 	for _, line := range strings.Split(plan, "\n") {
 		if !strings.Contains(line, op) {
 			continue
@@ -89,9 +89,6 @@ func TestPagedD575_ExplainEstimatesFromPagedStore(t *testing.T) {
 		`MATCH (a:Pkg), (b:Lib) WHERE a.name = 'pkg-' + toString(toInteger(substring(b.name, 4)) * 2) CREATE (a)-[:USES]->(b)`,
 		`CREATE INDEX FOR (n:Pkg) ON (n.name) OPTIONS {indexType:'btree'}`,
 	)
-	if err := eng.RefreshStatistics(t.Context()); err != nil { // for the degree
-		t.Fatal(err)
-	}
 	cases := []struct {
 		name, query, op string
 		want            int

@@ -624,7 +624,8 @@ at the query's snapshot:
 | Metric                             | Kind      | Description                                                                                          |
 | ---------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
 | `cypher.countstore.lookup`         | counter   | Relationship estimates by label and type that were requested.                                             |
-| `cypher.countstore.lookup.veto`    | counter   | The subset without an answer (no fresh statistic, a counter that declined, a failed read), so the estimate fell back (`estFallback`).  |
+| `cypher.countstore.lookup.veto`    | counter   | The subset without an answer (a type that no sample can tell of, a counter that declined, a failed read), so the estimate fell back (`estFallback`). |
+| `cypher.relsample.drawn`           | counter   | Samples of a relationship type that plannings took (`cypher/rel_sample.go`).                         |
 
 Planner-statistics events (`cypher/stats_metrics.go` and `cypher/plan_qerror.go`,
 tasks #2102 and #2767, design `docs/statistics-design.md`). Statistics are

@@ -193,22 +193,25 @@ func boundEndWins(s *anchorSite, labelSrc labelResolverIface) bool {
 		scanned = labelCardinalityEstimate(labelSrc, s.fromLabel)
 	}
 	bound := labelCardinalityEstimate(labelSrc, s.toLabel)
+	if scanned.source != estExact || planStaysDefault(bound) {
+		return false // before the degrees, which can cost a sample
+	}
 	writtenRels := degreeCardinalityEstimate(labelSrc, s.fromLabel, s.relType, written)
 	walkedRels := degreeCardinalityEstimate(labelSrc, s.toLabel, s.relType, walked)
-	if scanned.source != estExact || planStaysDefault(bound, writtenRels.estimate, walkedRels.estimate) {
+	if planStaysDefault(writtenRels.estimate, walkedRels.estimate) {
 		return false
 	}
-	if walkedRels.high() > scanned.rows+writtenRels.low() {
+	if walkedRels.high > scanned.rows+writtenRels.low {
 		return false
 	}
-	starts, hops := bound.rows, walkedRels.high()
+	starts, hops := bound.rows, walkedRels.high
 	if s.end.selective && starts > 1 {
 		starts, hops = 1, hops/starts
 	}
 	perHop := float64(anchorSwapEdgeCost)
 	if walked == count.In {
-		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.high())
+		perHop += anchorSwapProbeBase + anchorSwapProbeCost*probeDepthEstimate(writtenRels.high)
 	}
 	cost := anchorSwapEdgeCost*starts + perHop*hops
-	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.low()
+	return cost*anchorSwapMargin <= anchorSwapNodeCost*scanned.rows+anchorSwapEdgeCost*writtenRels.low
 }

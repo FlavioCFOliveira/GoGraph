@@ -755,7 +755,7 @@ func TestRelStoredDir_AnchorSwapReadsTheExecutedDirection(t *testing.T) {
 	}
 
 	const q = `MATCH (n:N)-[r:HAS]->(t:Tag) RETURN r.w AS w, startNode(r).k AS sk, endNode(r).k AS ek`
-	eng := swapEngine(t, g)
+	eng := NewEngine(g)
 	before := anchorSwapBuildCount.Load()
 	got := relDirRunRows(t, eng, q)
 	swapped := anchorSwapBuildCount.Load() - before

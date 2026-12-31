@@ -11,8 +11,8 @@ package cypher
 // statement, is the estimate.
 //
 // These statistics are in memory, for each engine. They are not a part of the persisted set
-// (docs/storage-format-v1.md §12.8), so an engine that has not refreshed has none, and its
-// planner keeps the plan as it is written.
+// (docs/storage-format-v1.md §12.8). An engine that has none that are fresh takes a small sample
+// itself when a plan needs one (rel_sample.go).
 
 import (
 	"context"
@@ -35,10 +35,9 @@ const (
 	// ends of about relStatsFullPages × record.RelSlotsPerPage (32 640) relationships, which
 	// are pages of nodes in no order.
 	relStatsFullPages = 128
-	// relStatsMinSample is the smallest number of relationships of a type in a sample for
-	// which the type has an estimate. With it the error is a tenth of the type's
-	// relationships ([relStatistics.ends]).
-	relStatsMinSample = 100
+	// relShareMin is the smallest effective size ([effectiveSize]) of a sample of a type for which
+	// the type has an estimate: with less, an interval says nothing.
+	relShareMin = 16
 	// relStatsMaxCells bounds the counts, and the labels, that one set of statistics holds.
 	relStatsMaxCells = 1 << 16
 )
@@ -49,21 +48,61 @@ type relEndKey struct {
 	dir            count.Direction
 }
 
-// relTypeSample is what a refresh found of one type.
-type relTypeSample struct {
-	sampled int64 // relationships in the sample
-	total   int64 // relationships at the snapshot of the refresh
+// relShare is a sample of the relationships of one type, as far as every label shares it.
+type relShare struct {
+	sampled   int64   // relationships in the sample
+	total     int64   // relationships at the snapshot of the sample
+	effective float64 // what sampled is worth ([effectiveSize])
+	complete  bool    // every relationship is in the sample
+}
+
+// known reports whether the sample is large enough for an estimate.
+func (h relShare) known() bool { return h.complete || h.effective >= relShareMin }
+
+// estimate returns the estimate from source of the relationships that n of the sample stand for, to a
+// statement that sees rels of the type. Its interval is that of Wilson for two standard errors,
+// widened to both sides by what the number of relationships changed by since the sample, which
+// may all have the label or none.
+func (h relShare) estimate(n, rels int64, source estSource) relEstimate {
+	share := float64(n) / float64(h.sampled)
+	low, high := share, share
+	if !h.complete {
+		low, high = wilson(share, h.effective)
+	}
+	all, drift := float64(rels), math.Abs(float64(rels)-float64(h.total))
+	return relEstimate{
+		estimate: estimate{rows: share * all, source: source},
+		low:      max(low*all-drift, 0),
+		high:     min(high*all+drift, all),
+	}
+}
+
+// wilson returns the score interval of two standard errors (E. B. Wilson, 1927) of a proportion that was
+// share in a sample of n. Unlike share ± error it says something where share is 0 or 1.
+func wilson(share, n float64) (low, high float64) {
+	const z2 = 2 * 2
+	d := 1 + z2/n
+	mid := (share + z2/(2*n)) / d
+	half := math.Sqrt(z2*(share*(1-share)/n+z2/(4*n*n))) / d
+	return max(mid-half, 0), min(mid+half, 1)
+}
+
+// effectiveSize returns the number of relationships drawn one by one that a sample of n is worth
+// whose blocks, each drawn as one, held numbers of them with this sum of squares. It is the worst case, that
+// all of a block are alike.
+func effectiveSize(n, squares int64) float64 {
+	if squares == 0 {
+		return 0
+	}
+	return float64(n) * float64(n) / float64(squares)
 }
 
 // relStatistics are the statistics of one refresh. They are immutable once published, and safe
 // for concurrent use then.
 type relStatistics struct {
 	cells  map[relEndKey]int64 // relationships of the sample; one that is absent is 0
-	types  map[uint32]relTypeSample
+	types  map[uint32]relShare
 	labels map[uint32]int64 // nodes with the label at the snapshot of the refresh
-	// complete reports that the sample is every relationship, so the counts are exact at the
-	// snapshot of the refresh.
-	complete bool
 	// capped reports that a bound left counts out: an absent one is not known.
 	capped bool
 }
@@ -77,10 +116,9 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 	want := min(uint64(maxPages), total) //nolint:gosec // G115: a positive bound
 	every := (want + relStatsFullPages - 1) / relStatsFullPages
 	st := &relStatistics{
-		cells: map[relEndKey]int64{}, types: map[uint32]relTypeSample{}, labels: map[uint32]int64{},
-		complete: want == total && every <= 1,
+		cells: map[relEndKey]int64{}, types: map[uint32]relShare{}, labels: map[uint32]int64{},
 	}
-	sets := newLabelSets(ctx, k, s)
+	sets := newLabelSets(ctx, k, s, labelSetNodes)
 	defer sets.close()
 	rc := k.RelCursor()
 	defer rc.Close()
@@ -89,6 +127,7 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 		dir          count.Direction
 	}
 	bySet := map[setEnd]int64{}
+	page, squares := map[uint32]int64{}, map[uint32]int64{} // a page is one block of the draw
 	// Algorithm S, as for the pages of the nodes; seeded from the snapshot, so a refresh is
 	// reproducible.
 	rng := rand.New(rand.NewPCG(s.StartTS, ^hw)) //nolint:gosec // G404: sampling, not security
@@ -116,15 +155,20 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 				return nil, err
 			}
 			t := rc.Type()
-			sample := st.types[t]
-			sample.sampled++
-			st.types[t] = sample
+			page[t]++
 			bySet[setEnd{src, t, count.Out}]++
 			bySet[setEnd{dst, t, count.In}]++
 		}
 		if err := rc.Err(); err != nil {
 			return nil, fmt.Errorf("cypher: statistics sample, relationship page %d: %w", p, err)
 		}
+		for t, n := range page {
+			sample := st.types[t]
+			sample.sampled += n
+			st.types[t] = sample
+			squares[t] += n * n
+		}
+		clear(page)
 	}
 	for e, n := range bySet {
 		for _, l := range sets.sets[e.set] {
@@ -145,7 +189,7 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 		if !exact { // trimmed above s (D24): what the sample says
 			n = scaleCount(sample.sampled*int64(every), float64(total)/float64(chosen)) //nolint:gosec // G115: at most relStatsMaxPages
 		}
-		sample.total = n
+		sample.total, sample.effective, sample.complete = n, effectiveSize(sample.sampled, squares[t]), want == total && every <= 1
 		st.types[t] = sample
 	}
 	for tok, err := range pg.Tokens().All(ctx, record.TokenLabel) {
@@ -168,30 +212,19 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 
 // ends estimates the relationships of k's type and direction at the nodes with k's label,
 // where nodes and rels are the exact numbers of those nodes and of the relationships of the
-// type at the snapshot of the statement. absErr is the error of rows, in relationships: what
-// the number of relationships changed by since the refresh and, for a sample of n, a share of
-// 1/√n of the relationships of the type, which is at least twice the standard error of a
-// proportion. ok is false when the statistics do not know, or when either number drifted as
-// far from that of the refresh as makes a statistic of a property stale
+// type at the snapshot of the statement. ok is false when the statistics do not know, or when either
+// number drifted as far from that of the refresh as makes a statistic of a property stale
 // ([statsSnapshotFresh]).
-func (st *relStatistics) ends(k relEndKey, nodes, rels int64) (rows, absErr float64, ok bool) {
+func (st *relStatistics) ends(k relEndKey, nodes, rels int64) (est relEstimate, ok bool) {
 	t, seen := st.types[k.relType]
-	if !seen || !relCountFresh(rels, t.total) || !relCountFresh(nodes, st.labels[k.label]) {
-		return 0, 0, false
-	}
-	if !st.complete && t.sampled < relStatsMinSample {
-		return 0, 0, false
+	if !seen || !t.known() || !relCountFresh(rels, t.total) || !relCountFresh(nodes, st.labels[k.label]) {
+		return relEstimate{}, false
 	}
 	n, counted := st.cells[k]
 	if !counted && st.capped {
-		return 0, 0, false
+		return relEstimate{}, false
 	}
-	rows = float64(rels) * (float64(n) / float64(t.sampled))
-	absErr = math.Abs(float64(rels) - float64(t.total))
-	if !st.complete {
-		absErr += float64(rels) / math.Sqrt(float64(t.sampled))
-	}
-	return rows, absErr, true
+	return t.estimate(n, rels, estStats), true
 }
 
 // relCountFresh reports whether a count that was then at the refresh and is now at the

@@ -1261,15 +1261,16 @@ type EngineOptions struct {
 	// peephole (#2090). When false (the default) the planner may re-root a
 	// single-edge pattern onto its other endpoint — flipping a written DirIn
 	// expand into a DirOut expand — when the D(label,relType,
-	// dir) statistics of [Engine.RefreshStatistics] say that examines fewer edges (`MATCH (a:A)<-[:R]-(b:B)`
+	// dir) statistics say that examines fewer edges (`MATCH (a:A)<-[:R]-(b:B)`
 	// re-rooted onto b). The swap is result-identical (it is the plan for the
 	// openCypher-mirror pattern; only emission order changes, proven unobserved by
 	// SuppressReorder) and, per the #2089a reverse-expand measurement, fires ONLY
 	// in the OUT-ward direction so it never introduces a reverse expand whose
 	// per-edge cost the aggregate counts cannot see — see anchor_swap_plan.go and
 	// docs/reordering-design.md §5.1. It is admitted only when every count is known
-	// and fresh and the reorder is order-safe: an engine that has not refreshed its
-	// statistics plans the written order.
+	// and fresh and the reorder is order-safe. The first statement that needs the
+	// statistics of a relationship type takes a small sample of it, unless
+	// [Engine.RefreshStatistics] did.
 	// Setting it true forces the written-order plan; it exists for the differential
 	// test that proves both plans return an identical result multiset, and as an
 	// operational escape hatch.
@@ -1818,6 +1819,9 @@ type Engine struct {
 	// ([relStatistics]), in memory only: nil until [Engine.RefreshStatistics] publishes them
 	// after the set of statsCollector.
 	relStats atomic.Pointer[relStatistics]
+	// relSamples are the small samples that plannings take of single types while relStats does
+	// not serve them (rel_sample.go).
+	relSamples relSampler
 	// pagedDDL serialises the schema statements of a store-backed engine
 	// (capacity 1; the wait honours ctx): the name checks, the store's online
 	// build and the catalogue registration of one statement form one step
@@ -2989,7 +2993,9 @@ func (e *Engine) buildReadPhysicalNotes(
 	// the plan has memoised order-safe single-edge sites, apply the live
 	// cost gate. Its inputs do NOT come from one instant: N(label) resolves at
 	// this query's snapshot through labelSrc, while D(label,relType,dir) is an
-	// estimate from the last refresh (rel_stats.go). A skewed input can only choose
+	// estimate from the last refresh (rel_stats.go) or a sample (rel_sample.go). Neither
+	// is a part of the cached plan: each execution asks again, and gets the same
+	// answer until the counts drift. A skewed input can only choose
 	// between two plans with identical results, so it costs performance, never
 	// correctness. The swap re-roots the pattern
 	// onto its other endpoint (OUT-ward only) with an identical multiset;
@@ -3523,7 +3529,7 @@ func (e *Engine) explainInputsForCtx(ctx context.Context, entry *planCacheEntry,
 	// min-label EXPLAIN path: EXPLAIN is a diagnostic, so the snapshot of a later
 	// execution is not required for its rendering.
 	view, release := e.liveEstimateView()
-	labelSrc := &lpgLabelResolver{g: view, eng: e}
+	labelSrc := &lpgLabelResolver{g: view, eng: e, ctx: ctx}
 	var reorderSwaps map[*ir.Apply]bool
 	var anchorSwaps map[*ir.Expand]string
 	if e.joinReorderEnabled {

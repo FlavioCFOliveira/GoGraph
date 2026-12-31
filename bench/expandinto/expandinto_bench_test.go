@@ -160,9 +160,6 @@ func benchSymmetricSwap(b *testing.B, hubOuts []int) {
 			}
 			b.Run("hubOut"+strconv.Itoa(hubOut)+"/"+arm, func(b *testing.B) {
 				eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableAnchorSwap: !swap})
-				if err := eng.RefreshStatistics(b.Context()); err != nil { // the swap decides by them
-					b.Fatal(err)
-				}
 				drain(b, eng, expandinto.SwapQuery) // warm the CSR pair cache
 				b.ReportAllocs()
 				b.ResetTimer()
