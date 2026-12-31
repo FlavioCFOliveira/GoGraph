@@ -96,7 +96,7 @@ func NewMergeSearchFnWithProbe(
 		props, err = propMapWithParams(properties, params, true)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propMapText(properties), err)
+		return nil, fmt.Errorf("exec: NewMergeSearchFnFromPattern: parse properties %q: %w", propMapTextAsWritten(properties, params), err)
 	}
 
 	wantLabels := make([]string, len(labels))

@@ -208,7 +208,7 @@ func (op *Merge) WithParams(params map[string]expr.Value) (*Merge, error) {
 	}
 	props, err := propMapWithParams(op.propsMap, params, true)
 	if err != nil {
-		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: Merge: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.props = props
 	return op, nil

@@ -277,7 +277,7 @@ func (op *CreateNode) WithParams(params map[string]expr.Value) (*CreateNode, err
 	}
 	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: CreateNode: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.params = params
 	op.props = props

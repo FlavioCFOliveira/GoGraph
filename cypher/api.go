@@ -4819,8 +4819,8 @@ type planCacheEntry struct {
 	semaErr *sema.SemanticError
 	// literalSensitive is set when the entry's key is a [parser.StripLiterals]
 	// rewrite that may NOT be shared by the statements rewriting to it: the
-	// rewrite failed to compile (compileErr), or [parser.AutoParamsAdmitted]
-	// refused a placeholder position (rmp #2399; design
+	// rewrite failed to compile (compileErr), the semantic analysis refused it, or
+	// [parser.AutoParamsAdmitted] refused a placeholder position (rmp #2399; design
 	// docs/design-plan-cache-literal-extraction.md §1.1). A statement whose
 	// rewrite hits such an entry is keyed and compiled on its RAW text instead,
 	// so the decision is taken once per shape. The rest of the entry is still the
@@ -5250,12 +5250,13 @@ func (e *Engine) entryToExplain(ctx context.Context, query string) (*planCacheEn
 // The cache is keyed on query text, so a query that inlines a rotating literal
 // would miss on every execution and pay a full parse — a miss measured 1.61× the
 // latency of a hit (docs/benchmarks/plan-cache-literal-miss-2026-08-10.md).
-// [parser.StripLiterals] rewrites the hoistable string and integer literals to
+// [parser.StripLiterals] rewrites the hoistable string and number literals to
 // reserved parameters, collapsing every spelling onto one key, and the returned
 // values are bound by [mergeAutoParams] per execution.
 //
 // A rewrite is shared only when the compilation of its text proved it safe
-// ([parser.AutoParamsAdmitted]). Otherwise its entry is a literalSensitive
+// ([parser.AutoParamsAdmitted]) and the statement is valid, as a semantic error shows
+// places of the text. Otherwise its entry is a literalSensitive
 // marker and the statement is keyed on its raw text, exactly as without
 // extraction. Design: docs/design-plan-cache-literal-extraction.md.
 //
@@ -5375,8 +5376,9 @@ func (e *Engine) compilePlanCacheEntryContext(ctx context.Context, query string)
 	semaErr := sema.MapToBolt(e.analyse(astNode))
 	// A rewritten text is shared by every statement that rewrites to it only if
 	// each placeholder sits where the literal's value alone decides the meaning
-	// (rmp #2399). A text with no placeholder is admitted trivially.
-	literalSensitive := parser.HasAutoParams(query) && !parser.AutoParamsAdmitted(astNode, query)
+	// (rmp #2399). A text with no placeholder is admitted trivially. A semantic error
+	// shows a line and a column, which are those of the text as written (rmp #4248).
+	literalSensitive := parser.HasAutoParams(query) && (semaErr != nil || !parser.AutoParamsAdmitted(astNode, query))
 	paramRefs := sema.CollectParamNames(astNode)
 	if semaErr != nil {
 		// The statement is refused whatever its plan would be, so it gets none;

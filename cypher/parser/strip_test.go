@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,10 +45,15 @@ func TestStripLiterals_HoistsAndCollapses(t *testing.T) {
 // TestStripLiterals_KindIsPartOfTheText pins design §3.1: a string and an
 // integer in the same position never produce the same key.
 func TestStripLiterals_KindIsPartOfTheText(t *testing.T) {
-	a, _, _ := StripLiterals(`MATCH (n {id: 1}) RETURN n`)
-	b, _, _ := StripLiterals(`MATCH (n {id: '1'}) RETURN n`)
-	if a == b {
-		t.Fatalf("an integer and a string literal share the key %q", a)
+	for _, form := range []string{`MATCH (n {id: %}) RETURN n`, `CREATE (n {id: %})`, `MATCH (n) SET n.id = %`} {
+		keys := map[string]string{}
+		for _, lit := range []string{"1", "'1'", "1.0"} {
+			key, _, ok := StripLiterals(strings.Replace(form, "%", lit, 1))
+			if other, shared := keys[key]; !ok || shared {
+				t.Fatalf("%s: %s and %q share the key %q (hoisted=%v)", form, lit, other, key, ok)
+			}
+			keys[key] = lit
+		}
 	}
 }
 
@@ -69,6 +76,13 @@ func TestStripLiterals_RewrittenTextParses(t *testing.T) {
 		`MATCH (n) WHERE n.age > 40 AND n.age <= 0 RETURN n`,
 		`MATCH (n) WHERE n.id IN [1, 2, 3] RETURN n`,
 		`MATCH (a {id: 1})-[r:T*1..3 {w: 2}]->(b {id: 3}) RETURN b`,
+		`MATCH (n) WHERE n.x=-5 AND n.y<- 1.5 AND -2 <= n.z RETURN n`,
+		`MATCH (n) WHERE n.x IN[-1,2.5, -0.5] RETURN n`,
+		`CREATE (a:Order {limit: 5, s: 'x', f: -1.5})-[:SET {w: -1}]->(b {k: "y"}), (c {k: 1})`,
+		`MERGE (n:N {k: 5}) ON CREATE SET n.v = 'a', n.w=-1 ON MATCH SET n.v = 'b' SET n.w = 1.5 RETURN n.v AS v`,
+		`MATCH (n) SET n.a = 5, n.b = 'x' SET n.c = -2;`,
+		"MATCH (n) SET n.`a b` = 5 REMOVE n.x",
+		`UNWIND [1] AS x FOREACH (y IN [x] | CREATE (:T {k: 5}) SET x.p = 6)`,
 	} {
 		stripped, params, ok := StripLiterals(q)
 		if !ok {
@@ -83,16 +97,21 @@ func TestStripLiterals_RewrittenTextParses(t *testing.T) {
 }
 
 // TestStripLiterals_LeavesUnsafePositionsAlone pins every position the scanner
-// itself must skip (design §2.2): clauses other than MATCH and WHERE, comments,
-// backticks, and every integer form or neighbour the parser reads differently.
+// itself must skip (design §2.2): clauses that take no parameter for a literal,
+// comments, backticks, and every number form or neighbour the parser reads differently.
 func TestStripLiterals_LeavesUnsafePositionsAlone(t *testing.T) {
 	for _, tc := range []struct{ name, q string }{
 		{"S3 projection names the column after its text", `RETURN 'x'`},
 		{"S4 projection after WITH", `MATCH (n) WITH 'x' AS v RETURN v`},
 		{"S4 procedure argument", `CALL test.my.proc('Stefan', 1) YIELD c RETURN c`},
 		{"S4 map literal fed to SET +=", `MATCH (n) SET n += {name: 'bar', n: 1} RETURN n`},
-		{"S4 ON CREATE SET", `MERGE (n:L {k: 'a'}) ON CREATE SET n.v = 'b'`},
-		{"S4 CREATE", `CREATE (n:L {k: 'a', v: 1})`},
+		{"S4 whole entity", `MATCH (n) SET n = {name: 'bar', f: -1.5} RETURN n`},
+		{"S4 value that is an expression", `CREATE (n:L {k: 'a' + 'b', v: 1 + 2, w: size('x')})`},
+		{"S4 list value", `CREATE (n:L {k: [1, 'a', -2]})`},
+		{"S4 map value", `CREATE (n:L {k: {v: 1, w: 'a'}})`},
+		{"S4 assigned expression", `MATCH (n) SET n.a = 5 + n.b, n.c = n.b * 2, n.d = [1], n.e = toUpper('x')`},
+		{"S4 assigned CASE", `MATCH (n) SET n.a = CASE WHEN true THEN 1 ELSE 'x' END`},
+		{"S4 schema statement", `CREATE INDEX i1 FOR (n:L) ON (n.p) OPTIONS {indexType: 'btree', k: 5}`},
 		{"S4 UNWIND", `UNWIND [1, 2] AS x RETURN x`},
 		{"S5 SKIP and LIMIT", `MATCH (n) RETURN n SKIP 5 LIMIT 10`},
 		{"S6 variable-length bounds", `MATCH (a)-[r*1..3]->(b) RETURN count(r) AS c`},
@@ -100,10 +119,18 @@ func TestStripLiterals_LeavesUnsafePositionsAlone(t *testing.T) {
 		{"S6 fixed length", `MATCH (a)-[*2]->(b) RETURN b`},
 		{"S7 quantifier", `MATCH ((a)-->(b)){1,3} RETURN b`},
 		{"S7 fixed quantifier", `MATCH ((a)-->(b)){2} RETURN b`},
-		{"S14 negative", `MATCH (n) WHERE n.x = -5 RETURN n`},
-		{"S14 glued negative", `MATCH (n) WHERE n.x=-5 RETURN n`},
+		{"S13 dynamic key", `MATCH (n) SET n['k'] = 5`},
+		{"S14 projection", `MATCH (n) RETURN -5, 1.5, any(x IN n.l WHERE x > -1.5)`},
+		{"S14 two signs", `MATCH (n) WHERE n.x = - -5 RETURN n`},
+		{"S14 subtraction", `MATCH (n) WHERE n.x - 5 = n.y RETURN n`},
+		{"S14 subtraction of a keyword's name", `MATCH (n) WHERE n.and -5 = n.y RETURN n`},
+		{"S14 sum", `MATCH (n) WHERE n.x = -5 + n.y RETURN n`},
+		{"S14 argument and subscript", `MATCH (n) WHERE round(n.x, -1) = n.l[-1] AND point({x: 1.5, y: -2.5}) = n.p RETURN n`},
 		{"S14 unary plus", `MATCH (n) WHERE n.x = +5 RETURN n`},
-		{"S15 float", `MATCH (n) WHERE n.f = 1.5 RETURN n`},
+		{"S14 negative overflow", `CREATE (n {k: -9223372036854775809})`},
+		{"S15 float with exponent or suffix", `MATCH (n) WHERE n.f = 1.5e3 OR n.f = 1.5f OR n.f = 1.5_0 RETURN n`},
+		{"S15 float with a leading zero", `MATCH (n) WHERE n.f = 01.5 RETURN n`},
+		{"S15 forms in CREATE and SET", `CREATE (n {a: 1e3, b: 0x1f, c: .5, d: 017}) SET n.e = 1_000`},
 		{"S15 leading-dot float", `MATCH (n) WHERE n.f = .5 RETURN n`},
 		{"S15 exponent", `MATCH (n) WHERE n.f = 1e3 RETURN n`},
 		{"S15 hex", `MATCH (n) WHERE n.h = 0x1f RETURN n`},
@@ -130,74 +157,103 @@ func TestStripLiterals_LeavesUnsafePositionsAlone(t *testing.T) {
 	}
 }
 
-// TestStripLiterals_IntegerValueIdentity proves an extracted integer carries the
-// exact value the parser gives the raw literal at the same position.
-func TestStripLiterals_IntegerValueIdentity(t *testing.T) {
-	for _, lit := range []string{"0", "1", "7", "42", "1000000", "9223372036854775807"} {
-		q := "MATCH (n) WHERE n.x = " + lit + " RETURN n"
-		_, params, ok := StripLiterals(q)
-		if !ok || len(params) != 1 {
-			t.Fatalf("%s: not hoisted", lit)
+// literalContexts are the places of [StripLiterals], with % for the literal.
+var literalContexts = []string{
+	"MATCH (n) WHERE n.x = % RETURN n",
+	"MATCH (n {x: %}) RETURN n",
+	"MATCH (n) WHERE n.x IN [%, 'z'] RETURN n",
+	"CREATE (n {x: %})",
+	"MERGE (n)-[:R {x: %, y: 'z'}]->(m)",
+	"MATCH (n) SET n.x = % RETURN n",
+}
+
+// numbersOf returns the number literals of q: an int64 or the bits of a float64.
+func numbersOf(q ast.Query) []any {
+	var out []any
+	for nd := range ast.Walk(q) {
+		switch l := nd.(type) {
+		case *ast.IntLiteral:
+			out = append(out, l.Value)
+		case *ast.FloatLiteral:
+			out = append(out, math.Float64bits(l.Value))
 		}
-		raw, err := Parse(q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got *ast.IntLiteral
-		for nd := range ast.Walk(raw) {
-			if il, isInt := nd.(*ast.IntLiteral); isInt {
-				got = il
+	}
+	return out
+}
+
+// numberOf returns the value of p as [numbersOf] does, or nil for a string.
+func numberOf(p AutoParam) any {
+	switch p.Kind {
+	case AutoInteger:
+		return p.Int
+	case AutoFloat:
+		return math.Float64bits(p.Float)
+	}
+	return nil
+}
+
+// TestStripLiterals_NumberValueIdentity proves an extracted number carries the exact
+// value, to the sign of a zero, that the parser gives the raw literal at the same place.
+func TestStripLiterals_NumberValueIdentity(t *testing.T) {
+	for _, lit := range []string{
+		"0", "1", "7", "42", "1000000", "9223372036854775807",
+		"-0", "-1", "- 42", "-9223372036854775808",
+		"0.0", "1.5", "10.250", "0.1", "123456789.123456789", "-0.0", "-1.5", "-\t2.5",
+	} {
+		for _, form := range literalContexts {
+			q := strings.Replace(form, "%", lit, 1)
+			stripped, params, ok := StripLiterals(q)
+			if !ok {
+				t.Fatalf("%s: not hoisted", q)
 			}
-		}
-		if got == nil || got.Value != params[0].Int || params[0].Kind != AutoInteger {
-			t.Fatalf("%s: parser %+v, scanner %+v", lit, got, params[0])
+			raw, err := Parse(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := numbersOf(raw); len(got) != 1 || got[0] != numberOf(params[0]) {
+				t.Fatalf("%s: parser %v, scanner %+v", q, got, params)
+			}
+			sq, err := Parse(stripped)
+			if err != nil || !AutoParamsAdmitted(sq, stripped) {
+				t.Fatalf("%s -> %s: not admitted (%v)", q, stripped, err)
+			}
 		}
 	}
 }
 
-// FuzzStripLiteralsValueIdentity extends the identity to arbitrary text in an
-// admitted position: whenever the engine would SHARE the rewrite (it parses and
-// the gate admits it), every hoisted integer must be an integer the parser reads
-// in the raw query.
+// FuzzStripLiteralsValueIdentity extends the identity to arbitrary text in each admitted
+// place: whenever the engine would SHARE the rewrite (it parses and the gate admits it),
+// every hoisted number must be a number the parser reads in the raw query.
 func FuzzStripLiteralsValueIdentity(f *testing.F) {
-	for _, s := range []string{"0", "1", "42", "9223372036854775807", "9223372036854775808", "-1", "01", "1.5", "1:0", "!0"} {
+	for _, s := range []string{
+		"0", "1", "42", "9223372036854775807", "9223372036854775808", "-1", "01", "1.5", "1:0", "!0",
+		"-9223372036854775808", "-1.5", "- -1", "1 -5", "1.5.2", "-0.0", "5, y: -6", "5 AND n.y = -1.5", "5, n.y = 6",
+	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, lit string) {
 		if strings.ContainsAny(lit, "\n\r`'\"/") || len(lit) > 40 {
 			return
 		}
-		q := "MATCH (n) WHERE n.x = " + lit + " RETURN n"
-		stripped, params, ok := StripLiterals(q)
-		if !ok {
-			return
-		}
-		sq, err := Parse(stripped)
-		if err != nil || !AutoParamsAdmitted(sq, stripped) {
-			return // the engine keys this shape on its raw text: no claim
-		}
-		raw, err := Parse(q)
-		if err != nil {
-			t.Fatalf("admitted a rewrite of a query that does not parse: %q -> %q", q, stripped)
-		}
-		var ints []int64
-		for nd := range ast.Walk(raw) {
-			if il, isInt := nd.(*ast.IntLiteral); isInt {
-				ints = append(ints, il.Value)
-			}
-		}
-		for _, p := range params {
-			if p.Kind != AutoInteger {
+		for _, form := range literalContexts {
+			q := strings.Replace(form, "%", lit, 1)
+			stripped, params, ok := StripLiterals(q)
+			if !ok {
 				continue
 			}
-			found := false
-			for _, v := range ints {
-				if v == p.Int {
-					found = true
-				}
+			sq, err := Parse(stripped)
+			if err != nil || !AutoParamsAdmitted(sq, stripped) {
+				continue // the engine keys this shape on its raw text: no claim
 			}
-			if !found {
-				t.Fatalf("%q: hoisted %d, parser saw %v", q, p.Int, ints)
+			raw, err := Parse(q)
+			if err != nil {
+				t.Fatalf("admitted a rewrite of a query that does not parse: %q -> %q", q, stripped)
+			}
+			numbers := numbersOf(raw)
+			for _, p := range params {
+				if v := numberOf(p); v != nil && !slices.Contains(numbers, v) {
+					t.Fatalf("%q: hoisted %+v, parser saw %v", q, p, numbers)
+				}
 			}
 		}
 	})

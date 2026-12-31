@@ -20,6 +20,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/parser"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
@@ -30,6 +31,29 @@ func propMapText(props ast.Expression) string {
 		return ""
 	}
 	return props.String()
+}
+
+// propMapTextAsWritten is [propMapText] with the literals of the statement in the place
+// of the parameters the plan cache put there ([parser.StripLiterals]), which params binds.
+func propMapTextAsWritten(props ast.Expression, params map[string]expr.Value) string {
+	if ml, ok := props.(*ast.MapLiteral); ok && ml != nil {
+		props = ast.MapParts(ml, func(v ast.Expression) ast.Expression {
+			p, isParam := v.(*ast.Parameter)
+			if !isParam || !parser.IsAutoParam(p.Name) {
+				return v
+			}
+			switch x := params[p.Name].(type) {
+			case expr.StringValue:
+				return &ast.StringLiteral{Value: string(x)}
+			case expr.IntegerValue:
+				return &ast.IntLiteral{Value: int64(x)}
+			case expr.FloatValue:
+				return &ast.FloatLiteral{Value: float64(x)}
+			}
+			return v
+		})
+	}
+	return propMapText(props)
 }
 
 // isNilPropMap reports whether props denotes an absent property map: a nil

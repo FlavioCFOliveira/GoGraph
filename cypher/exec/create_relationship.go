@@ -101,7 +101,7 @@ func (op *CreateRelationship) WithParams(params map[string]expr.Value) (*CreateR
 	}
 	props, err := propMapWithParams(op.propsMap, params, false)
 	if err != nil {
-		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapText(op.propsMap), err)
+		return nil, fmt.Errorf("exec: CreateRelationship: parse properties %q: %w", propMapTextAsWritten(op.propsMap, params), err)
 	}
 	op.props = props
 	return op, nil

@@ -638,7 +638,8 @@ func (c *planCache) Shards() int { return len(c.shards) }
 
 // mergeAutoParams returns params extended with the auto-parameters
 // [parser.StripLiterals] hoisted out of the query text, each bound to the value
-// of the literal it replaced: an [expr.StringValue] or an [expr.IntegerValue].
+// of the literal it replaced: an [expr.StringValue], an [expr.IntegerValue] or an
+// [expr.FloatValue].
 //
 // The caller's map is never mutated: it belongs to the caller, may be reused
 // across executions, and may be read concurrently. When there is nothing to
@@ -658,9 +659,12 @@ func mergeAutoParams(params map[string]expr.Value, auto []parser.AutoParam) map[
 		out[k] = v
 	}
 	for _, a := range auto {
-		if a.Kind == parser.AutoInteger {
+		switch a.Kind {
+		case parser.AutoInteger:
 			out[a.Name] = expr.IntegerValue(a.Int)
-		} else {
+		case parser.AutoFloat:
+			out[a.Name] = expr.FloatValue(a.Float)
+		default:
 			out[a.Name] = expr.StringValue(a.Str)
 		}
 	}

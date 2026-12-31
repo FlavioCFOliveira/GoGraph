@@ -432,7 +432,7 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 		}
 		props, err := propMapWithParams(n.propsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapText(n.propsMap), err)
+			return nil, fmt.Errorf("exec: MergePattern: parse node %q properties %q: %w", n.varName, propMapTextAsWritten(n.propsMap, params), err)
 		}
 		n.props = props
 		n.parsed = true
@@ -444,7 +444,7 @@ func (op *MergePattern) WithParams(params map[string]expr.Value) (*MergePattern,
 		}
 		props, err := propMapWithParams(h.relPropsMap, params, true)
 		if err != nil {
-			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapText(h.relPropsMap), err)
+			return nil, fmt.Errorf("exec: MergePattern: parse relationship properties %q: %w", propMapTextAsWritten(h.relPropsMap, params), err)
 		}
 		h.relProps = props
 		h.parsed = true
