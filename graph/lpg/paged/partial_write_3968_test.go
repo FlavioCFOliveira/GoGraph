@@ -257,7 +257,9 @@ func (s *store3968) check() {
 }
 
 // write3968 is one kind of write. one marks a write that logs a single record:
-// it is refused whole or done whole, so no interruption leaves a part of it.
+// it is refused whole or done whole, so no interruption leaves a part of it. The
+// removal of labels is one since the relationships are not counted by the labels of their
+// ends (rmp #4247): the bits of the label index go with purge.
 type write3968 struct {
 	name  string
 	one   bool
@@ -285,7 +287,7 @@ func writes3968() []write3968 {
 			_, err := x.AddLabel(ctx, s.id[1], "M")
 			return err
 		}},
-		{name: "RemoveLabel", do: func(ctx context.Context, s *store3968, x tx) error {
+		{name: "RemoveLabel", one: true, do: func(ctx context.Context, s *store3968, x tx) error {
 			_, err := x.RemoveLabel(ctx, s.id[1], "L")
 			return err
 		}},
@@ -333,7 +335,7 @@ func writes3968() []write3968 {
 			_, err := x.AddLabels(ctx, s.id[1], []string{"M", "N", "O"})
 			return err
 		}},
-		{name: "RemoveLabels", do: func(ctx context.Context, s *store3968, x tx) error {
+		{name: "RemoveLabels", one: true, do: func(ctx context.Context, s *store3968, x tx) error {
 			_, err := x.RemoveLabels(ctx, s.id[1], []string{"L", "M"})
 			return err
 		}},

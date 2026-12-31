@@ -1111,16 +1111,16 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		binary.LittleEndian.PutUint64(hb[8*i:], nw[4+i])
 	}
 	opsNew, opsTail, opsDir, opsMap := &tx.ops[0], &tx.ops[1], &tx.ops[2], &tx.ops[3]
-	opsNew.Reset()
+	s.logger.ResetOps(opsNew)
 	opsNew.Init(uint8(pagefile.PageTypeUndo), uint64(tx.stream), hb[:])
 	opsNew.Hdr(PageHeaderBytes, pagefile.PageSize, 0)
-	opsTail.Reset()
+	s.logger.ResetOps(opsTail)
 	if hasTail {
 		var nb [8]byte
 		binary.LittleEndian.PutUint64(nb[:], al.Page)
 		opsTail.Put(offNextPage, nb[:])
 	}
-	opsDir.Reset()
+	s.logger.ResetOps(opsDir)
 	// The first page of a stream also sets the entry's free-from page (word
 	// 3, D614): nothing before it is left to free. A later page leaves it to
 	// purge.
@@ -1134,7 +1134,7 @@ func (tx *Tx) linkPage(ctx context.Context, al pagefile.Allocation) error {
 		entry = eb[:]
 	}
 	opsDir.Put(uint16(dirOff), entry) //nolint:gosec // G115: dirOff < PageSize.
-	opsMap.Reset()
+	s.logger.ResetOps(opsMap)
 	opsMap.MapSet(al.PageInGroup, uint8(pagefile.SpaceAllocated))
 	tx.changes = tx.changes[:0]
 	for i, o := range [4]*wal.OpBuffer{opsNew, opsTail, opsDir, opsMap} {

@@ -14,15 +14,14 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
-// TestReadErrorOfTheLogIsNoDamage: recovery reads the log twice, the second time for the count
-// deltas (format §15.7 step 6). When the device refuses one open or read of a segment, in either pass,
-// the store returns that error, or opens whole. It does not call it damage, and the next open has
-// every commit.
+// TestReadErrorOfTheLogIsNoDamage: when the device refuses one open or read of a segment, wherever
+// the open of the store makes it, the store returns that error, or opens whole. It does not call it damage,
+// and the next open has every commit. The read that recovery adds for more count deltas than it may keep
+// (rmp #4229) has its own test: TestReadErrorOfTheThirdPass_4229 of store/recovery.
 func TestReadErrorOfTheLogIsNoDamage(t *testing.T) {
 	env := testfw.Begin(t)
 	ctx := t.Context()
 	broken := errors.New("input/output error of the test")
-	again := 0 // faults that met the second read
 	for n := int64(1); ; n++ {
 		d := simdisk.NewDisk(1, 0)
 		root := filepath.Join(env.TempDir(), "sim")
@@ -56,9 +55,6 @@ func TestReadErrorOfTheLogIsNoDamage(t *testing.T) {
 			if errors.Is(err, recovery.ErrPagedCorrupt) || errors.As(err, &damage) || !errors.Is(err, broken) {
 				t.Errorf("read %d failed: %v", n, err)
 			}
-			if strings.Contains(err.Error(), "read the log again") {
-				again++
-			}
 			if o, err = newLife3992(env.Fork(), -1, func() {}).open(ctx, d, dir); err != nil {
 				t.Fatalf("the open after the failed read %d: %v", n, err)
 			}
@@ -72,8 +68,5 @@ func TestReadErrorOfTheLogIsNoDamage(t *testing.T) {
 		if !hit.Load() {
 			break
 		}
-	}
-	if again == 0 {
-		t.Error("no fault met the second read of the log")
 	}
 }

@@ -31,9 +31,11 @@ import (
 
 // open4247 opens an in-memory store. The end of the test closes it, which folds every counter:
 // one that came to be negative fails there.
-func open4247(t *testing.T) *paged.Graph[int, float64] {
+// open4247 opens a graph with the given number of undo streams, 0 for the usual one. With one stream no
+// transaction makes the first page of a stream, which costs six page lookups that others do not need.
+func open4247(t *testing.T, streams int) *paged.Graph[int, float64] {
 	t.Helper()
-	g, err := paged.OpenInMemory(t.Context(), paged.Config[int, float64]{Codec: codec.Int(), Weightless: true}, &paged.Options{PageCacheBytes: 32 << 20})
+	g, err := paged.OpenInMemory(t.Context(), paged.Config[int, float64]{Codec: codec.Int(), Weightless: true}, &paged.Options{PageCacheBytes: 32 << 20, Streams: streams})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +122,7 @@ func pages4247(t *testing.T, g *paged.Graph[int, float64], do func(i int, tx *pa
 func TestLabelChangeReadsNoRelationship_4247(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
-	g := open4247(t)
+	g := open4247(t, 1)
 	change := func(node uint64) uint64 {
 		return pages4247(t, g, func(i int, tx *paged.Tx[int, float64]) error {
 			do := tx.AddLabel
@@ -153,7 +155,7 @@ func TestLabelChangeReadsNoRelationship_4247(t *testing.T) {
 func TestRelationshipReadsNoLabel_4247(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
-	g := open4247(t)
+	g := open4247(t, 1)
 	many := make([]string, 12_000) // three pages for each node
 	for i := range many {
 		many[i] = fmt.Sprintf("L%05d", i)
@@ -240,7 +242,7 @@ func TestLabelsConflictWithNoRelationship_4247(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/swap=%v", tc.name, swap), func(t *testing.T) {
 				testfw.Begin(t)
 				ctx := t.Context()
-				g := open4247(t)
+				g := open4247(t, 0)
 				hub, last, rel := hub4247(t, g, tc.degree)
 				steps := []step{tc.a, tc.b}
 				if swap {
@@ -287,7 +289,7 @@ func TestDeleteOfAnEndConflicts_4247(t *testing.T) {
 			t.Run(fmt.Sprintf("degree=%d/%s", degree, order), func(t *testing.T) {
 				testfw.Begin(t)
 				ctx := t.Context()
-				g := open4247(t)
+				g := open4247(t, 0)
 				hub, _, _ := hub4247(t, g, degree)
 				other, _, _ := hub4247(t, g, 0)
 				del, ins := begin4247(t, g), begin4247(t, g)

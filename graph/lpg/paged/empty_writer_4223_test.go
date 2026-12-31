@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // atRest waits until purge has nothing left and the log stands still, and returns its insert position.
@@ -39,13 +40,14 @@ func TestUnchangedWriteTakesNoWriter_4223(t *testing.T) {
 	s, id := emptyStore(t)
 	ctx, g := t.Context(), s.Graph()
 	c := g.Components()
+	long := strings.Repeat("k", record.MaxUserKeyShortBytes+1) // it lies in a chain
 	var rel uint64
 	if err := g.Update(ctx, func(tx *emptyTx) error {
 		a, _, err := tx.MergeNode(ctx, "there")
 		if err != nil {
 			return err
 		}
-		if _, _, err := tx.MergeNode(ctx, strings.Repeat("long key ", 300)); err != nil {
+		if _, _, err := tx.MergeNode(ctx, long); err != nil {
 			return err
 		}
 		rel, err = tx.CreateRel(ctx, a, id, "R", 1, []paged.Property{{Key: "k", Value: lpg.Int64Value(1)}})
@@ -73,7 +75,7 @@ func TestUnchangedWriteTakesNoWriter_4223(t *testing.T) {
 		{"a label the node lacks", func(tx *emptyTx) error { _, err := tx.RemoveLabel(ctx, id, "R"); return err }},
 		{"a property the node lacks", func(tx *emptyTx) error { _, err := tx.RemoveNodeProperty(ctx, id, "none"); return err }},
 		{"the merge of a node", func(tx *emptyTx) error { return present(tx, "there") }},
-		{"the merge of a node with a long key", func(tx *emptyTx) error { return present(tx, strings.Repeat("long key ", 300)) }},
+		{"the merge of a node with a long key", func(tx *emptyTx) error { return present(tx, long) }},
 		{"the creation of a node with a key in use", func(tx *emptyTx) error {
 			_, created, err := tx.CreateKeyedNode(ctx, "there", []string{"New"}, nil)
 			if created {

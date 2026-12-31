@@ -5,6 +5,8 @@ package recovery_test
 
 import (
 	"encoding/binary"
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -265,4 +267,99 @@ func TestWriteLogsTheChangedSlotWords_4230(t *testing.T) {
 		t.Fatal(err)
 	}
 	closePaged(t, r)
+}
+
+// errRead4229 is what the device of [brokenFS4229] answers.
+var errRead4229 = errors.New("input/output error of the test")
+
+// brokenFS4229 fails one open or read of the segments of a log, the one with the number at, counted from 1.
+type brokenFS4229 struct {
+	faultfs.OSWALFS
+	seen *atomic.Int64
+	at   int64
+}
+
+type brokenFile4229 struct {
+	wal.WALFile
+	fs brokenFS4229
+}
+
+func (f brokenFS4229) step() error {
+	if f.seen.Add(1) == f.at {
+		return errRead4229
+	}
+	return nil
+}
+
+func (f brokenFS4229) OpenFile(path string, flag int) (wal.WALFile, error) {
+	if !strings.Contains(path, filepath.Base(wal.SegmentDir("wal"))) {
+		return f.OSWALFS.OpenFile(path, flag)
+	}
+	if err := f.step(); err != nil {
+		return nil, err
+	}
+	file, err := f.OSWALFS.OpenFile(path, flag)
+	if err != nil {
+		return nil, err
+	}
+	return brokenFile4229{file, f}, nil
+}
+
+func (f brokenFile4229) Read(b []byte) (int, error) {
+	if err := f.fs.step(); err != nil {
+		return 0, err
+	}
+	return f.WALFile.Read(b)
+}
+
+// TestReadErrorOfTheThirdPass_4229: a device that refuses an open or a read of the log while recovery reads it once more
+// for the count deltas is not taken for damage, as in the passes before ([TestReadErrorOfTheLogIsNoDamage] of
+// graph/lpg/paged). The open returns the error, or is whole, and the next open has every commit.
+func TestReadErrorOfTheThirdPass_4229(t *testing.T) {
+	env := testfw.Begin(t)
+	root := t.TempDir()
+	live := filepath.Join(root, "live")
+	o := mustOpenPaged(t, live, pagedOpts(0))
+	w := newWorkload(o.Paged(), env.Rand().Uint64())
+	w.run(t, 6)
+	img := filepath.Join(root, "img")
+	crashCopy(t, live, img)
+	closePaged(t, o)
+	want := w.states[len(w.states)-1]
+	ctx := recovery.WithKeptDeltaBytes(t.Context(), 0)
+	third := 0
+	for n := int64(1); ; n++ {
+		dir := filepath.Join(root, "s")
+		copyDir(t, img, dir)
+		opts := pagedOpts(0)
+		opts.AssertNotCopied = true
+		fs := brokenFS4229{seen: new(atomic.Int64), at: n}
+		opts.WALFS = fs
+		r, err := openPagedStore(ctx, dir, opts)
+		if err != nil {
+			var damage *wal.LogDamageError
+			if errors.Is(err, recovery.ErrPagedCorrupt) || errors.As(err, &damage) || !errors.Is(err, errRead4229) {
+				t.Errorf("read %d failed: %v", n, err)
+			}
+			if strings.Contains(err.Error(), "read the log again") {
+				third++
+			}
+			opts.WALFS = nil
+			if r, err = openPagedStore(t.Context(), dir, opts); err != nil {
+				t.Fatalf("the open after the failed read %d: %v", n, err)
+			}
+		}
+		met := fs.seen.Load() >= n
+		checkState(t, r, want)
+		closePaged(t, r)
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if !met {
+			break
+		}
+	}
+	if third == 0 {
+		t.Error("no fault met the third pass")
+	}
 }

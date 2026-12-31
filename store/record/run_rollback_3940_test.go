@@ -719,11 +719,12 @@ func TestIndexPurgeKeepsEntryOfRolledBackRewrite(t *testing.T) {
 	}
 }
 
-// TestBeforeImageDuringRolledBackRewrite: a write reads the version it
-// replaces again to build its before-image. When that read took a rolled-back
-// body for the committed one, the write's own rollback stored it as the
-// committed version, permanently. Each run copy of the write is disturbed in a
-// subtest of its own, so that a failure at one does not hide the next.
+// TestBeforeImageDuringRolledBackRewrite: a write builds its before-image from
+// the version it has read. When that read took a rolled-back body for the
+// committed one, the write's own rollback stored it as the committed version,
+// permanently. The write reads the body once: until rmp #4225 it read it again for
+// the before-image. Each run copy of the write is disturbed in a subtest of its
+// own, and one more is looked for, so that a read added later is seen here.
 func TestBeforeImageDuringRolledBackRewrite(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
@@ -735,8 +736,9 @@ func TestBeforeImageDuringRolledBackRewrite(t *testing.T) {
 	addLabel := func(ctx context.Context, id uint64) func(*tx3940) error {
 		return func(tx *tx3940) error { _, err := tx.AddLabel(ctx, id, "M"); return err }
 	}
-	reached := 0
-	for k := range 2 { // the read that plans the write, then the before-image's
+	const copies = 1
+	reached := [copies + 1]int{}
+	for k := range reached {
 		for name, write := range map[string]func(context.Context, uint64) func(*tx3940) error{
 			"value": inPlace3940[0].write, "label": addLabel,
 		} {
@@ -754,7 +756,7 @@ func TestBeforeImageDuringRolledBackRewrite(t *testing.T) {
 					t.Errorf("write: %v", err)
 				}
 				if fired.Load() {
-					reached++
+					reached[k]++
 				}
 				must3940(t, tx.Rollback(ctx))
 				// Nothing else runs now: the node must be the committed one.
@@ -764,7 +766,7 @@ func TestBeforeImageDuringRolledBackRewrite(t *testing.T) {
 			})
 		}
 	}
-	if reached != 4 {
-		t.Errorf("%d of 4 run copies disturbed", reached)
+	if want := [copies + 1]int{2, 0}; reached != want {
+		t.Errorf("writes disturbed at each run copy: %v, want %v", reached, want)
 	}
 }

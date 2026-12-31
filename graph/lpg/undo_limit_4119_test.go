@@ -38,6 +38,31 @@ func TestCommitAfterTheUndoLimit_4119(t *testing.T) {
 	}
 }
 
+// held4119 is the number of nodes whose old values [whileHeld4119] keeps.
+const held4119 = 100
+
+// whileHeld4119 returns the error of fill, which runs while another transaction, rolled back after it, holds part
+// of the undo space. One transaction alone meets its own limit before the space of the store: the first
+// page of a stream that was idle is not counted until its transaction ends (store/undo, space.go).
+func whileHeld4119(t *testing.T, s *store4102, value lpg.PropertyValue, fill func() error) (err error) {
+	t.Helper()
+	release := errors.New("release")
+	herr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
+		w := s.g.Writer(tx)
+		for i := range held4119 {
+			if err := w.SetNodeProperty(fmt.Sprint("h", i), "v", value); err != nil {
+				return err
+			}
+		}
+		err = fill()
+		return release
+	})
+	if !errors.Is(herr, release) {
+		t.Fatalf("the holding transaction: %v", herr)
+	}
+	return err
+}
+
 func commitAfterRefusal4119(t *testing.T, maxTxUndo, space int64, want error) {
 	value := func(c string) lpg.PropertyValue { return lpg.StringValue(c + strings.Repeat("-", 900)) }
 
@@ -49,25 +74,36 @@ func commitAfterRefusal4119(t *testing.T, maxTxUndo, space int64, want error) {
 			for i := range nodes {
 				s.must(s.g.SetNodeProperty(fmt.Sprint("n", i), "v", value("old")))
 			}
+			for i := range held4119 {
+				s.must(s.g.SetNodeProperty(fmt.Sprint("h", i), "v", value("old")))
+			}
 			return s
 		}
 		s := open(maxTxUndo, space)
 		var werr error
 		writes := 0
-		cerr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
-			w := s.g.Writer(tx)
-			if err := w.AddNode("earlier"); err != nil {
-				return err
-			}
-			// Each call is one write of the storage transaction, on a node of its own.
-			for writes < nodes && werr == nil {
-				werr = w.SetNodeProperty(fmt.Sprint("n", writes), "v", value("new"))
-				if werr == nil {
-					writes++
+		fill := func() error {
+			return s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
+				w := s.g.Writer(tx)
+				if err := w.AddNode("earlier"); err != nil {
+					return err
 				}
-			}
-			return nil
-		})
+				// Each call is one write of the storage transaction, on a node of its own.
+				for writes < nodes && werr == nil {
+					werr = w.SetNodeProperty(fmt.Sprint("n", writes), "v", value("new"))
+					if werr == nil {
+						writes++
+					}
+				}
+				return nil
+			})
+		}
+		var cerr error
+		if space == 0 {
+			cerr = fill()
+		} else {
+			cerr = whileHeld4119(t, s, value("held"), fill)
+		}
 		if !errors.Is(werr, want) || writes == 0 {
 			t.Fatalf("after %d writes: %v, want some writes and then %v", writes, werr, want)
 		}
@@ -92,7 +128,7 @@ func commitAfterRefusal4119(t *testing.T, maxTxUndo, space int64, want error) {
 		for range rels {
 			s.must(s.g.AddEdgeLabeledWithProperty("a", "d", 1, "T", "p", value("old")))
 		}
-		for i := range rels {
+		for i := range held4119 {
 			s.must(s.g.SetNodeProperty(fmt.Sprint("h", i), "v", value("old")))
 		}
 		before := s.state()
@@ -114,22 +150,7 @@ func commitAfterRefusal4119(t *testing.T, maxTxUndo, space int64, want error) {
 		if space == 0 {
 			cerr = fill()
 		} else {
-			// One transaction alone meets its own limit before the space of the store. A
-			// second one, open meanwhile and rolled back after, holds part of the space.
-			release := errors.New("release")
-			herr := s.g.ApplyVersioned(func(tx lpg.WriteTx) error {
-				w := s.g.Writer(tx)
-				for i := range rels {
-					if err := w.SetNodeProperty(fmt.Sprint("h", i), "v", value("held")); err != nil {
-						return err
-					}
-				}
-				cerr = fill()
-				return release
-			})
-			if !errors.Is(herr, release) {
-				t.Fatalf("the holding transaction: %v", herr)
-			}
+			cerr = whileHeld4119(t, s, value("held"), fill)
 		}
 		if !errors.Is(werr, want) {
 			t.Fatalf("the write gives %v, want %v", werr, want)

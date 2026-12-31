@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -381,10 +382,13 @@ func TestCopyWrittenOverAnInterruptedOne(t *testing.T) {
 		s.dir = filepath.Join(filepath.Dir(s.dir), "store")
 		s.life(fault4050{})
 		s.copyTo("copy", false)
+		var mu sync.Mutex // the goroutines of the store use the disk at the same time
 		synced := map[string]bool{}
 		names := false
 		l = begin4053(env, s.d, fault4053{})
 		l.c.FailOn(func(op faultfs.Op) error {
+			mu.Lock()
+			defer mu.Unlock()
 			names = names || op.Kind == faultfs.KindSyncDir
 			if op.Kind == faultfs.KindSync && !names {
 				synced[filepath.Base(op.Path)] = true

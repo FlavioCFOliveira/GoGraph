@@ -47,7 +47,9 @@ func openWide(t *testing.T, cacheBytes int64, nodes int) *wideGraph {
 	})
 	w := &wideGraph{g: g}
 	ctx := t.Context()
-	pad := []paged.Property{{Key: "pad", Value: value.StringValue(strings.Repeat("x", 1200))}}
+	// Two values, because one of this size would lie in a chain and not in the body.
+	half := value.StringValue(strings.Repeat("x", 600))
+	pad := []paged.Property{{Key: "pad", Value: half}, {Key: "pad2", Value: half}}
 	const batch = 1000
 	for from := 0; from < nodes; from += batch {
 		var hot, wide, third []uint64
@@ -214,6 +216,13 @@ func TestLabelScanLeavesTheCache_4227(t *testing.T) {
 		}
 		return pager.Stats().Faults - before
 	}
+	evictions := func() uint64 { return w.g.Components().Evictor.Stats().Passes }
+	// The load leaves pages that count as often used as the hot ones. The evictor takes frames in passes, one for
+	// some scans; the first passes make the others cold.
+	for start := evictions(); evictions() < start+2; {
+		readHot()
+		scanIDs(t, w.g, snap, 0, 0)
+	}
 	for _, scan := range []struct {
 		name string
 		run  func()
@@ -222,10 +231,14 @@ func TestLabelScanLeavesTheCache_4227(t *testing.T) {
 		{"label", func() { w.scan(t, false, 0, 0, 0, "Wide") }},
 		{"label, whole", func() { w.scan(t, true, 0, 0, 0, "Wide") }},
 	} {
-		readHot()
-		scan.run()
-		if n := readHot(); n != 0 {
-			t.Errorf("after a scan (%s), %d pages of the other nodes were read again", scan.name, n)
+		// Until the evictor has made a pass: a scan that needs none shows nothing.
+		for start, more := evictions(), true; more; {
+			readHot()
+			scan.run()
+			if n := readHot(); n != 0 {
+				t.Errorf("after a scan (%s), %d pages of the other nodes were read again", scan.name, n)
+			}
+			more = evictions() == start && !t.Failed()
 		}
 	}
 }
@@ -236,6 +249,8 @@ func TestNoReadAheadInMemory_4227(t *testing.T) {
 	w := openWide(t, 64<<20, 3000)
 	pf, pager := w.g.Components().Prefetch, w.g.Components().Pager
 	faults := pager.Stats().Faults
+	// The first scan reads the page of the relationships, of which there are none. No page is read again.
+	const most = 1
 	for range 3 {
 		if got := w.scan(t, false, 0, 0, 0, "Wide"); !slices.Equal(got, w.wide) {
 			t.Fatalf("%d ids, want %d", len(got), len(w.wide))
@@ -247,7 +262,7 @@ func TestNoReadAheadInMemory_4227(t *testing.T) {
 	if n := hints(pf.Stats()); n != 0 {
 		t.Errorf("%d hints over a store that fits in the cache", n)
 	}
-	if n := pager.Stats().Faults - faults; n != 0 {
+	if n := pager.Stats().Faults - faults; n > most {
 		t.Errorf("%d page faults over a store that fits in the cache", n)
 	}
 }

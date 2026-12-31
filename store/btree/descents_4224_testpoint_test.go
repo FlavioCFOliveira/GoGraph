@@ -17,6 +17,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
@@ -89,7 +90,7 @@ func TestOneDescentForEachTree_4224(t *testing.T) {
 	}{
 		{"new node", node("c"), [...]int64{1, 0, 1, 1}},
 		{"node that is there", node("c"), [...]int64{0, 0, 1, 0}},
-		{"node with a long key", node(strings.Repeat("long", 500)), [...]int64{1, 0, 2, 1}},
+		{"node with a long key", node(strings.Repeat("long", record.MaxUserKeyShortBytes/4+1)), [...]int64{1, 0, 2, 1}},
 		{"new relationship", rel, [...]int64{0, 1, 2, 0}}, // the caller names both ends by key
 	} {
 		var before, got [len(trees)]int64

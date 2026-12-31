@@ -2260,7 +2260,7 @@ func (p *Purger) logHeadsOfPage(ctx context.Context) error {
 	}
 	// Every entry is checked before the first is changed.
 	o := &p.ops[0]
-	o.Reset()
+	s.logger.ResetOps(o)
 	txid := uint64(0)
 	for i := range p.moved.all {
 		page, off := DirLocation(i)
