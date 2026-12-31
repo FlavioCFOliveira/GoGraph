@@ -35,11 +35,11 @@ func TestWalkPropsAgrees_4249(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		switch {
+		switch damage := r.IntN(16); {
 		case len(block) == 0:
-		case r.IntN(4) == 0:
+		case damage < 4:
 			block = block[:r.IntN(len(block))]
-		case r.IntN(4) == 0:
+		case damage < 7:
 			block[r.IntN(len(block))] ^= byte(1 + r.IntN(255))
 		}
 		keys := make([]uint32, 0, readseam.MaxPropCells)

@@ -86,7 +86,7 @@ type Source struct {
 }
 
 // Lookups counts the look-ups of an export: what its passes ask of the store beside the nodes and
-// relationships. It is a plain value.
+// relationships. It is a plain value: a copy is safe for concurrent reads.
 type Lookups struct {
 	Descents int // of the tree KEY_BY_ID, those of a scan once the scan is closed
 	KeyTests int // nodes asked only whether they have a key

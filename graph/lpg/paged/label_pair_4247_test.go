@@ -339,7 +339,7 @@ func TestDeleteOfAnEndConflicts_4247(t *testing.T) {
 // retired4247 returns the keys of the counters by label pair that an earlier revision kept for a
 // relationship (:a)-[:rt]->(:b) (docs/storage-format-v1.md §12.7).
 func retired4247(a, rt, b uint32) []count.Key {
-	var keys []count.Key
+	keys := make([]count.Key, 0, 6)
 	for _, t := range []uint32{rt, count.AnyType} {
 		sum := uint64(count.CounterDegreeSum)<<56 | uint64(t)<<24
 		keys = append(keys,

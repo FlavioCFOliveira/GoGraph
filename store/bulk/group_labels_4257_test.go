@@ -309,9 +309,8 @@ func requireSameNodes(t *testing.T, o *store.Opened[string, float64], g *gGraph)
 			t.Fatalf("node %q has %d labels, want %d", n.key, got, len(n.labels))
 		}
 		ls := o.Paged().Kernel().NodeCursor()
-		ls.Single(ctx, tx.Snapshot(), id)
-		if !ls.Next() {
-			t.Fatalf("node %q is not visible: %v", n.key, ls.Err())
+		if ok, err := ls.Single(ctx, tx.Snapshot(), id); err != nil || !ok {
+			t.Fatalf("node %q: visible %v, %v", n.key, ok, err)
 		}
 		for _, l := range n.labels {
 			lid, ok, err := c.Tokens.Lookup(ctx, record.TokenLabel, l)

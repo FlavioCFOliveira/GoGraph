@@ -40,10 +40,11 @@ func TestKeptDeltasAgainstModel_4229(t *testing.T) {
 		if r.IntN(4) == 0 {
 			acct = nil
 		}
-		var want [][]byte
 		var total int64
 		most := []int{60, 3000, 700_000}[r.IntN(3)]
-		for range r.IntN(300) {
+		records := r.IntN(300)
+		want := make([][]byte, 0, records)
+		for range records {
 			main := make([]byte, 24+r.IntN(most))
 			for i := range min(len(main), 40) {
 				main[i] = byte(r.Uint32())

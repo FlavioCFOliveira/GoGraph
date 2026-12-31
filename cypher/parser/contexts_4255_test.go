@@ -191,7 +191,7 @@ func TestReusedContextsChangeNoResult_4255(t *testing.T) {
 // each between short ones.
 func TestReusedContextsLongStatement_4255(t *testing.T) {
 	env := testfw.Begin(t)
-	var texts []string
+	texts := make([]string, 0, 36)
 	for i := range 12 {
 		n := gen.MaxKeptContexts/30 + env.Rand().IntN(gen.MaxKeptContexts/5)
 		texts = append(texts,

@@ -53,7 +53,7 @@ func TestPacedWriterLooksOnce_4222(t *testing.T) {
 	if waits == 0 {
 		t.Fatal("no writer waited: the test shows nothing")
 	}
-	if limit := int64(writes) + 2*int64(passes); n > limit { //nolint:gosec // G115: a small count
+	if limit := int64(writes) + 2*int64(passes); n > limit {
 		t.Errorf("the horizon was computed %d times, want at most %d", n, limit)
 	}
 }

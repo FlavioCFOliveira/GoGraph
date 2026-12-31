@@ -184,11 +184,7 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 		}
 		nodes[i] = fixture.Node{Key: "n" + strconv.Itoa(i), Labels: []string{lab},
 			Properties: map[string]lpg.PropertyValue{propV: lpg.Int64Value(s.v[i])}}
-		if s.item[i] {
-			s.items = append(s.items, uint64(i)+1)
-		}
 	}
-	s.lastU = make([]atomic.Uint32, len(s.items))
 	edges := make([]fixture.Edge, 0, n*degree)
 	for i := range n {
 		for range degree {
@@ -203,11 +199,41 @@ func open(ctx context.Context, n, degree int, seed uint64) (*state, error) {
 		return nil, err
 	}
 	s.fx, s.pg, s.eng = fx, fixture.PagedOf(fx.Graph()), cypher.NewEngine(fx.Graph())
+	ids, err := s.nodeIDs(ctx, nodes)
+	if err != nil {
+		return nil, errors.Join(err, fx.Close())
+	}
+	for i, id := range ids {
+		if s.item[i] {
+			s.items = append(s.items, id)
+		}
+	}
+	s.lastU = make([]atomic.Uint32, len(s.items))
 	if err := s.tokens(ctx); err != nil {
 		return nil, errors.Join(err, fx.Close())
 	}
-	s.queries(r)
+	s.queries(r, ids)
 	return s, nil
+}
+
+// nodeIDs returns the id of the node of each record, which the bulk load chose.
+func (s *state) nodeIDs(ctx context.Context, nodes []fixture.Node) ([]uint64, error) {
+	ids := make([]uint64, len(nodes))
+	tx, err := s.pg.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		id, ok, err := tx.NodeID(ctx, nodes[i].Key)
+		if err == nil && !ok {
+			err = fmt.Errorf("indexes: node %q is not in the store", nodes[i].Key)
+		}
+		if err != nil {
+			return nil, errors.Join(err, tx.Rollback(ctx))
+		}
+		ids[i] = id
+	}
+	return ids, tx.Rollback(ctx) // it read only
 }
 
 // tokens resolves the vocabulary's token ids; the bulk load created them,
@@ -234,8 +260,8 @@ func (s *state) tokens(ctx context.Context) error {
 }
 
 // queries draws the fixed query tables and computes their naive answers from
-// the generated records.
-func (s *state) queries(r *rand.Rand) {
+// the generated records, whose nodes have the ids of ids.
+func (s *state) queries(r *rand.Rand, ids []uint64) {
 	for q := range queryTable {
 		s.eqVals[q] = r.Int64N(s.card)
 		lo := r.Int64N(s.card)
@@ -248,7 +274,7 @@ func (s *state) queries(r *rand.Rand) {
 		if !s.item[i] {
 			continue
 		}
-		id := mix(uint64(i) + 1)
+		id := mix(ids[i])
 		s.itemSum += id
 		for q := range queryTable {
 			if v == s.eqVals[q] {
@@ -787,7 +813,7 @@ func (s *state) writeU(ctx context.Context, round int, w perf.Worker) (id uint64
 	// A step of 1 to valuesU-1 from the last value, so the value always
 	// changes. The first write to an item always changes it: it has no u.
 	step := 1 + mix(uint64(round)<<48^uint64(w.Iter/per)<<32^uint64(slot))%(valuesU-1) //nolint:gosec // G115: bit patterns
-	u = (s.lastU[slot].Load() + uint32(step)) % valuesU                                //nolint:gosec // G115: step < valuesU
+	u = (s.lastU[slot].Load() + uint32(step)) % valuesU
 	if err := s.pg.Update(ctx, func(tx *paged.Tx[string, float64]) error {
 		return tx.SetNodeProperty(ctx, id, propU, lpg.Int64Value(int64(u)))
 	}); err != nil {

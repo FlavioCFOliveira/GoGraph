@@ -280,7 +280,7 @@ func (p *placement) position(id uint64) uint64 {
 	at := sort.Search(len(p.blocks), func(i int) bool { return uint64(p.blocks[i].before[s.group]) > n }) - 1
 	b := p.blocks[at]
 	left := n - uint64(b.before[s.group])
-	for i, g := range b.group {
+	for i, g := range &b.group {
 		if int(g) != s.group {
 			continue
 		}

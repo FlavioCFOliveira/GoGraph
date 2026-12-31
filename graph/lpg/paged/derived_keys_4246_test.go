@@ -519,12 +519,12 @@ func TestLastEpochEndsAnID_4246(t *testing.T) {
 		binary.LittleEndian.PutUint64(word, uint64(epochs[i])<<40)
 		pagefile.SetCRC(p, pg, pagefile.FileKindNodes, pagefile.SeedOf(storeID))
 	}
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	if err := os.WriteFile(path, b, 0o600); err != nil { //nolint:gosec // G703: the test's own store
 		t.Fatal(err)
 	}
 
 	g, closeStore = durable4246(t, dir)
-	defer func() { closeStore() }()
+	defer func() { closeStore() }() //nolint:gocritic // deferUnlambda: closeStore changes below
 	c := g.Components()
 	ended := func(id uint64) {
 		t.Helper()

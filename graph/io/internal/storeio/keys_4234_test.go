@@ -56,14 +56,14 @@ func keyedGraph(t *testing.T, n int) *storeio.Graph {
 func TestNodeScanKeys_4234(t *testing.T) {
 	testfw.Begin(t)
 	ctx := t.Context()
-	var descents []int
+	descents := make([]int, 0, 2)
 	for _, n := range []int{50, 5000} {
 		g := keyedGraph(t, n)
 		src, err := storeio.Open(ctx, g)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer src.Close()
+		t.Cleanup(src.Close)
 		seen := 0
 		nodes := src.Nodes(ctx)
 		for nodes.Next(ctx) {

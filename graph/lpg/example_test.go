@@ -35,7 +35,8 @@ func ExampleWriteView_AddNodeWith() {
 		return nil
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 	row, _ := g.GetNodeProperty("alice", "row")
 	n, _ := row.Int64()

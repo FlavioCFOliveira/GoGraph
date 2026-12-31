@@ -119,7 +119,8 @@ func (f *expandFar) cut(n int) bool {
 	if n < farCutRows || !f.nodes.Watching() {
 		return false
 	}
-	if f.cuts++; f.cuts > farCuts {
+	f.cuts++
+	if f.cuts > farCuts {
 		f.nodes.Disable()
 		return false
 	}

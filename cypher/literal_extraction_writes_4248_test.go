@@ -103,7 +103,7 @@ func typed(v any) string {
 // graphState returns every node and relationship of the graph of e, without its id.
 func graphState(t testing.TB, e *Engine) string {
 	t.Helper()
-	var all []string
+	all := make([]string, 0, 64)
 	for _, q := range []string{
 		"MATCH (n) RETURN labels(n) AS l, properties(n) AS p",
 		"MATCH (a)-[r]->(b) RETURN type(r) AS l, properties(r) AS p, properties(a) AS a, properties(b) AS b",

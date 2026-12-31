@@ -399,7 +399,7 @@ func (d *duel[N, W]) nodeKeyOf(ctx context.Context, id uint64) (N, bool, error) 
 	}
 	if ok && derivedKey(k) {
 		if back, found, err := d.rv.NodeIDOf(ctx, k); err != nil || !found || uint64(back) != id {
-			return k, false, fmt.Errorf("NodeIDOf(%v), the derived key of node %d, = %d, %v, %v", k, id, back, found, err)
+			return k, false, fmt.Errorf("NodeIDOf(%v), the derived key of node %d, = %d, %v, %v", k, id, back, found, err) //nolint:errorlint // err is nil when only the answer is wrong
 		}
 		return k, false, nil
 	}

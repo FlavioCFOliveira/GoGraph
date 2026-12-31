@@ -57,7 +57,7 @@ func (h *Horizon) take(v uint64) int {
 	no, sl := h.register()
 	// Exclusive to this reader, and stored before v: whoever takes the slot later from idle reads it
 	// after the store of idle that follows v.
-	sl.no = int32(no) //nolint:gosec // G115: a slot number is bounded by the readers open at once
+	sl.no = int32(no)
 	sl.ts.Store(v)
 	return no
 }

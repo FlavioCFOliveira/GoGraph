@@ -155,7 +155,7 @@ func TestMergeFindsTheSameNodes_4232(t *testing.T) {
 		}
 		for name, prober := range map[string]exec.MergeIndexProber{"scan": nil, "seek": pagedMergeProber{ps: &mine.src}} {
 			got, err := mergeSearch4232(t, mine, prober, labels, props)(t.Context())
-			if err != nil || !slices.EqualFunc(got, want, func(a, b exec.Row) bool { return slices.Equal(a, b) }) {
+			if err != nil || !slices.EqualFunc(got, want, slices.Equal) {
 				t.Fatalf("%d, %s, %v %v: %v (%v), want %v", i, name, labels, props, got, err, want)
 			}
 		}

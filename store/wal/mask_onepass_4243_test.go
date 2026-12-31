@@ -104,7 +104,7 @@ func TestLogBytesOfAFixedRun_4243(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(SegmentPath(path, 1)) //nolint:gosec // G304: the test's own log
+	b, err := os.ReadFile(SegmentPath(path, 1))
 	if err != nil {
 		t.Fatal(err)
 	}

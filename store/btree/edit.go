@@ -92,7 +92,7 @@ func (t *Tree) Edit(ctx context.Context, key, dst []byte, ed EntryEditor) (chang
 // readEntry is [Tree.Get] that also returns an optimistic reference to the leaf, valid for the version
 // of the page that was read, and the index of the entry in it. The reference has no words when the tree
 // is empty. No latch is held.
-func (t *Tree) readEntry(ctx context.Context, key, dst []byte) (leaf fref, idx int, value []byte, flags EntryFlags, found bool, err error) {
+func (t *Tree) readEntry(ctx context.Context, key, dst []byte) (leaf fref, idx int, value []byte, flags EntryFlags, found bool, err error) { //nolint:gocritic // tooManyResultsChecker: one caller, which takes the results apart at once
 	e := t.env
 	var p path
 	var failed waitFrame

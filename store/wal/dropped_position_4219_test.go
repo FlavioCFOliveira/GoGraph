@@ -209,7 +209,7 @@ func TestOpsOfADroppedLog_4219(t *testing.T) {
 	both := func(i int, valid bool) {
 		seed := r.Uint64()
 		for _, o := range []*OpBuffer{&a, &b} {
-			ops4219[i].add(o, rand.New(rand.NewPCG(seed, 1)), valid)
+			ops4219[i].add(o, rand.New(rand.NewPCG(seed, 1)), valid) //nolint:gosec // G404: the test's own draws
 		}
 	}
 	for i, op := range ops4219 {

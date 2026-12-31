@@ -1040,4 +1040,4 @@ under concurrent load.
 
 ---
 
-*Last reviewed: 2026-12-29 against commit `da50eb08`: the paragraph on `runtime.Goexit`; at `b146f72d` the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-31 against commit `405c24af`: the metrics of the planner's estimates and `cypher.pool.path_arena`; at `da50eb08`: the paragraph on `runtime.Goexit`; at `b146f72d` the metric names that the code gained or lost since `b581f3d6`, and the section on the backend; the other names were last checked in both directions at `b581f3d6`, and the other descriptions as the scope note at the top says. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

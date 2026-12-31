@@ -196,7 +196,7 @@ func (m *mergeMatch) take(ctx context.Context, n int, id uint64, v *nodeseam.Ver
 	if !matches {
 		return nil
 	}
-	row := Row{expr.IntegerValue(int64(id))} //nolint:gosec // G115: node ids are below 2^48 (format §2)
+	row := Row{expr.IntegerValue(int64(id))}
 	if err := m.mem.keep(row); err != nil {
 		return err
 	}

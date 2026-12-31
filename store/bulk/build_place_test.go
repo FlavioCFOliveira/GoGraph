@@ -23,7 +23,7 @@ func TestRangeArithmetic(t *testing.T) {
 		if got := rangeStart(k); got != want {
 			t.Fatalf("rangeStart(%d) = %d, want %d", k, got, want)
 		}
-		pages := uint64(min(1<<k, maxRangePages)) //nolint:gosec // G115: k < 20
+		pages := uint64(min(1<<k, maxRangePages))
 		if got := rangeSlots(k); got != pages*record.NodeSlotsPerPage {
 			t.Fatalf("rangeSlots(%d) = %d, want %d pages", k, got, pages)
 		}
@@ -68,7 +68,7 @@ func checkPlacement(t *testing.T, p *placement, nodes []placed) {
 	byID := make(map[uint64]int, len(nodes))
 	streams := make([][]uint64, len(p.groups))
 	for i, n := range nodes {
-		pos := uint64(i) + 1 //nolint:gosec // G115: an index
+		pos := uint64(i) + 1
 		if j, dup := byID[n.id]; dup || n.id == 0 {
 			t.Fatalf("node %d has id %d, as node %d", pos, n.id, j+1)
 		}
@@ -137,7 +137,7 @@ func TestPlacementRandom(t *testing.T) {
 func TestPlacementRoomEnds(t *testing.T) {
 	testfw.Begin(t)
 	room := int64(2*minNodeGroups*groupCharge + 2*labelCountCharge)
-	p, nodes := placeAll(t, room, true, 400_000, func(i int) uint32 { return uint32(i%2) + 1 }) //nolint:gosec // G115: 1 or 2
+	p, nodes := placeAll(t, room, true, 400_000, func(i int) uint32 { return uint32(i%2) + 1 })
 	if !p.tailed || len(p.groups) != 3 {
 		t.Fatalf("tailed %v with %d groups, want a tail and 3 groups", p.tailed, len(p.groups))
 	}
@@ -156,16 +156,16 @@ func TestPlacementStreamOrder(t *testing.T) {
 		n     int
 		draw  func(i int) uint32
 	}{
-		{"off", plenty, false, 5000, func(i int) uint32 { return uint32(i % 3) }},                             //nolint:gosec // G115: < 3
-		{"no room", 2*minNodeGroups*groupCharge - 1, true, 5000, func(i int) uint32 { return uint32(i % 3) }}, //nolint:gosec // G115: < 3
+		{"off", plenty, false, 5000, func(i int) uint32 { return uint32(i % 3) }},
+		{"no room", 2*minNodeGroups*groupCharge - 1, true, 5000, func(i int) uint32 { return uint32(i % 3) }},
 		{"one label", plenty, true, 50_000, func(int) uint32 { return 7 }},
-		{"rare labels", plenty, true, 40 * nodesOwnGroup, func(i int) uint32 { return uint32(i % 40) }}, //nolint:gosec // G115: < 40
+		{"rare labels", plenty, true, 40 * nodesOwnGroup, func(i int) uint32 { return uint32(i % 40) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testfw.Begin(t)
 			p, nodes := placeAll(t, tc.room, tc.group, tc.n, tc.draw)
 			for i, n := range nodes {
-				if n.id != uint64(i)+1 { //nolint:gosec // G115: an index
+				if n.id != uint64(i)+1 {
 					t.Fatalf("node %d has id %d", i+1, n.id)
 				}
 			}
@@ -182,7 +182,7 @@ func TestPlacementManyLabels(t *testing.T) {
 	const rare = 10_000
 	p, nodes := placeAll(t, 4<<20, true, 60_000, func(i int) uint32 {
 		if i < rare || r.IntN(3) == 0 {
-			return uint32(i % rare) //nolint:gosec // G115: < rare
+			return uint32(i % rare)
 		}
 		return rare + 1 + r.Uint32N(4)
 	})

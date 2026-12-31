@@ -65,7 +65,7 @@ func newCellTable(names []string, toks *[readseam.MaxPropCells]uint32) *cellTabl
 	for i := range names {
 		t.rank[i] = -1
 		if at, ok := slices.BinarySearch(t.keys, toks[i]); ok {
-			t.rank[i] = int8(at) //nolint:gosec // G115: below readseam.MaxPropCells
+			t.rank[i] = int8(at)
 		} else {
 			t.absent = true
 		}
@@ -97,7 +97,7 @@ func (n *nodeReads) bindCell(name string) uint8 {
 	if n == nil || n.uses == nil {
 		return 0
 	}
-	return uint8(slices.Index(n.uses.keys, name) + 1) //nolint:gosec // G115: at most readseam.MaxPropCells
+	return uint8(slices.Index(n.uses.keys, name) + 1)
 }
 
 // cellTable returns the table of the build for reads at s. The caller holds the kept nodes.

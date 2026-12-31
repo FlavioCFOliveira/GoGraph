@@ -237,7 +237,7 @@ func newScanTest(rp *rowTypedPredicate) *scanTest {
 			}
 			t.keys = append(t.keys, tp.prop)
 		}
-		t.leaves, t.key = append(t.leaves, tp), append(t.key, uint8(at)) //nolint:gosec // G115: below readseam.MaxPropCells
+		t.leaves, t.key = append(t.leaves, tp), append(t.key, uint8(at))
 		return true
 	}
 	if rp.tp.kind != typedPredAnd {

@@ -551,7 +551,7 @@ func (t *Tx[N, W]) startWriter(ctx context.Context, wait bool) (bool, error) {
 	t.info, t.utx = info, utx
 	t.claimant.Bind(txid)
 	g.counters.BeginWriter(txid)
-	t.ukw.Tx, t.ukw.Chain, t.ukw.Hint = utx, utx.ChainUndo(), uint32(utx.Stream()) //nolint:gosec // G115: a stream is below undo.MaxStreams
+	t.ukw.Tx, t.ukw.Chain, t.ukw.Hint = utx, utx.ChainUndo(), uint32(utx.Stream())
 	t.iw.Tx = utx
 	t.setCID()
 	return true, nil
@@ -880,7 +880,7 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 // nothing in the log and nothing to undo. For its counters it has committed.
 func (t *Tx[N, W]) endUnchanged() {
 	t.began = false
-	t.g.counters.Commit(uint64(t.slot)) //nolint:gosec // G115: a slot number, which only chooses a stripe
+	t.g.counters.Commit(uint64(t.slot))
 	// Every commit that the snapshot shows was noted here before it was published.
 	t.readTS = t.g.committed.Load()
 }
@@ -1093,7 +1093,7 @@ func (t *Tx[N, W]) rollback(ctx context.Context) error {
 	if t.utx == nil {
 		if t.began { // refused, or given up, before it changed anything
 			t.began = false
-			g.counters.Abort(uint64(t.slot)) //nolint:gosec // G115: a slot number, which only chooses a stripe
+			g.counters.Abort(uint64(t.slot))
 		}
 		return nil
 	}

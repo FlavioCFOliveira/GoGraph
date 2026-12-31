@@ -97,21 +97,6 @@ func AutoParamsAdmitted(q ast.Query, text string) bool {
 			}
 		}
 	}
-	refuseUnstorable := func(paths ...*ast.PathPattern) {
-		for _, path := range paths {
-			if path == nil {
-				continue
-			}
-			for el := path.Head; el != nil; el = el.Next {
-				if el.Node != nil && hasUnstorableValue(el.Node.Properties) {
-					refuse(el.Node.Properties)
-				}
-				if el.Relationship != nil && hasUnstorableValue(el.Relationship.Properties) {
-					refuse(el.Relationship.Properties)
-				}
-			}
-		}
-	}
 
 	for nd := range ast.Walk(q) {
 		switch v := nd.(type) {
@@ -145,10 +130,10 @@ func AutoParamsAdmitted(q ast.Query, text string) bool {
 		case *ast.Merge:
 			admitAssigned(v.OnCreate)
 			admitAssigned(v.OnMatch)
-			refuseUnstorable(v.Pattern)
+			refuseUnstorable(refuse, v.Pattern)
 		case *ast.Create:
 			if v.Pattern != nil {
-				refuseUnstorable(v.Pattern.Paths...)
+				refuseUnstorable(refuse, v.Pattern.Paths...)
 			}
 		case *ast.Return:
 			refuseUnaliased(v.Projection)
@@ -195,4 +180,22 @@ func hasUnstorableValue(props ast.Expression) bool {
 		}
 	}
 	return false
+}
+
+// refuseUnstorable calls refuse on each property map of paths with a value that
+// is no property however it is computed.
+func refuseUnstorable(refuse func(ast.Expression), paths ...*ast.PathPattern) {
+	for _, path := range paths {
+		if path == nil {
+			continue
+		}
+		for el := path.Head; el != nil; el = el.Next {
+			if el.Node != nil && hasUnstorableValue(el.Node.Properties) {
+				refuse(el.Node.Properties)
+			}
+			if el.Relationship != nil && hasUnstorableValue(el.Relationship.Properties) {
+				refuse(el.Relationship.Properties)
+			}
+		}
+	}
 }

@@ -54,12 +54,12 @@ func openWide(t *testing.T, cacheBytes int64, nodes int) *wideGraph {
 		if err := g.Update(ctx, func(tx *pTx) error {
 			hot, wide, third = hot[:0], wide[:0], third[:0]
 			for i := from; i < min(from+batch, nodes); i++ {
-				labels := []string{"Wide"}
+				labels := []string{"Wide", "Third"}
 				switch {
 				case i < 20:
 					labels = []string{"Hot"}
-				case i%3 == 0:
-					labels = append(labels, "Third")
+				case i%3 != 0:
+					labels = labels[:1]
 				}
 				id, err := tx.CreateNode(ctx, labels, pad)
 				if err != nil {
@@ -129,7 +129,7 @@ func (w *wideGraph) scan(t *testing.T, whole bool, limit int, from, to uint64, l
 	return ids
 }
 
-func hints(s pagecache.PrefetcherStats) uint64 { return s.Requests + s.DroppedQueueFull }
+func hints(s pagecache.PrefetcherStats) uint64 { return s.Requests + s.DroppedQueueFull } //nolint:gocritic // hugeParam: a test helper for the result of Stats
 
 // smallCache is a cache of 128 frames, about a tenth of the pages of manyNodes nodes.
 const (

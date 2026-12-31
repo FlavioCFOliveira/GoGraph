@@ -17,11 +17,13 @@ func TestFrameMemoryIsUsedAgain_4229(t *testing.T) {
 	env := testfw.Begin(t)
 	r := env.Rand()
 	var file bytes.Buffer
-	var want [][]byte
-	sizes := []int{1, 150, 9, 5000, framePayloadEagerCap, 3, framePayloadEagerCap + 1, 77}
-	for range testfw.AtLeast(r, 60) {
+	more := testfw.AtLeast(r, 60)
+	sizes := make([]int, 0, 8+more)
+	sizes = append(sizes, 1, 150, 9, 5000, framePayloadEagerCap, 3, framePayloadEagerCap+1, 77)
+	for range more {
 		sizes = append(sizes, 1+r.IntN(3000))
 	}
+	want := make([][]byte, 0, len(sizes))
 	for _, n := range sizes {
 		p := make([]byte, n)
 		for i := range p {
@@ -32,7 +34,7 @@ func TestFrameMemoryIsUsedAgain_4229(t *testing.T) {
 	}
 	in, own := bytes.NewReader(file.Bytes()), bytes.NewReader(file.Bytes())
 	var buf frameBuf
-	var frames []Frame
+	frames := make([]Frame, 0, len(want))
 	for i, p := range want {
 		f, err := decodePagedFrame(in, &buf)
 		if err != nil || !bytes.Equal(f.Payload, p) {

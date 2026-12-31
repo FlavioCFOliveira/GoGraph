@@ -209,7 +209,8 @@ func (w *treeSteps) descend(at ir.LogicalPlan, optional *ir.OptionalApply) bool 
 		default:
 			return false
 		}
-		if w.n++; w.n > treeMaxSteps {
+		w.n++
+		if w.n > treeMaxSteps {
 			return false
 		}
 	}

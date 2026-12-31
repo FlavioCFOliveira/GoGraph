@@ -91,7 +91,7 @@ func TestAwaitVisibleCancelledLeaves(t *testing.T) {
 	for i := range ts {
 		ts[i] = c.NextCommitTS()
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		t.Cleanup(cancel)
 		cancels[i], out[i] = cancel, make(chan error, 1)
 		go func() { out[i] <- c.AwaitVisible(ctx, ts[i]) }()
 		awaitBlocked(t, &c, int64(i)+1)

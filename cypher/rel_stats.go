@@ -113,7 +113,7 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 	k := pg.Kernel()
 	hw := pg.Components().RelIDs.HighWater()
 	total := (hw + record.RelSlotsPerPage - 1) / record.RelSlotsPerPage
-	want := min(uint64(maxPages), total) //nolint:gosec // G115: a positive bound
+	want := min(uint64(maxPages), total)
 	every := (want + relStatsFullPages - 1) / relStatsFullPages
 	st := &relStatistics{
 		cells: map[relEndKey]int64{}, types: map[uint32]relShare{}, labels: map[uint32]int64{},
@@ -143,7 +143,8 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 		from := p * record.RelSlotsPerPage
 		rc.Scan(ctx, s, from, from+record.RelSlotsPerPage)
 		for rc.Next() {
-			if seen++; seen%every != 0 {
+			seen++
+			if seen%every != 0 {
 				continue
 			}
 			src, err := sets.of(ctx, rc.Source())
@@ -187,7 +188,7 @@ func buildRelStatistics(ctx context.Context, pg *paged.Graph[string, float64], s
 			return nil, fmt.Errorf("cypher: statistics, count of relationship type %d: %w", t, err)
 		}
 		if !exact { // trimmed above s (D24): what the sample says
-			n = scaleCount(sample.sampled*int64(every), float64(total)/float64(chosen)) //nolint:gosec // G115: at most relStatsMaxPages
+			n = scaleCount(sample.sampled*int64(every), float64(total)/float64(chosen))
 		}
 		sample.total, sample.effective, sample.complete = n, effectiveSize(sample.sampled, squares[t]), want == total && every <= 1
 		st.types[t] = sample

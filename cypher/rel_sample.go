@@ -218,8 +218,8 @@ func (r *relSampler) claim(relType uint32, x *relSample) (done chan struct{}, mi
 	if r.get(relType) != x {
 		return nil, false
 	}
-	if done = r.taking[relType]; done != nil {
-		return done, false
+	if running := r.taking[relType]; running != nil {
+		return running, false
 	}
 	if r.taking == nil {
 		r.taking = map[uint32]chan struct{}{}
@@ -302,8 +302,8 @@ func drawRelSample(ctx context.Context, pg *paged.Graph[string, float64], relTyp
 		x.share.complete = x.share.sampled == total
 	} else {
 		d.ranges = []idRange{{lo: 1, hi: pg.Components().RelIDs.HighWater()}}
-		if err = d.narrow(uint64(total)); err == nil { //nolint:gosec // G115: a count is not negative
-			err = d.spread(uint64(total), rand.New(rand.NewPCG(s.StartTS, uint64(relType)))) //nolint:gosec // G115 as above, G404: sampling, not security
+		if err = d.narrow(uint64(total)); err == nil {
+			err = d.spread(uint64(total), rand.New(rand.NewPCG(s.StartTS, uint64(relType)))) //nolint:gosec // G115: a count is not negative, G404: sampling, not security
 		}
 	}
 	if err != nil {

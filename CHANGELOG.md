@@ -65,7 +65,7 @@ because no release had it.
 
 **Other changed declarations.** `cypher.Entity.Properties` returns an error. `lpg.PropertyValue` and the other value types
 are aliases of types in `graph/lpg/value`, and `txn.Codec` and `txn.WeightCodec` of types in `graph/codec`; code that names
-them through the old packages compiles unchanged. `cypher/sema.Symbol` is no longer comparable. `mvcc.ConflictStoreCount`
+them through the old packages compiles unchanged. `cypher/sema.Symbol` and `mvcc.Horizon` are no longer comparable. `mvcc.ConflictStoreCount`
 is 12, and with it the length of `mvcc.WriteCounts.ByStore`.
 
 **Methods that compile and no longer work.** The engine has no `CREATE` ordinals, no caller-chosen relationship ids and

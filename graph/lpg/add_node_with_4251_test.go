@@ -32,7 +32,8 @@ func TestAddNodeWithEqualsTheSingleCalls_4251(t *testing.T) {
 	single := openStore4102(t, 0)
 	single.must(single.g.ApplyVersioned(func(tx lpg.WriteTx) error {
 		w := single.g.Writer(tx)
-		errs := []error{w.AddNode("new"), w.AddNode("bare")}
+		errs := make([]error, 0, 2+len(labels)+len(props))
+		errs = append(errs, w.AddNode("new"), w.AddNode("bare"))
 		for _, l := range labels {
 			errs = append(errs, w.SetNodeLabel("new", l))
 		}

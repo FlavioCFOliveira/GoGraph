@@ -20,7 +20,7 @@ import (
 // reads4225 runs fn and returns how often it read the body of each of the nodes ids, which lies in a run: a read of a
 // version copies the run. first, when not nil, runs once, right after the first such read; its own reads do not
 // count.
-func reads4225(t *testing.T, g *graph3940, ids []uint64, first func(), fn func()) []int {
+func reads4225(t *testing.T, g *graph3940, ids []uint64, first, fn func()) []int {
 	t.Helper()
 	n, busy := make([]int, len(ids)), false
 	nodes := g.Components().Nodes

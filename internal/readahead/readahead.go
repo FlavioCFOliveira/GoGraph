@@ -248,17 +248,20 @@ func (n *Nodes) Watch(id uint64) {
 	if n.watched != 0 {
 		read, body := n.wasRead()
 		if !read {
-			if n.tries++; n.tries < watchTries {
+			n.tries++
+			if n.tries < watchTries {
 				return
 			}
 			n.hits = 0
-			if n.misses++; n.misses >= watchMisses {
+			n.misses++
+			if n.misses >= watchMisses {
 				n.Disable()
 				return
 			}
 		} else {
 			n.misses = 0
-			if n.hits++; n.hits >= confirmations {
+			n.hits++
+			if n.hits >= confirmations {
 				n.activate(body)
 				return
 			}

@@ -3,6 +3,7 @@ package indexes
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/perf"
@@ -58,6 +59,35 @@ func TestSeeksMatchTheNaiveAnswers(t *testing.T) {
 		if err != nil || !exact || n != q.expected {
 			t.Fatalf("count %+v = %d (exact %v, %v), naive %d", q, n, exact, err, q.expected)
 		}
+	}
+}
+
+// TestItemsAreTheNodesOfTheirRecords: the id kept for an Item record is that of
+// the node with the record's key. The bulk load gives a frequent label ids of
+// its own, so the position of a record is no node id (rmp #4257).
+func TestItemsAreTheNodesOfTheirRecords(t *testing.T) {
+	ctx := context.Background()
+	s, err := open(ctx, 1024, 1, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	next, moved := 0, 0
+	for i := range s.n {
+		if !s.item[i] {
+			continue
+		}
+		key, ok, err := s.pg.UserKeys().KeyOf(ctx, s.items[next])
+		if err != nil || !ok || key != "n"+strconv.Itoa(i) {
+			t.Fatalf("Item %d has id %d, a node with the key %q (%t, %v); want n%d", next, s.items[next], key, ok, err, i)
+		}
+		if s.items[next] != uint64(i)+1 {
+			moved++
+		}
+		next++
+	}
+	if next != len(s.items) || moved == 0 {
+		t.Fatalf("%d of %d ids checked, %d differ from the position: the case is not reached", next, len(s.items), moved)
 	}
 }
 

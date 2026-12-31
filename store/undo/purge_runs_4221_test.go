@@ -103,7 +103,7 @@ func TestPurgeCrashWithHeadsNotLogged_4221(t *testing.T) {
 	for _, host := range []bool{false, true} {
 		t.Run(fmt.Sprint("host ", host), func(t *testing.T) {
 			s := paNew(t, env.Rand().Uint64())
-			var ids []uint64
+			ids := make([]uint64, 0, 4)
 			for range 4 {
 				ids = append(ids, s.create(paNode{p: paText('i', 500)}))
 			}

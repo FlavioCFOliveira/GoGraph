@@ -80,7 +80,7 @@ func (l *labelSets) of(ctx context.Context, node uint64) (uint32, error) {
 		if err := l.mem.Grow(int64(2*len(l.key)) + labelSetBytes); err != nil {
 			return 0, err
 		}
-		set = uint32(len(l.sets)) //nolint:gosec // G115: at most one set for each node read
+		set = uint32(len(l.sets))
 		l.sets = append(l.sets, append([]uint32(nil), l.labels...))
 		l.ids[string(l.key)] = set
 	}

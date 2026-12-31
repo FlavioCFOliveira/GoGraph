@@ -1456,4 +1456,4 @@ planner, algorithms) also use the RAM-drive environment; they neither gain nor l
 
 ---
 
-*Last reviewed: 2026-12-30 against commit `475e8eeb`: the external drive and its paths were compared with `Makefile`, `scripts/` and the Go settings; at `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*
+*Last reviewed: 2026-12-31 against commit `405c24af`: the text on the keys of nodes that Cypher creates; at `475e8eeb`: the external drive and its paths were compared with `Makefile`, `scripts/` and the Go settings; at `30a5e087`: the time, the override and the sampled tests of `./cypher`; the text on its CPU time was read at `67091c9b`; the layers, tags, timeouts, budgets, `make` targets and file names were compared at `e11ab547`; the measurements keep the dates they carry. This document's freshness is checked by `scripts/check_doc_freshness.sh`, run locally.*

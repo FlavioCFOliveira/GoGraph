@@ -516,14 +516,14 @@ func (o *edgePropOp[N, W]) run(w BackendWriter[N, W]) error {
 // implicit storage transaction creating the relationship with its property.
 // [BackendWriter.CreateRel] reads the property slice during the call only, so
 // the op is reused after WriteImplicit returns.
-func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, value PropertyValue) error {
+func (g *Graph[N, W]) addEdgePropBackend(src, dst N, w W, relType, key string, v PropertyValue) error {
 	o, _ := g.edgeOps.Get().(*edgePropOp[N, W])
 	if o == nil {
 		o = new(edgePropOp[N, W])
 		o.fn = o.run
 	}
 	o.src, o.dst, o.w, o.relType = src, dst, w, relType
-	o.props[0] = BackendProp{Key: key, Value: value}
+	o.props[0] = BackendProp{Key: key, Value: v}
 	err := g.bdata.WriteImplicit(context.Background(), o.fn)
 	// Drop the references the op holds before pooling it: keys, weight and
 	// property value belong to the caller.
