@@ -16,6 +16,10 @@ import (
 // more than its part before the error, and the tree of the first stage is garbage when
 // the second one starts.
 //
+// The contexts of the tree may be those of an earlier parse ([gen.Contexts]). The estimate
+// counts them as new, as it bounds what the parse holds. What an idle one keeps, some
+// 128 KiB at most, is not reserved.
+//
 // The tokens are read twice: first one at a time, keeping none, for the estimate, and
 // then into the stream the parser needs. The caller so reserves the whole amount at once
 // and never waits for memory while it holds some.

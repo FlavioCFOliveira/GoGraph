@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/antlr4-go/antlr/v4"
 
@@ -498,12 +499,13 @@ func parseAccepting(text string) (gen.IScriptContext, error) {
 // first stage bails. The stream is non-nil exactly when err is
 // [errParserBailed].
 func parseAcceptingStream(text string) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
-	return parseAcceptingStreamContext(context.Background(), text, Limits{})
+	return parseAcceptingStreamContext(context.Background(), text, Limits{}, nil)
 }
 
 // parseAcceptingStreamContext is [parseAcceptingStream] under ctx and l: a done
-// context stops the parse and returns ctx.Err(), with a nil stream.
-func parseAcceptingStreamContext(ctx context.Context, text string, l Limits) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
+// context stops the parse and returns ctx.Err(), with a nil stream. The contexts of the
+// tree come from contexts, or are new when it is nil.
+func parseAcceptingStreamContext(ctx context.Context, text string, l Limits, contexts *gen.Contexts) (gen.IScriptContext, *antlr.CommonTokenStream, error) {
 	stream, lexErrListener := lexTextContext(ctx, text)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -517,7 +519,7 @@ func parseAcceptingStreamContext(ctx context.Context, text string, l Limits) (ge
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	tree, err := acceptTokens(ctx, stream)
+	tree, err := acceptTokens(ctx, stream, contexts)
 	if errors.Is(err, errParserBailed) {
 		return nil, stream, err
 	}
@@ -525,8 +527,9 @@ func parseAcceptingStreamContext(ctx context.Context, text string, l Limits) (ge
 }
 
 // acceptTokens is the first stage over a filled stream without lexical errors: it returns
-// the tree, [errParserBailed], an error that wraps [ErrTooComplex], or ctx.Err().
-func acceptTokens(ctx context.Context, stream *antlr.CommonTokenStream) (gen.IScriptContext, error) {
+// the tree, [errParserBailed], an error that wraps [ErrTooComplex], or ctx.Err(). The
+// contexts of the tree come from contexts, or are new when it is nil.
+func acceptTokens(ctx context.Context, stream *antlr.CommonTokenStream, contexts *gen.Contexts) (gen.IScriptContext, error) {
 	// Prediction without the rules around a decision (SLL) is what the tables remember. It
 	// gives the tree full prediction (LL) gives, or an error, which sends the statement to
 	// the second stage and its full prediction.
@@ -536,6 +539,7 @@ func acceptTokens(ctx context.Context, stream *antlr.CommonTokenStream) (gen.ISc
 	// drop the runtime's own console listener.
 	p.RemoveErrorListeners()
 	p.BuildParseTrees = true
+	p.Contexts = contexts
 
 	handler := &bailErrorStrategy{BailErrorStrategy: antlr.NewBailErrorStrategy()}
 	p.SetErrorHandler(handler)
@@ -679,8 +683,8 @@ func ParseStatement(query string) (ast.Query, PlanMode, error) {
 // the context changes when a parse may stop, never what it produces.
 //
 // Concurrency: safe to call concurrently, like [ParseStatement]; each call
-// builds its own lexer, parser and listeners. ctx is read, never retained after
-// the call returns.
+// builds its own lexer, parser and listeners, and has the contexts it uses again for
+// itself. ctx is read, never retained after the call returns.
 func ParseStatementContext(ctx context.Context, query string) (ast.Query, PlanMode, error) {
 	return parseStatement(ctx, query, Options{})
 }
@@ -713,8 +717,18 @@ func ParseStatementOptions(ctx context.Context, query string, opts Options) (ast
 	return parseStatement(ctx, query, opts)
 }
 
+// contextPool holds the idle [gen.Contexts]: see "Reuse of rule contexts" in the package
+// documentation.
+var contextPool = sync.Pool{New: func() any { return new(gen.Contexts) }}
+
 // parseStatement is the body of [ParseStatement] and its variants.
 func parseStatement(ctx context.Context, query string, opts Options) (ast.Query, PlanMode, error) {
+	return parseStatementPooled(ctx, query, opts, &contextPool)
+}
+
+// parseStatementPooled is [parseStatement] with the contexts of the tree from pool, or
+// new ones when it is nil.
+func parseStatementPooled(ctx context.Context, query string, opts Options, pool *sync.Pool) (ast.Query, PlanMode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, PlanModeNone, err
 	}
@@ -748,8 +762,13 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 	// needs; the second reproduces every diagnostic by re-parsing the same,
 	// rewound token stream under the default strategy. See [bailErrorStrategy], [parseAccepting] and
 	// [parseDiagnostic].
-	tree, stream, err := parseAcceptingStreamContext(ctx, query, opts.Limits)
+	var contexts *gen.Contexts
+	if pool != nil {
+		contexts, _ = pool.Get().(*gen.Contexts)
+	}
+	tree, stream, err := parseAcceptingStreamContext(ctx, query, opts.Limits, contexts)
 	if errors.Is(err, errParserBailed) {
+		contexts = nil // the first stage left them in the middle of a tree
 		// The first stage rejected the statement but says nothing about why.
 		// Everything the caller sees from here — including the case where the
 		// full pass finds no diagnostic at all and its tree is walked, exactly
@@ -777,10 +796,13 @@ func parseStatement(ctx context.Context, query string, opts Options) (ast.Query,
 	}
 
 	if q, ok := result.(ast.Query); ok {
+		// The tree has been walked, and nothing refers to it any more. On every other way
+		// out the contexts are garbage with it.
+		if contexts != nil {
+			contexts.Reset()
+			pool.Put(contexts)
+		}
 		return q, v.planMode, nil
-	}
-	if sq, ok := result.(*ast.SingleQuery); ok {
-		return sq, v.planMode, nil
 	}
 
 	return nil, PlanModeNone, &ParseError{Message: "visitor produced no AST node"}
@@ -833,7 +855,7 @@ func ParseStrict(query string) (ast.Query, []error) {
 	// as too complex. What it does not accept is read again for the full set of errors.
 	tree, err := gen.IScriptContext(nil), errParserBailed
 	if len(lexErrListener.errs) == 0 {
-		tree, err = acceptTokens(context.Background(), stream)
+		tree, err = acceptTokens(context.Background(), stream, nil)
 	}
 	if errors.Is(err, errParserBailed) {
 		tree, err = diagnoseTokens(context.Background(), stream, parseErrListener)

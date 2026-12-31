@@ -290,8 +290,9 @@ re-applied after any upstream refresh:
    make generate-cypher-parser
    ```
 
-   The target runs ANTLR, then `scripts/fix-antlr-gen.py` (`go vet` clean-up
-   plus checkout-independent header normalisation), then `goimports`, then
+   The target runs ANTLR, then `scripts/fix-antlr-gen.py` (`go vet` clean-up,
+   checkout-independent header normalisation, and the reuse of rule contexts of
+   `gen/contexts.go`), then `goimports`, then
    re-applies the hand-written parser patches captured in `gen-patches.patch`
    (see `docs/tck/parser-report.md`: the keywords that are names too, in `Atom` and
    `NotExpression`). For an unchanged grammar this

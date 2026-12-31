@@ -181,7 +181,7 @@ func TestEagerKeywordsGiveTheSameTree(t *testing.T) {
 		errs := &errorListener{}
 		predicted.AddErrorListener(errs)
 		want, werr := recoverParseScript(predicted)
-		tree, _, err := parseAcceptingStreamContext(context.Background(), text, Limits{})
+		tree, _, err := parseAcceptingStreamContext(context.Background(), text, Limits{}, nil)
 		if err == nil {
 			first++
 			if werr != nil || len(errs.errs) > 0 {

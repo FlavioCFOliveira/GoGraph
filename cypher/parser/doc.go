@@ -34,6 +34,24 @@
 // # Concurrency
 //
 // [Parse] and [ParseStrict] are safe to call concurrently. Each invocation
-// creates independent lexer, parser, and error-listener instances; no state
-// is shared between calls.
+// creates independent lexer, parser, and error-listener instances. Calls share
+// what the parser remembers of the grammar (prediction.go), which changes no
+// result, and hand on the rule contexts of a parse tree, below.
+//
+// # Reuse of rule contexts
+//
+// The parse tree lives from the parse to the end of the walk that makes the AST.
+// The first stage of [ParseStatement] takes the contexts of its tree from a
+// [gen.Contexts], which the next parse uses again. Only a parse that returns an
+// AST from that stage gives it back, cleared; after an error, a refusal, a done
+// context or a panic it is garbage. An idle one keeps at most
+// [gen.MaxKeptContexts] contexts, some 128 KiB, and refers to no text. sync.Pool
+// holds the idle ones: no more than there were parses at the same time, and the
+// garbage collector frees them.
+//
+// So nothing that outlives a parse may refer to a context. The AST has no field
+// for one, as package ast does not know ANTLR; its texts are strings, which are
+// never written again, and its positions are numbers. The errors of this package
+// hold strings and numbers too. The second stage, whose errors come from ANTLR's
+// recovery, makes its own contexts.
 package parser

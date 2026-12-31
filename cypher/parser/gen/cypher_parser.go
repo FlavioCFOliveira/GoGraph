@@ -16,6 +16,7 @@ var _ = sync.Once{}
 
 type CypherParser struct {
 	*antlr.BaseParser
+	Contexts *Contexts // where the rules take their contexts from; nil makes new ones
 }
 
 var CypherParserParserStaticData struct {
@@ -867,7 +868,7 @@ func InitEmptyScriptContext(p *ScriptContext) {
 func (*ScriptContext) IsScriptContext() {}
 
 func NewScriptContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ScriptContext {
-	var p = new(ScriptContext)
+	var p = newContext[ScriptContext](parser, CypherParserRULE_script)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1046,7 +1047,7 @@ func InitEmptyQueryContext(p *QueryContext) {
 func (*QueryContext) IsQueryContext() {}
 
 func NewQueryContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *QueryContext {
-	var p = new(QueryContext)
+	var p = newContext[QueryContext](parser, CypherParserRULE_query)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1196,7 +1197,7 @@ func InitEmptyRegularQueryContext(p *RegularQueryContext) {
 func (*RegularQueryContext) IsRegularQueryContext() {}
 
 func NewRegularQueryContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RegularQueryContext {
-	var p = new(RegularQueryContext)
+	var p = newContext[RegularQueryContext](parser, CypherParserRULE_regularQuery)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1373,7 +1374,7 @@ func InitEmptySingleQueryContext(p *SingleQueryContext) {
 func (*SingleQueryContext) IsSingleQueryContext() {}
 
 func NewSingleQueryContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SingleQueryContext {
-	var p = new(SingleQueryContext)
+	var p = newContext[SingleQueryContext](parser, CypherParserRULE_singleQuery)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1526,7 +1527,7 @@ func InitEmptyStandaloneCallContext(p *StandaloneCallContext) {
 func (*StandaloneCallContext) IsStandaloneCallContext() {}
 
 func NewStandaloneCallContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *StandaloneCallContext {
-	var p = new(StandaloneCallContext)
+	var p = newContext[StandaloneCallContext](parser, CypherParserRULE_standaloneCall)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1753,7 +1754,7 @@ func InitEmptyReturnStContext(p *ReturnStContext) {
 func (*ReturnStContext) IsReturnStContext() {}
 
 func NewReturnStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ReturnStContext {
-	var p = new(ReturnStContext)
+	var p = newContext[ReturnStContext](parser, CypherParserRULE_returnSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -1880,7 +1881,7 @@ func InitEmptyWithStContext(p *WithStContext) {
 func (*WithStContext) IsWithStContext() {}
 
 func NewWithStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *WithStContext {
-	var p = new(WithStContext)
+	var p = newContext[WithStContext](parser, CypherParserRULE_withSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2038,7 +2039,7 @@ func InitEmptySkipStContext(p *SkipStContext) {
 func (*SkipStContext) IsSkipStContext() {}
 
 func NewSkipStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SkipStContext {
-	var p = new(SkipStContext)
+	var p = newContext[SkipStContext](parser, CypherParserRULE_skipSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2164,7 +2165,7 @@ func InitEmptyLimitStContext(p *LimitStContext) {
 func (*LimitStContext) IsLimitStContext() {}
 
 func NewLimitStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *LimitStContext {
-	var p = new(LimitStContext)
+	var p = newContext[LimitStContext](parser, CypherParserRULE_limitSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2293,7 +2294,7 @@ func InitEmptyProjectionBodyContext(p *ProjectionBodyContext) {
 func (*ProjectionBodyContext) IsProjectionBodyContext() {}
 
 func NewProjectionBodyContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ProjectionBodyContext {
-	var p = new(ProjectionBodyContext)
+	var p = newContext[ProjectionBodyContext](parser, CypherParserRULE_projectionBody)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2522,7 +2523,7 @@ func InitEmptyProjectionItemsContext(p *ProjectionItemsContext) {
 func (*ProjectionItemsContext) IsProjectionItemsContext() {}
 
 func NewProjectionItemsContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ProjectionItemsContext {
-	var p = new(ProjectionItemsContext)
+	var p = newContext[ProjectionItemsContext](parser, CypherParserRULE_projectionItems)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2727,7 +2728,7 @@ func InitEmptyProjectionItemContext(p *ProjectionItemContext) {
 func (*ProjectionItemContext) IsProjectionItemContext() {}
 
 func NewProjectionItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ProjectionItemContext {
-	var p = new(ProjectionItemContext)
+	var p = newContext[ProjectionItemContext](parser, CypherParserRULE_projectionItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -2888,7 +2889,7 @@ func InitEmptyOrderItemContext(p *OrderItemContext) {
 func (*OrderItemContext) IsOrderItemContext() {}
 
 func NewOrderItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *OrderItemContext {
-	var p = new(OrderItemContext)
+	var p = newContext[OrderItemContext](parser, CypherParserRULE_orderItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -3045,7 +3046,7 @@ func InitEmptyOrderStContext(p *OrderStContext) {
 func (*OrderStContext) IsOrderStContext() {}
 
 func NewOrderStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *OrderStContext {
-	var p = new(OrderStContext)
+	var p = newContext[OrderStContext](parser, CypherParserRULE_orderSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -3258,7 +3259,7 @@ func InitEmptySinglePartQContext(p *SinglePartQContext) {
 func (*SinglePartQContext) IsSinglePartQContext() {}
 
 func NewSinglePartQContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SinglePartQContext {
-	var p = new(SinglePartQContext)
+	var p = newContext[SinglePartQContext](parser, CypherParserRULE_singlePartQ)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -3718,7 +3719,7 @@ func InitEmptyMultiPartQContext(p *MultiPartQContext) {
 func (*MultiPartQContext) IsMultiPartQContext() {}
 
 func NewMultiPartQContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MultiPartQContext {
-	var p = new(MultiPartQContext)
+	var p = newContext[MultiPartQContext](parser, CypherParserRULE_multiPartQ)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -4051,7 +4052,7 @@ func InitEmptyMatchStContext(p *MatchStContext) {
 func (*MatchStContext) IsMatchStContext() {}
 
 func NewMatchStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MatchStContext {
-	var p = new(MatchStContext)
+	var p = newContext[MatchStContext](parser, CypherParserRULE_matchSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -4579,7 +4580,7 @@ func InitEmptyUnwindStContext(p *UnwindStContext) {
 func (*UnwindStContext) IsUnwindStContext() {}
 
 func NewUnwindStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *UnwindStContext {
-	var p = new(UnwindStContext)
+	var p = newContext[UnwindStContext](parser, CypherParserRULE_unwindSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -4747,7 +4748,7 @@ func InitEmptyReadingStatementContext(p *ReadingStatementContext) {
 func (*ReadingStatementContext) IsReadingStatementContext() {}
 
 func NewReadingStatementContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ReadingStatementContext {
-	var p = new(ReadingStatementContext)
+	var p = newContext[ReadingStatementContext](parser, CypherParserRULE_readingStatement)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -5072,7 +5073,7 @@ func InitEmptyUpdatingStatementContext(p *UpdatingStatementContext) {
 func (*UpdatingStatementContext) IsUpdatingStatementContext() {}
 
 func NewUpdatingStatementContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *UpdatingStatementContext {
-	var p = new(UpdatingStatementContext)
+	var p = newContext[UpdatingStatementContext](parser, CypherParserRULE_updatingStatement)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -5315,7 +5316,7 @@ func InitEmptyDeleteStContext(p *DeleteStContext) {
 func (*DeleteStContext) IsDeleteStContext() {}
 
 func NewDeleteStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *DeleteStContext {
-	var p = new(DeleteStContext)
+	var p = newContext[DeleteStContext](parser, CypherParserRULE_deleteSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -5468,7 +5469,7 @@ func InitEmptyRemoveStContext(p *RemoveStContext) {
 func (*RemoveStContext) IsRemoveStContext() {}
 
 func NewRemoveStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RemoveStContext {
-	var p = new(RemoveStContext)
+	var p = newContext[RemoveStContext](parser, CypherParserRULE_removeSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -5670,7 +5671,7 @@ func InitEmptyRemoveItemContext(p *RemoveItemContext) {
 func (*RemoveItemContext) IsRemoveItemContext() {}
 
 func NewRemoveItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RemoveItemContext {
-	var p = new(RemoveItemContext)
+	var p = newContext[RemoveItemContext](parser, CypherParserRULE_removeItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -6071,7 +6072,7 @@ func InitEmptyQueryCallStContext(p *QueryCallStContext) {
 func (*QueryCallStContext) IsQueryCallStContext() {}
 
 func NewQueryCallStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *QueryCallStContext {
-	var p = new(QueryCallStContext)
+	var p = newContext[QueryCallStContext](parser, CypherParserRULE_queryCallSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -6289,7 +6290,7 @@ func InitEmptyParenExpressionChainContext(p *ParenExpressionChainContext) {
 func (*ParenExpressionChainContext) IsParenExpressionChainContext() {}
 
 func NewParenExpressionChainContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ParenExpressionChainContext {
-	var p = new(ParenExpressionChainContext)
+	var p = newContext[ParenExpressionChainContext](parser, CypherParserRULE_parenExpressionChain)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -6442,7 +6443,7 @@ func InitEmptyYieldItemsContext(p *YieldItemsContext) {
 func (*YieldItemsContext) IsYieldItemsContext() {}
 
 func NewYieldItemsContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *YieldItemsContext {
-	var p = new(YieldItemsContext)
+	var p = newContext[YieldItemsContext](parser, CypherParserRULE_yieldItems)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -6650,7 +6651,7 @@ func InitEmptyYieldItemContext(p *YieldItemContext) {
 func (*YieldItemContext) IsYieldItemContext() {}
 
 func NewYieldItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *YieldItemContext {
-	var p = new(YieldItemContext)
+	var p = newContext[YieldItemContext](parser, CypherParserRULE_yieldItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -6815,7 +6816,7 @@ func InitEmptyMergeStContext(p *MergeStContext) {
 func (*MergeStContext) IsMergeStContext() {}
 
 func NewMergeStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MergeStContext {
-	var p = new(MergeStContext)
+	var p = newContext[MergeStContext](parser, CypherParserRULE_mergeSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -7006,7 +7007,7 @@ func InitEmptyMergeActionContext(p *MergeActionContext) {
 func (*MergeActionContext) IsMergeActionContext() {}
 
 func NewMergeActionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MergeActionContext {
-	var p = new(MergeActionContext)
+	var p = newContext[MergeActionContext](parser, CypherParserRULE_mergeAction)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -7156,7 +7157,7 @@ func InitEmptySetStContext(p *SetStContext) {
 func (*SetStContext) IsSetStContext() {}
 
 func NewSetStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SetStContext {
-	var p = new(SetStContext)
+	var p = newContext[SetStContext](parser, CypherParserRULE_setSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -7360,7 +7361,7 @@ func InitEmptySetItemContext(p *SetItemContext) {
 func (*SetItemContext) IsSetItemContext() {}
 
 func NewSetItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SetItemContext {
-	var p = new(SetItemContext)
+	var p = newContext[SetItemContext](parser, CypherParserRULE_setItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -7802,7 +7803,7 @@ func InitEmptyNodeLabelsContext(p *NodeLabelsContext) {
 func (*NodeLabelsContext) IsNodeLabelsContext() {}
 
 func NewNodeLabelsContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NodeLabelsContext {
-	var p = new(NodeLabelsContext)
+	var p = newContext[NodeLabelsContext](parser, CypherParserRULE_nodeLabels)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -7975,7 +7976,7 @@ func InitEmptyCreateStContext(p *CreateStContext) {
 func (*CreateStContext) IsCreateStContext() {}
 
 func NewCreateStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *CreateStContext {
-	var p = new(CreateStContext)
+	var p = newContext[CreateStContext](parser, CypherParserRULE_createSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8101,7 +8102,7 @@ func InitEmptyPatternWhereContext(p *PatternWhereContext) {
 func (*PatternWhereContext) IsPatternWhereContext() {}
 
 func NewPatternWhereContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternWhereContext {
-	var p = new(PatternWhereContext)
+	var p = newContext[PatternWhereContext](parser, CypherParserRULE_patternWhere)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8247,7 +8248,7 @@ func InitEmptyWhereContext(p *WhereContext) {
 func (*WhereContext) IsWhereContext() {}
 
 func NewWhereContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *WhereContext {
-	var p = new(WhereContext)
+	var p = newContext[WhereContext](parser, CypherParserRULE_where)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8375,7 +8376,7 @@ func InitEmptyPatternContext(p *PatternContext) {
 func (*PatternContext) IsPatternContext() {}
 
 func NewPatternContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternContext {
-	var p = new(PatternContext)
+	var p = newContext[PatternContext](parser, CypherParserRULE_pattern)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8554,7 +8555,7 @@ func InitEmptyExpressionContext(p *ExpressionContext) {
 func (*ExpressionContext) IsExpressionContext() {}
 
 func NewExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ExpressionContext {
-	var p = new(ExpressionContext)
+	var p = newContext[ExpressionContext](parser, CypherParserRULE_expression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8733,7 +8734,7 @@ func InitEmptyXorExpressionContext(p *XorExpressionContext) {
 func (*XorExpressionContext) IsXorExpressionContext() {}
 
 func NewXorExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *XorExpressionContext {
-	var p = new(XorExpressionContext)
+	var p = newContext[XorExpressionContext](parser, CypherParserRULE_xorExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -8912,7 +8913,7 @@ func InitEmptyAndExpressionContext(p *AndExpressionContext) {
 func (*AndExpressionContext) IsAndExpressionContext() {}
 
 func NewAndExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *AndExpressionContext {
-	var p = new(AndExpressionContext)
+	var p = newContext[AndExpressionContext](parser, CypherParserRULE_andExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9090,7 +9091,7 @@ func InitEmptyNotExpressionContext(p *NotExpressionContext) {
 func (*NotExpressionContext) IsNotExpressionContext() {}
 
 func NewNotExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NotExpressionContext {
-	var p = new(NotExpressionContext)
+	var p = newContext[NotExpressionContext](parser, CypherParserRULE_notExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9247,7 +9248,7 @@ func InitEmptyComparisonExpressionContext(p *ComparisonExpressionContext) {
 func (*ComparisonExpressionContext) IsComparisonExpressionContext() {}
 
 func NewComparisonExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ComparisonExpressionContext {
-	var p = new(ComparisonExpressionContext)
+	var p = newContext[ComparisonExpressionContext](parser, CypherParserRULE_comparisonExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9457,7 +9458,7 @@ func InitEmptyComparisonSignsContext(p *ComparisonSignsContext) {
 func (*ComparisonSignsContext) IsComparisonSignsContext() {}
 
 func NewComparisonSignsContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ComparisonSignsContext {
-	var p = new(ComparisonSignsContext)
+	var p = newContext[ComparisonSignsContext](parser, CypherParserRULE_comparisonSigns)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9593,7 +9594,7 @@ func InitEmptyAddSubExpressionContext(p *AddSubExpressionContext) {
 func (*AddSubExpressionContext) IsAddSubExpressionContext() {}
 
 func NewAddSubExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *AddSubExpressionContext {
-	var p = new(AddSubExpressionContext)
+	var p = newContext[AddSubExpressionContext](parser, CypherParserRULE_addSubExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9795,7 +9796,7 @@ func InitEmptyMultDivExpressionContext(p *MultDivExpressionContext) {
 func (*MultDivExpressionContext) IsMultDivExpressionContext() {}
 
 func NewMultDivExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MultDivExpressionContext {
-	var p = new(MultDivExpressionContext)
+	var p = newContext[MultDivExpressionContext](parser, CypherParserRULE_multDivExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -9993,7 +9994,7 @@ func InitEmptyPowerExpressionContext(p *PowerExpressionContext) {
 func (*PowerExpressionContext) IsPowerExpressionContext() {}
 
 func NewPowerExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PowerExpressionContext {
-	var p = new(PowerExpressionContext)
+	var p = newContext[PowerExpressionContext](parser, CypherParserRULE_powerExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -10173,7 +10174,7 @@ func InitEmptyUnaryAddSubExpressionContext(p *UnaryAddSubExpressionContext) {
 func (*UnaryAddSubExpressionContext) IsUnaryAddSubExpressionContext() {}
 
 func NewUnaryAddSubExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *UnaryAddSubExpressionContext {
-	var p = new(UnaryAddSubExpressionContext)
+	var p = newContext[UnaryAddSubExpressionContext](parser, CypherParserRULE_unaryAddSubExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -10337,7 +10338,7 @@ func InitEmptyPredicateExpressionContext(p *PredicateExpressionContext) {
 func (*PredicateExpressionContext) IsPredicateExpressionContext() {}
 
 func NewPredicateExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PredicateExpressionContext {
-	var p = new(PredicateExpressionContext)
+	var p = newContext[PredicateExpressionContext](parser, CypherParserRULE_predicateExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -10621,7 +10622,7 @@ func InitEmptyListExpressionContext(p *ListExpressionContext) {
 func (*ListExpressionContext) IsListExpressionContext() {}
 
 func NewListExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ListExpressionContext {
-	var p = new(ListExpressionContext)
+	var p = newContext[ListExpressionContext](parser, CypherParserRULE_listExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -10747,7 +10748,7 @@ func InitEmptyStringExpressionContext(p *StringExpressionContext) {
 func (*StringExpressionContext) IsStringExpressionContext() {}
 
 func NewStringExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *StringExpressionContext {
-	var p = new(StringExpressionContext)
+	var p = newContext[StringExpressionContext](parser, CypherParserRULE_stringExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -10883,7 +10884,7 @@ func InitEmptyStringExpPrefixContext(p *StringExpPrefixContext) {
 func (*StringExpPrefixContext) IsStringExpPrefixContext() {}
 
 func NewStringExpPrefixContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *StringExpPrefixContext {
-	var p = new(StringExpPrefixContext)
+	var p = newContext[StringExpPrefixContext](parser, CypherParserRULE_stringExpPrefix)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -11068,7 +11069,7 @@ func InitEmptyNullExpressionContext(p *NullExpressionContext) {
 func (*NullExpressionContext) IsNullExpressionContext() {}
 
 func NewNullExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NullExpressionContext {
-	var p = new(NullExpressionContext)
+	var p = newContext[NullExpressionContext](parser, CypherParserRULE_nullExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -11222,7 +11223,7 @@ func InitEmptyPropertyOrLabelExpressionContext(p *PropertyOrLabelExpressionConte
 func (*PropertyOrLabelExpressionContext) IsPropertyOrLabelExpressionContext() {}
 
 func NewPropertyOrLabelExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PropertyOrLabelExpressionContext {
-	var p = new(PropertyOrLabelExpressionContext)
+	var p = newContext[PropertyOrLabelExpressionContext](parser, CypherParserRULE_propertyOrLabelExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -11599,7 +11600,7 @@ func InitEmptyPropertyExpressionContext(p *PropertyExpressionContext) {
 func (*PropertyExpressionContext) IsPropertyExpressionContext() {}
 
 func NewPropertyExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PropertyExpressionContext {
-	var p = new(PropertyExpressionContext)
+	var p = newContext[PropertyExpressionContext](parser, CypherParserRULE_propertyExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -11794,7 +11795,7 @@ func InitEmptyPatternPartContext(p *PatternPartContext) {
 func (*PatternPartContext) IsPatternPartContext() {}
 
 func NewPatternPartContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternPartContext {
-	var p = new(PatternPartContext)
+	var p = newContext[PatternPartContext](parser, CypherParserRULE_patternPart)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -11987,7 +11988,7 @@ func InitEmptyPatternElemContext(p *PatternElemContext) {
 func (*PatternElemContext) IsPatternElemContext() {}
 
 func NewPatternElemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternElemContext {
-	var p = new(PatternElemContext)
+	var p = newContext[PatternElemContext](parser, CypherParserRULE_patternElem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -12223,7 +12224,7 @@ func InitEmptyPatternElemChainContext(p *PatternElemChainContext) {
 func (*PatternElemChainContext) IsPatternElemChainContext() {}
 
 func NewPatternElemChainContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternElemChainContext {
-	var p = new(PatternElemChainContext)
+	var p = newContext[PatternElemChainContext](parser, CypherParserRULE_patternElemChain)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -12356,7 +12357,7 @@ func InitEmptyPropertiesContext(p *PropertiesContext) {
 func (*PropertiesContext) IsPropertiesContext() {}
 
 func NewPropertiesContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PropertiesContext {
-	var p = new(PropertiesContext)
+	var p = newContext[PropertiesContext](parser, CypherParserRULE_properties)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -12509,7 +12510,7 @@ func InitEmptyNodePatternContext(p *NodePatternContext) {
 func (*NodePatternContext) IsNodePatternContext() {}
 
 func NewNodePatternContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NodePatternContext {
-	var p = new(NodePatternContext)
+	var p = newContext[NodePatternContext](parser, CypherParserRULE_nodePattern)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -12736,7 +12737,7 @@ func InitEmptyAtomContext(p *AtomContext) {
 func (*AtomContext) IsAtomContext() {}
 
 func NewAtomContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *AtomContext {
-	var p = new(AtomContext)
+	var p = newContext[AtomContext](parser, CypherParserRULE_atom)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -13255,7 +13256,7 @@ func InitEmptyMapProjectionContext(p *MapProjectionContext) {
 func (*MapProjectionContext) IsMapProjectionContext() {}
 
 func NewMapProjectionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MapProjectionContext {
-	var p = new(MapProjectionContext)
+	var p = newContext[MapProjectionContext](parser, CypherParserRULE_mapProjection)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -13490,7 +13491,7 @@ func InitEmptyMapProjectionItemContext(p *MapProjectionItemContext) {
 func (*MapProjectionItemContext) IsMapProjectionItemContext() {}
 
 func NewMapProjectionItemContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MapProjectionItemContext {
-	var p = new(MapProjectionItemContext)
+	var p = newContext[MapProjectionItemContext](parser, CypherParserRULE_mapProjectionItem)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -13713,7 +13714,7 @@ func InitEmptyLhsContext(p *LhsContext) {
 func (*LhsContext) IsLhsContext() {}
 
 func NewLhsContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *LhsContext {
-	var p = new(LhsContext)
+	var p = newContext[LhsContext](parser, CypherParserRULE_lhs)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -13842,7 +13843,7 @@ func InitEmptyRelationshipPatternContext(p *RelationshipPatternContext) {
 func (*RelationshipPatternContext) IsRelationshipPatternContext() {}
 
 func NewRelationshipPatternContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RelationshipPatternContext {
-	var p = new(RelationshipPatternContext)
+	var p = newContext[RelationshipPatternContext](parser, CypherParserRULE_relationshipPattern)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -14094,7 +14095,7 @@ func InitEmptyRelationDetailContext(p *RelationDetailContext) {
 func (*RelationDetailContext) IsRelationDetailContext() {}
 
 func NewRelationDetailContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RelationDetailContext {
-	var p = new(RelationDetailContext)
+	var p = newContext[RelationDetailContext](parser, CypherParserRULE_relationDetail)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -14338,7 +14339,7 @@ func InitEmptyRelationshipTypesContext(p *RelationshipTypesContext) {
 func (*RelationshipTypesContext) IsRelationshipTypesContext() {}
 
 func NewRelationshipTypesContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RelationshipTypesContext {
-	var p = new(RelationshipTypesContext)
+	var p = newContext[RelationshipTypesContext](parser, CypherParserRULE_relationshipTypes)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -14550,7 +14551,7 @@ func InitEmptyUnionStContext(p *UnionStContext) {
 func (*UnionStContext) IsUnionStContext() {}
 
 func NewUnionStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *UnionStContext {
-	var p = new(UnionStContext)
+	var p = newContext[UnionStContext](parser, CypherParserRULE_unionSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -14705,7 +14706,7 @@ func InitEmptySubqueryExistContext(p *SubqueryExistContext) {
 func (*SubqueryExistContext) IsSubqueryExistContext() {}
 
 func NewSubqueryExistContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SubqueryExistContext {
-	var p = new(SubqueryExistContext)
+	var p = newContext[SubqueryExistContext](parser, CypherParserRULE_subqueryExist)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -14959,7 +14960,7 @@ func InitEmptySubqueryCountContext(p *SubqueryCountContext) {
 func (*SubqueryCountContext) IsSubqueryCountContext() {}
 
 func NewSubqueryCountContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SubqueryCountContext {
-	var p = new(SubqueryCountContext)
+	var p = newContext[SubqueryCountContext](parser, CypherParserRULE_subqueryCount)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -15210,7 +15211,7 @@ func InitEmptyInvocationNameContext(p *InvocationNameContext) {
 func (*InvocationNameContext) IsInvocationNameContext() {}
 
 func NewInvocationNameContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *InvocationNameContext {
-	var p = new(InvocationNameContext)
+	var p = newContext[InvocationNameContext](parser, CypherParserRULE_invocationName)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -15390,7 +15391,7 @@ func InitEmptyFunctionInvocationContext(p *FunctionInvocationContext) {
 func (*FunctionInvocationContext) IsFunctionInvocationContext() {}
 
 func NewFunctionInvocationContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *FunctionInvocationContext {
-	var p = new(FunctionInvocationContext)
+	var p = newContext[FunctionInvocationContext](parser, CypherParserRULE_functionInvocation)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -15581,7 +15582,7 @@ func InitEmptyParenthesizedExpressionContext(p *ParenthesizedExpressionContext) 
 func (*ParenthesizedExpressionContext) IsParenthesizedExpressionContext() {}
 
 func NewParenthesizedExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ParenthesizedExpressionContext {
-	var p = new(ParenthesizedExpressionContext)
+	var p = newContext[ParenthesizedExpressionContext](parser, CypherParserRULE_parenthesizedExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -15724,7 +15725,7 @@ func InitEmptyFilterWithContext(p *FilterWithContext) {
 func (*FilterWithContext) IsFilterWithContext() {}
 
 func NewFilterWithContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *FilterWithContext {
-	var p = new(FilterWithContext)
+	var p = newContext[FilterWithContext](parser, CypherParserRULE_filterWith)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -15896,7 +15897,7 @@ func InitEmptyPatternComprehensionContext(p *PatternComprehensionContext) {
 func (*PatternComprehensionContext) IsPatternComprehensionContext() {}
 
 func NewPatternComprehensionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *PatternComprehensionContext {
-	var p = new(PatternComprehensionContext)
+	var p = newContext[PatternComprehensionContext](parser, CypherParserRULE_patternComprehension)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -16129,7 +16130,7 @@ func InitEmptyRelationshipsChainPatternContext(p *RelationshipsChainPatternConte
 func (*RelationshipsChainPatternContext) IsRelationshipsChainPatternContext() {}
 
 func NewRelationshipsChainPatternContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RelationshipsChainPatternContext {
-	var p = new(RelationshipsChainPatternContext)
+	var p = newContext[RelationshipsChainPatternContext](parser, CypherParserRULE_relationshipsChainPattern)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -16315,7 +16316,7 @@ func InitEmptyListComprehensionContext(p *ListComprehensionContext) {
 func (*ListComprehensionContext) IsListComprehensionContext() {}
 
 func NewListComprehensionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ListComprehensionContext {
-	var p = new(ListComprehensionContext)
+	var p = newContext[ListComprehensionContext](parser, CypherParserRULE_listComprehension)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -16499,7 +16500,7 @@ func InitEmptyFilterExpressionContext(p *FilterExpressionContext) {
 func (*FilterExpressionContext) IsFilterExpressionContext() {}
 
 func NewFilterExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *FilterExpressionContext {
-	var p = new(FilterExpressionContext)
+	var p = newContext[FilterExpressionContext](parser, CypherParserRULE_filterExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -16679,7 +16680,7 @@ func InitEmptyCountAllContext(p *CountAllContext) {
 func (*CountAllContext) IsCountAllContext() {}
 
 func NewCountAllContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *CountAllContext {
-	var p = new(CountAllContext)
+	var p = newContext[CountAllContext](parser, CypherParserRULE_countAll)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -16823,7 +16824,7 @@ func InitEmptyExpressionChainContext(p *ExpressionChainContext) {
 func (*ExpressionChainContext) IsExpressionChainContext() {}
 
 func NewExpressionChainContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ExpressionChainContext {
-	var p = new(ExpressionChainContext)
+	var p = newContext[ExpressionChainContext](parser, CypherParserRULE_expressionChain)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -17007,7 +17008,7 @@ func InitEmptyCaseExpressionContext(p *CaseExpressionContext) {
 func (*CaseExpressionContext) IsCaseExpressionContext() {}
 
 func NewCaseExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *CaseExpressionContext {
-	var p = new(CaseExpressionContext)
+	var p = newContext[CaseExpressionContext](parser, CypherParserRULE_caseExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -17263,7 +17264,7 @@ func InitEmptyParameterContext(p *ParameterContext) {
 func (*ParameterContext) IsParameterContext() {}
 
 func NewParameterContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ParameterContext {
-	var p = new(ParameterContext)
+	var p = newContext[ParameterContext](parser, CypherParserRULE_parameter)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -17428,7 +17429,7 @@ func InitEmptyLiteralContext(p *LiteralContext) {
 func (*LiteralContext) IsLiteralContext() {}
 
 func NewLiteralContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *LiteralContext {
-	var p = new(LiteralContext)
+	var p = newContext[LiteralContext](parser, CypherParserRULE_literal)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -17687,7 +17688,7 @@ func InitEmptyRangeLitContext(p *RangeLitContext) {
 func (*RangeLitContext) IsRangeLitContext() {}
 
 func NewRangeLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *RangeLitContext {
-	var p = new(RangeLitContext)
+	var p = newContext[RangeLitContext](parser, CypherParserRULE_rangeLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -17886,7 +17887,7 @@ func InitEmptyBoolLitContext(p *BoolLitContext) {
 func (*BoolLitContext) IsBoolLitContext() {}
 
 func NewBoolLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *BoolLitContext {
-	var p = new(BoolLitContext)
+	var p = newContext[BoolLitContext](parser, CypherParserRULE_boolLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18000,7 +18001,7 @@ func InitEmptyNumLitContext(p *NumLitContext) {
 func (*NumLitContext) IsNumLitContext() {}
 
 func NewNumLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NumLitContext {
-	var p = new(NumLitContext)
+	var p = newContext[NumLitContext](parser, CypherParserRULE_numLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18113,7 +18114,7 @@ func InitEmptyStringLitContext(p *StringLitContext) {
 func (*StringLitContext) IsStringLitContext() {}
 
 func NewStringLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *StringLitContext {
-	var p = new(StringLitContext)
+	var p = newContext[StringLitContext](parser, CypherParserRULE_stringLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18218,7 +18219,7 @@ func InitEmptyCharLitContext(p *CharLitContext) {
 func (*CharLitContext) IsCharLitContext() {}
 
 func NewCharLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *CharLitContext {
-	var p = new(CharLitContext)
+	var p = newContext[CharLitContext](parser, CypherParserRULE_charLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18325,7 +18326,7 @@ func InitEmptyListLitContext(p *ListLitContext) {
 func (*ListLitContext) IsListLitContext() {}
 
 func NewListLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ListLitContext {
-	var p = new(ListLitContext)
+	var p = newContext[ListLitContext](parser, CypherParserRULE_listLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18479,7 +18480,7 @@ func InitEmptyMapLitContext(p *MapLitContext) {
 func (*MapLitContext) IsMapLitContext() {}
 
 func NewMapLitContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MapLitContext {
-	var p = new(MapLitContext)
+	var p = newContext[MapLitContext](parser, CypherParserRULE_mapLit)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18691,7 +18692,7 @@ func InitEmptyMapPairContext(p *MapPairContext) {
 func (*MapPairContext) IsMapPairContext() {}
 
 func NewMapPairContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *MapPairContext {
-	var p = new(MapPairContext)
+	var p = newContext[MapPairContext](parser, CypherParserRULE_mapPair)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -18837,7 +18838,7 @@ func InitEmptyNameContext(p *NameContext) {
 func (*NameContext) IsNameContext() {}
 
 func NewNameContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *NameContext {
-	var p = new(NameContext)
+	var p = newContext[NameContext](parser, CypherParserRULE_name)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -19050,7 +19051,7 @@ func InitEmptySymbolContext(p *SymbolContext) {
 func (*SymbolContext) IsSymbolContext() {}
 
 func NewSymbolContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *SymbolContext {
-	var p = new(SymbolContext)
+	var p = newContext[SymbolContext](parser, CypherParserRULE_symbol)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -19424,7 +19425,7 @@ func InitEmptyReservedWordContext(p *ReservedWordContext) {
 func (*ReservedWordContext) IsReservedWordContext() {}
 
 func NewReservedWordContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ReservedWordContext {
-	var p = new(ReservedWordContext)
+	var p = newContext[ReservedWordContext](parser, CypherParserRULE_reservedWord)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -19577,7 +19578,7 @@ func InitEmptyForeachStContext(p *ForeachStContext) {
 func (*ForeachStContext) IsForeachStContext() {}
 
 func NewForeachStContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ForeachStContext {
-	var p = new(ForeachStContext)
+	var p = newContext[ForeachStContext](parser, CypherParserRULE_foreachSt)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -19842,7 +19843,7 @@ func InitEmptyReduceExpressionContext(p *ReduceExpressionContext) {
 func (*ReduceExpressionContext) IsReduceExpressionContext() {}
 
 func NewReduceExpressionContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ReduceExpressionContext {
-	var p = new(ReduceExpressionContext)
+	var p = newContext[ReduceExpressionContext](parser, CypherParserRULE_reduceExpression)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
@@ -20100,7 +20101,7 @@ func InitEmptyShortestPathPatternContext(p *ShortestPathPatternContext) {
 func (*ShortestPathPatternContext) IsShortestPathPatternContext() {}
 
 func NewShortestPathPatternContext(parser antlr.Parser, parent antlr.ParserRuleContext, invokingState int) *ShortestPathPatternContext {
-	var p = new(ShortestPathPatternContext)
+	var p = newContext[ShortestPathPatternContext](parser, CypherParserRULE_shortestPathPattern)
 
 	antlr.InitBaseParserRuleContext(&p.BaseParserRuleContext, parent, invokingState)
 
