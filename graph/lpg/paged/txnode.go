@@ -123,10 +123,11 @@ type nodeEdit struct {
 // Holding no latch it reads the newest version, rules on it (the claim,
 // first-updater-wins), computes the new body — writing any label or property
 // chain it needs, recorded for rollback by CHAINALLOC undo — then calls
-// record.NodeStore.Write with a plan that accepts only the version it computed
-// from. It reports whether a version was written: an edit that changes nothing
-// writes nothing. After it returns, t.scratch.oldLbl and newLbl hold the
-// node's label sets before and after.
+// record.NodeStore.WriteOver with that version and a plan that accepts no other.
+// The node is read again only when it has changed meanwhile. It reports
+// whether a version was written: an edit that changes nothing writes nothing.
+// After it returns, t.scratch.oldLbl and newLbl hold the node's label sets
+// before and after.
 func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *nodeEdit) (bool, error) {
 	g := t.g
 	nbuf, charged := g.work.nodeBufs.get()
@@ -220,7 +221,7 @@ func (t *Tx[N, W]) writeNode(ctx context.Context, id uint64, store string, e *no
 	}
 	nw, wcharged := g.work.nodeWrites.get()
 	nw.Tx, nw.CID = t.utx, t.cid.Load()
-	_, err = g.c.Nodes.Write(ctx, nw, id, plan)
+	_, err = g.c.Nodes.WriteOver(ctx, nw, id, rec, plan)
 	nw.Tx = nil
 	g.work.nodeWrites.put(nw, wcharged)
 	if err != nil {

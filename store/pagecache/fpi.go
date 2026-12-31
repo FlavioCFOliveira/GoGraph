@@ -113,6 +113,12 @@ func (l *PageLogger) BeginChange(f uint32) bool {
 	return l.frames.MarkDirty(f, uint64(l.log.InsertPos())) //nolint:gosec // G115: WAL positions are non-negative
 }
 
+// ResetOps empties the op buffer o for a change that l will log
+// ([wal.OpBuffer.ResetFor]): in the log of an in-memory graph, which keeps no
+// record, the ops are checked and not encoded. Safe for concurrent use with
+// distinct o.
+func (l *PageLogger) ResetOps(o *wal.OpBuffer) { o.ResetFor(l.log) }
+
 // PageChange is one page of a [PageRecord]: the frame holding it and the op
 // stream that redoes the change on the page as it was before.
 //
@@ -120,7 +126,8 @@ func (l *PageLogger) BeginChange(f uint32) bool {
 // concurrent mutation.
 type PageChange struct {
 	// Ops is the change's op stream (built with a [wal.OpBuffer]). It is logged
-	// unless the page is logged as a full-page image instead.
+	// unless the page is logged as a full-page image instead. It is empty when
+	// the log keeps no record ([PageLogger.ResetOps]).
 	Ops []byte
 	// Frame is the frame holding the page; the caller holds its exclusive
 	// latch, and its binding names the page.

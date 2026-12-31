@@ -9,8 +9,10 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
+	"github.com/FlavioCFOliveira/GoGraph/store/pagecache"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
+	"github.com/FlavioCFOliveira/GoGraph/store/wal"
 )
 
 // TokenIndex is one token index (docs/storage-format-v1.md §12.5, N54): the
@@ -36,7 +38,7 @@ type TokenIndex struct {
 func (t *TokenIndex) Entity() Entity { return t.entity }
 
 // Add marks entity id as a candidate carrier of token, as part of w's
-// transaction. When the bit is clear it is set in one WRITE record with its
+// transaction, in one descent of the tree ([btree.Tree.Edit]). When the bit is clear it is set in one WRITE record with its
 // IDXBIT undo record, prepared under the leaf's exclusive latch; rollback
 // clears it. When the bit is already set the leaf is not changed (FINDING
 // 4274: rollback must not clear what another version may need), and an
@@ -58,29 +60,62 @@ func (t *TokenIndex) Add(ctx context.Context, w *Writer, token uint32, id uint64
 	if err := w.takeCredits(ctx, t.x); err != nil {
 		return err
 	}
-	key := TokenKey(&w.tok, token, id)
-	cur, found, err := t.bitset(ctx, key, &w.val)
-	if err != nil {
-		return err
-	}
 	bit := uint8(id & 63)
-	if cur&(1<<bit) != 0 {
-		return w.logNoFlipBit(ctx, t.treeID, bit, tokenWord(token), id>>6)
-	}
-	binary.LittleEndian.PutUint64(w.val[:], cur|1<<bit)
 	w.log = writeLog{
 		tx: w.Tx, credits: &w.credits, treeID: t.treeID, cid: w.CID,
 		kind: writeBit, bit: bit, w0: tokenWord(token), w1: id >> 6,
 	}
-	e := btree.Entry{Key: key, Value: w.val[:]}
-	if found {
-		err = t.tree.Update(ctx, e, &w.log)
-	} else {
-		err = t.tree.Insert(ctx, e, &w.log)
-	}
+	set, err := t.tree.Edit(ctx, TokenKey(&w.tok, token, id), w.val[:0], (*bitSetter)(w))
 	w.log.AbandonFill()
-	return err
+	if err != nil || set {
+		return err
+	}
+	return w.logNoFlipBit(ctx, t.treeID, bit, tokenWord(token), id>>6)
 }
+
+// bitSetter is the [btree.EntryEditor] of [TokenIndex.Add]: a [Writer] that sets the bit w.log.bit
+// of the bitset it is given, unless the bit is set. It logs the change through w.log.
+//
+// Concurrency: that of the Writer.
+type bitSetter Writer
+
+// EditEntry implements [btree.EntryEditor]. Its caller holds the stripe of the bitset, so a second
+// run finds the value of the first.
+func (w *bitSetter) EditEntry(_ context.Context, value []byte, _ btree.EntryFlags, found bool) ([]byte, btree.EntryFlags, bool, error) {
+	var cur uint64
+	if found {
+		if len(value) != tokenValueBytes {
+			return nil, 0, false, corrupt("token-index value is not a 64-bit bitset")
+		}
+		cur = binary.LittleEndian.Uint64(value)
+	}
+	mask := uint64(1) << w.log.bit
+	if cur&mask != 0 {
+		return nil, 0, false, nil
+	}
+	binary.LittleEndian.PutUint64(w.val[:], cur|mask)
+	return w.val[:], 0, true, nil
+}
+
+// LogLeaf implements [btree.Logger].
+func (w *bitSetter) LogLeaf(c pagecache.PageChange) error { return w.log.LogLeaf(c) }
+
+// FillValue implements [btree.ValueFiller].
+func (w *bitSetter) FillValue(ctx context.Context, value []byte) error {
+	return w.log.FillValue(ctx, value)
+}
+
+// AbandonFill implements [btree.ValueFiller].
+func (w *bitSetter) AbandonFill() { w.log.AbandonFill() }
+
+// HeldCredits implements [btree.CreditHolder].
+func (w *bitSetter) HeldCredits() *wal.Credits { return w.log.HeldCredits() }
+
+var (
+	_ btree.EntryEditor  = (*bitSetter)(nil)
+	_ btree.ValueFiller  = (*bitSetter)(nil)
+	_ btree.CreditHolder = (*bitSetter)(nil)
+)
 
 // bitset reads the bitset of key (0 and false when absent). The caller holds
 // the key's stripe, so the value stays current until it logs its change.

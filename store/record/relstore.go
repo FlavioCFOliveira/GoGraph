@@ -747,7 +747,7 @@ func (s *RelStore) writeLatched(ctx context.Context, w *RelWrite, cur *RelRecord
 		}
 	}
 	for i := range w.ops {
-		w.ops[i].Reset()
+		s.logger.ResetOps(&w.ops[i])
 	}
 	if needMap {
 		var changed bool

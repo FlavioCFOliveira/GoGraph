@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"crypto/subtle"
 	"encoding/binary"
 	"math/bits"
 )
@@ -14,8 +13,9 @@ import (
 // The writer does not know where the sectors of a frame lie while it builds it, because
 // the segment is chosen later. So it makes the property hold for every position: it picks
 // a pattern of two bytes, XORs the payload with it, and stores it in the header. The
-// pattern is 0, which changes nothing, for a payload that is right as it is; a COMMIT
-// without count deltas, which ends in zeros, and the image of a half empty page are not.
+// pattern is 0, which changes nothing, for a payload that is right as it is. Most are not:
+// the main data of a record lies last, and it ends with the high byte of a pointer, of a
+// timestamp or of a count, which is 0.
 
 // maskWord returns eight bytes of pattern m, as they lie from offset off of a payload on.
 func maskWord(m uint16, off int) uint64 {
@@ -24,17 +24,30 @@ func maskWord(m uint16, off int) uint64 {
 
 // maskPayload XORs b, which lies at offset off of a payload, with pattern m. It is its own
 // inverse.
-func maskPayload(b []byte, m uint16, off int) {
+func maskPayload(b []byte, m uint16, off int) { maskCopy(b, b, m, off) }
+
+// maskCopy copies src, which lies at offset off of a payload, to dst, XORed with pattern m, in
+// one pass by words. dst holds at least len(src) bytes, and is src itself or does not overlap it.
+func maskCopy(dst, src []byte, m uint16, off int) {
+	dst = dst[:len(src)]
 	if m == 0 {
+		copy(dst, src)
 		return
 	}
-	var pattern [sectorSize]byte
 	w := maskWord(m, off)
-	for i := 0; i < min(len(pattern), len(b)); i += 8 {
-		binary.LittleEndian.PutUint64(pattern[i:], w)
+	for len(src) >= 32 && len(dst) >= 32 {
+		binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src)^w)
+		binary.LittleEndian.PutUint64(dst[8:], binary.LittleEndian.Uint64(src[8:])^w)
+		binary.LittleEndian.PutUint64(dst[16:], binary.LittleEndian.Uint64(src[16:])^w)
+		binary.LittleEndian.PutUint64(dst[24:], binary.LittleEndian.Uint64(src[24:])^w)
+		src, dst = src[32:], dst[32:]
 	}
-	for len(b) > 0 {
-		b = b[subtle.XORBytes(b, b, pattern[:]):]
+	for len(src) >= 8 && len(dst) >= 8 {
+		binary.LittleEndian.PutUint64(dst, binary.LittleEndian.Uint64(src)^w)
+		src, dst = src[8:], dst[8:]
+	}
+	for i := range src {
+		dst[i] = src[i] ^ byte(w>>(8*(i&7))) //nolint:gosec // G115: selects a byte
 	}
 }
 

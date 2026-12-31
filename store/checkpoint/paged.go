@@ -92,6 +92,13 @@ import (
 // is fail-stop in the Pager and the WAL and is never retried
 // (docs/isolation-design.md fsync policy).
 //
+// An in-memory graph deletes its data files at its Close, and its log keeps no record
+// ([wal.Writer.KeepsRecords]): no open will ever recover from a checkpoint. A checkpoint of such a
+// graph leaves step 2 out, so it writes no page (rmp #4239). It runs for step 3, which bounds the
+// memory of the count deltas. The page cache does not need it: its evictor writes back the dirty
+// pages it takes, in the background, to keep its reserve of free frames ([pagecache.Evictor]), and that is
+// the only reason why a page of an in-memory graph is written.
+//
 // Crash-injection points ([crashpoint.Breakpoint]) follow the flush, the
 // data-file sync, the durable record and the control-file mark.
 
@@ -235,7 +242,8 @@ type PagedStats struct {
 	// Checkpoints counts completed checkpoints; Failures failed ones.
 	Checkpoints, Failures uint64
 	// PagesFlushed and BytesFlushed total the frames written back by
-	// checkpoints; LastPagesFlushed is the count of the most recent one.
+	// checkpoints; LastPagesFlushed is the count of the most recent one. They stay
+	// 0 for an in-memory graph.
 	PagesFlushed, BytesFlushed, LastPagesFlushed uint64
 	// RedoLSN is the redo point of the last completed checkpoint.
 	RedoLSN uint64
@@ -760,15 +768,17 @@ func (c *Paged) checkpoint(ctx context.Context, paced bool) (uint64, error) {
 	}
 
 	// Step 2: flush every frame dirtied below P0, then fsync the data files.
-	pages, err := c.flush(ctx, uint64(p0), paced) //nolint:gosec // G115: log positions are non-negative
-	if err != nil {
-		return pages, err
+	var pages uint64
+	if c.wlog.KeepsRecords() { // else nobody will ever read the files (see the file comment)
+		if pages, err = c.flush(ctx, uint64(p0), paced); err != nil { //nolint:gosec // G115: log positions are non-negative
+			return pages, err
+		}
+		crashpoint.Breakpoint(CrashpointPagedFlushed)
+		if err := SyncStamped(c.wlog, c.pager, c.files, c.stamp, p0); err != nil {
+			return pages, err
+		}
+		crashpoint.Breakpoint(CrashpointPagedSynced)
 	}
-	crashpoint.Breakpoint(CrashpointPagedFlushed)
-	if err := SyncStamped(c.wlog, c.pager, c.files, c.stamp, p0); err != nil {
-		return pages, err
-	}
-	crashpoint.Breakpoint(CrashpointPagedSynced)
 
 	// Step 3: fold the count deltas of every commit appended before P0.
 	if c.counts != nil {

@@ -175,7 +175,7 @@ func (l *Log) readAgain(i int, off, from int64) ([]byte, error) {
 	start := from
 	if from < l.skippedTo { // then from is the first frame of the segment
 		start = l.skippedTo
-		first, err := decodeFrame(bytes.NewReader(b), l.fam)
+		first, err := decodeFrame(bytes.NewReader(b), l.fam, nil)
 		if err != nil || int64(first.Pos) != from || first.StoreID != l.ctl.StoreID { //nolint:gosec // G115: positions are bounded by int64 file arithmetic
 			return nil, fmt.Errorf("%w: the first frame of the segment, at position %d: %v", errEndChanged, from, err) //nolint:errorlint // err may be nil, which %w prints as %!w(<nil>); errEndChanged is the cause
 		}
@@ -185,8 +185,9 @@ func (l *Log) readAgain(i int, off, from int64) ([]byte, error) {
 		}
 	}
 	r := bufio.NewReader(bytes.NewReader(b[start-from:]))
+	var buf frameBuf
 	for pos := start; pos < l.end; {
-		f, err := decodeFrame(r, l.fam)
+		f, err := decodeFrame(r, l.fam, &buf)
 		if err != nil {
 			return nil, fmt.Errorf("%w: position %d: %w", errEndChanged, pos, err)
 		}

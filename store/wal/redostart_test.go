@@ -30,6 +30,7 @@ func readAtRedo(t *testing.T, fs wal.LogFS) ([]wal.Frame, *wal.Log, error) {
 	}
 	var frames []wal.Frame
 	for f := range lg.Frames() {
+		f.Payload = slices.Clone(f.Payload) // it is valid until the next frame
 		frames = append(frames, f)
 	}
 	tailErr := lg.TailError()

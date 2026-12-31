@@ -226,7 +226,9 @@ var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 // follows the ownership of Payload. A Frame returned by [Decode] owns its
 // Payload outright — the decoder allocates a fresh slice per frame and never
 // aliases the reader's buffer — so it is safe to hand to another goroutine and
-// to read concurrently. A Frame passed to [Encode] merely borrows the caller's
+// to read concurrently. So does a Frame that [Log.Frames] yields, except to the
+// two readers of an open, which read every frame into the same memory
+// (redostart.go). A Frame passed to [Encode] merely borrows the caller's
 // Payload for the duration of that call, which is what lets the transaction
 // layer re-use one pooled scratch buffer for every op; such a Frame must not be
 // retained or shared past the call that consumed it.
@@ -394,7 +396,7 @@ func FrameSize(f Frame) int {
 // Any other error is propagated from the underlying reader.
 func Decode(r io.Reader) (Frame, error) {
 	defer metrics.Time("store.wal.Decode").Stop()
-	return decodeFrame(r, familyCurrent)
+	return decodeFrame(r, familyCurrent, nil)
 }
 
 // DecodePaged reads the next frame from r and accepts only a [PagedVersion]
@@ -406,14 +408,15 @@ func Decode(r io.Reader) (Frame, error) {
 // concurrent use on distinct readers.
 func DecodePaged(r io.Reader) (Frame, error) {
 	defer metrics.Time("store.wal.DecodePaged").Stop()
-	return decodePagedFrame(r)
+	return decodePagedFrame(r, nil)
 }
 
 // decodeFrame is the body of [Decode] and [DecodePaged]: it reads one frame
-// whose version fam accepts.
-func decodeFrame(r io.Reader, fam frameFamily) (Frame, error) {
+// whose version fam accepts. A frame of the paged family goes into buf's memory
+// when buf is not nil ([decodePagedFrame]).
+func decodeFrame(r io.Reader, fam frameFamily, buf *frameBuf) (Frame, error) {
 	if fam == familyPaged {
-		return decodePagedFrame(r)
+		return decodePagedFrame(r, buf)
 	}
 	var head [HeaderSizeV2]byte
 	// The shortest header is the legacy one: fewer bytes than that is a torn

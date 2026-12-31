@@ -2396,7 +2396,7 @@ func (p *Purger) logPurgedLatched(ctx context.Context, i int) error {
 		return s.fail(corruptPtr(ps.tx, "TXHDR of a purged transaction changed"))
 	}
 	o := &p.ops[0]
-	o.Reset()
+	s.logger.ResetOps(o)
 	o.Put(uint16(off+33), []byte{0}) //nolint:gosec // G115: off < PageSize - TxHdrBytes.
 	ob, err := o.Bytes()
 	if err != nil {
@@ -2601,7 +2601,7 @@ func (p *Purger) logAdvance(ctx context.Context, i int, txid uint64, newHead Ptr
 	p.changes = p.changes[:0]
 	for k := range np {
 		o := &p.ops[k]
-		o.Reset()
+		s.logger.ResetOps(o)
 		if pages[k] == dirPage {
 			var b [8]byte
 			if newHead != 0 {

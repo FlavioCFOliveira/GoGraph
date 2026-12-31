@@ -1170,7 +1170,7 @@ func (p *SlotPurger) latchMapPages(ctx context.Context, rps []purgeRunPage) erro
 // pointer cut (applyOverwrite).
 func (p *SlotPurger) applySlot(df uint32, word, words int, mode applyMode, ops *wal.OpBuffer) error {
 	io := &p.nodes.io
-	ops.Reset()
+	p.nodes.logger.ResetOps(ops)
 	p.nodes.logger.BeginChange(df)
 	slotOff := uint16(word * 8) //nolint:gosec // G115: slot word < PageSize/8
 	dw := io.arena.Words(df)
@@ -1211,7 +1211,7 @@ func (p *SlotPurger) applySlot(df uint32, word, words int, mode applyMode, ops *
 // page when they leave it empty (DYN_RETIRE).
 func (p *SlotPurger) applyRunPage(r purgeRunPage, id uint64, ops *wal.OpBuffer) error {
 	dyn := p.nodes.dyn
-	ops.Reset()
+	p.nodes.logger.ResetOps(ops)
 	p.nodes.logger.BeginChange(r.frame)
 	for _, run := range p.runs[:p.nruns] {
 		if run.ref.Page() != r.page {
@@ -1237,7 +1237,7 @@ func (p *SlotPurger) applyRunPage(r purgeRunPage, id uint64, ops *wal.OpBuffer) 
 // them), and the space class of the other dynamic pages.
 func (p *SlotPurger) applyMapPage(m *purgeMap, rps []purgeRunPage, ops *wal.OpBuffer) error {
 	alloc := p.chains.alloc
-	ops.Reset()
+	p.nodes.logger.ResetOps(ops)
 	p.nodes.logger.BeginChange(m.frame)
 	w := p.nodes.io.arena.Words(m.frame)
 	free := func(pg uint64) error {

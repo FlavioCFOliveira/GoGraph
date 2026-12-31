@@ -283,6 +283,7 @@ type ukScratch struct {
 	log     pagecache.LogBuffer
 	main    []byte
 	credits wal.Credits
+	intern  internEdit
 }
 
 // NewUserKeyStore returns the user-key store over cfg. It opens (creating them
@@ -842,6 +843,10 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 // through w.Claims and the [*mvcc.Conflict] is returned (the engine waits it
 // out per [mvcc.CommitStatus.MayWait] and retries).
 //
+// A short key is looked up and, when it is new, inserted in one descent of
+// ID_BY_KEY ([btree.Tree.Edit], rmp #4224). A long key takes one more: every entry
+// that shares its prefix has to be compared first.
+//
 // A creation is two WRITE records: the ID_BY_KEY entry with its UPDATE undo
 // record, then the KEY_BY_ID entry with its IDXINS undo record (a long key's
 // chain first, with CHAINALLOC undo). A revival is one WRITE record (the
@@ -872,30 +877,32 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	defer func() { <-st }()
 
-	if err := s.entries(ctx, enc, sc); err != nil {
-		return 0, 0, err
-	}
 	txid := w.Tx.TxID()
 	var cur *userKeyEntry
-	for i := range sc.cands {
-		e := &sc.cands[i]
-		if e.unver && e.hdr.Stamp == txid {
-			return 0, 0, ErrIncompleteIntern
-		}
-		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
-			return 0, 0, err
-		}
-		switch {
-		case e.unver:
-			return 0, 0, corrupt("unverified ID_BY_KEY entry passed a write claim")
-		case cur != nil:
-			return 0, 0, corrupt("two ID_BY_KEY entries for one key")
-		}
-		cur = e
-	}
 	var eflags btree.EntryFlags
 	if long {
 		eflags = btree.FlagOversize
+		var err error
+		if cur, err = s.longEntry(ctx, w, enc, sc); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		ed := &sc.intern
+		*ed = internEdit{s: s, w: w, sc: sc}
+		defer ed.end()
+		created, err := s.byKey.Edit(ctx, sc.tkey, sc.val[:0], ed)
+		ed.end()
+		if err != nil {
+			return 0, 0, err
+		}
+		if created {
+			if err := s.insertKeyByID(ctx, w, ed.cur.id, enc, sc); err != nil {
+				return 0, 0, err
+			}
+			s.created.Add(1)
+			return ed.cur.id, InternCreated, nil
+		}
+		cur = &ed.cur
 	}
 	if cur != nil {
 		if !cur.hdr.Has(FlagDeleted) {
@@ -927,13 +934,12 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 		return cur.id, InternRevived, nil
 	}
 
+	// A new long key: its tree key holds the id.
 	id, err := s.ids.Allocate(ctx, w.Tx.Stream())
 	if err != nil {
 		return 0, 0, err
 	}
-	if long {
-		sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, id)
-	}
+	sc.tkey = binary.BigEndian.AppendUint64(sc.tkey, id)
 	u := undo.Update{Key: sc.tkey, TargetKind: undo.TargetUserKey, CID: w.CID, Flags: undo.FlagInserted}
 	hdr := Header{Stamp: txid, CID: w.CID, Flags: FlagInUse | FlagInserted}
 	if err := s.writeEntry(ctx, w, &u, hdr, id, eflags, true); err != nil {
@@ -944,6 +950,105 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	s.created.Add(1)
 	return id, InternCreated, nil
+}
+
+// longEntry returns the entry of the long key enc, whose tree key prefix is in sc.tkey, after the
+// claim of w has ruled on it, or nil when the key has none.
+func (s *UserKeyStore) longEntry(ctx context.Context, w *UserKeyWrite, enc []byte, sc *ukScratch) (*userKeyEntry, error) {
+	if err := s.entries(ctx, enc, sc); err != nil {
+		return nil, err
+	}
+	var cur *userKeyEntry
+	for i := range sc.cands {
+		e := &sc.cands[i]
+		if e.unver && e.hdr.Stamp == w.Tx.TxID() {
+			return nil, ErrIncompleteIntern
+		}
+		if err := w.Claims.Check(mvcc.StoreNodeExistence, e.hdr.Stamp); err != nil {
+			return nil, err
+		}
+		switch {
+		case e.unver:
+			return nil, corrupt("unverified ID_BY_KEY entry passed a write claim")
+		case cur != nil:
+			return nil, corrupt("two ID_BY_KEY entries for one key")
+		}
+		cur = e
+	}
+	return cur, nil
+}
+
+// internEdit is the [btree.EntryEditor] of [UserKeyStore.Intern] for a short key. It rules on the
+// entry the key has, or makes the entry of a new one: it allocates the id, and takes the undo
+// reservation and the WAL credits of the record, only when there is none. It lives in the scratch of
+// the call, whose goroutine holds the stripe of the key.
+type internEdit struct {
+	ukWriteLog
+	s  *UserKeyStore
+	w  *UserKeyWrite
+	sc *ukScratch
+	// cur is the entry found, or, when created is set, the one made.
+	cur     userKeyEntry
+	created bool
+	undo    undo.Update
+	taken   wal.Credits
+	value   [userKeyValueBytes]byte
+}
+
+// EditEntry implements [btree.EntryEditor].
+func (e *internEdit) EditEntry(ctx context.Context, value []byte, flags btree.EntryFlags, found bool) ([]byte, btree.EntryFlags, bool, error) {
+	e.sc.val = value[:0]
+	if !found {
+		if !e.created {
+			if err := e.create(ctx); err != nil {
+				return nil, 0, false, err
+			}
+		}
+		return e.value[:], 0, true, nil
+	}
+	if e.created { // an earlier run saw that the key had no entry
+		return nil, 0, false, corrupt("ID_BY_KEY entry changed under its key stripe")
+	}
+	if err := checkEntryForm(flags, false); err != nil {
+		return nil, 0, false, err
+	}
+	h, id, err := decodeUserKeyValue(value)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	e.cur = userKeyEntry{hdr: h, id: id}
+	return nil, 0, false, e.w.Claims.Check(mvcc.StoreNodeExistence, h.Stamp)
+}
+
+// create makes the entry of a new key. The credits come last: the allocator takes some of its own.
+func (e *internEdit) create(ctx context.Context) error {
+	tx := e.w.Tx
+	id, err := e.s.ids.Allocate(ctx, tx.Stream())
+	if err != nil {
+		return err
+	}
+	if err := tx.Reserve(ctx, undo.UpdateBytes(len(e.sc.tkey), 0)); err != nil {
+		return err
+	}
+	if err := e.s.env.wal.AcquireCredits(ctx, &e.taken, sysRecordCredits); err != nil {
+		return err
+	}
+	e.undo = undo.Update{Key: e.sc.tkey, TargetKind: undo.TargetUserKey, CID: e.w.CID, Flags: undo.FlagInserted}
+	hdr := Header{Stamp: tx.TxID(), CID: e.w.CID, Flags: FlagInUse | FlagInserted}
+	e.ukWriteLog = ukWriteLog{tx: tx, credits: &e.taken, cid: e.w.CID, hdr: hdr, update: &e.undo}
+	putUserKeyValue(e.value[:], hdr, id)
+	e.cur, e.created = userKeyEntry{hdr: hdr, id: id}, true
+	return nil
+}
+
+// end cancels an undo record that was prepared and not logged, returns the credits left, and drops
+// the references of the edit, which lives on in a pool. It keeps cur. It is idempotent.
+func (e *internEdit) end() {
+	e.AbandonFill()
+	if e.s != nil {
+		e.s.env.wal.ReleaseCredits(&e.taken)
+	}
+	*e = internEdit{cur: e.cur}
 }
 
 // Delete writes the delete stamp of the key of node id for w's transaction

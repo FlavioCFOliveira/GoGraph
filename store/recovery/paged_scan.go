@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/store/pagefile"
 	"github.com/FlavioCFOliveira/GoGraph/store/undo"
@@ -71,8 +70,10 @@ type pagedScan struct {
 	ckptHW    []uint64       // the checkpoint's per-stream high-waters
 	capPos    []uint64       // the checkpoint's per-shard capture positions
 	undoLower map[uint64]uint16
-	// deltaCommits counts the COMMIT records that carry count deltas (replayCounts).
+	// deltaCommits counts the COMMIT records that carry count deltas, and deltas keeps
+	// them (paged_deltas.go).
 	deltaCommits uint64
+	deltas       keptDeltas
 	rd           *redoer
 	stats        PagedStats
 
@@ -106,15 +107,22 @@ func newPagedScan(cfg *PagedConfig, p0 uint64) (*pagedScan, error) {
 // The budget that was enough before a crash has to be enough after it, so what recovery
 // charges must not grow with the log (rmp #4057). It charges the fixed tables, which every
 // open needs. undoLower grows, by some 32 bytes for each undo page of 16 KiB in the log
-// tail, and is not charged; the count deltas are read from the log a second time instead
-// of being kept (replayCounts).
+// tail, and is not charged. The count deltas are kept up to a fixed bound and as far as the
+// account has room for them; beyond that they are read from the log a second time
+// (paged_deltas.go).
 
-// charge reserves n bytes on the account, when one is configured.
+// charge reserves n bytes on the account, when one is configured. The count deltas kept so far make
+// room when it has none: the open can do without them.
 func (sc *pagedScan) charge(n int64) error {
 	if sc.cfg.Acct == nil || n <= 0 {
 		return nil
 	}
-	if err := sc.cfg.Acct.Reserve(n); err != nil {
+	err := sc.cfg.Acct.Reserve(n)
+	if err != nil && sc.deltas.charged > 0 {
+		sc.deltas.lose(sc.cfg.Acct)
+		err = sc.cfg.Acct.Reserve(n)
+	}
+	if err != nil {
 		return fmt.Errorf("recovery: paged recovery tables: %w", err)
 	}
 	sc.charged += n
@@ -127,6 +135,7 @@ func (sc *pagedScan) release() {
 		sc.cfg.Acct.Release(sc.charged)
 		sc.charged = 0
 	}
+	sc.deltas.drop(sc.cfg.Acct)
 }
 
 // run scans the log from P0, redoing and analysing every record, and
@@ -258,6 +267,7 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		sc.maxCommitTS = max(sc.maxCommitTS, v.CommitTS())
 		if v.DeltaCount() > 0 {
 			sc.deltaCommits++
+			sc.deltas.add(sc.cfg.Acct, main)
 		}
 		return sc.endTx(stream, txid, pos)
 	case wal.RecEnd:
@@ -557,56 +567,4 @@ func (sc *pagedScan) highWaters() []uint64 {
 		hw[s] = max(sc.ckptHW[s], sc.streams[s].maxSeq)
 	}
 	return hw
-}
-
-// replayCounts replays the COMMIT deltas into counts, in log order (§15.7 step 6). It reads
-// the log once more, from P0 to the end the scan found: nothing has been written to it since.
-func (sc *pagedScan) replayCounts(ctx context.Context, counts *count.Counts, openLog func() (*wal.Log, error)) error {
-	if sc.deltaCommits == 0 {
-		return nil
-	}
-	log, err := openLog()
-	if err != nil {
-		return fmt.Errorf("recovery: read the log again: %w", err)
-	}
-	defer func() { _ = log.Close() }() // releases nothing (wal.Log.Close)
-	var n, replayed uint64
-	for f := range log.Frames() {
-		if f.Pos < sc.p0 {
-			continue
-		}
-		if f.Pos >= sc.end {
-			break
-		}
-		n++
-		if n%ctxCheckEvery == 0 && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		rv, err := wal.DecodeRecord(f.Payload)
-		if err != nil {
-			return pagedCorrupt(f.Pos, "v5 record", err)
-		}
-		if rv.Type() != wal.RecCommit {
-			continue
-		}
-		v, err := wal.DecodeCommitMain(rv.Main())
-		if err != nil {
-			return pagedCorrupt(f.Pos, "COMMIT main data", err)
-		}
-		if v.DeltaCount() == 0 {
-			continue
-		}
-		if err := counts.Replay(ctx, v); err != nil {
-			return fmt.Errorf("recovery: replay count deltas of commit %d: %w", v.CommitTS(), err)
-		}
-		replayed++
-		sc.stats.CountReplays++
-	}
-	if replayed != sc.deltaCommits {
-		if tail := log.TailError(); tail != nil && !errors.Is(tail, wal.ErrTornFrame) && !isUncleanTail(tail) && !isContainerCorruption(tail) {
-			return fmt.Errorf("recovery: read the log again: %w", tail) // an I/O error is no damage
-		}
-		return fmt.Errorf("recovery: read the log again: %d commits with count deltas, %d before: %w", replayed, sc.deltaCommits, errors.Join(log.TailError(), ErrPagedCorrupt))
-	}
-	return nil
 }

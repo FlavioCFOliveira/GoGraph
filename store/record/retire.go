@@ -98,6 +98,7 @@ func (e *sysEnv) retireGroup(ctx context.Context, mp uint64, pages []uint64) err
 		return nil
 	}
 	var ops wal.OpBuffer
+	e.logger.ResetOps(&ops)
 	type saved struct {
 		word int
 		old  uint64

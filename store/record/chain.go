@@ -403,8 +403,8 @@ func (s *ChainStore) writeHeadLatched(ctx, nc context.Context, sc *chainScratch,
 		return cause
 	}
 	ops := &sc.ops
-	ops[0].Reset()
-	ops[1].Reset()
+	s.logger.ResetOps(&ops[0])
+	s.logger.ResetOps(&ops[1])
 	mf := pagecache.UnmappedFrame
 	if needMap {
 		var changed bool
@@ -492,14 +492,14 @@ func (s *ChainStore) writePage(ctx, nc context.Context, sc *chainScratch, w *Cha
 	atomic.StoreUint64(&mwords[word], pagefile.WithSpaceCode(mw, shift, pagefile.SpaceAllocated))
 
 	ops := &sc.ops
-	ops[0].Reset()
+	s.logger.ResetOps(&ops[0])
 	ops[0].Init(uint8(pagefile.PageTypeOverflow), w.Owner, sc.page[pagefile.PageHeaderBytes:ChainHeaderBytes+len(payload)])
 	ops[0].Hdr(lower, pagefile.PageSize, 0)
 	chainOps, err := ops[0].Bytes()
 	if err != nil {
 		return abandon(err)
 	}
-	ops[1].Reset()
+	s.logger.ResetOps(&ops[1])
 	ops[1].MapSet(a.PageInGroup, uint8(pagefile.SpaceAllocated))
 	mapOps, err := ops[1].Bytes()
 	if err != nil {

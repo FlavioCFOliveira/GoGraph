@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -78,11 +77,16 @@ import (
 //
 // # A log that nobody reads (rmp #4188)
 //
-// The writer of an in-memory graph ([logDropper]) keeps no record. An append reserves
-// [droppedRecordBytes] and returns their end, which is durable at once: positions rise with every
-// record, as the page LSNs, the recLSNs and the trigger of the checkpoint need, and nothing waits for
-// a write. [Writer.AppendRecordFPIWith] does not even call the function that builds the record.
-// There is no buffer, no write and no new segment, and a checkpoint publishes no control file.
+// The writer of an in-memory graph ([logDropper]) keeps no record. An append adds
+// [droppedRecordBytes] to the insert position with one atomic addition, and returns the sum, which is
+// durable at once: every record has a position of its own, above every position handed out before
+// it, as the page LSNs, the recLSNs and the trigger of the checkpoint need, and nothing waits for
+// a write. No lock is taken (rmp #4219): the position is all that appenders share. A structure
+// modification of a B+tree takes an equal page LSN for an unchanged page (store/btree, lockAt), so
+// two records must never get one position. [Writer.AppendRecordFPIWith] does not even call the
+// function that builds the record, and [OpBuffer.ResetFor] makes the buffers of the callers check
+// their ops without encoding them. There is no buffer, no write and no new segment, and a
+// checkpoint publishes no control file.
 //
 // No goroutine is started: the log is written by the goroutines that need it
 // written, exactly as before.
@@ -102,7 +106,8 @@ const (
 
 // droppedRecordBytes is the distance between the positions of two records that are not kept
 // ([pagedLog.drop]): about the size of a record of a load, so that checkpoints, whose trigger
-// is the growth of the log, come about as often as with a log.
+// is the growth of the log, come about as often as with a log. Those of such a log write no page; they
+// fold the count deltas (store/checkpoint).
 const droppedRecordBytes = 512
 
 // epochStripes is the number of striped completion counters per epoch. Eight
@@ -173,8 +178,9 @@ type epochStripe struct {
 type pagedLog struct {
 	w *Writer
 
-	// drop says that no record is kept ([logDropper]); set once. ring is nil then, and every
-	// position handed out is durable.
+	// drop says that no record is kept ([logDropper]); set once. ring is nil then, every
+	// position handed out is durable ([Writer.durableEnd]), and the insert position of the Writer
+	// takes the place of resPos, which stays where the log was opened.
 	drop bool
 
 	// ring is the WAL buffer; ringCap its size; directOver the largest frame
@@ -408,7 +414,7 @@ func (p *pagedLog) wakeSyncers() {
 		p.waitMu.Unlock()
 		return
 	}
-	durable := p.w.durableAt.Load()
+	durable := p.w.durableEnd()
 	all := p.w.closed.Load() || p.err() != nil
 	keep := p.syncWait[:0]
 	led := false
@@ -526,29 +532,25 @@ func (p *pagedLog) drain() int64 {
 }
 
 // dropFrame is the append of a log that keeps no record: it returns the position after a record of
-// [droppedRecordBytes]. The position is durable before anybody can learn of it.
+// [droppedRecordBytes], by one atomic addition (rmp #4219). The caller holds the exclusive latch of
+// every page that gets the position, so the positions of one page rise in the order of its changes.
+//
+// An append that a Close overtakes between the check and the addition gets its position all the
+// same, as if it had come before the Close: there is nothing that the Close would have had to write.
 func (p *pagedLog) dropFrame() (int64, error) {
 	if err := p.usable(); err != nil {
 		return 0, err
 	}
-	p.resMu.Lock()
-	defer p.resMu.Unlock()
-	if err := p.admitLocked(); err != nil {
-		return 0, err
-	}
-	p.resPos += droppedRecordBytes
-	p.w.durableAt.Store(p.resPos)
-	p.w.insertPos.Store(p.resPos)
-	return p.resPos, nil
+	return p.w.insertPos.Add(droppedRecordBytes), nil
 }
 
-// copyIn copies b into the ring at cursor off, wrapping at the end.
-func (p *pagedLog) copyIn(off int64, b []byte) {
+// copyIn copies b into the ring at cursor off, wrapping at the end, XORed with the pattern mask
+// of a payload that begins with b (mask.go; 0 changes nothing).
+func (p *pagedLog) copyIn(off int64, b []byte, mask uint16) {
 	i := off % p.ringCap
-	n := copy(p.ring[i:], b)
-	if n < len(b) {
-		copy(p.ring, b[n:])
-	}
+	n := int(min(int64(len(b)), p.ringCap-i))
+	maskCopy(p.ring[i:], b[:n], mask, 0)
+	maskCopy(p.ring, b[n:], mask, n) // what wrapped around
 }
 
 // appendFrame appends payload as one frame and returns the position after it.
@@ -604,15 +606,9 @@ func (p *pagedLog) appendFrame(ctx context.Context, c *Credits, payload []byte, 
 		// The header wraps around the end of the ring: once per turn of the ring.
 		b := make([]byte, PagedHeaderSize)
 		putPagedHeader(b, &h)
-		p.copyIn(r.ringOff, b)
+		p.copyIn(r.ringOff, b, 0)
 	}
-	p.copyIn(r.ringOff+PagedHeaderSize, payload)
-	if mask != 0 {
-		i := (r.ringOff + PagedHeaderSize) % p.ringCap
-		first := min(int64(len(payload)), p.ringCap-i)
-		maskPayload(p.ring[i:i+first], mask, 0)
-		maskPayload(p.ring[:int64(len(payload))-first], mask, int(first)) // what wrapped around
-	}
+	p.copyIn(r.ringOff+PagedHeaderSize, payload, mask)
 	r.stripe.Add(-1)
 	if p.waiters.Load() > 0 {
 		p.notify()
@@ -711,8 +707,9 @@ func (p *pagedLog) appendDirect(payload []byte, crc uint32, mask uint16, n int64
 	hdr := make([]byte, PagedHeaderSize)
 	putPagedHeader(hdr, &h)
 	if mask != 0 {
-		payload = bytes.Clone(payload) // it belongs to the caller; rare, for so large a frame
-		maskPayload(payload, mask, 0)
+		masked := make([]byte, len(payload)) // payload belongs to the caller; rare, for so large a frame
+		maskCopy(masked, payload, mask, 0)
+		payload = masked
 	}
 	if err := p.writePair(hdr, payload); err != nil {
 		return 0, false, p.poison(err)
@@ -924,7 +921,7 @@ func (p *pagedLog) syncTo(target int64) error {
 	if w.closed.Load() {
 		return ErrWriterClosed
 	}
-	if target <= w.durableAt.Load() {
+	if target <= w.durableEnd() {
 		// Another round's fsync already covered target: a coalesced follower,
 		// counted as on the parked path below.
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
@@ -1032,6 +1029,9 @@ func (p *pagedLog) beginCheckpoint() (int64, error) {
 		return 0, err
 	}
 	p0 := p.resPos
+	if p.drop {
+		p0 = p.w.insertPos.Load()
+	}
 	p.w.fpiHorizon.Store(p0)
 	return p0, nil
 }

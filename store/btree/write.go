@@ -403,62 +403,18 @@ func insertAt(pe *pageEdit, n *node, i int, ent []byte) error {
 // entry the tree's shape does not accept. The leaf change is logged through
 // lg; a split the insert needs is logged first, as its own SMO record.
 func (t *Tree) Insert(ctx context.Context, e Entry, lg Logger) error {
-	if err := t.checkEntry(e); err != nil {
-		return err
-	}
-	buf := t.env.getBuf()
-	defer t.env.putBuf(buf)
-	ent := t.encodeLeaf(buf[:0], e)
-	// The leaf held between two steps: released on every return, and when a
-	// method of ctx or a hook of lg panics.
-	var pe *pageEdit
-	defer func() {
-		if pe != nil {
-			t.abandon(pe)
-		}
-	}()
-	for {
-		leaf, err := t.lockLeaf(ctx, e.Key)
-		if err != nil {
-			return err
-		}
-		pe = leaf
-		n := pe.node()
-		idx, found, ok := t.imgSearch(pe.view, &n, e.Key, false)
-		if !ok {
-			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
-		}
-		if found {
-			return ErrKeyExists
-		}
-		fits, err := fitsInsert(pe, &n, len(ent))
-		if err != nil {
-			return corrupt(t.env.kind, pe.r.page, err.Error())
-		}
-		if !fits {
-			t.abandon(pe)
-			pe = nil
-			if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
-			return err
-		}
-		if err := insertAt(pe, &n, idx, ent); err != nil {
-			abandonFill(lg)
-			return err
-		}
-		pe = nil // commitLeaf releases it
-		return t.commitLeaf(leaf, lg)
-	}
+	return t.write(ctx, e, false, lg)
 }
 
 // Update replaces the value and flags of the entry with e's key. It fails with
 // ErrKeyNotFound, changing nothing, when the key is absent. A SLOTTED entry
 // that grows may split the leaf first (own SMO record).
 func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
+	return t.write(ctx, e, true, lg)
+}
+
+// write is [Tree.Insert], or with replace [Tree.Update].
+func (t *Tree) write(ctx context.Context, e Entry, replace bool, lg Logger) error {
 	if err := t.checkEntry(e); err != nil {
 		return err
 	}
@@ -481,53 +437,85 @@ func (t *Tree) Update(ctx context.Context, e Entry, lg Logger) error {
 		pe = leaf
 		n := pe.node()
 		idx, found, ok := t.imgSearch(pe.view, &n, e.Key, false)
-		if !ok {
+		switch {
+		case !ok:
 			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
-		}
-		if !found {
+		case found && !replace:
+			return ErrKeyExists
+		case !found && replace:
 			return ErrKeyNotFound
 		}
-		if n.layout == LayoutFixed {
-			if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
-				return err
-			}
-			if err := pe.fixedPut(idx, int(t.desc.KeyWidth), ent[t.desc.KeyWidth:]); err != nil {
-				abandonFill(lg)
-				return err
-			}
-			pe = nil // commitLeaf releases it
-			return t.commitLeaf(leaf, lg)
-		}
-		off, klen, vlen, _, ok := imgSlotted(pe.view, &n, idx)
-		if !ok {
-			return corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
-		}
-		_ = off
-		old := slottedEntrySize(klen, vlen)
-		if len(ent) != old {
-			live, err := slottedLive(pe.view, int(n.count), int(n.upper))
-			if err != nil {
-				return corrupt(t.env.kind, pe.r.page, err.Error())
-			}
-			if pad8(HeaderBytes+2*int(n.count)) > PageSize-(live-old)-len(ent) {
-				t.abandon(pe)
-				pe = nil
-				if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if err := t.fillValue(ctx, lg, ent, len(e.Key)); err != nil {
+		done, err := t.putEntry(ctx, &pe, &n, idx, found, ent, len(e.Key), lg)
+		if done || err != nil {
 			return err
 		}
-		if err := pe.slotReplace(idx, ent); err != nil {
-			abandonFill(lg)
+		if err := t.splitYielding(ctx, lg, e.Key, len(ent)); err != nil {
 			return err
 		}
-		pe = nil // commitLeaf releases it
-		return t.commitLeaf(leaf, lg)
 	}
+}
+
+// putEntry stores the encoded entry ent, whose key has keyLen bytes, in the exclusively latched
+// leaf *held with header n, and logs the change through lg: over entry idx when found is set, else as
+// a new entry before it. It reports false, and has released the leaf, when the leaf has no room: the
+// caller splits it and searches again. *held is nil once the leaf is released; an error before
+// that leaves it to the caller.
+func (t *Tree) putEntry(ctx context.Context, held **pageEdit, n *node, idx int, found bool, ent []byte, keyLen int, lg Logger) (done bool, err error) {
+	pe := *held
+	fits, err := t.fitsPut(pe, n, idx, found, len(ent))
+	if err != nil {
+		return false, err
+	}
+	if !fits {
+		*held = nil
+		t.abandon(pe)
+		return false, nil
+	}
+	if err := t.fillValue(ctx, lg, ent, keyLen); err != nil {
+		return false, err
+	}
+	switch {
+	case !found:
+		err = insertAt(pe, n, idx, ent)
+	case n.layout == LayoutFixed:
+		err = pe.fixedPut(idx, int(t.desc.KeyWidth), ent[t.desc.KeyWidth:])
+	default:
+		err = pe.slotReplace(idx, ent)
+	}
+	if err != nil {
+		abandonFill(lg)
+		return false, err
+	}
+	*held = nil // commitLeaf releases it
+	return true, t.commitLeaf(pe, lg)
+}
+
+// fitsPut reports whether the leaf pe with header n has room for an entry of size bytes, new or
+// (found) in the place of entry idx.
+func (t *Tree) fitsPut(pe *pageEdit, n *node, idx int, found bool, size int) (bool, error) {
+	if !found {
+		fits, err := fitsInsert(pe, n, size)
+		if err != nil {
+			return false, corrupt(t.env.kind, pe.r.page, err.Error())
+		}
+		return fits, nil
+	}
+	if n.layout == LayoutFixed {
+		return true, nil
+	}
+	_, klen, vlen, _, ok := imgSlotted(pe.view, n, idx)
+	if !ok {
+		return false, corrupt(t.env.kind, pe.r.page, "B+tree leaf entry invalid")
+	}
+	old := slottedEntrySize(klen, vlen)
+	if size == old {
+		return true, nil
+	}
+	live, err := slottedLive(pe.view, int(n.count), int(n.upper))
+	if err != nil {
+		return false, corrupt(t.env.kind, pe.r.page, err.Error())
+	}
+	return pad8(HeaderBytes+2*int(n.count)) <= PageSize-(live-old)-size, nil
 }
 
 // Delete removes the entry with key and reports whether it was present. The

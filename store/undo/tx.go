@@ -159,7 +159,7 @@ func (tx *Tx) begin(ctx context.Context) error {
 	rec := encodeTxHdr(tx.rec[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0)
 	first := !st.hasTxHdr
 	ops := &tx.ops[0]
-	ops.Reset()
+	s.logger.ResetOps(ops)
 	ops.Append(rec)
 	if first {
 		var b [2]byte
@@ -645,7 +645,7 @@ func (tx *Tx) ApplyPrepared() (pagecache.PageChange, error) {
 	}
 	rec := tx.rec[:p.n]
 	ops := &tx.ops[0]
-	ops.Reset()
+	s.logger.ResetOps(ops)
 	ops.Append(rec)
 	ob, err := ops.Bytes()
 	if err != nil {
@@ -767,7 +767,7 @@ func (tx *Tx) logTxHdrState(ctx context.Context, typ wal.RecordType, state TxSta
 	s := tx.s
 	off := int(tx.txHdr.Offset())
 	ops := &tx.ops[0]
-	ops.Reset()
+	s.logger.ResetOps(ops)
 	var tb [8]byte
 	binary.LittleEndian.PutUint64(tb[:], commitTS)
 	ops.Put(uint16(off+16), tb[:]) //nolint:gosec // G115: off < PageSize - 48.

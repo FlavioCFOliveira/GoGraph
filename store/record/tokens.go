@@ -1100,14 +1100,14 @@ func (s *ChainStore) writeSystemChainPage(ctx context.Context, sc *chainScratch,
 	}
 	lower := encodeChainPage(sc, owner, next, total, payload)
 	ops := &sc.ops
-	ops[0].Reset()
+	s.logger.ResetOps(&ops[0])
 	ops[0].Init(uint8(pagefile.PageTypeOverflow), owner, sc.page[pagefile.PageHeaderBytes:ChainHeaderBytes+len(payload)])
 	ops[0].Hdr(lower, pagefile.PageSize, 0)
 	chainOps, err := ops[0].Bytes()
 	if err != nil {
 		return err
 	}
-	ops[1].Reset()
+	s.logger.ResetOps(&ops[1])
 	ops[1].MapSet(a.PageInGroup, uint8(pagefile.SpaceAllocated))
 	mapOps, err := ops[1].Bytes()
 	if err != nil {

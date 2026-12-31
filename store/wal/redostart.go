@@ -17,6 +17,9 @@ import (
 // they give the position of everything in it, and the header of the frame before the redo point,
 // because the first frame that is read is linked to it.
 //
+// Both look at one frame after the other, so all frames are read into the same memory: the payload of a
+// frame is valid until the next one is taken.
+//
 // The shortcut is taken only when these headers are intact and fit. In every other case the log is
 // read from the start of the segment, and gives the answer that it has always given.
 

@@ -298,7 +298,7 @@ func (l *Log) countDiscarded(i int, off int64, frames []int64) error {
 		if _, err := io.CopyN(io.Discard, br, f-at); err != nil {
 			return nil // the frame before ended the file
 		}
-		fr, err := decodePagedFrame(br)
+		fr, err := decodePagedFrame(br, nil)
 		if err != nil {
 			// The payload is damaged; its length is known, but not worth a seek here.
 			return nil
@@ -390,7 +390,7 @@ func (l *Log) readDropped(i int, off, pos int64, frames []int64, d *Damage) erro
 		if err != nil {
 			return fmt.Errorf("wal: read segment %d: %w", l.list.segs[i].no, err)
 		}
-		fr, err := decodePagedFrame(br)
+		fr, err := decodePagedFrame(br, nil)
 		_ = rc.Close() // read only
 		df := DroppedFrame{Pos: pos + f, Readable: err == nil}
 		if err == nil {

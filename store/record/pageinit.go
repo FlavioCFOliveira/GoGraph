@@ -156,13 +156,13 @@ func (p *PageInit) step(ctx context.Context, sc *initScratch, k pagefile.FileKin
 		return true, nil
 	}
 	st := next(cur)
-	sc.init.Reset()
+	p.logger.ResetOps(&sc.init)
 	sc.init.Init(uint8(st.header.Type), st.header.Owner, nil)
 	initOps, err := sc.init.Bytes()
 	if err != nil {
 		return false, err
 	}
-	sc.meta.Reset()
+	p.logger.ResetOps(&sc.meta)
 	sc.meta.MetaSet(uint8(slot), st.slot) //nolint:gosec // G115: BoundSlot returns a slot below MetaSlots
 	metaOps, err := sc.meta.Bytes()
 	if err != nil {

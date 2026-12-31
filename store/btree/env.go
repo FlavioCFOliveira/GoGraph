@@ -423,7 +423,7 @@ func (e *env) newEdit(r fref) *pageEdit {
 		pe = new(pageEdit)
 	}
 	pe.r, pe.dirty, pe.willInit, pe.isNew = r, span{}, false, false
-	pe.ops.Reset()
+	pe.ops.ResetFor(e.wal)
 	pe.view, pe.nparts, pe.partial, pe.loaded = &pe.img, 0, false, false
 	pe.frame = nil
 	if hostLittleEndian {

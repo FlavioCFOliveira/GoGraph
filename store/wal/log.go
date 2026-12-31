@@ -263,7 +263,7 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 	if _, perr := br.Peek(1); perr != nil {
 		return e, true, nil
 	}
-	f, derr := decodeFrame(br, fam)
+	f, derr := decodeFrame(br, fam, nil)
 	switch {
 	case derr == nil:
 		if f.Version < PositionedVersion {
@@ -295,8 +295,11 @@ func probeSegment(fsys LogFS, path string, no, storeID uint64, fam frameFamily) 
 //
 // A Log is not safe for concurrent use; open one per goroutine.
 type Log struct {
-	// fromRedo asks for no frame below the redo point (redostart.go).
+	// fromRedo says that the reader is one of an open: it needs no frame below the redo point,
+	// and none after it has taken the next (redostart.go).
 	fromRedo bool
+	// buf is the memory of the frame that [Log.Frames] yields when fromRedo is set.
+	buf frameBuf
 	// skippedTo is the redo point when the frames below it were left out, else 0, and skippedPrev
 	// the position of the frame before it.
 	skippedTo, skippedPrev int64
@@ -607,6 +610,10 @@ func (l *Log) streamSegment(i int, off int64, isLast bool, or int64, expected *i
 		return false
 	}
 	l.stopSeg, l.stopOff = i, off
+	var buf *frameBuf
+	if l.fromRedo {
+		buf = &l.buf
+	}
 	for {
 		if _, perr := br.Peek(1); perr != nil {
 			if errors.Is(perr, io.EOF) {
@@ -615,7 +622,7 @@ func (l *Log) streamSegment(i int, off int64, isLast bool, or int64, expected *i
 			l.tailErr = perr
 			return false
 		}
-		f, derr := decodeFrame(br, l.fam)
+		f, derr := decodeFrame(br, l.fam, buf)
 		if derr != nil {
 			if errors.Is(derr, ErrTornFrame) && !isLast {
 				derr = fmt.Errorf("%w: segment %d", ErrTornSegment, s.no)

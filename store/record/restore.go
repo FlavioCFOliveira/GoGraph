@@ -308,7 +308,7 @@ func (s *DynStore) restoreSlot(ctx context.Context, sp *slotRestore, sc *restore
 		return &pagefile.CorruptError{File: sp.kind, Page: sp.page, Reason: "record page to restore has another page type"}
 	}
 	for i := range sc.ops {
-		sc.ops[i].Reset()
+		s.logger.ResetOps(&sc.ops[i])
 	}
 
 	// The dynamic page, after the record page; every check before any change.
@@ -645,7 +645,7 @@ func (s *ChainStore) RollbackAlloc(ctx context.Context, rec *undo.Record, lg *un
 			return chainCorrupt(mapPage, "rolled-back chain page is not ALLOCATED in the space map")
 		}
 		ops := &sc.ops[0]
-		ops.Reset()
+		s.logger.ResetOps(ops)
 		ops.MapSet(a.PageInGroup, uint8(pagefile.SpaceFree))
 		ob, err := ops.Bytes()
 		if err != nil {
@@ -700,8 +700,8 @@ func (s *ChainStore) rollbackRun(ctx context.Context, run PagePtr, lg *undo.CLRL
 	sc := s.scratch()
 	defer s.pool.Put(sc)
 	ops := &sc.ops
-	ops[0].Reset()
-	ops[1].Reset()
+	s.logger.ResetOps(&ops[0])
+	s.logger.ResetOps(&ops[1])
 	mf, changed, err := s.dyn.SetSpaceClass(ctx, page, SpaceClass(dh.bm.freeUnits()+h.units), false, &ops[1])
 	if err != nil {
 		return err

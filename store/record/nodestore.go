@@ -619,7 +619,8 @@ const creditBlockBytes = pagefile.PageSize + 64
 // for the transaction w.Tx, and returns the LSN of its WRITE record. One call
 // is one record change (§13.3 UPDATE, §14.5 WRITE):
 //
-//  1. holding no latch: copy the current version ([NodeStore.Read]), run plan,
+//  1. holding no latch: copy the current version ([NodeStore.Read]; the caller's
+//     copy with [NodeStore.WriteOver]), run plan,
 //     decide where the body goes (inline; rewritten in its run; a new run),
 //     reserve the undo record ([undo.Tx.Reserve]), the place of a new run
 //     (the stream's home page, an adopted OPEN page, or a fresh page) and the
@@ -654,6 +655,18 @@ const creditBlockBytes = pagefile.PageSize + 64
 // and WAL while nothing changed; and, when logging fails after a frame
 // changed, the fail-stop error ([NodeStore.Err]).
 func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan NodePlan) (int64, error) {
+	return s.WriteOver(ctx, w, id, nil, plan)
+}
+
+// WriteOver is [NodeStore.Write] for a caller that has read the newest version of the node: cur is what
+// [NodeStore.Read] returned for id, unchanged. The first attempt gives cur to plan and does not read the
+// node again (rmp #4225). The slot is compared with cur under the page's exclusive latch, as with
+// a copy that Write has made itself, so a version written since cur was read is never replaced unseen:
+// Write then reads the node and runs plan again. A nil cur is Write.
+//
+// cur, its body included, stays valid until WriteOver returns, and is not changed by it, except that a cur in
+// the memory of w itself is overwritten by a second read.
+func (s *NodeStore) WriteOver(ctx context.Context, w *NodeWrite, id uint64, cur *NodeRecord, plan NodePlan) (int64, error) {
 	if err := s.Err(); err != nil {
 		return 0, err
 	}
@@ -664,11 +677,16 @@ func (s *NodeStore) Write(ctx context.Context, w *NodeWrite, id uint64, plan Nod
 	if !ok {
 		return 0, fmt.Errorf("%w: node id %d above %d", ErrInvalidNode, id, uint64(MaxNodeID))
 	}
+	if cur != nil && cur.ID != id {
+		return 0, fmt.Errorf("%w: a write to node %d over a version of node %d", ErrInvalidNode, id, cur.ID)
+	}
 	defer s.endWrite(w)
-	for {
-		cur, err := s.Read(ctx, id, &w.cur)
-		if err != nil {
-			return 0, err
+	for ; ; cur = nil {
+		if cur == nil {
+			var err error
+			if cur, err = s.Read(ctx, id, &w.cur); err != nil {
+				return 0, err
+			}
 		}
 		w.next = NodeUpdate{}
 		if err := plan(cur, &w.next); err != nil {
@@ -751,6 +769,26 @@ func (s *NodeStore) prepare(ctx context.Context, w *NodeWrite, cur *NodeRecord, 
 		return s.wal.AcquireCredits(ctx, &w.credits, need)
 	}
 	return nil
+}
+
+// logSlot records in w.ops[0] the PUT ops that turn the words old, which slot held under the page's exclusive
+// latch, into w.slot: one for each stretch of words that differ, as [DynStore.storeChangedRun] does (rmp #4230).
+//
+// Redo applies them to the page as the record met it, so it finds the words left out there already. One word can
+// differ in a page without a record: a stamp, rewritten from a txid to its commit timestamp (format §7.4). It is
+// never left out by mistake, because the new stamp is the txid of the writer: old holds that only in a version the
+// writer wrote and logged itself, and no stamp of a transaction in flight is rewritten.
+func (w *NodeWrite) logSlot(slot int, old *[NodeSlotWords]uint64) {
+	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], NodeSlotBytes)
+	for i := 0; i < NodeSlotWords; i++ {
+		from := i
+		for i < NodeSlotWords && old[i] != w.slot[i] {
+			i++
+		}
+		if i > from {
+			w.ops[0].Put(uint16(NodeSlotOffset(slot)+8*from), sb[8*from:8*i]) //nolint:gosec // G115: slot offset < PageSize
+		}
+	}
 }
 
 // writeFresh runs the latched part of a write whose body goes to a fresh
@@ -882,7 +920,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 		}
 	}
 	for i := range w.ops {
-		w.ops[i].Reset()
+		s.logger.ResetOps(&w.ops[i])
 	}
 	if needMap {
 		var changed bool
@@ -923,8 +961,7 @@ func (s *NodeStore) writeLatched(ctx context.Context, w *NodeWrite, cur *NodeRec
 	encodeNodeSlot(&w.slot, h, w.next.Desc, body, ref)
 	s.logger.BeginChange(nf)
 	s.io.arena.StoreWords(nf, slotWord(slot), w.slot[:])
-	sb := wordsToBytes(w.slotBytes[:0], w.slot[:], NodeSlotBytes)
-	w.ops[0].Put(uint16(NodeSlotOffset(slot)), sb) //nolint:gosec // G115: slot offset < PageSize
+	w.logSlot(slot, &now)
 
 	nodeOps, oerr := w.ops[0].Bytes()
 	changes = append(changes, pagecache.PageChange{Frame: nf, Ops: nodeOps})

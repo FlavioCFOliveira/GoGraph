@@ -61,9 +61,11 @@ import (
 //     ([mvcc.CommitStatus.RestoreFloor]).
 //  4. Count replay: the count store is opened ([PagedConfig.OpenCounts]) only
 //     now, after redo brought the COUNTS tree and the root-directory page that
-//     locates it to their pre-crash state; every kept COMMIT delta then goes
-//     through [count.Counts.Replay] (which admits it iff its commit ts is
-//     above the counter's lastChangeTS).
+//     locates it to their pre-crash state; every COMMIT delta of the log tail
+//     then goes through [count.Counts.Replay] (which admits it iff its commit ts
+//     is above the counter's lastChangeTS). The scan of step 2 keeps the deltas
+//     up to a fixed bound; the log is read a second time when there are more
+//     (paged_deltas.go).
 //  5. Every loser — an entry of the reconstructed table — is recorded ABORTING
 //     in the active-transaction table, registered ABORTING in the
 //     commit-status table ([mvcc.CommitStatus.RegisterLoser]) and queued to
@@ -143,7 +145,7 @@ type PagedConfig struct {
 	// Rollback is the background rollback pool losers are queued to; it is
 	// started by the caller after RecoverPaged returns.
 	Rollback *undo.RollbackPool
-	// OpenCounts returns the count store the kept COMMIT deltas are replayed
+	// OpenCounts returns the count store the COMMIT deltas are replayed
 	// into. RecoverPaged calls it once, at the count-replay step, after redo:
 	// the store reaches the COUNTS tree through the root-directory page, which
 	// a torn write may have left unreadable until redo installs its full-page
@@ -170,7 +172,7 @@ type PagedConfig struct {
 	// passes every allocator it built.
 	Allocators []*pagefile.Allocator
 	// Acct, when non-nil, is charged for the recovery-time tables (stream
-	// tracking, undo-page positions) and released when
+	// tracking) and the COMMIT deltas kept for the count replay, and released when
 	// RecoverPaged returns.
 	Acct *memtrack.Account
 }
@@ -325,6 +327,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 		return nil, err
 	}
 	defer sc.release()
+	sc.deltas.limit = keptDeltaLimit(ctx)
 	out := &PagedOutcome{RedoLSN: sc.p0}
 	if err := sc.run(ctx, log); err != nil {
 		return nil, err
@@ -352,6 +355,7 @@ func RecoverPaged(ctx context.Context, cfg *PagedConfig) (*PagedOutcome, error) 
 	if err != nil {
 		return nil, err
 	}
+	sc.deltas.lend(cfg.Acct) // the tables come first
 	status, rollback, err := txTables(ctx, cfg, need)
 	if err != nil {
 		return nil, err

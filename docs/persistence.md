@@ -200,7 +200,7 @@ Measured on the 2025 Portal BASE store (2.31 GB of data pages, RAM drive, task 3
 
 ## 4. In-memory graphs
 
-`lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. It keeps no write-ahead log: nobody could read it after `Close` or a crash. When the temporary directory has no space, pages stay in the page cache; a write that finds no room there fails with `store.ErrDiskFull`, and goes on once there is space. `lpg.Config` sets `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
+`lpg.New` / `lpg.NewCtx` run the same engine in its in-memory mode: a private temporary directory, the same files, no fsync, deleted by `Graph.Close`. It keeps no write-ahead log: nobody could read it after `Close` or a crash. Its checkpoints write no page; a page goes to the temporary directory only when the page cache needs its frame. When the temporary directory has no space, pages stay in the page cache; a write that finds no room there fails with `store.ErrDiskFull`, and goes on once there is space. `lpg.Config` sets `Weightless`, `PageCacheBytes`, `MemoryBudgetBytes`, `PageSize` and `EvictionReserve`. A crash loses such a graph.
 
 With `PageCacheBytes` 0 the page cache of each graph is a quarter of the host's memory or of the container's limit, at least 64 MiB and at most 4 GiB. It is 64 MiB with a `MemoryBudgetBytes`, in a race build, where the host's memory cannot be read, and where the system refuses a larger mapping. The system gives the memory as the graph uses it. A graph that is larger than its cache writes pages to its temporary directory and reads them back.
 

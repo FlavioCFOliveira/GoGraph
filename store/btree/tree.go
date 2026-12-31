@@ -308,6 +308,7 @@ func (t *Tree) descend(ctx context.Context, key []byte, toLevel int, mode readMo
 
 // descendPath is the walk of [Tree.descend].
 func (t *Tree) descendPath(ctx context.Context, key []byte, toLevel int, mode readMode, p *path, failed *waitFrame) error {
+	countDescent(t.id)
 	e := t.env
 	p.depth = 0
 	if err := t.openRoot(ctx, mode, p, failed); err != nil {
@@ -588,7 +589,7 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 	var p path
 	var failed waitFrame
 	for attempt := 0; ; attempt++ {
-		out, flags, found, err := t.getOnce(ctx, key, dst, modeFor(attempt), &p, &failed)
+		out, flags, _, found, err := t.getOnce(ctx, key, dst, modeFor(attempt), &p, &failed)
 		t.env.releasePath(&p)
 		if !errors.Is(err, errRestart) {
 			return out, flags, found, err
@@ -599,30 +600,33 @@ func (t *Tree) Get(ctx context.Context, key, dst []byte) ([]byte, EntryFlags, bo
 	}
 }
 
-func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *waitFrame) ([]byte, EntryFlags, bool, error) {
+// getOnce is one attempt of [Tree.Get]. It also returns the index of the entry in its leaf, or that
+// at which the key would be inserted; the leaf is the last step of p, which has no step for an
+// empty tree. The caller releases p.
+func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *path, failed *waitFrame) (_ []byte, _ EntryFlags, idx int, found bool, _ error) {
 	e := t.env
 	err := t.descend(ctx, key, 0, mode, p, failed)
 	if errors.Is(err, errEmpty) {
 		if !e.valid(&p.holder) {
 			*failed = p.holder.waitFrame()
-			return dst, 0, false, errRestart
+			return dst, 0, 0, false, errRestart
 		}
-		return dst, 0, false, nil
+		return dst, 0, 0, false, nil
 	}
 	if err != nil {
-		return dst, 0, false, err
+		return dst, 0, 0, false, err
 	}
 	leaf := p.last()
 	idx, found, ok := t.leafSearch(&leaf.r, &leaf.n, key)
 	if !ok {
-		return dst, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
+		return dst, 0, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
 	}
 	if !found {
 		if !e.valid(&leaf.r) {
 			*failed = leaf.r.waitFrame()
-			return dst, 0, false, errRestart
+			return dst, 0, 0, false, errRestart
 		}
-		return dst, 0, false, nil
+		return dst, 0, idx, false, nil
 	}
 	var off, n int
 	var flags EntryFlags
@@ -632,14 +636,14 @@ func (t *Tree) getOnce(ctx context.Context, key, dst []byte, mode readMode, p *p
 	} else {
 		eo, klen, vlen, f, ok := slottedAt(&leaf.r, &leaf.n, idx)
 		if !ok {
-			return dst, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
+			return dst, 0, 0, false, e.failOrRestart(&leaf.r, failed, "B+tree leaf entry invalid")
 		}
 		off, n, flags = eo+entryHeaderBytes+pad8(klen), vlen, f
 	}
 	out := copyOut(&leaf.r, off, n, dst)
 	if !e.valid(&leaf.r) {
 		*failed = leaf.r.waitFrame()
-		return dst, 0, false, errRestart
+		return dst, 0, 0, false, errRestart
 	}
-	return out, flags, true, nil
+	return out, flags, idx, true, nil
 }

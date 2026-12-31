@@ -392,7 +392,8 @@ type Writer struct {
 	appendedPos int64
 	// insertPos mirrors appendedPos for lock-free readers ([Writer.InsertPos]):
 	// stored under mu after every change of appendedPos (under the reservation
-	// lock on a paged writer).
+	// lock on a paged writer). A paged writer that keeps no record adds to it
+	// without a lock ([pagedLog.dropFrame]).
 	insertPos atomic.Int64
 	// durableAt mirrors durablePos for lock-free readers ([Writer.DurablePos],
 	// the fast path of [Writer.EnsureDurable]): stored under mu after every
@@ -1852,7 +1853,7 @@ func (w *Writer) Stats() Stats {
 // paged writer: one atomic load, [Writer.DurablePos]).
 func (w *Writer) DurableOffset() int64 {
 	if w.pl != nil {
-		return w.durableAt.Load()
+		return w.durableEnd()
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -1910,7 +1911,7 @@ func (w *Writer) MarkCheckpoint(redoPos, floor int64) error {
 	}
 	var durable int64
 	if w.pl != nil {
-		durable = w.durableAt.Load()
+		durable = w.durableEnd()
 	} else {
 		w.mu.Lock()
 		durable = w.durablePos

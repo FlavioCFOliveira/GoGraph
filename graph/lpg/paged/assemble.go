@@ -559,7 +559,7 @@ func (c *Components) assembleTx(o *Options, streams int) error {
 	}
 	if c.Undo, err = undo.New(&undo.Config{
 		Arena: c.Arena, Frames: c.Frames, Pager: c.Pager, Logger: c.Logger, WAL: c.WAL,
-		Alloc: c.Allocs[pagefile.FileKindUndo], Acct: uacct, Streams: c.Status.Streams(), ATT: c.ATT,
+		Alloc: c.Allocs[pagefile.FileKindUndo], Acct: uacct, Streams: c.Status.Streams(), ATT: c.activeTxs(),
 		MaxTxUndoBytes: o.MaxTxUndoBytes, UndoSpaceLimit: o.UndoSpaceLimit,
 	}); err != nil {
 		return fmt.Errorf("paged: undo store: %w", err)
@@ -618,7 +618,7 @@ func (c *Components) recover(ctx context.Context, o *Options) error {
 	}
 	out, err := recovery.RecoverPaged(ctx, &recovery.PagedConfig{
 		WALPath: c.WALPath, LogFS: c.walLog, Pager: c.Pager, Frames: c.Frames, Arena: c.Arena,
-		Clock: c.Clock, ATT: c.ATT,
+		Clock: c.Clock, ATT: c.activeTxs(),
 		TxTables: func(_ context.Context, streams int) (*mvcc.CommitStatus, *undo.RollbackPool, error) {
 			if err := c.assembleTx(o, streams); err != nil {
 				return nil, nil, err

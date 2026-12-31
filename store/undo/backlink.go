@@ -56,7 +56,7 @@ type BackLinkCut struct {
 // calling BeginChange on the frame, and sets c.Change. It cannot fail: every
 // check ran in CutBackLink.
 func (c *BackLinkCut) Apply(s *Store) {
-	c.ops.Reset()
+	s.logger.ResetOps(&c.ops)
 	var zero [8]byte
 	c.ops.Put(uint16(c.off+backLinkOff), zero[:]) //nolint:gosec // G115: off < PageSize - UpdateFixedBytes (checked by CutBackLink)
 	ops, _ := c.ops.Bytes()                       // the PUT is inside the page body by CutBackLink's checks
