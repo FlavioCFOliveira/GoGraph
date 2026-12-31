@@ -18,8 +18,8 @@ func init() {
 // where KeyOf descends the tree for each id (rmp #4234).
 //
 // The entry of a node that the caller's snapshot sees was in the tree before the snapshot and
-// stays as long as the snapshot is registered, so the cursor meets it. An id the cursor does not
-// find, or one below the last, is looked up in the tree before it counts as having no key.
+// stays as long as the snapshot is registered, so the cursor meets it. A node that the cursor passes
+// without an entry has no stored key. An id below the last one asked for is looked up in the tree.
 //
 // A userKeyScan is owned by one goroutine. The caller must call [userKeyScan.Close].
 type userKeyScan[N comparable] struct {
@@ -28,6 +28,8 @@ type userKeyScan[N comparable] struct {
 	cur  *btree.Cursor   // nil before the first id
 	id   uint64          // of the entry the cursor is on, while more is set
 	more bool
+	last uint64    // the greatest id asked for
+	sc   ukScratch // holds the entry of an id below last
 	// descents counts the descents of the tree that the scan asked for.
 	descents int
 }
@@ -38,47 +40,29 @@ func (u *UserKeys[N]) scan(ctx context.Context) *userKeyScan[N] {
 	return &userKeyScan[N]{u: u, ctx: ctx}
 }
 
-// Has reports whether node id has a key, without decoding it.
+// Has reports whether node id has a key, without decoding or deriving it.
 func (k *userKeyScan[N]) Has(id uint64) (bool, error) {
-	e, found, err := k.entry(id)
-	if err != nil || found {
-		return found && e.form != keyByIDCursor, err
+	e, err := k.entry(id)
+	if err != nil {
+		return false, err
 	}
-	s := k.u.s
-	sc := s.scratch()
-	defer s.bufs.Put(sc)
-	k.descents++
-	e, err = s.readKeyByID(k.ctx, id, sc)
-	return err == nil && (e.form == keyByIDInline || e.form == keyByIDChain), err
+	switch e.form {
+	case keyByIDAbsent:
+		return k.u.stringKeys(), nil
+	case keyByIDCursor:
+		return false, nil
+	}
+	return true, nil
 }
 
 // KeyOf is [UserKeys.KeyOf].
 func (k *userKeyScan[N]) KeyOf(id uint64) (N, bool, error) {
-	var zero N
-	e, found, err := k.entry(id)
+	e, err := k.entry(id)
 	if err != nil {
+		var zero N
 		return zero, false, err
 	}
-	if !found {
-		k.descents++
-		return k.u.KeyOf(k.ctx, id)
-	}
-	if e.form == keyByIDInline {
-		key, err := k.u.decode(e.inline)
-		return key, err == nil, err
-	}
-	b, ok := k.u.bufs.Get().(*userKeyBuf)
-	if !ok {
-		b = new(userKeyBuf)
-	}
-	defer k.u.put(b)
-	enc, found, err := k.u.s.entryKey(k.ctx, &e, id, b.b[:0])
-	b.b = enc[:0]
-	if err != nil || !found {
-		return zero, false, err
-	}
-	key, err := k.u.decode(enc)
-	return key, err == nil, err
+	return k.u.keyFrom(k.ctx, &e, id)
 }
 
 // Close ends the scan and returns the number of descents of the tree that it asked for. A scan
@@ -92,27 +76,31 @@ func (k *userKeyScan[N]) Close() (descents int) {
 	return descents
 }
 
-// entry moves the cursor to the entry of id and returns it, or found false when the cursor
-// passes the place of id without it. An inline key is valid until the next call.
-func (k *userKeyScan[N]) entry(id uint64) (e keyByIDEntry, found bool, err error) {
+// entry returns the entry of id, of the form keyByIDAbsent when it has none. An inline key is valid
+// until the next call.
+func (k *userKeyScan[N]) entry(id uint64) (keyByIDEntry, error) {
 	if k.cur == nil {
 		lo := keyByIDKey(id)
 		k.descents++
-		k.cur = k.u.s.byID.Seek(k.ctx, lo[:], nil)
+		k.cur, k.last = k.u.s.byID.Seek(k.ctx, lo[:], nil), id
 		if err := k.next(); err != nil {
-			return e, false, err
+			return keyByIDEntry{}, err
 		}
 	}
+	if id < k.last {
+		k.descents++
+		return k.u.s.readKeyByID(k.ctx, id, &k.sc)
+	}
+	k.last = id
 	for k.more && k.id < id {
 		if err := k.next(); err != nil {
-			return e, false, err
+			return keyByIDEntry{}, err
 		}
 	}
 	if !k.more || k.id != id {
-		return e, false, nil
+		return keyByIDEntry{}, nil
 	}
-	e, err = decodeKeyByIDValue(k.cur.Value(), k.cur.Flags())
-	return e, err == nil, err
+	return decodeKeyByIDValue(k.cur.Value(), k.cur.Flags())
 }
 
 // next moves the cursor to the next entry.

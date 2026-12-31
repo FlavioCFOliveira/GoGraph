@@ -33,7 +33,7 @@ var keyScan = readseam.Func[func(context.Context, *record.UserKeys[string]) read
 const CheckEvery = 4096
 
 var (
-	// ErrUnkeyedNode reports a node without a user key at the export's
+	// ErrUnkeyedNode reports a node without a key, stored or derived, at the export's
 	// snapshot: none of the interchange formats can name it, so the export
 	// fails closed instead of dropping it and its relationships.
 	ErrUnkeyedNode = errors.New("graph/io: node has no user key and cannot be exported")

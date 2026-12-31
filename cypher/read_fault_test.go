@@ -76,12 +76,10 @@ func (f *readFaultFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // readOfTheStore reports whether the read that calls it is made for the store and not for a
-// statement: by the purger, by the pool that ends the rollback of an earlier statement, or for a
-// block of synthetic keys, which a statement goes on without.
+// statement: by the purger, or by the pool that ends the rollback of an earlier statement.
 func readOfTheStore() bool {
 	return slices.ContainsFunc(readers(), func(f string) bool {
-		return strings.HasSuffix(f, "/undo.(*Purger).run") || strings.HasSuffix(f, "/undo.(*RollbackPool).work") ||
-			strings.HasSuffix(f, ").NextSynthKeyValue")
+		return strings.HasSuffix(f, "/undo.(*Purger).run") || strings.HasSuffix(f, "/undo.(*RollbackPool).work")
 	})
 }
 

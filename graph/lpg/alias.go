@@ -136,6 +136,9 @@ type (
 	BackendRel = paged.BackendRel
 	// BackendProp is [paged.BackendProp].
 	BackendProp = paged.BackendProp
+	// Property is one property of a node to create ([WriteView.AddNodeWith]): its key
+	// name and value ([paged.Property]). It is a plain value.
+	Property = paged.Property
 	// BackendReader is [paged.BackendReader].
 	BackendReader[N comparable] = paged.BackendReader[N]
 	// BackendWriter is [paged.BackendWriter].

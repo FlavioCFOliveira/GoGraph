@@ -19,6 +19,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/index/count"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/faultfs"
 	"github.com/FlavioCFOliveira/GoGraph/store/btree"
@@ -459,6 +460,30 @@ func crossRefRows() []corruptRow {
 					}
 				}
 				t.Fatalf("no ID_BY_KEY entry of node %d", victim)
+				return "", 0, nil
+			}},
+		{name: "stored-key-is-derived-key", level: LevelCrossRef, kind: KindUserKey,
+			apply: func(t *testing.T, _ *testfw.Env, c *checker, f *fixture, b *backend) (string, uint64, *Input) {
+				epoch := c.s3.nodes[f.uniq[0]].rec.slot.Header.Epoch
+				text := synthkey.Derived{Store: c.hdr.StoreID, ID: f.uniq[0], Epoch: epoch}.String()
+				byID := uint64(NoPage)
+				for i := range c.tree(btree.TreeKeyByID) {
+					e := &c.s2.trees[btree.TreeKeyByID][i]
+					if binary.BigEndian.Uint64(e.key) == f.short {
+						vo := valOff(btree.TreeKeyByID, e) + 4
+						editPage(t, c, b, pagefile.FileKindIndex, e.page, true, func(p *page) { copy(p[vo:], text) })
+						byID = e.page
+					}
+				}
+				for i := range c.tree(btree.TreeIDByKey) {
+					e := &c.s2.trees[btree.TreeIDByKey][i]
+					if binary.LittleEndian.Uint64(e.val[record.RecordHeaderBytes:]) == f.short {
+						ko := keyOff(btree.TreeIDByKey, e) + 1 + 4 // the marker and the length
+						editPage(t, c, b, pagefile.FileKindIndex, e.page, true, func(p *page) { copy(p[ko:], text) })
+						return indexFile, byID, nil
+					}
+				}
+				t.Fatalf("no ID_BY_KEY entry of node %d", f.short)
 				return "", 0, nil
 			}},
 		orphanRunRow(),

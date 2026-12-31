@@ -1,42 +1,27 @@
 package cypher_test
 
-// node_key_mint_3015_test.go — rmp #3015 (catalogue GG07): a CREATE or MERGE
-// must never be handed a node key the graph already holds.
+// node_key_mint_3015_test.go — rmp #3015 (catalogue GG07): a CREATE or MERGE must never take over a node
+// that the graph already holds.
 //
-// Synthetic node keys come from a process-wide counter seeded ONCE per process,
-// from the first graph a write operator runs against. A graph whose synthetic
-// keys were minted elsewhere — a store persisted by an earlier process and
-// opened after the seed ran, the second of two stores in one process — holds
-// keys at and above the counter's next values. Before the fix, interning such a
-// key returned the existing node, so the CREATE overwrote a committed node and
-// two acknowledged CREATEs named one node.
-//
-// The test reproduces that shape in one process: it reads the counter's next
-// value through a throwaway CREATE, writes the next window of "__cx_<hex>" and
-// "__cx_merge_<hex>" keys through the lpg / txn API (exactly what a store
-// written by another process recovers to), and then CREATEs and MERGEs.
-//
-// Not parallel: it reads and then occupies the counter's next values, and a
-// parallel test minting keys in between would move the counter past the window
-// and make the arm vacuous. Top-level parallel tests do not run while a
-// sequential test does.
+// Earlier versions gave each node that Cypher created a stored key, "__cx_<hex>" or "__cx_merge_<hex>", with a value from a
+// counter. A graph whose keys another process had minted held the next values of the counter, and a CREATE
+// that interned such a key overwrote a committed node. Nodes are created without a stored key now (rmp #4246), but stores with
+// such keys exist: the test writes a window of them through the lpg and txn API, then CREATEs and MERGEs beside them.
 
 import (
 	"context"
 	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/expr"
-	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/internal/lpgtest"
 	"github.com/FlavioCFOliveira/GoGraph/store"
 	"github.com/FlavioCFOliveira/GoGraph/store/txn"
 )
 
-// mintWindow is how many counter values the test occupies ahead of the counter.
+// mintWindow is how many values of the counter the stored keys of the test have, from 1 on.
 const mintWindow = 64
 
 func newMintGraph(tb testing.TB) *lpg.Graph[string, float64] {
@@ -75,29 +60,11 @@ func mintOne(t *testing.T, eng *cypher.Engine, q string) int64 {
 	return got[0]
 }
 
-// nextCounterValue returns the value the process-wide counter will hand out
-// next, read from the key a throwaway CREATE was given.
-func nextCounterValue(t *testing.T) uint64 {
-	t.Helper()
-	g := newMintGraph(t)
-	defer func() { _ = g.Close() }()
-	id := mintOne(t, cypher.NewEngine(g), `CREATE (n) RETURN id(n)`)
-	key, ok := lpgtest.Project(t, g).Resolve(graph.NodeID(id))
-	if !ok {
-		t.Fatalf("node %d has no key", id)
-	}
-	v, err := strconv.ParseUint(strings.TrimPrefix(key, "__cx_"), 16, 64)
-	if err != nil {
-		t.Fatalf("key %q is not __cx_<hex>: %v", key, err)
-	}
-	return v + 1
-}
-
-// foreignKeys are the keys another process would have minted from next onwards.
-func foreignKeys(next uint64) []string {
+// foreignKeys are the keys that an earlier version minted first.
+func foreignKeys() []string {
 	keys := make([]string, 0, 2*mintWindow)
-	for k := uint64(0); k < mintWindow; k++ {
-		h := strconv.FormatUint(next+k, 16)
+	for k := uint64(1); k <= mintWindow; k++ {
+		h := strconv.FormatUint(k, 16)
 		keys = append(keys, "__cx_"+h, "__cx_merge_"+h)
 	}
 	return keys
@@ -142,14 +109,15 @@ func assertDistinctNodes(t *testing.T, eng *cypher.Engine) {
 }
 
 // TestNodeKeyMintSkipsHeldKeys_3015 is the regression test for rmp #3015.
-func TestNodeKeyMintSkipsHeldKeys_3015(t *testing.T) { //nolint:paralleltest // occupies the process-wide counter's next values
-	t.Run("memory", func(t *testing.T) { //nolint:paralleltest // see the parent
-		next := nextCounterValue(t)
+func TestNodeKeyMintSkipsHeldKeys_3015(t *testing.T) {
+	t.Parallel()
+	t.Run("memory", func(t *testing.T) {
+		t.Parallel()
 		g := newMintGraph(t)
 		defer func() { _ = g.Close() }()
 		if err := g.ApplyVersioned(func(tx lpg.WriteTx) error {
 			w := g.Writer(tx)
-			for _, k := range foreignKeys(next) {
+			for _, k := range foreignKeys() {
 				if err := w.AddNode(k); err != nil {
 					return err
 				}
@@ -167,8 +135,8 @@ func TestNodeKeyMintSkipsHeldKeys_3015(t *testing.T) { //nolint:paralleltest // 
 		assertDistinctNodes(t, cypher.NewEngine(g))
 	})
 
-	t.Run("store", func(t *testing.T) { //nolint:paralleltest // see the parent
-		next := nextCounterValue(t)
+	t.Run("store", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		opts := store.Options[string, float64]{Codec: txn.NewStringCodec(), WeightCodec: txn.NewFloat64WeightCodec()}
 		o, err := store.Open[string, float64](dir, opts)
@@ -176,7 +144,7 @@ func TestNodeKeyMintSkipsHeldKeys_3015(t *testing.T) { //nolint:paralleltest // 
 			t.Fatalf("open: %v", err)
 		}
 		tx := o.Store().Begin()
-		for _, k := range foreignKeys(next) {
+		for _, k := range foreignKeys() {
 			if err := tx.AddNode(k); err != nil {
 				t.Fatalf("AddNode %s: %v", k, err)
 			}

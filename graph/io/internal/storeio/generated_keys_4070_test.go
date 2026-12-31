@@ -20,6 +20,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -312,7 +313,7 @@ func TestJoinedExports_4070(t *testing.T) {
 	doc := func(key string) string {
 		return `<graphml><graph><node id="` + key + `"/><node id="` + key + `"/></graph></graphml>`
 	}
-	for _, key := range []string{"__cx_1", "__cx_merge_1f", "user"} {
+	for _, key := range []string{"__cx_1", "__cx_merge_1f", synthkey.Derived{Store: 1, ID: 2, Epoch: 3}.String(), "user"} {
 		var want error
 		if key != "user" {
 			want = storeio.ErrGeneratedKey

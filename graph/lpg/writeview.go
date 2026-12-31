@@ -44,6 +44,37 @@ func (wv WriteView[N, W]) AddNode(n N) error {
 
 }
 
+// AddNodeWith creates the node keyed n with labels and props when no node has that key, inside this
+// view's transaction, or as one implicit storage transaction over the zero [WriteTx]. It reports
+// whether it created the node. When a node has the key it does what [WriteView.AddNode] does: it
+// changes nothing, neither the labels nor the properties of that node, and reports false with a nil error.
+//
+// The node is written once. [WriteView.AddNode] followed by [WriteView.SetNodeLabel] and
+// [WriteView.SetNodeProperty] gives the same node, but writes it again in each call. A repeated label
+// counts once, and a repeated property key keeps its last value.
+//
+// These errors are returned before anything is written, and leave the transaction usable: an error
+// wrapping [ErrTokenTooLong] for a long label or property key, one wrapping [ErrTooManyLabels] for more
+// than [MaxNodeLabels] labels, the refusal of a value that cannot be stored, and that of the
+// [SchemaValidator] of the graph. A value that another node holds under a UNIQUE constraint is an
+// *index.ConstraintError. It is found when part of the node is written, so inside a transaction it dooms
+// the transaction, as does a failure of the storage: every later write is refused and the end rolls it back.
+// NOT NULL and property-type constraints are checked by the commit.
+//
+// labels and props are read during the call only. AddNodeWith follows the concurrency contract of
+// WriteView: calls on one transaction are made by one goroutine, and with the zero [WriteTx] it is safe
+// for concurrent use.
+func (wv WriteView[N, W]) AddNodeWith(n N, labels []string, props []Property) (bool, error) {
+
+	var created bool
+	err := wv.g.bwTx(wv.b, func(ctx context.Context, w BackendWriter[N, W]) (err error) {
+		created, err = bwAddNodeWith(ctx, w, n, labels, props)
+		return err
+	})
+	return created && err == nil, err
+
+}
+
 // RemoveNode is [Graph.RemoveNode] inside this view's transaction, or as one
 // implicit storage transaction over the zero [WriteTx]. It reports true with a
 // nil error when the write succeeded, which includes the no-op on an absent

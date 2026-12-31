@@ -89,7 +89,7 @@ type Merge struct {
 
 	labels          []string
 	props           []propLiteral
-	propScratch     []PropEntry // the buffer of addNodeWith
+	propScratch     []PropEntry // the buffer of createNode
 	batch           writeBatch  // of the ON CREATE and ON MATCH items
 	onCreateActions []mergeAction
 	onMatchActions  []mergeAction
@@ -590,8 +590,7 @@ func (op *Merge) runOnMatchPath(rows []Row) error {
 func (op *Merge) runOnCreatePathWithProps(childRow Row, props []propLiteral) error {
 	// Reserved inside SetNodeProperty (rmp #2358); the labels are attached before
 	// any property is written, below, so the reservation sees the full label set.
-	nodeKey := op.freshNodeKey()
-	nodeID, err := addNodeWith(op.mutator, nodeKey, op.labels, props, &op.propScratch)
+	nodeID, err := createNode(op.mutator, mergeKeyInfix, op.labels, props, &op.propScratch)
 	if err != nil {
 		// A refusal of the pattern's own key by a holder this snapshot cannot
 		// see is the concurrent-MERGE creation race, not a violation (rmp #2987).
@@ -678,15 +677,6 @@ func (op *Merge) Close() error {
 	op.matched = nil
 	op.mem.end()
 	return op.child.Close()
-}
-
-// freshNodeKey returns a "__cx_merge_<hex>" key that op.mutator's graph does
-// not hold (see [mintNodeKey]). The key is never visible to Cypher callers;
-// only the NodeID is emitted into the row. The form (synthKeyPrefix +
-// mergeKeyInfix + hex) is parsed by [parseSynthKeySuffix] so [Merge.Init] /
-// [CreateNode.Init] seed the shared counter past it on recovery.
-func (op *Merge) freshNodeKey() string {
-	return mintNodeKey(op.mutator, mergeKeyInfix)
 }
 
 // actionTarget returns the entity the variable name of an action holds in row, and the row

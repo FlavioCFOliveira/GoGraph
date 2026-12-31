@@ -7,7 +7,7 @@ import (
 
 // KeySequence is a graph's monotonic counter for minting synthetic node keys —
 // keys a layer above the graph generates for nodes its caller did not name, such
-// as the Cypher engine's anonymous CREATE. One sequence belongs to one [Graph]
+// as the CREATE of a cypher/exec mutator that needs keys; the Cypher engine itself needs none. One sequence belongs to one [Graph]
 // (lpg.Graph.KeySequence), so every engine writing that graph draws distinct values
 // from it, and two graphs in one process mint independently: the keys a graph
 // receives are a function of what was done to that graph, never of what other

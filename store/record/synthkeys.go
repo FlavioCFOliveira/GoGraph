@@ -6,8 +6,10 @@ package record
 //
 // # Responsibility and boundaries
 //
-// The Cypher engine gives every node a CREATE or MERGE makes a hidden key
-// "__cx_<infix><hex>" whose value it draws from a per-graph sequence
+// The Cypher engine uses it no more: the nodes it creates have no stored key
+// (derivedkeys.go, rmp #4246). It is kept for the stores that have a value in the
+// slot and for other callers of the sequence. The engine gave every node a CREATE
+// or MERGE made a hidden key "__cx_<infix><hex>" whose value it drew from a per-graph sequence
 // (graph/value.KeySequence). A sequence that restarts from the live keys after a
 // reopen hands a deleted node's key out again. This counter makes the
 // sequence's bound durable: no value above [SynthKeyCounter.HighWater] has been

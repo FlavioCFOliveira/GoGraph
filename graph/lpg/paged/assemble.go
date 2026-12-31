@@ -118,8 +118,8 @@ type Components struct {
 	Schema    *record.SchemaStore
 	UserKeys  *record.UserKeyStore
 	Stats     *record.StatsStore
-	// SynthKeys is the durable high-water of the synthetic node keys the
-	// Cypher engine mints (D585).
+	// SynthKeys is the durable high-water of the synthetic node keys that
+	// earlier versions of the Cypher engine minted (D585).
 	SynthKeys *record.SynthKeyCounter
 
 	Indexes     *index.Indexes
@@ -798,7 +798,7 @@ func (c *Components) assembleIndexes(ctx context.Context) error {
 		return fmt.Errorf("paged: dense purger: %w", err)
 	}
 	if c.UserKeys, err = record.NewUserKeyStore(ctx, &record.UserKeyStoreConfig{
-		Dir: c.Directory, Chains: c.Chains, Visibility: c.Vis, IDs: c.NodeIDs,
+		Dir: c.Directory, Chains: c.Chains, Visibility: c.Vis, IDs: c.NodeIDs, Nodes: c.Nodes,
 		PropsAlloc: c.Allocs[pagefile.FileKindProps], Pager: c.Pager, Frames: c.Frames,
 		Arena: c.Arena, Logger: c.Logger, WAL: c.WAL, Next: densePurger,
 	}); err != nil {

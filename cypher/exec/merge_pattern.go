@@ -1302,8 +1302,8 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 			// occurrence; only its own labels and properties are added below.
 			key = keys[n.aliasOf-1]
 		} else {
-			key = op.freshNodeKey()
-			if _, err := op.mutator.AddNode(key); err != nil {
+			var err error
+			if key, err = op.freshNode(); err != nil {
 				return nil, fmt.Errorf("AddNode %q: %w", n.varName, err)
 			}
 		}
@@ -1365,6 +1365,26 @@ func (op *MergePattern) createChain(childRow Row) (binding, error) {
 	return b, nil
 }
 
+// freshNode creates a node without labels and properties and returns the key that names it in
+// the writes after it: a minted one for a mutator whose nodes need a user key.
+func (op *MergePattern) freshNode() (string, error) {
+	kc, ok := op.mutator.(KeylessNodeCreator)
+	if !ok {
+		key := mintNodeKey(op.mutator, mergeKeyInfix)
+		_, err := op.mutator.AddNode(key)
+		return key, err
+	}
+	id, err := kc.CreateNode(nil, nil)
+	if err != nil {
+		return "", err
+	}
+	key, ok := op.mutator.ResolveNodeLabel(id)
+	if !ok {
+		return "", fmt.Errorf("freshly created node %d has no key", id)
+	}
+	return key, nil
+}
+
 // setNodeProps writes the properties of the fresh nodes of b, whose nodes all exist: of
 // every position after those its map reads, wherever they stand (rmp #3865).
 func (op *MergePattern) setNodeProps(childRow Row, b binding, keys []string) error {
@@ -1409,15 +1429,6 @@ func (op *MergePattern) setNodeProps(childRow Row, b binding, keys []string) err
 		}
 	}
 	return nil
-}
-
-// freshNodeKey mints a synthetic node key from the same process-wide counter
-// [CreateNode]/[Merge] use, with the same "merge_" infix so the
-// [parseSynthKeySuffix] recovery re-seed scan recognises it without any
-// changes there, and that op.mutator's graph does not hold (see
-// [mintNodeKey]).
-func (op *MergePattern) freshNodeKey() string {
-	return mintNodeKey(op.mutator, mergeKeyInfix)
 }
 
 // emitRow extends childRow with every chain position's binding (fresh

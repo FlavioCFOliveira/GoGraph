@@ -17,21 +17,17 @@ package cypher
 // # Node keys
 //
 // The operators address nodes by string key. On the paged engine the adapter's
-// key space has three parts, none of which is a stored user key unless the
-// caller supplied one:
+// key space has two parts:
 //
 //   - a canonical id key ([pagedIDKey]) for every node: [pagedMutatorAdapter.ResolveNodeLabel]
 //     returns it, so every key a row's node id turns into names the node
-//     exactly, with no lookup;
-//   - the synthetic keys CREATE and MERGE mint (internal/synthkey prefix):
-//     AddNode of one creates the node keyed by it through the transaction's
-//     user-key store ([paged.Tx.MergeNode], InternCreated), exactly as the
-//     in-memory engine keys every Cypher-created node; a rolled-back
-//     transaction's key insert is undone with it. The key is also remembered
-//     in a bounded ring ([pagedMintRing]) so the operator call that minted it
-//     resolves it without a user-key lookup;
+//     exactly, with no lookup. It is never stored;
 //   - any other string is a user key, resolved and created through the
 //     transaction's user-key map ([paged.Tx.NodeID], [paged.Tx.MergeNode]).
+//
+// CREATE and MERGE create nodes without a user key ([exec.KeylessNodeCreator]). Outside
+// Cypher such a node has the key that the store derives from its record
+// (docs/design-derived-node-keys.md).
 //
 // # Relationships
 //
@@ -47,7 +43,7 @@ package cypher
 //
 // CREATE writes a node with its labels and properties, and a relationship
 // with its type and properties, as one record version
-// ([exec.NodeCreator], [exec.TypedRelCreator]); UNIQUE values are inserted
+// ([exec.KeylessNodeCreator], [exec.TypedRelCreator]); UNIQUE values are inserted
 // after that write (the write-before-index protocol).
 //
 // # Visibility
@@ -70,9 +66,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -83,15 +77,13 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
-	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	pagedindex "github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
 // errPagedUnknownNode reports a node key the paged write transaction cannot
-// resolve to the node it must name: a canonical key of no node, or a freshly
-// minted key another node already holds.
+// resolve to the node it must name: a canonical key of no node.
 var errPagedUnknownNode = errors.New("cypher: node key is not known to the paged write transaction")
 
 // errPagedRelTypeImmutable reports a request to give a relationship a type
@@ -114,9 +106,8 @@ func pagedGraphOf(g *lpg.Graph[string, float64]) *paged.Graph[string, float64] {
 }
 
 // pagedIDKeyLen is the length of a canonical id key: a zero byte and the id as
-// eight big-endian bytes. No synthetic key starts with a zero byte, and the
-// paged write surface never hands out a user key, so the forms cannot collide
-// inside the adapter's key space.
+// eight big-endian bytes. The paged write surface never hands out a user key, so
+// the forms cannot collide inside the adapter's key space.
 const pagedIDKeyLen = 9
 
 // pagedIDKey returns the canonical key of node id.
@@ -139,44 +130,6 @@ func pagedKeyID(k string) (uint64, bool) {
 		id = id<<8 | uint64(k[i])
 	}
 	return id, true
-}
-
-// pagedMintRingSize bounds the synthetic keys an adapter remembers. A minted
-// key is used only inside the operator call that minted it (CreateNode, Merge,
-// MergePattern create every node of one row and then use its key), so the
-// window is far wider than any use; a lookup that misses falls back to the
-// user-key store, which holds every minted key.
-const pagedMintRingSize = 256
-
-// pagedMintRing maps the synthetic keys an adapter minted to the nodes it
-// created for them, newest first. It is owned by its adapter.
-type pagedMintRing struct {
-	keys [pagedMintRingSize]string
-	ids  [pagedMintRingSize]uint64
-	n    uint64
-}
-
-// add records key → id, evicting the oldest entry when the ring is full.
-func (r *pagedMintRing) add(key string, id uint64) {
-	i := r.n % pagedMintRingSize
-	r.keys[i], r.ids[i] = key, id
-	r.n++
-}
-
-// lookup returns the node minted for key, newest entry first. A nil ring
-// holds nothing.
-func (r *pagedMintRing) lookup(key string) (uint64, bool) {
-	if r == nil {
-		return 0, false
-	}
-	lim := min(r.n, pagedMintRingSize)
-	for j := uint64(1); j <= lim; j++ {
-		i := (r.n - j) % pagedMintRingSize
-		if r.keys[i] == key {
-			return r.ids[i], true
-		}
-	}
-	return 0, false
 }
 
 // pagedKeyCacheSize is the number of canonical keys an adapter keeps, direct
@@ -338,9 +291,7 @@ type pagedMutatorAdapter struct {
 	nowReg       nowAwareRegistry
 	buildScratch buildScratch
 	written      writtenEntities
-	// minted is allocated by the first synthetic key the statement mints.
-	minted *pagedMintRing
-	keys   pagedKeyCache
+	keys         pagedKeyCache
 	// lastRel is the relationship this adapter created last, so the typing
 	// call the operators issue after creating it needs no read.
 	lastRel struct {
@@ -358,21 +309,14 @@ type pagedMutatorAdapter struct {
 var (
 	_ exec.GraphMutator             = (*pagedMutatorAdapter)(nil)
 	_ exec.TypedRelCreator          = (*pagedMutatorAdapter)(nil)
-	_ exec.NodeCreator              = (*pagedMutatorAdapter)(nil)
+	_ exec.KeylessNodeCreator       = (*pagedMutatorAdapter)(nil)
 	_ exec.EffectCountingSuppressor = (*pagedMutatorAdapter)(nil)
-	_ exec.SynthKeyMinter           = (*pagedMutatorAdapter)(nil)
 	_ writtenEntitySource           = (*pagedMutatorAdapter)(nil)
 )
 
 // newPagedMutator returns the adapter of one statement of tx under ctx. st is
 // the transaction's cross-statement state, or nil for an autocommit statement,
-// whose state the adapter holds inline. The graph's synthetic-key sequence is
-// seeded from the store's durable synthetic-key high-water (D585), not by the
-// in-memory engine's scan over every node: on a store larger than RAM that
-// scan is a full node-file read, and it cannot see the keys of deleted nodes.
-// A minted key is written only after [pagedMutatorAdapter.reserveSynthKey]
-// made the high-water cover it, so no key is handed out twice over the
-// store's life, restarts and crash recovery included.
+// whose state the adapter holds inline.
 func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, float64], tx *paged.Tx[string, float64], st *pagedTxState) *pagedMutatorAdapter {
 	a := &pagedMutatorAdapter{eng: e, pg: pg, tx: tx, ctx: ctx}
 	a.src.init(tx)
@@ -381,40 +325,7 @@ func newPagedMutator(ctx context.Context, e *Engine, pg *paged.Graph[string, flo
 	}
 	a.st = st
 	a.counters = &a.countersStore
-	e.g.KeySequence().SeedOnce(pg.SynthKeys().HighWater)
 	return a
-}
-
-// reserveSynthKey makes the store's synthetic-key high-water cover key before
-// the key is written (D585). A key whose suffix is not a sequence value
-// reserves nothing; a key already covered costs one atomic load.
-//
-// When a reservation is needed it covers, beyond the key, every block a
-// writer has taken so far (the sequence's current value) plus one more block
-// per undo stream (D599): each writer then finds its next block already
-// covered, so concurrent writers starting blocks share one high-water record
-// and one WAL sync instead of paying one each. A reopen skips the unused rest
-// of that range, so no value is handed out twice.
-func (a *pagedMutatorAdapter) reserveSynthKey(key string) error {
-	v, ok := synthkey.Value(key)
-	if !ok {
-		return nil
-	}
-	hw := a.pg.SynthKeys()
-	if v <= hw.HighWater() {
-		return nil
-	}
-	v = max(v, a.eng.g.KeySequence().Load())
-	ahead := uint64(a.pg.Components().Status.Streams()) * record.SynthKeyBlock
-	if v <= math.MaxUint64-ahead {
-		v += ahead
-	} else {
-		v = math.MaxUint64
-	}
-	if err := hw.Reserve(a.ctx, v); err != nil {
-		return fmt.Errorf("cypher: reserve synthetic node key: %w", err)
-	}
-	return nil
 }
 
 // names returns the token-name resolver of constraint violations.
@@ -503,9 +414,6 @@ func (a *pagedMutatorAdapter) nodeOf(n string) (uint64, bool, error) {
 	if id, ok := pagedKeyID(n); ok {
 		return id, true, nil
 	}
-	if id, ok := a.minted.lookup(n); ok {
-		return id, true, nil
-	}
 	id, ok, err := a.tx.NodeID(a.ctx, n)
 	if err != nil {
 		return 0, false, fmt.Errorf("cypher: resolve node key: %w", err)
@@ -525,8 +433,8 @@ func (a *pagedMutatorAdapter) lookupNode(n string) (uint64, bool) {
 }
 
 // ensureNode resolves n for a method whose contract inserts n when absent:
-// a user key is created (and counted) when no node has it; a canonical or
-// synthetic key must name a node already.
+// a user key is created (and counted) when no node has it; a canonical key must
+// name a node already.
 func (a *pagedMutatorAdapter) ensureNode(n string) (uint64, error) {
 	id, ok, err := a.nodeOf(n)
 	if err != nil {
@@ -554,15 +462,9 @@ func (a *pagedMutatorAdapter) ResolveNodeLabel(id graph.NodeID) (string, bool) {
 	return a.keys.key(uint64(id)), true
 }
 
-// KeySequence implements [exec.GraphMutator].
+// KeySequence implements [exec.GraphMutator]. The operators draw nothing from it: the adapter is an
+// [exec.KeylessNodeCreator].
 func (a *pagedMutatorAdapter) KeySequence() *lpg.KeySequence { return a.eng.g.KeySequence() }
-
-// NextSynthKeyValue implements [exec.SynthKeyMinter]: the next value of the
-// block of the transaction's undo stream (paged.Tx.NextSynthKeyValue, D599).
-func (a *pagedMutatorAdapter) NextSynthKeyValue() (uint64, bool) {
-	v, err := a.tx.NextSynthKeyValue(a.ctx, a.eng.g.KeySequence())
-	return v, err == nil
-}
 
 // WalkNodeIDs implements [exec.GraphMutator]: one kernel node scan at the
 // statement's snapshot. The cursor holds no latch between rows, so fn may call
@@ -730,9 +632,8 @@ func (a *pagedMutatorAdapter) IsTombstoned(id graph.NodeID) bool {
 // the claim first, so a node that another transaction deleted is still a serialization
 // conflict. A relationship cannot be created at a deleted node: that stays an error.
 
-// AddNode implements [exec.GraphMutator]: a synthetic key creates the node
-// keyed by it, a user key interns (or revives) the keyed node, and a
-// canonical key names an existing node.
+// AddNode implements [exec.GraphMutator]: a user key interns (or revives) the
+// keyed node, and a canonical key names an existing node.
 func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	if id, ok := pagedKeyID(n); ok {
 		exists, err := a.nodeExists(id)
@@ -742,35 +643,6 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 		if !exists {
 			return 0, fmt.Errorf("cypher: %w: %d", paged.ErrNodeNotFound, id)
 		}
-		return graph.NodeID(id), nil
-	}
-	if strings.HasPrefix(n, synthkey.Prefix) {
-		if id, ok := a.minted.lookup(n); ok {
-			return graph.NodeID(id), nil
-		}
-		// The minted key becomes the node's user key, as on the in-memory
-		// engine (graph/io exporters address nodes by key, task 3459). The
-		// user-key insert is a write of the transaction, so an abort removes
-		// it with the node.
-		if err := a.reserveSynthKey(n); err != nil {
-			return 0, err
-		}
-		id, created, err := a.tx.MergeNode(a.ctx, n)
-		if err != nil {
-			return 0, err
-		}
-		if !created {
-			// mintNodeKey probed the key free; a node already holding it is a
-			// key written outside the sequence, never taken over.
-			return 0, fmt.Errorf("%w: synthetic key already held by node %d", errPagedUnknownNode, id)
-		}
-		if a.minted == nil {
-			a.minted = &pagedMintRing{}
-		}
-		a.minted.add(n, id)
-		a.counters.NodesCreated++
-		a.st.ops++
-		a.src.wrote()
 		return graph.NodeID(id), nil
 	}
 	id, created, err := a.tx.MergeNode(a.ctx, n)
@@ -785,19 +657,12 @@ func (a *pagedMutatorAdapter) AddNode(n string) (graph.NodeID, error) {
 	return graph.NodeID(id), nil
 }
 
-// AddNodeWith implements [exec.NodeCreator]. A synthetic key the statement has
-// not used yet creates the node keyed by it with its labels and properties as
-// one record version ([paged.Tx.CreateKeyedNode], which also inserts the
-// node's values into its labels' indexes and UNIQUE constraints, task 3444).
-// The effect counters are
-// those of the calls it replaces: one node created, one label added per
-// distinct label, one property set per entry. Any other key takes the
-// sequential route: AddNode, SetNodeLabel per label, SetNodeProperty per
-// entry.
-func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []exec.PropEntry) (graph.NodeID, error) {
-	if _, used := a.minted.lookup(key); used || !strings.HasPrefix(key, synthkey.Prefix) {
-		return a.addNodeSequential(key, labels, props)
-	}
+// CreateNode implements [exec.KeylessNodeCreator]: the node is one record version
+// ([paged.Tx.CreateNode], which also inserts its values into its labels' indexes and
+// UNIQUE constraints, task 3444), and nothing is written to the trees of the user keys.
+// The effect counters are one node created, one label added per distinct label, one
+// property set per entry.
+func (a *pagedMutatorAdapter) CreateNode(labels []string, props []exec.PropEntry) (graph.NodeID, error) {
 	for _, l := range labels {
 		if err := lpg.CheckToken("node label", l); err != nil {
 			return 0, err
@@ -808,24 +673,12 @@ func (a *pagedMutatorAdapter) AddNodeWith(key string, labels []string, props []e
 			return 0, err
 		}
 	}
-	if err := a.reserveSynthKey(key); err != nil {
-		return 0, err
-	}
 	ps := a.storageProps(props)
-	id, created, err := a.tx.CreateKeyedNode(a.ctx, key, labels, ps)
+	id, err := a.tx.CreateNode(a.ctx, labels, ps)
 	clear(ps)
 	if err != nil {
 		return 0, exec.FromPagedConstraintError(err, a.names())
 	}
-	if !created {
-		// mintNodeKey probed the key free; a node already holding it is a key
-		// written outside the sequence, never taken over.
-		return 0, fmt.Errorf("%w: synthetic key already held by node %d", errPagedUnknownNode, id)
-	}
-	if a.minted == nil {
-		a.minted = &pagedMintRing{}
-	}
-	a.minted.add(key, id)
 	a.counters.NodesCreated++
 	a.st.ops += 1 + len(labels) + len(props)
 	for range distinctNames(labels) {
@@ -856,26 +709,6 @@ func distinctNames(names []string) int {
 		}
 	}
 	return n
-}
-
-// addNodeSequential is AddNodeWith's route for a key that is not a fresh
-// synthetic key: the calls the one-write creation replaces, in order.
-func (a *pagedMutatorAdapter) addNodeSequential(key string, labels []string, props []exec.PropEntry) (graph.NodeID, error) {
-	id, err := a.AddNode(key)
-	if err != nil {
-		return 0, err
-	}
-	for _, l := range labels {
-		if err := a.SetNodeLabel(key, l); err != nil {
-			return 0, err
-		}
-	}
-	for i := range props {
-		if err := a.SetNodeProperty(key, props[i].Key, props[i].Value); err != nil {
-			return 0, err
-		}
-	}
-	return id, nil
 }
 
 // SetNodeLabel implements [exec.GraphMutator]. A label the node gains puts the

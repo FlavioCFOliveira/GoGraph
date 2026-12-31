@@ -25,7 +25,8 @@ import (
 // §13.3; decisions D5b, D21, D23 and the user decisions of 2026-12-11). It is
 // the paged engine's successor of graph.Mapper for stored graphs: a user key
 // of generic type N, encoded with its codec.Codec[N], maps to a dense node id
-// from the node id allocator, and the node id maps back to the key.
+// from the node id allocator, and the node id maps back to the key. A node need
+// not have a stored key; see derivedkeys.go for what names it then.
 //
 //   - ID_BY_KEY (tree 5): key = 0x00 ‖ the encoded user key when its entry
 //     fits (len ≤ [MaxUserKeyShortBytes]), else the D21 form
@@ -172,8 +173,8 @@ type UserKeyStarter interface {
 	StartWrite(ctx context.Context) (bool, error)
 }
 
-// UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Stripes and
-// Next is required.
+// UserKeyStoreConfig configures [NewUserKeyStore]. Every field but Nodes, Stripes
+// and Next is required.
 //
 // A UserKeyStoreConfig is a plain value; NewUserKeyStore keeps the pointers,
 // not the struct.
@@ -187,6 +188,9 @@ type UserKeyStoreConfig struct {
 	Visibility *Visibility
 	// IDs allocates node ids (kind pagefile.IDNode).
 	IDs *pagefile.IDAllocator
+	// Nodes are the node records, from which [UserKeys] derives the string key of a
+	// node without a stored one (derivedkeys.go). Without them such a node has no key.
+	Nodes *NodeStore
 	// PropsAlloc is the props.bin page allocator Chains allocates from; purge
 	// frees KEY_BY_ID chain pages through it.
 	PropsAlloc *pagefile.Allocator
@@ -261,6 +265,7 @@ type UserKeyStore struct {
 	chains  *ChainStore
 	vis     *Visibility
 	ids     *pagefile.IDAllocator
+	nodes   *NodeStore // nil: no derived keys
 	props   *pagefile.Allocator
 	next    undo.RecordPurger
 	stripes []chan struct{}
@@ -341,6 +346,7 @@ func NewUserKeyStore(ctx context.Context, cfg *UserKeyStoreConfig) (*UserKeyStor
 		chains:  cfg.Chains,
 		vis:     cfg.Visibility,
 		ids:     cfg.IDs,
+		nodes:   cfg.Nodes,
 		props:   cfg.PropsAlloc,
 		next:    cfg.Next,
 		stripes: make([]chan struct{}, n),
@@ -611,8 +617,8 @@ func decodeKeyByIDValue(v []byte, flags btree.EntryFlags) (keyByIDEntry, error) 
 	return keyByIDEntry{}, corrupt("KEY_BY_ID entry carries unknown entry flags")
 }
 
-// KeyOf appends the encoded user key of node id to dst and returns it with
-// true, or dst unchanged and false when id has no key (a node purge is
+// KeyOf appends the encoded stored key of node id to dst and returns it with
+// true, or dst unchanged and false when id has none (a node purge is
 // removing counts as none). The caller asks only for ids its snapshot sees:
 // KEY_BY_ID is unversioned and holds the key of every node record not yet
 // purged. It takes no lock.
@@ -885,10 +891,8 @@ func (s *UserKeyStore) visibleID(ctx context.Context, h Header, id uint64, tkey 
 // corruption (ErrUserKeyCollision included), the store's fail-stop error and
 // ctx's error.
 func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) (uint64, InternOutcome, error) {
-	if w == nil || w.Tx != nil || w.Starter == nil || w.Claims == nil {
-		if err := checkWrite(w); err != nil {
-			return 0, 0, err
-		}
+	if err := checkIntern(w); err != nil {
+		return 0, 0, err
 	}
 	if err := checkUserKey(enc); err != nil {
 		return 0, 0, err
@@ -985,6 +989,15 @@ func (s *UserKeyStore) Intern(ctx context.Context, w *UserKeyWrite, enc []byte) 
 	}
 	s.created.Add(1)
 	return id, InternCreated, nil
+}
+
+// checkIntern is [checkWrite] for [UserKeyStore.Intern], which takes a w without an undo handle when
+// it has a Starter.
+func checkIntern(w *UserKeyWrite) error {
+	if w != nil && w.Tx == nil && w.Starter != nil && w.Claims != nil {
+		return nil
+	}
+	return checkWrite(w)
 }
 
 // start gives w its undo handle through w.Starter, unless it has one. It reports false when that
@@ -1424,7 +1437,9 @@ func (s *UserKeyStore) Restore(ctx context.Context, rec *undo.Record, lg btree.L
 
 // UserKeys is the typed view of a [UserKeyStore] for user keys of type N,
 // encoded with a [codec.Codec] (§12.1 tree 5: ID_BY_KEY keys are codec.Codec[N]
-// bytes behind the form marker).
+// bytes behind the form marker). When N is string it also gives the nodes without a
+// stored key the key derived from their record (derivedkeys.go). A store has one
+// UserKeys: all writers of its keys use the same.
 //
 // UserKeys is safe for concurrent use by any number of goroutines when its
 // codec is (the codecs of store/txn are stateless).
@@ -1432,6 +1447,7 @@ type UserKeys[N comparable] struct {
 	s     *UserKeyStore
 	codec codec.Codec[N]
 	bufs  sync.Pool
+	held  atomic.Uint32 // heldUnknown, heldNo or heldYes (derivedkeys.go)
 }
 
 // userKeyBuf is a pooled encoding buffer of a UserKeys.
@@ -1474,37 +1490,73 @@ func (u *UserKeys[N]) put(b *userKeyBuf) {
 	u.bufs.Put(b)
 }
 
-// Intern is [UserKeyStore.Intern] for key.
+// Intern is [UserKeyStore.Intern] for key. The derived key of a node that the writer sees
+// gives that node, as [InternExisting].
 func (u *UserKeys[N]) Intern(ctx context.Context, w *UserKeyWrite, key N) (uint64, InternOutcome, error) {
 	b, err := u.encode(key)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer u.put(b)
+	if d, ok := u.parseDerived(key); ok {
+		return u.internDerived(ctx, w, d, b.b)
+	}
 	return u.s.Intern(ctx, w, b.b)
 }
 
-// Resolve is [UserKeyStore.Resolve] for key.
+// Resolve is [UserKeyStore.Resolve] for key. The derived key of a node gives that node as long as
+// it exists at snap; the node that has the id afterwards has another key.
 func (u *UserKeys[N]) Resolve(ctx context.Context, key N, snap mvcc.Snapshot, vb *VisBuffer) (uint64, bool, error) {
 	b, err := u.encode(key)
 	if err != nil {
 		return 0, false, err
 	}
 	defer u.put(b)
-	return u.s.Resolve(ctx, b.b, snap, vb)
+	id, ok, err := u.s.Resolve(ctx, b.b, snap, vb)
+	if ok || err != nil {
+		return id, ok, err
+	}
+	if d, own := u.parseDerived(key); own {
+		if ok, err = u.s.resolveDerived(ctx, d, snap, vb); ok {
+			return d.ID, true, nil
+		}
+	}
+	return 0, false, err
 }
 
-// KeyOf returns the user key of node id and true, or false when id has no
-// key (see [UserKeyStore.KeyOf]). Bytes the codec does not consume are
-// corruption.
+// KeyOf returns the key of node id and true, or false when id has none: the stored key
+// (see [UserKeyStore.KeyOf]), else, when N is string, the derived one. The caller asks only
+// for ids its snapshot sees. Bytes the codec does not consume are corruption.
 func (u *UserKeys[N]) KeyOf(ctx context.Context, id uint64) (N, bool, error) {
 	var zero N
+	if id > MaxNodeID {
+		return zero, false, nil
+	}
+	sc := u.s.scratch()
+	defer u.s.bufs.Put(sc)
+	e, err := u.s.readKeyByID(ctx, id, sc)
+	if err != nil {
+		return zero, false, err
+	}
+	return u.keyFrom(ctx, &e, id)
+}
+
+// keyFrom returns the key of node id, whose KEY_BY_ID entry is e.
+func (u *UserKeys[N]) keyFrom(ctx context.Context, e *keyByIDEntry, id uint64) (N, bool, error) {
+	var zero N
+	switch e.form {
+	case keyByIDAbsent:
+		return u.derive(ctx, id)
+	case keyByIDInline:
+		key, err := u.decode(e.inline)
+		return key, err == nil, err
+	}
 	b, ok := u.bufs.Get().(*userKeyBuf)
 	if !ok {
 		b = new(userKeyBuf)
 	}
 	defer u.put(b)
-	enc, found, err := u.s.KeyOf(ctx, id, b.b[:0])
+	enc, found, err := u.s.entryKey(ctx, e, id, b.b[:0])
 	b.b = enc[:0]
 	if err != nil || !found {
 		return zero, false, err

@@ -8,6 +8,7 @@ import (
 
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 )
 
 // ErrRelTypeImmutable is returned on a graph with a storage backend by the
@@ -553,6 +554,34 @@ func bwSetNodeLabel[N comparable, W any](ctx context.Context, w BackendWriter[N,
 		return err
 	}
 	return w.AddLabel(ctx, id, name)
+}
+
+// bwAddNodeWith creates the node keyed n with labels and props and reports whether it did; false when
+// a node has the key.
+func bwAddNodeWith[N comparable, W any](ctx context.Context, w BackendWriter[N, W], n N, labels []string, props []Property) (bool, error) {
+	if len(labels) > MaxNodeLabels {
+		distinct := make(map[string]struct{}, len(labels))
+		for _, l := range labels {
+			distinct[l] = struct{}{}
+		}
+		if err := value.CheckLabelCount(len(distinct)); err != nil {
+			return false, err
+		}
+	}
+	if c, ok := w.(writeChecker); ok {
+		for _, l := range labels {
+			if err := c.CheckLabel(l); err != nil {
+				return false, err
+			}
+		}
+		for i := range props {
+			if err := c.CheckProperty(ctx, props[i].Key, props[i].Value); err != nil {
+				return false, err
+			}
+		}
+	}
+	_, created, err := w.CreateNode(ctx, n, labels, props)
+	return created && err == nil, err
 }
 
 // bwRemoveNodeLabel removes label name from the node keyed n; a no-op when

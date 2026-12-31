@@ -13,6 +13,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/cyphergen"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw/engcfg"
@@ -431,7 +432,7 @@ func (d *duel) readNew(pre *model.View[string, float64]) (engineNew, error) {
 			}
 			if k, keyed, err := rv.NodeKeyOf(d.ctx, nid); err != nil {
 				return engineNew{}, err
-			} else if keyed {
+			} else if _, derived := synthkey.ParseDerived(k); keyed && !derived { // the model has no derived keys
 				out.keys[id] = k
 			}
 			out.nodes = append(out.nodes, cyphergen.CreatedNode{ID: id, Sig: cyphergen.EntitySig(labels, props)})

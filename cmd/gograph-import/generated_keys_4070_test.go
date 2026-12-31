@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
 )
 
@@ -14,7 +15,7 @@ import (
 // Cypher generated, which names another node in every graph.
 func TestRun_GeneratedKeyTwice_4070(t *testing.T) {
 	testfw.Begin(t)
-	for key, refused := range map[string]bool{"user": false, "__cx_1": true, "__cx_merge_1f": true} {
+	for key, refused := range map[string]bool{"user": false, "__cx_1": true, "__cx_merge_1f": true, synthkey.Derived{Store: 1, ID: 2, Epoch: 3}.String(): true} {
 		dir := t.TempDir()
 		nodes, store := filepath.Join(dir, "n.csv"), filepath.Join(dir, "s")
 		if err := os.WriteFile(nodes, []byte("id,label\n"+key+",P\nother,P\n"+key+",Q\n"), 0o600); err != nil {

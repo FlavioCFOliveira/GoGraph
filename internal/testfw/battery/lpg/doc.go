@@ -39,10 +39,11 @@
 //     Predicate.Match agrees; a foreign predicate latches
 //     ErrUnsupportedPredicate and a step after Close ErrPatternClosed.
 //   - Internal helpers (TestPropType, TestTemporalPropRoundTrip,
-//     TestSynthKey): proptype.Parse normalises every accepted spelling to one
+//     TestSynthKey, TestDerivedKey): proptype.Parse normalises every accepted spelling to one
 //     canonical Type whose text re-parses to it and rejects the documented
 //     non-property types, Accepts equals the documented conformance rule;
-//     temporalprop.FromExpr(ToExpr(t)) is t; synthkey.Value inverts minting.
+//     temporalprop.FromExpr(ToExpr(t)) is t; synthkey.Value inverts minting,
+//     and ParseDerived inverts Derived.String.
 //
 // Durable stores come from internal/testfw/storetest, whose epilogue crashes,
 // recovers and checks each store offline. It holds test files only (and this

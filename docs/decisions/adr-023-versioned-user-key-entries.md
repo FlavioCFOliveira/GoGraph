@@ -20,7 +20,7 @@ a). Two system trees in `index.bin`: `ID_BY_KEY` (tree 5) with versioned entries
 ## Consequences
 
 * Key interning participates in snapshot isolation and in rollback.
-* Each interned key costs a versioned entry plus a reverse entry.
+* Each interned key costs a versioned entry plus a reverse entry. The nodes that Cypher creates have none since rmp #4246: their key is derived from the node record (`docs/design-derived-node-keys.md`).
 
 ## References
 

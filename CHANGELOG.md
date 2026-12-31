@@ -543,6 +543,9 @@ deprecated before.
 
 ### Added
 
+- `lpg.WriteView.AddNodeWith` creates a node with its labels and properties in one write, and `lpg.Property` is one
+  property of it. `paged.BackendWriter` has a method `CreateNode` for it (rmp #4251).
+- `cypher/exec.KeylessNodeCreator`: a mutator whose nodes need no key (rmp #4246).
 - Exports and imports of a paged store that do not hold it in memory: `WriteStore` in `graph/io/csv`, `dot`, `graphml` and
   `jsonl`, `WriteStoreWithProps` in the last two, and `ImportStore` and `BuildStore` in all but `dot`. `WriteStore` fails
   with `ErrLossy`, which names what the format cannot carry; `Options.AllowLoss` of CSV and DOT allows it. New errors:
@@ -630,6 +633,12 @@ deprecated before.
 
 ### Changed
 
+- **The nodes that Cypher creates have no stored key** (rmp #4246, [design](docs/design-derived-node-keys.md)). Their key,
+  which `lpg`, `store/txn` and the exporters use, is derived from the store, the id and the epoch of the node when it is asked
+  for. It has the form `__cx_n…` in place of `__cx_<hex>`. Existing stores open as they are and keep their keys. A node that
+  `paged.Tx.CreateNode` made in a graph with string keys has a key too: views show it and exporters write it, where they left it out
+  or failed with `ErrUnkeyedNode`. `lpg.KeySequence`, `paged.Tx.NextSynthKeyValue` and `record.SynthKeyCounter` stay, and the
+  engine does not use them.
 - **Less needless work in reads and writes** (sprint 388, `docs/benchmarks/needless-work-2026-12-30.md`):
   - a read of a property reads neither the relationships of the node nor the values of other properties, and a traversal
     not its properties. Damage in what is not read is reported by the read that needs it and by `gograph-check`, no longer

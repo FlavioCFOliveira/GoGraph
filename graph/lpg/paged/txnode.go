@@ -613,9 +613,13 @@ func (t *Tx[N, W]) labelTokens(ctx context.Context, names []string) ([]uint32, e
 	return ids, nil
 }
 
-// CreateNode creates a node without a user key, carrying labels (created as
+// CreateNode creates a node without a stored user key, carrying labels (created as
 // tokens when new) and the given properties, as one record version, and
 // returns its id. A repeated property key keeps its last value.
+//
+// In a graph with string keys the node has a key all the same: the one [Tx.NodeKey]
+// derives from its record, which names this node and never another one. In a graph with
+// keys of another type it has none.
 func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Property) (_ uint64, err error) {
 	defer t.endWrite(&err)
 	if err := t.validateProps(ctx, props); err != nil {
@@ -628,11 +632,14 @@ func (t *Tx[N, W]) CreateNode(ctx context.Context, labels []string, props []Prop
 	if err != nil {
 		return 0, err
 	}
-	id, err := t.g.c.NodeIDs.Allocate(ctx, t.utx.Stream())
+	id, err := t.g.keys.AllocateUnkeyed(ctx, &t.ukw)
 	if err != nil {
 		return 0, err
 	}
 	if err := t.createNode(ctx, id, opCreate, lbl, props); err != nil {
+		return 0, err
+	}
+	if err := t.g.keys.CheckUnkeyed(ctx, &t.ukw, id); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -810,7 +817,8 @@ func (t *Tx[N, W]) cacheNode(enc []byte, id uint64) {
 	t.lastNode, t.keyKnown = id, true
 }
 
-// NodeKey returns the user key of node id, or false for a node without one.
+// NodeKey returns the user key of node id, stored or derived ([Tx.CreateNode]), or false
+// for a node without one.
 func (t *Tx[N, W]) NodeKey(ctx context.Context, id uint64) (N, bool, error) {
 	if t.done.Load() {
 		var zero N

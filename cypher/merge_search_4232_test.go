@@ -86,20 +86,21 @@ func TestMergeFindsTheSameNodes_4232(t *testing.T) {
 		return labels, props
 	}
 	const nodes = 400
-	write := func(a *pagedMutatorAdapter, name string, n int) []string {
+	write := func(a *pagedMutatorAdapter, n int) []string {
 		t.Helper()
 		keys := make([]string, n)
 		for i := range keys {
-			keys[i] = fmt.Sprintf("%s-%d", name, i)
 			labels, props := node(r)
-			if _, err := a.AddNodeWith(keys[i], labels, props); err != nil {
+			id, err := a.CreateNode(labels, props)
+			if err != nil {
 				t.Fatal(err)
 			}
+			keys[i] = pagedIDKey(uint64(id))
 		}
 		return keys
 	}
 	old, tx := openMutator3599(t, e)
-	keys := write(old, "old", nodes)
+	keys := write(old, nodes)
 	if err := tx.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -131,8 +132,8 @@ func TestMergeFindsTheSameNodes_4232(t *testing.T) {
 	}
 	change(mine, keys[:nodes/2])
 	change(other, keys[nodes/2:])
-	write(mine, "mine", 40)
-	write(other, "other", 40)
+	write(mine, 40)
+	write(other, 40)
 
 	found := 0
 	for i := range testfw.AtLeast(r, 200) {
@@ -161,7 +162,7 @@ func TestMergeFindsTheSameNodes_4232(t *testing.T) {
 		found += len(want)
 		// A write between two searches must be seen by the second.
 		if r.IntN(10) == 0 {
-			write(mine, fmt.Sprintf("mine-%d", i), 1)
+			write(mine, 1)
 		}
 	}
 	if found < 100 {

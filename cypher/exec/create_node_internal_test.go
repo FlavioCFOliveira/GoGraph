@@ -14,7 +14,7 @@ import (
 
 // TestParseSynthKeySuffix verifies the recogniser of the
 // numeric suffixes of synthetic node
-// keys produced by [CreateNode.freshNodeKey].
+// keys produced by [mintNodeKey].
 func TestParseSynthKeySuffix(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -200,17 +200,16 @@ func TestCreateNode_InitSeedsSequence(t *testing.T) {
 	if got := m.seq.Load(); got < seededMax {
 		t.Fatalf("sequence = %#x after seed, want >= %#x", got, seededMax)
 	}
-	op := &CreateNode{mutator: m}
-	next := op.freshNodeKey()
+	next := mintNodeKey(m, "")
 	suffix, ok := parseSynthKeySuffix(next)
 	if !ok {
-		t.Fatalf("freshNodeKey returned non-synthetic key %q", next)
+		t.Fatalf("mintNodeKey returned non-synthetic key %q", next)
 	}
 	if suffix <= seededMax {
-		t.Fatalf("freshNodeKey suffix %#x not strictly greater than seeded max %#x", suffix, seededMax)
+		t.Fatalf("mintNodeKey suffix %#x not strictly greater than seeded max %#x", suffix, seededMax)
 	}
 	if _, err := strconv.ParseUint(next[len(synthKeyPrefix):], 16, 64); err != nil {
-		t.Fatalf("freshNodeKey %q has non-hex suffix: %v", next, err)
+		t.Fatalf("mintNodeKey %q has non-hex suffix: %v", next, err)
 	}
 }
 

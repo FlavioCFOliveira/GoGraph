@@ -17,7 +17,6 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/jsonl"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
-	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -234,48 +233,14 @@ func reload(t *testing.T, g *storeio.Graph, m weightMode, f fixture) loaded {
 	return l
 }
 
-// TestWriteStore_UnkeyedNode proves the fail-closed rule: a node without a
-// user key (paged.Tx.CreateNode) stops every writer with ErrUnkeyedNode,
-// whether it is reached by the node scan or only as a relationship target.
-func TestWriteStore_UnkeyedNode(t *testing.T) {
+// TestUnkeyedNodeSentinels: the formats share one error for a node without a key. No node of a store with
+// string keys lacks one: a node without a stored key has a derived one (rmp #4246).
+func TestUnkeyedNodeSentinels(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	for _, asTarget := range []bool{false, true} {
-		t.Run(fmt.Sprintf("asTarget=%v", asTarget), func(t *testing.T) {
-			t.Parallel()
-			g := openMem(t, varintMode, nil)
-			err := g.Update(ctx, func(tx *paged.Tx[string, int64]) error {
-				// The keyed source gets the lower id, so the edge pass
-				// reaches the unkeyed target through OutRels before the
-				// node scan reaches it.
-				src, _, err := tx.MergeNode(ctx, "src")
-				if err != nil {
-					return err
-				}
-				id, err := tx.CreateNode(ctx, []string{"Anon"}, nil)
-				if err != nil {
-					return err
-				}
-				if asTarget {
-					_, err = tx.CreateRel(ctx, src, id, paged.DefaultRelType, 1, nil)
-				}
-				return err
-			})
-			if err != nil {
-				t.Fatalf("Update: %v", err)
-			}
-			for _, ex := range exporters {
-				err := ex.store(ctx, io.Discard, g)
-				if !errors.Is(err, storeio.ErrUnkeyedNode) {
-					t.Errorf("%s: err = %v, want ErrUnkeyedNode", ex.name, err)
-				}
-			}
-			for name, sentinel := range map[string]error{"csv": csv.ErrUnkeyedNode, "dot": dot.ErrUnkeyedNode, "graphml": graphml.ErrUnkeyedNode, "jsonl": jsonl.ErrUnkeyedNode} {
-				if !errors.Is(sentinel, storeio.ErrUnkeyedNode) {
-					t.Errorf("%s.ErrUnkeyedNode is not storeio.ErrUnkeyedNode", name)
-				}
-			}
-		})
+	for name, sentinel := range map[string]error{"csv": csv.ErrUnkeyedNode, "dot": dot.ErrUnkeyedNode, "graphml": graphml.ErrUnkeyedNode, "jsonl": jsonl.ErrUnkeyedNode} {
+		if !errors.Is(sentinel, storeio.ErrUnkeyedNode) {
+			t.Errorf("%s.ErrUnkeyedNode is not storeio.ErrUnkeyedNode", name)
+		}
 	}
 }
 

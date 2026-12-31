@@ -28,7 +28,8 @@ import (
 //
 //   - Committed T, R a delete (FlagDelete): the slot is zeroed except its
 //     epoch (§7.5), the runs and overflow chains of the tombstone and of the
-//     before-image are freed, and the id's free bit is set (§12.9). A
+//     before-image are freed, and the id's free bit is set (§12.9), unless the
+//     epochs of the node id are used up (see "Ids are not used for ever"). A
 //     relationship's dense entries are removed first, in their own PURGE
 //     REMOVE records, so the id is released last (DECISION 4636,
 //     [idReleaseGate]).
@@ -59,6 +60,14 @@ import (
 // nothing, even when an allocator already took the id again (ID_TAKE
 // cleared the bit) and has not yet written the slot. The free bit alone
 // cannot be the marker: it is clear again once the id is taken.
+//
+// # Ids are not used for ever (rmp #4246)
+//
+// The key of a node without a stored one is made of its id and the epoch of its record
+// (derivedkeys.go), so no two lives of a node id may have the same epoch. An epoch has 24 bits.
+// A node id whose slot is left free with [MaxEpoch], the last one, is therefore not released: its
+// record is written as always, but without the free-id leaf. No later purge comes back to it. The
+// store loses one slot of 128 B after 16 777 215 lives in it.
 //
 // # Superseded versions (DECISION 542, FINDING 4596)
 //
@@ -472,20 +481,24 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 			return undo.ReleasedID{}, nil
 		}
 		blocks := 1 + p.distinctRunPages() + len(p.maps)
-		if deleting {
+		release := deleting && !lastLife(idKind, p.head.Header.Epoch)
+		if release {
 			blocks++
 		}
 		if err := p.takeCredits(ctx, blocks); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		if deleting {
+		switch {
+		case release:
 			lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, mode: applyDelete}
 			err = p.free.releaseNested(ctx, idKind, id, &lg)
 			if errors.Is(err, errNoFreeBit) {
 				p.wal().ReleaseCredits(&p.credits)
 				return undo.ReleasedID{}, corrupt("deleted record's id is already free")
 			}
-		} else {
+		case deleting:
+			err = p.apply(ctx, t, tx, id, applyDelete, nil, nil)
+		default:
 			err = p.apply(ctx, t, tx, id, applyOverwrite, nil, nil)
 		}
 		p.wal().ReleaseCredits(&p.credits)
@@ -496,7 +509,7 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 			return undo.ReleasedID{}, err
 		}
 		var released undo.ReleasedID
-		if deleting {
+		if release {
 			p.released.Add(1)
 			released = undo.ReleasedID{Kind: idKind, ID: id}
 		}
@@ -510,6 +523,13 @@ func (p *SlotPurger) purgeCommitted(ctx context.Context, t PurgeTarget, tx undo.
 // reason to stop purge (rmp #4057).
 func errKeepsChanging(id uint64) error {
 	return fmt.Errorf("record: purge of %d: the record kept changing: %w", id, pagecache.ErrWouldBlock)
+}
+
+// lastLife reports whether an id of kind has no life left when its slot is free with epoch free:
+// the next life would take epoch 0, and those after it the epochs of earlier lives. Only node ids
+// end so: nothing outside the store is named by the epoch of a relationship.
+func lastLife(kind pagefile.IDKind, free uint32) bool {
+	return kind == pagefile.IDNode && free == MaxEpoch
 }
 
 // purgeRolledBackInsert sets the free bit of an id whose insert was rolled
@@ -548,8 +568,15 @@ func (p *SlotPurger) purgeRolledBackInsert(ctx context.Context, t PurgeTarget, t
 		if err := p.takeCredits(ctx, 2); err != nil {
 			return undo.ReleasedID{}, err
 		}
-		lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, mode: applyReleaseInsert}
-		err := p.free.releaseNested(ctx, idKind, id, &lg)
+		// The bump may reach the last epoch, or pass it when rollback left the last one.
+		release := !lastLife(idKind, left) && !lastLife(idKind, NextEpoch(left))
+		var err error
+		if release {
+			lg := purgeLeafLogger{p: p, ctx: ctx, t: t, tx: tx, id: id, mode: applyReleaseInsert}
+			err = p.free.releaseNested(ctx, idKind, id, &lg)
+		} else {
+			err = p.apply(ctx, t, tx, id, applyReleaseInsert, nil, nil)
+		}
 		p.wal().ReleaseCredits(&p.credits)
 		switch {
 		case errors.Is(err, errRetry):
@@ -561,6 +588,8 @@ func (p *SlotPurger) purgeRolledBackInsert(ctx context.Context, t PurgeTarget, t
 			return undo.ReleasedID{}, nil
 		case err != nil:
 			return undo.ReleasedID{}, err
+		case !release:
+			return undo.ReleasedID{}, nil
 		}
 		p.released.Add(1)
 		return undo.ReleasedID{Kind: idKind, ID: id}, nil

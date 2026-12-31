@@ -16,6 +16,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/value"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/synthkey"
 	"github.com/FlavioCFOliveira/GoGraph/store/index"
 	"github.com/FlavioCFOliveira/GoGraph/store/kernel"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
@@ -379,11 +380,28 @@ func (d *duel[N, W]) nodeLabels(ctx context.Context, nc *kernel.NodeCursor) ([]s
 	return out, nil
 }
 
-// nodeKeyOf reads the user key of node id.
+// derivedKey reports whether key is one that the engine derives for a node without a stored key. The
+// model has no key for such a node, because the key holds the identity of the store.
+func derivedKey[N comparable](key N) bool {
+	k, isString := any(key).(string)
+	if !isString {
+		return false
+	}
+	_, derived := synthkey.ParseDerived(k)
+	return derived
+}
+
+// nodeKeyOf reads the stored user key of node id. A derived one must name the node, and counts as none.
 func (d *duel[N, W]) nodeKeyOf(ctx context.Context, id uint64) (N, bool, error) {
 	k, ok, err := d.rv.NodeKeyOf(ctx, graph.NodeID(id))
 	if err != nil {
 		return k, false, fmt.Errorf("NodeKeyOf(%d): %w", id, err)
+	}
+	if ok && derivedKey(k) {
+		if back, found, err := d.rv.NodeIDOf(ctx, k); err != nil || !found || uint64(back) != id {
+			return k, false, fmt.Errorf("NodeIDOf(%v), the derived key of node %d, = %d, %v, %v", k, id, back, found, err)
+		}
+		return k, false, nil
 	}
 	return k, ok, nil
 }
@@ -592,6 +610,9 @@ func (d *duel[N, W]) engineAdjacency(ctx context.Context) error {
 			continue
 		}
 		for dst, w := range d.rv.Neighbours(ctx, n.key) {
+			if derivedKey(dst) {
+				continue
+			}
 			ws := "-"
 			if d.g.WeightCodec() != nil {
 				ws = fmt.Sprint(w)

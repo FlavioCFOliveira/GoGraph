@@ -3,14 +3,10 @@ package storeio_test
 // keys_4234_test.go — the user keys an export reads (rmp #4234).
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 
-	"github.com/FlavioCFOliveira/GoGraph/graph/io/graphml"
 	"github.com/FlavioCFOliveira/GoGraph/graph/io/internal/storeio"
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg/paged"
 	"github.com/FlavioCFOliveira/GoGraph/internal/testfw"
@@ -122,38 +118,5 @@ func TestPassesWithoutKeys_4234(t *testing.T) {
 	}
 	if l := src.Lookups(); rels == 0 || l.Keys != 0 || l.Weights != 0 {
 		t.Errorf("a pass over %d relationships made the look-ups %+v", rels, l)
-	}
-}
-
-// GraphML refuses a node without a key before it writes the first byte, wherever the node is.
-func TestUnkeyedNodeBeforeFirstByte_4234(t *testing.T) {
-	testfw.Begin(t)
-	ctx := t.Context()
-	for _, asTarget := range []bool{false, true} {
-		for _, labels := range [][]string{nil, {"Anon"}} {
-			g := keyedGraph(t, 300)
-			if err := g.Update(ctx, func(tx *paged.Tx[string, int64]) error {
-				id, err := tx.CreateNode(ctx, labels, nil)
-				if err != nil || !asTarget {
-					return err
-				}
-				first, _, err := tx.MergeNode(ctx, "k0")
-				if err == nil {
-					_, err = tx.CreateRel(ctx, first, id, paged.DefaultRelType, 1, nil)
-				}
-				return err
-			}); err != nil {
-				t.Fatal(err)
-			}
-			for name, write := range map[string]func(io.Writer) error{
-				"plain":      func(w io.Writer) error { return graphml.WriteStoreCtx(ctx, w, g) },
-				"properties": func(w io.Writer) error { return graphml.WriteStoreWithPropsCtx(ctx, w, g) },
-			} {
-				var b bytes.Buffer
-				if err := write(&b); !errors.Is(err, storeio.ErrUnkeyedNode) || b.Len() != 0 {
-					t.Errorf("%s, target %t, labels %v: %v after %d bytes, want ErrUnkeyedNode after none", name, asTarget, labels, err, b.Len())
-				}
-			}
-		}
 	}
 }
