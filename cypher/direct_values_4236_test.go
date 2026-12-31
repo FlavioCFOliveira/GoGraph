@@ -135,7 +135,7 @@ func TestDirectValuesAllocate_4236(t *testing.T) {
 		if n := testing.AllocsPerRun(100, func() { kept, _ = reads.NodeProperty(id, tc.key) }); n > tc.most {
 			t.Errorf("%s in the lazy node: %v objects, want at most %v", tc.key, n, tc.most)
 		}
-		tok, _, err := pagedReader(ps).propKey(nil, tc.key)
+		tok, _, err := pagedReader(ps).propKey(tc.key)
 		if err != nil {
 			t.Fatal(err)
 		}

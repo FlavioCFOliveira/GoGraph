@@ -18135,6 +18135,7 @@ func tryBuildColumnarProjection(
 			return nil, false, nil
 		}
 		set[i] = scalarPropFillItem{g: g, reads: nodeReadsOf(bopts, g), eval: projItems[i].Eval, fused: fused, propName: propName, nodeCol: nodeCol}
+		set[i].cell = set[i].reads.bindCell(propName)
 	}
 	cp, err := exec.NewColumnarProject(child, projItems, set.rowFillers())
 	if err != nil {
@@ -18639,16 +18640,16 @@ func buildScalarPassthroughChunkFiller(srcCol int) exec.ChunkColumnFiller {
 // row-at-a-time eval, matching [buildScalarPropertyFiller]'s fallback exactly.
 func buildScalarPropertyChunkFiller(nodeChunkCol int, propName string, g *lpg.ReadView[string, float64], reads *nodeReads, fallback func(exec.Row) (expr.Value, error)) exec.ChunkColumnFiller {
 	var boxScratch exec.Row // reused across calls for the rare fallback path
-	ps := pagedOf(g)
+	ps, cell := pagedOf(g), reads.bindCell(propName)
 	return func(src *exec.Chunk, srcRow int, dst *exec.Chunk, dstCol int) error {
 		if src.IsInt64Column(nodeChunkCol) {
 			if id64, valid := src.Int64(nodeChunkCol, srcRow); valid {
-				if fillKeptScalar(ps, src, srcRow, nodeChunkCol, dst, dstCol, propName) {
+				if fillKeptScalar(ps, reads, src, srcRow, nodeChunkCol, dst, dstCol, propName) {
 					return nil
 				}
 				id := graph.NodeID(id64)
 				// One property-cursor read (task 3452).
-				if handled, err := reads.reader(ps).fillScalarProperty(dst, dstCol, id, propName); err != nil || handled {
+				if handled, err := reads.reader(ps).fillScalarProperty(dst, dstCol, id, propName, cell); err != nil || handled {
 					return err
 				}
 			}
@@ -18674,6 +18675,7 @@ type scalarPropFillItem struct {
 	fused    *projRowBinder
 	propName string
 	nodeCol  int
+	cell     uint8 // [nodeReads.bindCell] of propName
 }
 
 // fallback evaluates the item, which is at position i of the projection, row-at-a-time.
@@ -18737,7 +18739,7 @@ func (s scalarPropFills) fillRow(row exec.Row, dst *exec.Chunk, col int) error {
 		if iv, isInt := row[it.nodeCol].(expr.IntegerValue); isInt {
 			id := graph.NodeID(iv)
 			// One property-cursor read (task 3452).
-			if handled, err := it.reads.reader(pagedOf(it.g)).fillScalarProperty(dst, col, id, it.propName); err != nil || handled {
+			if handled, err := it.reads.reader(pagedOf(it.g)).fillScalarProperty(dst, col, id, it.propName, it.cell); err != nil || handled {
 				return err
 			}
 		}
@@ -18766,12 +18768,12 @@ func (c *scalarPropChunkFills) fillChunk(src *exec.Chunk, srcRow int, dst *exec.
 	if src.IsInt64Column(it.nodeCol) {
 		if id64, valid := src.Int64(it.nodeCol, srcRow); valid {
 			ps := pagedOf(it.g)
-			if fillKeptScalar(ps, src, srcRow, it.nodeCol, dst, dstCol, it.propName) {
+			if fillKeptScalar(ps, it.reads, src, srcRow, it.nodeCol, dst, dstCol, it.propName) {
 				return nil
 			}
 			id := graph.NodeID(id64)
 			// One property-cursor read (task 3452).
-			if handled, err := it.reads.reader(ps).fillScalarProperty(dst, dstCol, id, it.propName); err != nil || handled {
+			if handled, err := it.reads.reader(ps).fillScalarProperty(dst, dstCol, id, it.propName, it.cell); err != nil || handled {
 				return err
 			}
 		}
@@ -18981,6 +18983,7 @@ type typedPred struct {
 	walkIdx int
 	op      string         // typedPredCompare, typedPredRowDate
 	prop    string         // typedPredCompare, typedPredIn, typedPredRowDate
+	cell    uint8          // of prop, with a constant only ([nodeReads.bindCell])
 	cv      expr.Value     // typedPredCompare: the pre-evaluated constant
 	src     ast.Expression // typedPredCompare, typedPredIn: what cv or vals are the values of ([typedPred.refresh])
 	vals    []expr.Value   // typedPredIn: the pre-evaluated constants
@@ -19238,6 +19241,7 @@ func parseTypedJunction(
 // the kept nodes of the build ([nodeReads]).
 func (tp *typedPred) chunkPredicate(g *lpg.ReadView[string, float64], reads *nodeReads) exec.ChunkPredicate {
 	ps := pagedOf(g)
+	tp.bindCells(reads)
 	// Paged engine (D575): every property and label is read through the
 	// paged seam at the statement's snapshot. The old engine's stores are
 	// empty there, and the view's backend routing is lossy (a storage
@@ -19414,6 +19418,7 @@ func newRowTypedPredicate(predExpr ast.Expression, bp *rowBindPlan, params map[s
 		return nil, false
 	}
 	rp := &rowTypedPredicate{tp: tp, bp: bp, params: params, reg: reg, ps: pagedOf(bp.g), reads: nodeReadsOf(bp.bopts, bp.g)}
+	rp.tp.bindCells(rp.reads)
 	if leaves != 0 {
 		rp.own.leaves = make([]typedLeafScratch, leaves)
 		rp.idle.Store(&rp.own)
@@ -20051,13 +20056,13 @@ func isNonNodeVar(name string, bopts *buildOpts) bool {
 // NodeValue, a non-node integer, a NULL) falls back to the item's row-at-a-time
 // eval, which is byte-identical to the pre-change path.
 func buildScalarPropertyFiller(nodeCol int, propName string, g *lpg.ReadView[string, float64], reads *nodeReads, fallback func(exec.Row) (expr.Value, error)) exec.ColumnFiller {
-	ps := pagedOf(g)
+	ps, cell := pagedOf(g), reads.bindCell(propName)
 	return func(row exec.Row, dst *exec.Chunk, col int) error {
 		if nodeCol < len(row) {
 			if iv, isInt := row[nodeCol].(expr.IntegerValue); isInt {
 				id := graph.NodeID(iv)
 				// One property-cursor read (task 3452).
-				if handled, err := reads.reader(ps).fillScalarProperty(dst, col, id, propName); err != nil || handled {
+				if handled, err := reads.reader(ps).fillScalarProperty(dst, col, id, propName, cell); err != nil || handled {
 					return err
 				}
 			}

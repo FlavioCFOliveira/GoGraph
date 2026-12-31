@@ -171,6 +171,9 @@ type pagedStmtSource struct {
 	tx    *paged.Tx[string, float64]
 	mu    sync.Mutex
 	dirty atomic.Bool
+	// writes counts the calls of wrote. While it stands still, PagedSnapshot gives what it gave
+	// before (nodeReads.watch). It never goes back, also not in init.
+	writes atomic.Uint64
 	// startCID and ownRels serve the relationships the statement deleted
 	// ([pagedStmtSource.deletedRel]).
 	startCID uint32
@@ -191,8 +194,12 @@ func (s *pagedStmtSource) init(tx *paged.Tx[string, float64]) {
 }
 
 // wrote records that the statement wrote since the last snapshot it handed
-// out.
-func (s *pagedStmtSource) wrote() { s.dirty.Store(true) }
+// out. The count comes second: who reads the old one asks again, and who reads the new one gets
+// the new snapshot.
+func (s *pagedStmtSource) wrote() {
+	s.dirty.Store(true)
+	s.writes.Add(1)
+}
 
 // PagedKernel implements [exec.PagedSource].
 func (s *pagedStmtSource) PagedKernel() *kernel.Kernel { return s.v.PagedKernel() }

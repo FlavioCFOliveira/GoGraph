@@ -34,11 +34,15 @@ var nodeReadCounts sync.Map
 // alone at the end of a relationship.
 //
 // A node that a scan rejected counts as whole and as handed: the scan read it, and nothing else
-// did. rejected counts these alone. names are the questions for the token of a property name.
-type nodeReadCount struct{ whole, handed, existence, labels, rejected, names atomic.Int64 }
+// did. rejected counts these alone. names are the questions for the token of a property name, and
+// snapshots those of a reader of nodes for the snapshot; passes counts the passes over a property
+// block, and searches the searches of one for a single property.
+type nodeReadCount struct {
+	whole, handed, existence, labels, rejected, names, snapshots, passes, searches atomic.Int64
+}
 
 func (c *nodeReadCount) reset() {
-	for _, n := range []*atomic.Int64{&c.whole, &c.handed, &c.existence, &c.labels, &c.rejected, &c.names} {
+	for _, n := range []*atomic.Int64{&c.whole, &c.handed, &c.existence, &c.labels, &c.rejected, &c.names, &c.snapshots, &c.passes, &c.searches} {
 		n.Store(0)
 	}
 }
@@ -68,6 +72,12 @@ func countNodeReads(t *testing.T, e *Engine) *nodeReadCount {
 			c.rejected.Add(1)
 		case readKeyName:
 			c.names.Add(1)
+		case readSnapshot:
+			c.snapshots.Add(1)
+		case readPropPass:
+			c.passes.Add(1)
+		case readPropSearch:
+			c.searches.Add(1)
 		}
 	}
 	nodeReadHook.CompareAndSwap(nil, &hook)

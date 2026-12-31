@@ -155,7 +155,7 @@ func (r pagedRead) node(id uint64, labels bool, mode propMode, keys []string) (e
 			return expr.NodeValue{}, false, err
 		}
 	}
-	if nv.Properties, err = r.propMap(pc, mode, keys); err != nil {
+	if nv.Properties, err = r.propMap(pc, k, mode, keys); err != nil {
 		k.drop()
 		return expr.NodeValue{}, false, fmt.Errorf("cypher: paged properties of node %d: %w", id, err)
 	}
@@ -209,27 +209,20 @@ func (r pagedRead) labelNames(id uint64, toks []uint32, err error) ([]string, er
 }
 
 // propMap materialises the properties pc is positioned on as mode and keys
-// select. An entity with no selected property yields a nil map.
-func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []string) (expr.MapValue, error) {
-	ts := r.ps.PagedTokens()
+// select. An entity with no selected property yields a nil map. k is the kept node whose cursor
+// pc is, nil for none and for a relationship.
+func (r pagedRead) propMap(pc *kernel.PropertyCursor, k *keptNode, mode propMode, keys []string) (expr.MapValue, error) {
 	var props expr.MapValue
 	if mode == propsKeys {
 		for _, name := range keys {
-			tok, ok, err := ts.Lookup(r.ctx, record.TokenPropKey, name)
+			e, found, err := r.property(pc, k, name, 0)
 			if err != nil {
-				return nil, fmt.Errorf("cypher: resolve property key %q: %w", name, err)
-			}
-			if !ok {
-				continue
-			}
-			found, ferr := pc.Find(tok)
-			if ferr != nil {
-				return nil, ferr
+				return nil, err
 			}
 			if !found {
 				continue
 			}
-			v, verr := propertyValue(pc)
+			v, verr := entryValue(pc, e)
 			if verr != nil {
 				return nil, verr
 			}
@@ -243,6 +236,7 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 		}
 		return props, nil
 	}
+	ts := r.ps.PagedTokens()
 	for pc.Next() {
 		name, ok, err := ts.Resolve(r.ctx, record.TokenPropKey, pc.Key())
 		if err != nil {
@@ -275,10 +269,11 @@ func (r pagedRead) propMap(pc *kernel.PropertyCursor, mode propMode, keys []stri
 func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, found, exists bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
+	e, found, exists, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || !found {
 		return pv, false, exists, err
 	}
-	pv, err = pc.Value()
+	pv, err = propEntryValue(pc, e)
 	if err != nil {
 		return pv, false, true, propertyReadError(key, id, err)
 	}
@@ -290,25 +285,31 @@ func (r pagedRead) nodeProperty(id uint64, key string) (pv lpg.PropertyValue, fo
 func (r pagedRead) nodePropertyValue(id uint64, key string) (v expr.Value, found bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	if found, _, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
+	e, found, _, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || !found {
 		return nil, false, err
 	}
-	if v, err = propertyValue(pc); err != nil {
+	if v, err = entryValue(pc, e); err != nil {
 		return nil, false, propertyReadError(key, id, err)
 	}
 	return v, true, nil
 }
 
-// propertyValue returns the value of the property that pc is on, as [lpgPropToExpr] makes it.
+// propertyValue is [entryValue] for the property that pc is on.
+func propertyValue(pc *kernel.PropertyCursor) (expr.Value, error) {
+	return entryValue(pc, pc.Entry())
+}
+
+// entryValue returns the value of e, an entry of the block of pc, as [lpgPropToExpr] makes it.
 // What [inlineScalar] decodes gets no [lpg.PropertyValue] around it, which would be read once
 // and dropped (rmp #4236).
-func propertyValue(pc *kernel.PropertyCursor) (expr.Value, error) {
-	if sv, ok := inlineScalar(pc.Entry()); ok {
+func entryValue(pc *kernel.PropertyCursor, e record.PropEntry) (expr.Value, error) {
+	if sv, ok := inlineScalar(e); ok {
 		if v, known := scalarToExpr(sv); known {
 			return v, nil
 		}
 	}
-	pv, err := pc.Value()
+	pv, err := propEntryValue(pc, e)
 	if err != nil {
 		return nil, err
 	}
@@ -329,35 +330,29 @@ func propertyReadError(key string, id uint64, err error) error {
 func (r pagedRead) nodePropertyScalar(id uint64, key string) (sv lpg.PropertyScalar, found, exists bool, err error) {
 	pc, k := r.propertyCursor(id)
 	defer r.doneWith(pc, k)
-	if found, exists, err = r.findNodeProperty(pc, k, id, key); err != nil || !found {
+	e, found, exists, err := r.findNodeProperty(pc, k, id, key, 0)
+	if err != nil || !found {
 		return sv, false, exists, err
 	}
-	if sv, ok := inlineScalar(pc.Entry()); ok {
+	if sv, ok := inlineScalar(e); ok {
 		return sv, true, true, nil
 	}
-	pv, err := pc.Value()
+	pv, err := propEntryValue(pc, e)
 	if err != nil {
 		return sv, false, true, propertyReadError(key, id, err)
 	}
 	return lpg.ScalarOf(pv), true, true, nil
 }
 
-// findNodeProperty positions pc, the cursor of k, on property key of node id. exists reports
-// whether the node exists at the snapshot, found whether it holds the
-// property; pc is positioned on it only when found.
-func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string) (found, exists bool, err error) {
-	if exists, err = r.nodeProperties(pc, k, id); err != nil || !exists {
-		return false, exists, err
+// findNodeProperty returns the entry of property key of node id, through pc, the cursor of k.
+// exists reports whether the node exists at the snapshot, found whether it holds the property.
+// The bytes of the entry are valid until pc moves; bound is as in [cellTable.position].
+func (r pagedRead) findNodeProperty(pc *kernel.PropertyCursor, k *keptNode, id uint64, key string, bound uint8) (e record.PropEntry, found, exists bool, err error) {
+	if exists, err = r.onNode(pc, k, id); err != nil || !exists {
+		return e, false, exists, err
 	}
-	tok, ok, err := r.propKey(k, key)
-	if err != nil {
-		return false, true, fmt.Errorf("cypher: resolve property key %q: %w", key, err)
-	}
-	if !ok {
-		return false, true, nil
-	}
-	found, err = pc.Find(tok)
-	return found, true, err
+	e, found, err = r.property(pc, k, key, bound)
+	return e, found, true, err
 }
 
 // inlineScalar returns what [lpg.ScalarOf] makes of the value of e, decoded in
@@ -482,7 +477,7 @@ func (r pagedRead) rel(relID uint64, mode propMode, keys []string) (expr.Relatio
 	if err := rc.Properties(pc); err != nil {
 		return expr.RelationshipValue{}, false, fmt.Errorf("cypher: paged properties of relationship %d: %w", relID, err)
 	}
-	if rv.Properties, err = r.propMap(pc, mode, keys); err != nil {
+	if rv.Properties, err = r.propMap(pc, nil, mode, keys); err != nil {
 		return expr.RelationshipValue{}, false, fmt.Errorf("cypher: paged properties of relationship %d: %w", relID, err)
 	}
 	return rv, true, nil
@@ -626,14 +621,15 @@ func pagedNodeExists(ps exec.PagedSource, id graph.NodeID) bool {
 // the caller has not checked: handled is false when id names no node at the
 // snapshot, and the caller then takes its row-at-a-time fallback.
 func pagedFillScalarProperty(ps exec.PagedSource, dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
-	return pagedReader(ps).fillScalarProperty(dst, col, id, propName)
+	return pagedReader(ps).fillScalarProperty(dst, col, id, propName, 0)
 }
 
-// fillScalarProperty is [pagedFillScalarProperty] through r.
-func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID, propName string) (handled bool, err error) {
+// fillScalarProperty is [pagedFillScalarProperty] through r. bound is as in
+// [cellTable.position].
+func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID, propName string, bound uint8) (handled bool, err error) {
 	pc, k := r.propertyCursor(uint64(id))
 	defer r.doneWith(pc, k)
-	found, exists, err := r.findNodeProperty(pc, k, uint64(id), propName)
+	e, found, exists, err := r.findNodeProperty(pc, k, uint64(id), propName, bound)
 	if err != nil {
 		return false, r.fail(err)
 	}
@@ -645,11 +641,11 @@ func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID,
 		return true, nil
 	}
 	// An inline scalar or Date is decoded in place, unboxed (rmp #3596).
-	if sv, ok := inlineScalar(pc.Entry()); ok {
+	if sv, ok := inlineScalar(e); ok {
 		putScalar(dst, col, sv)
 		return true, nil
 	}
-	pv, err := pc.Value()
+	pv, err := propEntryValue(pc, e)
 	if err != nil {
 		return false, r.fail(propertyReadError(propName, uint64(id), err))
 	}
@@ -664,11 +660,11 @@ func (r pagedRead) fillScalarProperty(dst *exec.Chunk, col int, id graph.NodeID,
 // that filled src read it, when that scan read at the snapshot a read would use now and the value
 // is one [inlineScalar] decodes; otherwise its state is [exec.KeptUnknown] and the caller reads
 // the store. A statement that writes moves its snapshot, so it never gets a value from before.
-func keptScalar(ps exec.PagedSource, src *exec.Chunk, row, nodeCol int, key string) (sv lpg.PropertyScalar, st exec.KeptState) {
+func keptScalar(ps exec.PagedSource, reads *nodeReads, src *exec.Chunk, row, nodeCol int, key string) (sv lpg.PropertyScalar, st exec.KeptState) {
 	if nodeCol != 0 || !src.KeepsNodeProperties() {
 		return sv, exec.KeptUnknown
 	}
-	e, st := src.KeptNodeProperty(row, key, ps.PagedSnapshot())
+	e, st := src.KeptNodeProperty(row, key, reads.snapshotNow(ps))
 	if st == exec.KeptValue {
 		var ok bool
 		if sv, ok = inlineScalar(e); !ok {
@@ -680,8 +676,8 @@ func keptScalar(ps exec.PagedSource, src *exec.Chunk, row, nodeCol int, key stri
 
 // fillKeptScalar is [pagedFillScalarProperty] for the node in column nodeCol of row srcRow of src,
 // from what the scan that filled src handed on; it reports false when the store must be read.
-func fillKeptScalar(ps exec.PagedSource, src *exec.Chunk, srcRow, nodeCol int, dst *exec.Chunk, col int, propName string) bool {
-	sv, st := keptScalar(ps, src, srcRow, nodeCol, propName)
+func fillKeptScalar(ps exec.PagedSource, reads *nodeReads, src *exec.Chunk, srcRow, nodeCol int, dst *exec.Chunk, col int, propName string) bool {
+	sv, st := keptScalar(ps, reads, src, srcRow, nodeCol, propName)
 	switch st {
 	case exec.KeptAbsent:
 		dst.PutNull(col)

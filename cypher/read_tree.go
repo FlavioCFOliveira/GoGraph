@@ -169,7 +169,12 @@ func (tp *treePlan) served(e *Engine, entry *planCacheEntry, s *treeSeek) bool {
 // treeSource is the paged source that everything in a kept tree reads through: one address for
 // the life of the tree, and behind it the view of the execution that uses the tree. It is empty
 // while the tree is idle, and a read then panics.
-type treeSource struct{ exec.PagedSource }
+type treeSource struct {
+	exec.PagedSource
+	// uses counts the executions. The snapshot of one never changes: each reads at that of a
+	// reader ([nodeReads.watch]).
+	uses atomic.Uint64
+}
 
 // Err implements [pagedViewErr] and [readfail.Source].
 func (s *treeSource) Err() error {
@@ -338,6 +343,7 @@ func (e *Engine) treeFor(ctx context.Context, entry *planCacheEntry, params map[
 func (t *readTree) bind(ctx context.Context, e *Engine, view *lpg.ReadView[string, float64], snap *lpg.Snapshot, params map[string]expr.Value, now time.Time, mem *memtrack.Stmt) context.Context {
 	t.view = *view
 	t.src.PagedSource = pagedOf(view)
+	t.src.uses.Add(1)
 	t.sc.view = *e.g.ReadAtBackendView(snap, &t.src)
 	t.now.bind(e.reg, now)
 	for _, name := range t.names {
@@ -503,7 +509,7 @@ func (t *readTree) settled() bool {
 // idle takes everything of the execution that ended out of t. The view keeps its source, which
 // is empty: without one some readers would answer that a node is not there.
 func (t *readTree) idle() {
-	t.src = treeSource{}
+	t.src.PagedSource = nil
 	t.view = lpg.ReadView[string, float64]{}
 	t.sc.view = *t.sc.view.Raw().ReadAtBackendView(nil, &t.src)
 	t.sc.readCtx = readfail.Statement{}

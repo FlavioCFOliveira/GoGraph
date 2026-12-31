@@ -1020,9 +1020,10 @@ func TestReadTreeFields_4194(t *testing.T) {
 			"of the tree": "bp bopts params reg", "constant": "owned fresh items itemsBuf",
 			"given back by ReleaseRow": "pooled ctx bound built",
 		}},
-		{scalarPropFillItem{}, map[string]string{"of the tree": "g reads", "constant": "eval fused propName nodeCol"}},
+		{scalarPropFillItem{}, map[string]string{"of the tree": "g reads", "constant": "eval fused propName nodeCol cell"}},
 		{nodeReads{}, map[string]string{
-			"of the tree": "ps", "constant": "scanned", "given back by ReleaseReads": "idle own",
+			"of the tree": "ps clock", "constant": "scanned uses", "given back by ReleaseReads": "idle own",
+			"never set for the source of a tree": "fixed at",
 		}},
 		{rowTypedPredicate{}, map[string]string{
 			"set by refresh, emptied by forget": "tp", "of the tree": "bp params reg ps reads", "constant": "expr",
@@ -1030,7 +1031,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		}},
 		{typedPred{}, map[string]string{
 			"set by refresh, emptied by forget": "cv vals kids",
-			"constant":                          "kind varName col walkIdx op prop src labels opVar opProp opCol opWalkIdx opLayout",
+			"constant":                          "kind varName col walkIdx op prop cell src labels opVar opProp opCol opWalkIdx opLayout",
 			"refused by refresh":                "shift leaf",
 		}},
 		{nodeLabelMemo{}, map[string]string{

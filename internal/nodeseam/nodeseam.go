@@ -16,6 +16,7 @@ import (
 	"context"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 	"github.com/FlavioCFOliveira/GoGraph/store/record"
 )
 
@@ -24,6 +25,9 @@ import (
 type Version struct {
 	Labels record.NodeLabels
 	Props  []byte
+	// Cells, when not nil, says where Props holds the properties that a [Test] has looked for.
+	// It is the test's, and valid until the test sees another version.
+	Cells *readseam.PropCells
 }
 
 // VersionOf returns the version whose parts body holds, or false when a part of it is stored
@@ -56,7 +60,8 @@ type Test interface {
 	Keys() []string
 	// Rejects reports whether the statement is certain not to want the node of v. toks holds the
 	// tokens of Keys, in order, 0 for a name that is no property key yet: no node of the
-	// snapshot has such a property. v is valid during the call only.
+	// snapshot has such a property. v is valid during the call only. For a node that it does not
+	// reject, the test may set v.Cells, which goes on to the [Taker] with v.
 	Rejects(v *Version, toks []uint32) bool
 }
 

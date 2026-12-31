@@ -11,6 +11,7 @@ import (
 	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/nodeseam"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 )
 
 // TakeScanned implements [nodeseam.Taker]: the node becomes a kept one.
@@ -32,6 +33,20 @@ func (n *nodeReads) TakeScanned(id uint64, s mvcc.Snapshot, v nodeseam.Version) 
 	}
 	k.hold(id, s, true)
 	r.countRead(readNodeHandedOn)
+	r.takeCells(k, v.Cells)
+}
+
+// takeCells gives k, which has just taken a version, what the test of the scan found in its block,
+// c, which may be nil: the offsets are right for the copy too. When the scan looked for other
+// properties than the build does, the first read of one begins a pass of its own.
+func (r pagedRead) takeCells(k *keptNode, c *readseam.PropCells) {
+	if c == nil || !k.held {
+		return
+	}
+	if t := r.reads.own.table; slices.Equal(t.keys, c.Keys) {
+		k.cells = *c
+		k.cells.Keys = t.keys
+	}
 }
 
 // BeginSeek implements [nodeseam.Taker].
@@ -63,15 +78,19 @@ func (n *nodeReads) TakeSought(id uint64, s mvcc.Snapshot, v nodeseam.Version) {
 	}
 }
 
-// takeSought puts the cursor of k, which holds nothing, on node id when a seek at s has handed
-// it on, and reports whether it did. The caller holds the kept nodes.
+// takeSought puts the cursor of k on node id when a seek at s has handed it on, and reports
+// whether it did; else k stays as it is. The caller holds the kept nodes.
 func (r pagedRead) takeSought(k *keptNode, id uint64, s mvcc.Snapshot) bool {
 	b := r.reads.own.sought
 	if b == nil || s.Ended() || r.ctx.Err() != nil {
 		return false
 	}
 	labels, props, ok := b.get(id, s)
-	if !ok || nodeseam.Adopt(r.ctx, &k.pc, s, id, nodeseam.Version{Props: props}, labels) != nil {
+	if !ok {
+		return false
+	}
+	k.drop()
+	if nodeseam.Adopt(r.ctx, &k.pc, s, id, nodeseam.Version{Props: props}, labels) != nil {
 		return false
 	}
 	k.hold(id, s, true)

@@ -6,17 +6,20 @@ package cypher
 
 import (
 	"maps"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ast"
 	"github.com/FlavioCFOliveira/GoGraph/cypher/ir"
+	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
 )
 
 // nodeUsesKey is the key of the uses of a plan in the memo of its cache entry.
 type nodeUsesKey struct{}
 
 // nodeUses are the names whose properties or labels an expression of a plan reads, and the
-// number of nodes worth keeping for them. Read-only once it is made.
+// number of nodes worth keeping for them. Read-only once it is made, but for cells.
 type nodeUses struct {
 	read map[string]struct{}
 	// sought are those that something reads besides the first filter over the scan of the
@@ -26,8 +29,14 @@ type nodeUses struct {
 	// with a node before any other operator sees it, and none that only a label test reads,
 	// which keeps no node.
 	places int
+	// keys are the names of the properties that the expressions read of these variables, at most
+	// readseam.MaxPropCells, and cells their table with what the executions add to it, which is
+	// the one part that changes (node_cells.go).
+	keys  []string
+	cells atomic.Pointer[cellTable]
 }
 
+// noNodeUses stands for the uses of a plan that is not known. Its table is not used.
 var noNodeUses = &nodeUses{places: someKeptNodes}
 
 // nodeUses returns the uses of the cached plan being built. The plan is walked once for each
@@ -71,6 +80,7 @@ func nodeUsesOf(plan ir.LogicalPlan) *nodeUses {
 	w := nodeUseWalk{
 		read: map[string]struct{}{}, alias: map[string][]string{}, bound: map[string]struct{}{},
 		first: map[string]struct{}{}, later: map[string]struct{}{}, labelled: map[string]struct{}{}, carriers: collectNodeIDCarriers(plan),
+		props: new([]readProp),
 	}
 	w.plan(plan)
 	u := &nodeUses{}
@@ -98,8 +108,18 @@ func nodeUsesOf(plan ir.LogicalPlan) *nodeUses {
 	maps.Copy(u.sought, w.labelled)
 	u.read = maps.Clone(u.sought)
 	maps.Copy(u.read, w.first)
+	for _, p := range *w.props {
+		_, node := w.bound[p.of]
+		if _, renamed := w.alias[p.of]; (node || renamed) && len(u.keys) < readseam.MaxPropCells && !slices.Contains(u.keys, p.key) {
+			u.keys = append(u.keys, p.key)
+		}
+	}
+	u.cells.Store(unaskedCells(u.keys))
 	return u
 }
+
+// readProp is a property of a variable that an expression names.
+type readProp struct{ of, key string }
 
 // scannedBelow returns the variable of the scan that p, a stack of filters, stands on.
 func scannedBelow(p ir.LogicalPlan) string {
@@ -129,6 +149,7 @@ type nodeUseWalk struct {
 	// labelled are read by a label test.
 	labelled map[string]struct{}
 	carriers []ir.LogicalPlan // the operators that pass a node on as its id
+	props    *[]readProp      // in the order of the walk, not each once
 }
 
 func (w *nodeUseWalk) plan(p ir.LogicalPlan) {
@@ -151,7 +172,7 @@ func (w *nodeUseWalk) plan(p ir.LogicalPlan) {
 		w.bound[n.ToVar] = struct{}{}
 	case *ir.Selection:
 		if name := scannedBelow(n); name != "" {
-			own := nodeUseWalk{read: map[string]struct{}{}}
+			own := nodeUseWalk{read: map[string]struct{}{}, props: w.props}
 			own.labelled = own.read
 			own.expr(n.PredicateExpr)
 			if _, ok := own.read[name]; ok && len(own.read) == 1 {
@@ -229,6 +250,10 @@ func (w *nodeUseWalk) expr(e ast.Expression) {
 				if v, ok := x.Args[0].(*ast.Variable); ok {
 					ident = v
 				}
+			}
+		case *ast.Property:
+			if v, ok := x.Receiver.(*ast.Variable); ok {
+				*w.props = append(*w.props, readProp{v.Name, x.Key})
 			}
 		case *ast.LabelPredicate:
 			if v, ok := x.Receiver.(*ast.Variable); ok {

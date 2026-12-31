@@ -122,7 +122,9 @@ rg -n '^func \(\w+ \*?\w+\) Init\(\w* ?context\.Context\) error' -g '!*_test.go'
   `treeSource`, the registry, the parameter map.
 * `treeSource`: the `exec.PagedSource` that `pagedOf` returns in a kept tree. It passes every call
   on to the view of the running execution, and its `Err` too, as
-  `deleted_relationship.go:afterBatchesSource` does for another purpose.
+  `deleted_relationship.go:afterBatchesSource` does for another purpose. It counts the executions,
+  so the kept nodes know when the snapshot can be another one
+  ([`design-property-cells.md`](design-property-cells.md)).
 
 No exported symbol is new.
 

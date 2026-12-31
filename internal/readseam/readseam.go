@@ -28,6 +28,13 @@ const (
 	KernelSource
 	// UserKeyScan (store/record) starts a scan of string user keys, a [KeyScan].
 	UserKeyScan
+	// PropWalk (store/record) finds the entries of some properties in a block ([PropCells]).
+	PropWalk
+	// PropBlock (store/kernel) returns the property block that a cursor holds, valid until the
+	// cursor moves, and false when it holds none.
+	PropBlock
+	// PropEntryValue (store/kernel) builds the value of an entry of that block.
+	PropEntryValue
 	slots
 )
 
