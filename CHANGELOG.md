@@ -646,6 +646,19 @@ deprecated before.
     it answers short ones with fewer thread switches and copies no reply (rmp #4179, #4189). A `RESET` that a client sends
     together with earlier requests always cancels them; before, that depended on the scheduler. It stops a statement
     that runs up to 2 ms later than before.
+- **The causes that a profile of the engine found are corrected** (sprint 388, `docs/benchmarks/engine-corrections-2026-12-31.md`):
+  - the log is filled with zeros ahead of its end, so a durable commit does not wait for the file system to record a new
+    size; the format stays. **A `WALFS` of your own must honour the file position**: segments are no longer opened with
+    `O_APPEND` (rmp #4209);
+  - recovery changes pages in place, an open reads the log from the last checkpoint on, and `Close` runs no checkpoint when
+    nothing was written. Damage in the log before the last checkpoint no longer refuses the store; `gograph-check` finds it
+    (rmp #4199, #4205, #4206);
+  - a transaction that changed nothing is not logged as a commit and waits for no disk; its timestamp is 0. Buffered calls
+    on one node make one version, purge runs once for many commits, and a change of a tree entry copies no page (rmp #4196,
+    #4197, #4200, #4201, #4202, #4207);
+  - a repeated short read keeps its built operators, filters compare typed values on every row, nodes are handed from
+    operator to operator, and streamed results are read in growing batches. Small results that nobody closes are counted in
+    groups (rmp #4144, #4146, #4193, #4194, #4195, #4203, #4204).
 - `bolt/server`: the agent is `Neo4j/5.26.0-GoGraph`; it was `GoGraph/1.0`. A client on Bolt 5.6 receives `statuses` in
   the place of `notifications`, as the protocol says. A write in a transaction of access mode `r` fails with
   `Neo.ClientError.Statement.AccessMode`, Neo4j's code for it, and no longer with `Neo.ClientError.Request.Invalid`

@@ -1,6 +1,7 @@
 # Design: keep the built operators of a cached read statement
 
-Status: steps 1 to 3 are written (`cypher/read_tree.go`), not yet run or measured; steps 4 and 5
+Status: steps 1 to 3 are in use (`cypher/read_tree.go`; measured in
+[`benchmarks/engine-corrections-2026-12-31.md`](benchmarks/engine-corrections-2026-12-31.md)); steps 4 and 5
 are open. Task #4194, sprint 388. Sections 1, 3 and 4 describe the code before the change, read at
 commit `70f51273`. Symbols are cited as `file:symbol`, because lines move.
 

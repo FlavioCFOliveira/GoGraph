@@ -19,8 +19,9 @@ TCK staying at 3897/3897 and ACID/race remaining green.
 
 Needless work that profiles have found, with its causes and tasks:
 [`needless-work-2026-12-30.md`](needless-work-2026-12-30.md).
-A second profile, from a clean slate, with the causes that are open:
-[`engine-profile-2026-12-30.md`](engine-profile-2026-12-30.md).
+A second profile, from a clean slate, with its causes:
+[`engine-profile-2026-12-30.md`](engine-profile-2026-12-30.md); what their correction changed:
+[`engine-corrections-2026-12-31.md`](engine-corrections-2026-12-31.md).
 
 ## Convention
 
