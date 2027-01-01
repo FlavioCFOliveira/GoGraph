@@ -344,11 +344,25 @@ func (c *Controller) AddRule(r Rule) {
 // FailOn appends fn, which is called with every operation that no platform
 // trait, rule, rate or quota already failed; a non-nil result fails the
 // operation with a [*FaultError] wrapping it. fn runs outside the
-// Controller's mutex, on the goroutine performing the operation.
+// Controller's mutex, on the goroutine performing the operation: the store's
+// goroutines call it at the same time, so what it changes needs its own
+// synchronisation, or [Controller.FailOnSerial].
 func (c *Controller) FailOn(fn func(Op) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.failOn = append(c.failOn, fn)
+}
+
+// FailOnSerial is [Controller.FailOn] for an fn that changes variables without
+// synchronisation: no two calls of fn overlap. fn must not block on another
+// operation of c, nor start one: that operation would wait for fn.
+func (c *Controller) FailOnSerial(fn func(Op) error) {
+	var mu sync.Mutex
+	c.FailOn(func(op Op) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return fn(op)
+	})
 }
 
 // Kill ends the I/O of the process, as a kill -9 does: it waits for the

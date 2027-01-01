@@ -323,7 +323,7 @@ func TestCopyPageLostAfterItsCheck(t *testing.T) {
 				victim := []int64{lost[0], lost[len(lost)-1], lost[r.IntN(len(lost))]}[part]
 				l := begin4053(s.env, s.d, fault4053{})
 				gone := 0
-				l.c.FailOn(func(op faultfs.Op) error {
+				l.c.FailOnSerial(func(op faultfs.Op) error {
 					if op.Kind == faultfs.KindWrite && filepath.Base(op.Path) == name && gone == 0 {
 						gone = s.d.EvictLost(func(path string, page int64) bool {
 							return filepath.Base(path) == name && page/4 == victim/4
@@ -630,7 +630,7 @@ func TestCopyOpenedAgainAndAgain(t *testing.T) {
 				switch r.IntN(5) {
 				case 0: // killed at any change
 					left := 1 + r.Int64N(open)
-					p.c.FailOn(func(op faultfs.Op) error {
+					p.c.FailOnSerial(func(op faultfs.Op) error {
 						switch op.Kind {
 						case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose, faultfs.KindReadDir:
 							return nil
@@ -659,7 +659,7 @@ func TestCopyOpenedAgainAndAgain(t *testing.T) {
 					skip, seen, failed := r.IntN(2), r.IntN(2) == 0, false
 					any := syncs[r.IntN(len(syncs))].at
 					count := int64(0)
-					p.c.FailOn(func(op faultfs.Op) error {
+					p.c.FailOnSerial(func(op faultfs.Op) error {
 						if p.dead.Load() {
 							return errDied3992
 						}

@@ -31,7 +31,7 @@ func TestFailedBuildThatKeepsItsControlFile_4150(t *testing.T) {
 			control, staged := wal.ControlPath(walPath), wal.ControlPath(filepath.Join(dir, bulk.StagingDirName, "wal"))
 			ctl := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 			published := false
-			ctl.FailOn(func(op faultfs.Op) error {
+			ctl.FailOnSerial(func(op faultfs.Op) error {
 				switch {
 				case op.Kind == faultfs.KindRename && op.Path == staged:
 					published = true

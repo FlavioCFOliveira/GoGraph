@@ -165,7 +165,7 @@ On the `v*` tag namespace:
 ## Go toolchain upgrade workflow
 
 GoGraph pins both a language version (`go 1.26`) and an explicit
-toolchain version (`toolchain go1.27.0`) in `go.mod`. The release
+toolchain version (`toolchain go1.27.5`) in `go.mod`. The release
 workflow (`.github/workflows/release.yml`) consumes the toolchain via
 `go-version-file: go.mod`, and the local gates (`make ci`,
 `make release-preflight`) use the same `go.mod` directive, so a single

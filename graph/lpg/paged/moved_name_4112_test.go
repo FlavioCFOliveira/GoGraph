@@ -92,7 +92,7 @@ func TestOpenRefusesANameThatCannotBeSynced(t *testing.T) {
 			t.Fatal(err)
 		}
 		l, changes := newLife3992(env.Fork(), 0, nil), 0
-		l.c.FailOn(func(op faultfs.Op) error {
+		l.c.FailOnSerial(func(op faultfs.Op) error {
 			switch op.Kind {
 			case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose, faultfs.KindReadDir:
 				return nil

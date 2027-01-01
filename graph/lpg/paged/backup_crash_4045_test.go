@@ -46,7 +46,7 @@ func backup4045(ctx context.Context, t *testing.T, env *testfw.Env, fault, cut i
 	// The mark goes when the backup is complete: a failure of that is none of the backup. Nor
 	// is there one when this backup makes fewer changes than the one that was counted.
 	failed := false
-	l.c.FailOn(func(op faultfs.Op) error {
+	l.c.FailOnSerial(func(op faultfs.Op) error {
 		switch op.Kind {
 		case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose:
 			return nil

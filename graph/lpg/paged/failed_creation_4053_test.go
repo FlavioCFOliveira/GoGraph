@@ -46,7 +46,7 @@ func begin4053(env *testfw.Env, d *simdisk.Disk, f fault4053) *proc4053 {
 		d.ArmDirSyncFaultForPath("")
 		d.ArmParentDirSyncFaultForPath("")
 	}
-	p.c.FailOn(func(op faultfs.Op) error {
+	p.c.FailOnSerial(func(op faultfs.Op) error {
 		switch op.Kind {
 		case faultfs.KindOpen, faultfs.KindRead, faultfs.KindStat, faultfs.KindSeek, faultfs.KindClose:
 			return nil

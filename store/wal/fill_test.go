@@ -82,7 +82,7 @@ func TestCommitsKeepTheSizeOfTheLog(t *testing.T) {
 	d := tailDisk(t, env.Rand().Uint64())
 	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 	size, changes, syncs := int64(0), 0, 0
-	c.FailOn(func(op faultfs.Op) error {
+	c.FailOnSerial(func(op faultfs.Op) error {
 		if op.Kind == faultfs.KindSync && op.Path == fillSegment(1) {
 			syncs++
 			if now := segmentSize(t, d, 1); now != size {
@@ -292,7 +292,7 @@ func TestPowerFailureInRollover(t *testing.T) {
 		d := tailDisk(t, r.Uint64())
 		c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 		left, dead := 0, false
-		c.FailOn(func(op faultfs.Op) error {
+		c.FailOnSerial(func(op faultfs.Op) error {
 			if dead {
 				return errors.New("the machine is off")
 			}
@@ -384,7 +384,7 @@ func TestFailedCutStopsTheWriter(t *testing.T) {
 	d := tailDisk(t, env.Rand().Uint64())
 	c := faultfs.NewController(faultfs.Config{Rand: env.Fork()})
 	armed, cuts := false, 0
-	c.FailOn(func(op faultfs.Op) error {
+	c.FailOnSerial(func(op faultfs.Op) error {
 		switch {
 		case !armed || filepath.Ext(op.Path) != ".wal":
 		case op.Kind == faultfs.KindWrite && op.Len >= 4096: // the zeros
