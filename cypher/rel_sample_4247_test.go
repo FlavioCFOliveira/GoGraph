@@ -370,3 +370,52 @@ func TestRelSample_AsLargeAsNeeded(t *testing.T) {
 		t.Errorf("%d samples, and %d after the same questions", n, again)
 	}
 }
+
+// TestRelTypeInSlot: the type that a draw reads from the slot alone is that of the relationship at every snapshot
+// that sees it, while relationships are deleted and their ids are given to others.
+func TestRelTypeInSlot(t *testing.T) {
+	env := testfw.Begin(t)
+	r := env.Rand()
+	g := lpgtest.StringFloat64(t)
+	e := NewEngine(g)
+	pg := pagedGraphOf(g)
+	k := pg.Kernel()
+	rc := k.RelCursor()
+	defer rc.Close()
+	seen, unseen := 0, 0
+	check := func(when string, s mvcc.Snapshot) {
+		t.Helper()
+		for id := uint64(1); id < pg.Components().RelIDs.HighWater(); id++ {
+			found, err := rc.Single(t.Context(), s, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := k.RelTypeInSlot(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !found {
+				unseen++
+				continue
+			}
+			seen++
+			if got != rc.Type() {
+				t.Fatalf("%s: relationship %d has the type %d, its slot %d", when, id, rc.Type(), got)
+			}
+		}
+	}
+	for i := range 12 {
+		runWrite(t, e, fmt.Sprintf("UNWIND range(1, 40) AS i CREATE (:A)-[:T%d {p: i}]->(:B)", r.IntN(3)))
+		snap := g.BeginRead()
+		old := mvcc.Snapshot{StartTS: snap.StartTS()}
+		runWrite(t, e, fmt.Sprintf("MATCH ()-[r:T%d]->() WITH r LIMIT 30 DELETE r", r.IntN(3)))
+		check(fmt.Sprintf("round %d, before the delete", i), old)
+		g.EndRead(snap)
+		snap = g.BeginRead()
+		check(fmt.Sprintf("round %d", i), mvcc.Snapshot{StartTS: snap.StartTS()})
+		g.EndRead(snap)
+	}
+	if seen == 0 || unseen == 0 {
+		t.Errorf("%d relationships seen and %d not: the comparison proves nothing", seen, unseen)
+	}
+}

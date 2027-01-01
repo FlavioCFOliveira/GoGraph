@@ -230,8 +230,9 @@ const (
 	memDistinctEntry int64 = 96
 	// memEagerEntry: the row copy and its spine slot.
 	memEagerEntry int64 = 40
-	// memHashEntry: the row copy, its bucket entry and its map slot.
-	memHashEntry int64 = 120
+	// memHashEntry: the key, its hash and its slots in the table; the row's cells are stored by
+	// column, scalars without a value of their own, which pays for a part of these.
+	memHashEntry int64 = 24
 	// memColumnarHashEntry: the key column slot, the row-id and its map slot; the
 	// row's cells are stored unboxed in the build chunk.
 	memColumnarHashEntry int64 = 32

@@ -1,6 +1,7 @@
 package kernel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -183,6 +184,13 @@ func (k *Kernel) RelIDHighWater() uint64 { return k.relIDs.HighWater() }
 // The functions that return a cursor are small enough to be inlined, so that a cursor that
 // stays local is not allocated. For that, the functions that take the state from a pool must
 // not be inlined into them.
+
+// RelTypeInSlot returns the type that the relationship id has at every snapshot that sees it, or 0 when none
+// can ([record.RelStore.TypeInSlot]). It reads no version, so a sampler passes over relationships of other
+// types at a small part of the price of [RelCursor.Single].
+func (k *Kernel) RelTypeInSlot(ctx context.Context, id uint64) (uint32, error) {
+	return k.rels.TypeInSlot(ctx, id)
+}
 
 // NodeCursor returns an unpositioned node cursor from the kernel's pool.
 // The caller owns it until [NodeCursor.Close].

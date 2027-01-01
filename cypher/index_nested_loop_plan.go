@@ -302,18 +302,18 @@ func pagedIndexHoldsKeys(ctx context.Context, ps exec.PagedSource, idx *exec.Pag
 // RETURN n.v`, one node for each key, keys in order and at random). The figure is the time of
 // the seeks over that of the hash join, at a batch of B keys for a label of N nodes:
 //
-//	B/N       0.05       0.2        0.25       0.35       0.5        1
-//	integers  0.21-0.50  0.71-0.81  0.83-0.95  0.97-1.22  1.17-1.57  1.69-2.28
-//	strings   0.15-0.52  0.51-0.73  0.61-0.79  0.77-0.93  0.99-1.18  1.33-1.75
+//	B/N       0.05       0.1        0.15       0.2        0.25       0.3        0.5        1
+//	integers  0.32-0.65  0.61-0.76  0.85-0.96  0.96-1.21  1.06-1.43  1.13-1.60  1.41-2.18  1.94-2.98
+//	strings   0.22-0.69  0.38-0.76  0.57-0.83  0.71-0.89  0.84-1.01  0.94-1.15  1.22-1.57  1.57-2.25
 //
 // for N of 500, 5000 and 20000 and nodes of three and nine properties. The ratio does not follow the
 // depth of the index: a level of it is a search in a page that is in the cache, small beside the
-// recheck of the node (1.0 to 1.6 µs for a seek in all, some 0.35 µs for a build row and for a probe). An
-// integer goes down the index twice, for the integers and for the floats that equal it, so it crosses at
-// one third and a string at one half. The planner does not know the kind of the keys and takes the lower one.
+// recheck of the node (0.9 to 1.4 µs for a seek in all, some 0.2 µs for a build row and for a probe). An
+// integer goes down the index twice, for the integers and for the floats that equal it, so it crosses at a
+// sixth to a fifth and a string at a quarter to a third. The planner does not know the kind of the keys.
 // Keys at random in a label larger than the cache cross earlier, because a seek reads a page of the
 // index and one of the nodes from the disk; a store sizes its cache to its data, so the rule is not set by that.
-const indexNestedLoopRowsPerSeek = 3
+const indexNestedLoopRowsPerSeek = 5
 
 // indexNestedLoopWins reports whether outerRows seeks cost less than the hash join over a label of
 // innerRows nodes ([indexNestedLoopRowsPerSeek]).

@@ -326,8 +326,8 @@ func TestIndexNestedLoopJoin_CostGatePicksTheRightPlan(t *testing.T) {
 		wantHash bool
 	}{
 		{"small batch against a large population: seek", 2000, 50, true, false},
-		{"a third as many rows as nodes: still the seek", 400, 133, true, false},
-		{"more rows than a third of the nodes: hash join", 400, 134, false, true},
+		{"a fifth as many rows as nodes: still the seek", 400, 80, true, false},
+		{"more rows than a fifth of the nodes: hash join", 400, 81, false, true},
 		{"batch as large as the population: hash join", 400, 400, false, true},
 		// Below indexNestedLoopMinPopulation neither substitution is offered: the
 		// seek has its own floor and the hash join's (hashJoinSizeFloor) is the same
@@ -419,8 +419,8 @@ func TestIndexNestedLoopWins(t *testing.T) {
 	}{
 		{"a single outer row against a large population", 1, 80000, true},
 		{"a batch of 100", 100, 20000, true},
-		{"a third of the population", 6666, 20000, true},
-		{"one row more", 6667, 20000, false},
+		{"a fifth of the population", 4000, 20000, true},
+		{"one row more", 4001, 20000, false},
 		{"the whole population", 20000, 20000, false},
 		{"a count at the limit of an int", math.MaxInt, math.MaxInt, false},
 		{"zero rows is never a win", 0, 20000, false},

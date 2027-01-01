@@ -101,38 +101,85 @@ type equiJoinKey struct {
 	innerKey ast.Expression
 }
 
-// nodeKey reads a join key that is one property of a node of the row: that property alone, where the
-// evaluation of the expression makes a value of the whole node, with its labels and all of its properties, for
-// each row of the join (rmp #4216). The zero value reads nothing. It is immutable.
+// hashJoinMaxPresize bounds the rows that a join takes memory for before it reads them, 1.5 MiB. For more it grows.
+const hashJoinMaxPresize = 1 << 16
+
+// nodeKey reads a join key that is one property of a node or a map of the row: that property alone, where the
+// evaluation of the expression makes a row context, and a value of the whole node with its labels and all of its
+// properties, for each row of the join (rmp #4216). The zero value reads nothing. It is immutable.
 type nodeKey struct {
-	ps    exec.PagedSource
+	ps    exec.PagedSource // nil when the variable holds no node
 	reads *nodeReads
-	prop  string
+	prop  string // "" for a key of another form
 	col   int
 }
 
 // nodeKeyOf returns the nodeKey of e over the rows of schema. It is called while the scope facts of
 // bopts are those of the rows.
 func nodeKeyOf(e ast.Expression, schema map[string]int, bopts *buildOpts, g *lpg.ReadView[string, float64]) nodeKey {
-	prop, col, ok := nodePropAtAnyCol(e, schema, bopts)
-	ps := pagedOf(g)
-	if !ok || ps == nil {
+	p, ok := e.(*ast.Property)
+	if !ok {
 		return nodeKey{}
 	}
-	return nodeKey{ps: ps, reads: nodeReadsOf(bopts, g), prop: prop, col: col}
+	v, ok := p.Receiver.(*ast.Variable)
+	if !ok {
+		return nodeKey{}
+	}
+	col, ok := schema[v.Name]
+	if !ok {
+		return nodeKey{}
+	}
+	k := nodeKey{prop: p.Key, col: col}
+	if ps := pagedOf(g); ps != nil && !isNonNodeVar(v.Name, bopts) {
+		k.ps, k.reads = ps, nodeReadsOf(bopts, g)
+	}
+	return k
 }
 
-// read returns the key of row. ok is false for a cell that is no node by its id and for a node without the
-// property, which the caller evaluates as any other expression.
-func (k *nodeKey) read(row exec.Row) (v expr.Value, ok bool, err error) {
+// node returns the node of row by its id, when the cell holds one.
+func (k *nodeKey) node(row exec.Row) (id uint64, ok bool) {
 	if k.ps == nil || k.col >= len(row) {
-		return nil, false, nil
+		return 0, false
 	}
-	id, isID := row[k.col].(expr.IntegerValue)
-	if !isID {
-		return nil, false, nil
+	v, ok := row[k.col].(expr.IntegerValue)
+	return uint64(v), ok
+}
+
+// read returns the key of row. ok is false for a cell that is no node by its id, for a node without the
+// property and for a map without the key, which the caller evaluates as any other expression.
+func (k *nodeKey) read(row exec.Row) (v expr.Value, ok bool, err error) {
+	if id, ok := k.node(row); ok {
+		return k.reads.reader(k.ps).nodePropertyValue(id, k.prop)
 	}
-	return k.reads.reader(k.ps).nodePropertyValue(uint64(id), k.prop)
+	if k.prop != "" && k.col < len(row) {
+		if m, isMap := row[k.col].(expr.MapValue); isMap { // a row of a batch: UNWIND $rows AS r … r.key
+			v, ok = m[k.prop]
+			return v, ok && v != nil, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// readUnboxed returns the key of row as an [exec.BuildKeyFn] does. ok is that of read.
+func (k *nodeKey) readUnboxed(row exec.Row) (i int64, v expr.Value, ok bool, err error) {
+	id, isNode := k.node(row)
+	if !isNode {
+		v, ok, err = k.read(row)
+		return 0, v, ok, err
+	}
+	rd := k.reads.reader(k.ps)
+	sv, found, _, err := rd.nodePropertyScalar(id, k.prop)
+	if err != nil || !found {
+		return 0, nil, false, err
+	}
+	if n, isInt := sv.Int64(); isInt {
+		return n, nil, true, nil
+	}
+	if v, known := scalarToExpr(sv); known {
+		return 0, v, true, nil
+	}
+	v, ok, err = rd.nodePropertyValue(id, k.prop)
+	return 0, v, ok, err
 }
 
 // tryBuildHashJoin attempts to build an [exec.HashJoin] for a Selection over a
@@ -284,7 +331,20 @@ func tryBuildHashJoin(
 		op = chj.WithByteBudget(hjMB, hjEst)
 		hashJoinColumnarBuildCount.Add(1)
 	} else {
+		if _, _, bare := scanLeafNodeVar(apply.Inner); !bare {
+			buildRows = 0 // a bound, and the filter or expansion above the scan can keep far fewer or make more
+		}
 		op = exec.NewHashJoin(innerOp, outerOp, buildFn, probeFn, hashJoinBuildOnLeft).
+			WithBuildSide(min(buildRows, hashJoinMaxPresize), func(row exec.Row) (int64, expr.Value, error) {
+				if i, v, ok, err := buildProp.readUnboxed(row); ok || err != nil {
+					return i, v, err
+				}
+				v, err := buildFn(row)
+				if v == nil {
+					v = expr.Null
+				}
+				return 0, v, err
+			}).
 			WithByteBudget(hjMB, hjEst)
 	}
 

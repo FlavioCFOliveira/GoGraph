@@ -303,11 +303,11 @@ func TestUnwindBoundKey_StageWalkAgreesWithTheCounter(t *testing.T) {
 		soak bool
 	}
 	// The grid spans both sides of the population floor and both sides of the cost gate,
-	// which declines a batch of more than a third of the population. {2000, 200000} covers
+	// which declines a batch of more than a fifth of the population. {2000, 200000} covers
 	// B = 100N; it costs 16 s under -race, so it runs in the soak layer (rmp #3152).
 	cells := []cell{
 		{40, 4, false}, {40, 20, false}, {63, 20, false}, {64, 20, false},
-		{400, 20, false}, {400, 133, false}, {400, 134, false}, {400, 4000, false},
+		{400, 20, false}, {400, 80, false}, {400, 81, false}, {400, 4000, false},
 		{2000, 1, false}, {2000, 20, false}, {2000, 2000, false},
 		{2000, 200000, true},
 	}

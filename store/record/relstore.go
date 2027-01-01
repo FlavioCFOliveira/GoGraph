@@ -212,6 +212,22 @@ func (s *RelStore) Read(ctx context.Context, id uint64, buf *RelBuffer) (*RelRec
 	return s.ReadVia(ctx, nil, id, buf)
 }
 
+// TypeInSlot returns the type in the slot of relationship id, 0 for a free slot, from one word of its page: some
+// third of the work of [RelStore.Read]. The type of a relationship never changes, and a slot is given to
+// another one only when no snapshot can see the first, so a relationship that a snapshot sees has this type.
+// It does not tell that a snapshot sees one. Errors are those of [RelStore.Read].
+func (s *RelStore) TypeInSlot(ctx context.Context, id uint64) (uint32, error) {
+	page, slot, ok := RelLocation(id)
+	if !ok {
+		return 0, fmt.Errorf("%w: relationship id %d above %d", ErrInvalidRel, id, uint64(MaxRelID))
+	}
+	var info [1]uint64
+	if _, err := s.io.copyWordsSection(ctx, nil, pagefile.FileKindRels, page, nil, relSlotWord(slot)+relInfoWord, info[:]); err != nil {
+		return 0, err
+	}
+	return uint32(info[0]), nil //nolint:gosec // G115: bits 0–31 by definition (§9.1)
+}
+
 // ReadVia is [RelStore.Read] with every page fault — the relationship page
 // and the page of a body's dynamic run — taken through ring r
 // ([pagecache.Ring.Fault]) when r is not nil, else through the pager's

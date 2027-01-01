@@ -1076,7 +1076,7 @@ supplied at runtime (`UNWIND $keys AS k …`).
 **Such a key can still be sought, once per row.** The index nested-loop join seeks
 the index for each outer row, whatever the kind of the key, when the label has at
 least 64 nodes and the number of outer rows is known or can be estimated. When that number,
-the length of a list or all nodes of another label, is more than a third of the number of nodes, one
+the length of a list or all nodes of another label, is more than a fifth of the number of nodes, one
 read of the label under a `HashJoin` costs less and is the plan. Without an
 index on the property, or when the index holds only lists, the plan is a label scan
 under a `HashJoin`.

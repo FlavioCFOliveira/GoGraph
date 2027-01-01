@@ -1003,6 +1003,14 @@ func (c *Chunk) BoxCell(j, row int) expr.Value {
 	return expr.Null
 }
 
+// boxCell is [Chunk.BoxCell] that takes the memory of an integer from boxes.
+func (c *Chunk) boxCell(j, row int, boxes *idBoxer) expr.Value {
+	if col := &c.cols[j]; col.store == stI64 && row < len(col.i64) && isValid(col, row) {
+		return boxes.box(col.i64[row])
+	}
+	return c.BoxCell(j, row)
+}
+
 // BoxRow boxes the whole logical row at index row into dst, one [expr.Value] per
 // column, and returns dst (reused when it has capacity, else freshly allocated).
 // It is the row-materialization primitive later phases use to emit a [Row] at the

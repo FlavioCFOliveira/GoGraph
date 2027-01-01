@@ -105,6 +105,7 @@ type planCacheGhost struct {
 	ring    []uint64
 	by      map[uint64]int32
 	head, n int32
+	cap     int32 // of ring, which add allocates with by: a cache that evicts nothing has no use for them
 }
 
 // take reports whether h is in the ghost and, when it is, removes it.
@@ -119,9 +120,12 @@ func (g *planCacheGhost) take(h uint64) bool {
 // add records h as the newest ghost, overwriting the oldest when full. A
 // zero-capacity ghost (a one-entry shard) records nothing.
 func (g *planCacheGhost) add(h uint64) {
-	c := int32(len(g.ring))
+	c := g.cap
 	if c == 0 {
 		return
+	}
+	if g.ring == nil {
+		g.ring, g.by = make([]uint64, c), make(map[uint64]int32, c)
 	}
 	var pos int32
 	if g.n < c {
@@ -320,9 +324,9 @@ func newPlanCache(capacity int) *planCache {
 // rather than a division, and at most capacity so every shard is given a
 // bound of at least one entry.
 //
-// Every shard's map, slots, rings and ghost are allocated once, with its first entry
-// ([planCacheShard.allocate]), sized to its bound: an engine that runs few texts does
-// not pay for all of them. The small and main rings can each hold the whole shard, because an entry
+// Every shard's map, slots and rings are allocated once, with its first entry
+// ([planCacheShard.allocate]), and its ghost with its first eviction, sized to its bound:
+// an engine that runs few texts does not pay for all of them. The small and main rings can each hold the whole shard, because an entry
 // re-admitted from the ghost enters the main queue directly, and the ghost holds
 // as many hashes as the main queue's target, cap − sCap.
 func newPlanCacheWithShards(capacity, shards int) *planCache {
@@ -358,15 +362,14 @@ func newPlanCacheWithShards(capacity, shards int) *planCache {
 	return c
 }
 
-// allocate gives an empty shard its map, slots, rings and ghost.
+// allocate gives an empty shard its map, slots and rings.
 func (s *planCacheShard) allocate() {
 	s.by = make(map[string]int32, s.cap)
 	s.slots = make([]planCacheSlot, s.cap)
 	s.free = make([]int32, s.cap)
 	s.small.buf = make([]int32, s.cap)
 	s.main.buf = make([]int32, s.cap)
-	s.ghost.ring = make([]uint64, s.cap-s.sCap)
-	s.ghost.by = make(map[uint64]int32, s.cap-s.sCap)
+	s.ghost.cap = s.cap - s.sCap
 	s.resetFree()
 }
 

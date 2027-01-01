@@ -64,7 +64,7 @@ const (
 	// unevenly spread to say anything of the type in this time.
 	relSampleMost = 4 * relSampleSize
 	// relSampleDense: a type with at least one id in relSampleDense is drawn id by id. A record of another type
-	// costs the look at one page, a block of ids some four and what it holds, and the relationships of a
+	// costs the look at one word of a page, a block of ids some four and what it holds, and the relationships of a
 	// block count for one where they are alike.
 	relSampleDense = 16
 	// relSampleParts and relSampleRounds bound the search for the ids of a sparse type.
@@ -262,6 +262,9 @@ func (r *relSampler) take(ctx context.Context, pg *paged.Graph[string, float64],
 // none; larger says that x serves the statement and is too small. A statement whose own snapshot or own
 // writes x does not fit does not ask for one: the next statement would have to draw again.
 func (r *relSampler) due(ctx context.Context, pg *paged.Graph[string, float64], x *relSample, relType uint32, at []labelNodes, larger bool) (bool, error) {
+	if x == nil || larger {
+		return true, nil // the draw counts the relationships itself, and is done at once when there are none
+	}
 	cc := pg.Kernel().Counts(mvcc.Snapshot{StartTS: pg.Components().Clock.ReadTS()}, nil)
 	rels, exact, err := cc.Relationships(ctx, relType)
 	if err != nil || !exact || rels == 0 {
@@ -273,9 +276,6 @@ func (r *relSampler) due(ctx context.Context, pg *paged.Graph[string, float64], 
 			return false, err
 		}
 		now[i] = l
-	}
-	if x == nil || larger {
-		return true, nil
 	}
 	fresh, err := x.freshAll(ctx, pg.Kernel(), now, rels)
 	return !fresh, err
@@ -342,6 +342,7 @@ type idRange struct{ lo, hi uint64 }
 type relDraw struct {
 	ctx     context.Context //nolint:containedctx // of one call
 	s       mvcc.Snapshot
+	k       *kernel.Kernel
 	rc      *kernel.RelCursor
 	ids     *kernel.LabelScanCursor // of the type
 	sets    *labelSets
@@ -369,7 +370,7 @@ func drawRelSample(ctx context.Context, pg *paged.Graph[string, float64], relTyp
 		return x, err
 	}
 	x.share.total = total
-	d := &relDraw{ctx: ctx, s: s, rc: k.RelCursor(), ids: k.LabelScanCursor(), sets: newLabelSets(ctx, k, s, relSampleNodes), out: x, relType: relType, least: least, enough: enough}
+	d := &relDraw{ctx: ctx, s: s, k: k, rc: k.RelCursor(), ids: k.LabelScanCursor(), sets: newLabelSets(ctx, k, s, relSampleNodes), out: x, relType: relType, least: least, enough: enough}
 	defer d.rc.Close()
 	defer d.ids.Close()
 	defer d.sets.close()
@@ -516,11 +517,15 @@ func (d *relDraw) spread(total uint64, rng *rand.Rand, try bool) (clustered bool
 		r := d.at((from + rng.Uint64N(to-from)) * block)
 		held := int64(0)
 		if block == 1 {
-			found, err := d.rc.Single(d.ctx, d.s, r.lo)
+			relType, err := d.k.RelTypeInSlot(d.ctx, r.lo)
+			found := false
+			if err == nil && relType == d.relType {
+				found, err = d.rc.Single(d.ctx, d.s, r.lo)
+			}
 			if err != nil {
 				return false, err
 			}
-			if found && d.rc.Type() == d.relType {
+			if found {
 				held = 1
 				if err := d.take(); err != nil {
 					return false, err
