@@ -64,55 +64,77 @@ func (c *boltTestClient) together(t *testing.T, msgs ...any) {
 // TestHandover_NoneForARequest: the goroutine that runs a statement has read its messages. In a
 // transaction it has not, because it must hear more than the client then. Not parallel: the
 // hook is of the process.
+//
+// A message that lasts for watchAfter may pass the turn to the reader, and on a busy machine any
+// message can: its goroutine waits for a processor (rmp #4213). The client waits for the whole of
+// each message, so it sees every such request take that long. The reader may read then, for as
+// many messages as readTurn says, and at no other time.
 func TestHandover_NoneForARequest(t *testing.T) {
 	testfw.Begin(t)
 	var mu sync.Mutex
 	var readers []int64
-	defer server.SetReaderPanicHookForTest(func() {
+	// Cleared after the server of the test has ended, since its reader looks at the hook.
+	t.Cleanup(server.SetReaderPanicHookForTest(func() {
 		mu.Lock()
 		defer mu.Unlock()
 		readers = append(readers, goroutineID())
-	})()
+	}))
 	c := openReady(t, startTestServer(t, server.Options{}), 5, 4)
 	defer c.close(t)
-	quiet(t, c)
-	// run returns how many of the reads since the last call the goroutine of the statement made.
-	// The read of the next RUN can begin before the count is taken, and is then not in any.
-	run := func() (own int) {
+	// run returns how many of the reads since the last call the goroutine of the statement made,
+	// how many another one, and whether a message of the request can have lost the turn. The read
+	// of the next RUN can begin before the count is taken, and is then in the next one.
+	run := func() (own, others int, slow bool) {
+		start := time.Now()
 		c.together(t, run3717("RETURN goroutine4189() AS g", nil), &proto.Pull{N: -1, QID: -1})
 		c.recvSuccess(t)
 		records, _ := c.recvRecords(t)
+		slow = time.Since(start) >= server.WatchAfterForTest
 		mu.Lock()
 		defer mu.Unlock()
 		for _, id := range readers {
 			if records[0][0] == packstream.Value(id) {
 				own++
+			} else {
+				others++
 			}
 		}
 		readers = readers[:0]
-		return own
+		return own, others, slow
 	}
-	run()
+	// A request is two messages. The reader hands the turn over with the first message of the
+	// request after those it has to deliver.
+	const afterSlow, afterLogin = server.LongMessagesForTest/2 + 1, server.CalmMessagesForTest/2 + 1
 	const requests = 40
-	for _, after := range []string{"a quiet start", "a statement that the reader took over"} {
-		own := 0
-		for range requests {
-			own += run()
-		}
-		// One or two reads are counted for each request. A statement that a loaded machine
-		// holds up for a millisecond is watched by the reader, which then reads the next one.
-		if own < requests*3/4 {
-			t.Errorf("after %s: the goroutine of the statements made %d of up to %d reads", after, own, 2*requests)
+	mayRead := afterLogin // for how many more requests the reader may read
+	for _, after := range []string{"the login", "a statement that the reader took over"} {
+		for served, sent := 0, 1; served < requests; sent++ {
+			own, others, slow := run()
+			if others > 0 && mayRead == 0 && !slow {
+				t.Fatalf("after %s: the reader made %d reads of request %d, and no message was slow", after, others, sent)
+			}
+			mayRead = max(mayRead-1, 0)
+			if slow {
+				mayRead = afterSlow
+			}
+			if own > 0 {
+				served++
+			}
+			// The loop reads again after each time the reader did, unless the message that comes
+			// with the turn is slow as well. So it reads far more often than this.
+			if sent == 100*afterSlow {
+				t.Fatalf("after %s: the loop read messages of %d requests of %d", after, served, sent)
+			}
 		}
 		c.run(t, "UNWIND range(1, 5) AS i RETURN max(boltslow3718(i)) AS slow", nil)
 		c.pullAll(t)
-		for range requests { // for a while the reader keeps the connection then
-			run()
-		}
+		mayRead = afterSlow
 	}
 	c.begin(t)
 	run()
-	if own := run() + run(); own != 0 {
+	own, _, _ := run()
+	more, _, _ := run()
+	if own += more; own != 0 {
 		t.Errorf("in a transaction the loop read %d messages itself, and heard nobody else", own)
 	}
 	c.rollback(t)

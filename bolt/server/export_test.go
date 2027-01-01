@@ -45,6 +45,15 @@ func SetReaderPanicHookForTest(h func()) (restore func()) {
 	return func() { readerPanicHookForTest = prev }
 }
 
+// The bounds of readTurn: a message that runs for WatchAfterForTest may lose the turn to the
+// reader, which then delivers LongMessagesForTest messages before the loop takes it back. On
+// a new connection it delivers CalmMessagesForTest.
+const (
+	WatchAfterForTest   = watchAfter
+	LongMessagesForTest = longMessages
+	CalmMessagesForTest = calmMessages
+)
+
 // SetDrainTimeoutForTest shortens the time a stopping server gives its
 // connections to end. It must be called before Serve.
 func (s *Server) SetDrainTimeoutForTest(d time.Duration) { s.drainTimeout = d }
