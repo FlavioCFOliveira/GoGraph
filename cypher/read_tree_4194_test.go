@@ -820,6 +820,9 @@ func TestKeptTreesAllocateLess_4194(t *testing.T) {
 	if raceOn {
 		t.Skip("the race detector drops trees from the pool and allocates")
 	}
+	if invariantsOn {
+		t.Skip("the invariant build wraps every operator to check its rows, and readTree.judge keeps no wrapped one: every statement is built")
+	}
 	e := seed4194(t)
 	for _, q := range []string{
 		"RETURN 1 AS x",
