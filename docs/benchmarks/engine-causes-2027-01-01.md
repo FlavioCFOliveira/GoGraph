@@ -4,13 +4,13 @@ What sprint 388 changed in total. Old: `b04d9901`, the commit before the sprint.
 the causes of the audit rmp #4214 (#4212, #4215 to #4257). The first two parts are in
 [`needless-work-2026-12-30.md`](needless-work-2026-12-30.md) and [`engine-corrections-2026-12-31.md`](engine-corrections-2026-12-31.md).
 
-**In short.** The 14 LDBC reads take 0.29 of their time, and the writes of the Go API in memory take 0.42 or less. One loss of time is
-proved: a statement whose plan is not in the cache takes 12 % longer.
+**In short.** The 14 LDBC reads take 0.29 of their time, 93 Portal BASE questions 0.59, and the writes of the Go API in memory 0.42 or less.
+One loss of time is proved: a statement whose plan is not in the cache takes 12 % longer.
 
 ## Method
 
-* **Micro layer:** 130 benchmarks, one or more for each cause and its neighbours, 6 rounds. **Framework:** `gograph-bench`, LDBC reads, Go API
-  and commits, 4 rounds. Old and new in turns, a new process each; medians, `p` of `benchstat`.
+* **Micro layer:** 130 benchmarks, one or more for each cause and its neighbours, 6 rounds. **Framework:** `gograph-bench`, LDBC reads, Portal
+  BASE questions (synthetic data), Go API, indexes and commits, 4 rounds. Old and new in turns, a new process each; medians, `p` of `benchstat`.
 * Apple M4, macOS, data on a RAM drive, no other load. 1 and 8 workers.
 * The micro benchmarks were chosen for the causes that were corrected. Their mean (0.26 of the time) says nothing about a real load.
 * The old side ran with four files of the benchmark tasks of the new side, so that both did the same work.
@@ -20,6 +20,7 @@ proved: a statement whose plan is not in the cache takes 12 % longer.
 | Operation | 1 worker | 8 workers |
 |---|---:|---:|
 | 14 LDBC complex reads, each | -64 to -78 % | -64 to -79 % |
+| 93 Portal BASE questions, mean; best `Q023` | 0.59; 0.28 | 0.60; 0.27 |
 | Create a node | 15.4 to 4.1 us | 8.07 to 2.00 us |
 | Create a relationship | 15.8 to 5.8 us | 7.75 to 2.18 us |
 | Set a property | 5.39 to 1.78 us | 3.47 to 0.76 us |
@@ -28,6 +29,9 @@ proved: a statement whose plan is not in the cache takes 12 % longer.
 | Read of a snapshot | 704 to 544 ns | 145 to 106 ns |
 | Commit of 8 operations, `fsync` on the RAM drive | 120 to 101 us | 38.5 to 25.0 us |
 | Checkpoint | -12 % | -5 % |
+| Write with indexes | 9.99 to 4.83 us | 4.55 to 3.13 us |
+| Index seek, equality | -25 % | -28 % |
+| Index seek, range of nodes | -40 % | -44 % |
 
 ## Micro layer, a selection
 
@@ -63,6 +67,9 @@ Of 626 values of the micro layer, 589 are better and 18 worse (a change above 3 
 | More objects for an index seek in an `AND` (+14), a projection (+3), a projection of one property (+1); time -37 % or better | State of the seek and of kept nodes | Stays |
 | More pages read by a first plan over relationships (1 to 53, 4 to 182); time equal | A sample of relationships replaces exact counters (#4247) | Stays, by design |
 
+No question of Portal BASE is slower (worst 1.01, not significant). An index range over relationships and a label scan of the index are the same within the
+spread. Peak memory of the processes is 3 to 16 % higher, and in no family significant.
+
 Publication of a commit on the clock alone with 8 workers: 292 to 306 ns, not significant (`p` = 0.065).
 
 Two figures of the tables looked like losses and are not:
@@ -84,5 +91,5 @@ Two figures of the tables looked like losses and are not:
 ## Not measured
 
 * the third part of the sprint on Linux and on a real disk
-* the framework families for Cypher writes, indexes, Bolt, bulk load and the Portal BASE questions at the end of the sprint
+* the framework families for Cypher writes, Bolt and bulk load at the end of the sprint
 * more than 8 workers
