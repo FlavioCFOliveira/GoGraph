@@ -17,15 +17,11 @@ package cypher
 //
 // # Fixture discipline
 //
-// Both fixtures are built ONCE per process behind a sync.Once and shared by every
-// benchmark. Rebuilding a 20 000-node indexed fixture per benchmark has produced
-// ±15–37 % bands and phantom regressions on untouched control arms in this repo
-// before; the cost being measured here is single-digit microseconds, so fixture
-// construction inside the timed region would drown it entirely.
+// Each benchmark builds its own fixture, before the loop that is timed and once, as b.Loop calls the
+// function once. A fixture shared by all of them was closed by the cleanup of the first (rmp #4270).
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -41,33 +37,19 @@ type iiBenchFixture struct {
 	g   *lpg.Graph[string, float64]
 }
 
-var (
-	iiBigOnce   sync.Once
-	iiBigFix    iiBenchFixture
-	iiSmallOnce sync.Once
-	iiSmallFix  iiBenchFixture
-)
-
-// iiBenchBig returns the shared 20 000-node :Doc fixture with btree indexes on
-// a, b and s. Built once per process.
+// iiBenchBig builds the 20 000-node :Doc fixture with btree indexes on a, b and s.
 func iiBenchBig(b *testing.B) iiBenchFixture {
 	b.Helper()
-	iiBigOnce.Do(func() {
-		g, _ := iiFixture(b, iiBenchPop)
-		iiBigFix = iiBenchFixture{g: g, eng: iiEngine(b, g, false)}
-	})
-	return iiBigFix
+	g, _ := iiFixture(b, iiBenchPop)
+	return iiBenchFixture{g: g, eng: iiEngine(b, g, false)}
 }
 
-// iiBenchSmall returns the shared 512-node :Small fixture with btree indexes on
-// a and b — a population below the seek floor. Built once per process.
+// iiBenchSmall builds the 512-node :Small fixture with btree indexes on a and b — a
+// population below the seek floor.
 func iiBenchSmall(b *testing.B) iiBenchFixture {
 	b.Helper()
-	iiSmallOnce.Do(func() {
-		g, eng := iiSmallLabelFixture(b)
-		iiSmallFix = iiBenchFixture{g: g, eng: eng}
-	})
-	return iiSmallFix
+	g, eng := iiSmallLabelFixture(b)
+	return iiBenchFixture{g: g, eng: eng}
 }
 
 // benchPlanBuild times ONE physical-plan build of q, with parsing, semantic
@@ -78,22 +60,25 @@ func iiBenchSmall(b *testing.B) iiBenchFixture {
 // acquires anything at construction time.
 func benchPlanBuild(b *testing.B, fx iiBenchFixture, q string) {
 	b.Helper()
-	entry, _, err := fx.eng.parseAndAnalyse(q)
+	entry, literals, err := fx.eng.parseAndAnalyse(q)
 	if err != nil {
 		b.Fatalf("parseAndAnalyse: %v", err)
 	}
 	reg := newNowAwareRegistry(fx.eng.reg, time.Now())
+	// The literals of q are parameters of the cached plan: without them no condition has a bound.
+	params := mergeAutoParams(nil, literals)
 	ctx := context.Background()
+	snap := fx.g.BeginRead() // the store has no view without one (rmp #4270)
+	defer fx.g.EndRead(snap)
 	// One untimed build so any lazily-initialised planner state (the index
 	// manager's listing, the label registry's interning) is warm in both arms.
-	_, _, warmErr := fx.eng.buildReadPhysical(ctx, entry, entry.plan, nil, reg, nil, nil, nil)
+	_, _, warmErr := fx.eng.buildReadPhysical(ctx, entry, entry.plan, params, reg, nil, snap, nil)
 	if warmErr != nil {
 		b.Fatalf("warm build: %v", warmErr)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		op, _, buildErr := fx.eng.buildReadPhysical(ctx, entry, entry.plan, nil, reg, nil, nil, nil)
+	for b.Loop() {
+		op, _, buildErr := fx.eng.buildReadPhysical(ctx, entry, entry.plan, params, reg, nil, snap, nil)
 		if buildErr != nil {
 			b.Fatalf("build: %v", buildErr)
 		}

@@ -29,9 +29,10 @@ package cypher_test
 //  2. REBUILDING THE FIXTURE PER BENCHMARK SWAMPS THE MEASUREMENT. At 400 000
 //     edges, a rebuild per benchmark function per -count repetition is 60 builds
 //     in one process; the GC pressure that produces moved the untouched control
-//     arms by more than 100% between two runs of identical code. Both graphs are
-//     therefore built ONCE per process and shared read-only by every benchmark
-//     below.
+//     arms by more than 100% between two runs of identical code. Each graph is
+//     therefore built ONCE for all shapes, by the one benchmark that they are parts of.
+//     A graph lives as long as the benchmark that made it: a graph shared by several
+//     through a sync.Once was closed at the end of the first (rmp #4272).
 //
 // Run with:
 //
@@ -40,7 +41,6 @@ package cypher_test
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/cypher"
@@ -97,31 +97,9 @@ func seedDegreeCliffGraph(tb testing.TB, tombstone bool) *lpg.Graph[string, floa
 	return g
 }
 
-// The two fixtures, built once per process. See trap 2 in the file comment: a
-// per-benchmark rebuild at this size moves the control arms further than the
-// effect being measured.
-var (
-	cleanEngineOnce sync.Once
-	cleanEngine     *cypher.Engine
-	tombEngineOnce  sync.Once
-	tombEngine      *cypher.Engine
-)
-
-func degreeCliffEngine(tb testing.TB, tombstone bool) *cypher.Engine {
-	tb.Helper()
-	if tombstone {
-		tombEngineOnce.Do(func() { tombEngine = cypher.NewEngine(seedDegreeCliffGraph(tb, true)) })
-		return tombEngine
-	}
-	cleanEngineOnce.Do(func() { cleanEngine = cypher.NewEngine(seedDegreeCliffGraph(tb, false)) })
-	return cleanEngine
-}
-
-// runDegreeCliff drives q b.N times over the shared fixture selected by
-// tombstone.
-func runDegreeCliff(b *testing.B, tombstone bool, q string) {
+// runDegreeCliff drives q b.N times over the fixture behind eng.
+func runDegreeCliff(b *testing.B, eng *cypher.Engine, q string) {
 	b.Helper()
-	eng := degreeCliffEngine(b, tombstone)
 	ctx := context.Background()
 
 	// One warm-up so the plan cache and the label registry are populated and the
@@ -165,26 +143,21 @@ const degreeCliffCountCmp = `MATCH (a:H) WHERE COUNT { (a)-->() } > 2 RETURN cou
 // weakening the typed one would show up here.
 const degreeCliffTypedExists = `MATCH (a:H) RETURN EXISTS { (a)-[:K]->() } AS e`
 
-func BenchmarkDegreeCliffUntypedExists_Clean(b *testing.B) {
-	runDegreeCliff(b, false, degreeCliffExists)
-}
-
-func BenchmarkDegreeCliffUntypedExists_OneUnrelatedDelete(b *testing.B) {
-	runDegreeCliff(b, true, degreeCliffExists)
-}
-
-func BenchmarkDegreeCliffUntypedCount_Clean(b *testing.B) {
-	runDegreeCliff(b, false, degreeCliffCountCmp)
-}
-
-func BenchmarkDegreeCliffUntypedCount_OneUnrelatedDelete(b *testing.B) {
-	runDegreeCliff(b, true, degreeCliffCountCmp)
-}
-
-func BenchmarkDegreeCliffTypedExists_Clean(b *testing.B) {
-	runDegreeCliff(b, false, degreeCliffTypedExists)
-}
-
-func BenchmarkDegreeCliffTypedExists_OneUnrelatedDelete(b *testing.B) {
-	runDegreeCliff(b, true, degreeCliffTypedExists)
+// BenchmarkDegreeCliff measures each shape over the two graphs.
+func BenchmarkDegreeCliff(b *testing.B) {
+	for _, arm := range []struct {
+		name      string
+		tombstone bool
+	}{{"Clean", false}, {"OneUnrelatedDelete", true}} {
+		b.Run(arm.name, func(b *testing.B) {
+			eng := cypher.NewEngine(seedDegreeCliffGraph(b, arm.tombstone))
+			for _, shape := range []struct{ name, q string }{
+				{"UntypedExists", degreeCliffExists},
+				{"UntypedCount", degreeCliffCountCmp},
+				{"TypedExists", degreeCliffTypedExists},
+			} {
+				b.Run(shape.name, func(b *testing.B) { runDegreeCliff(b, eng, shape.q) })
+			}
+		})
+	}
 }

@@ -190,15 +190,6 @@ const (
 	// phaseBuild adds step 2: buildReadPhysical, which resolves every cost gate and
 	// assembles the physical operator tree at the snapshot's instant.
 	phaseBuild
-	// phaseBuildAtPresent is phaseBuild with the snapshot WITHHELD from the builder —
-	// the horizon slot is still taken and released, so that cost is identical, but the
-	// build reads current values with no version walk.
-	//
-	// It is a DISCRIMINATOR, not a candidate implementation: passing nil is what the
-	// rendering paths and a writer do, and it is not correct for a read. Differencing
-	// it against phaseBuild separates "building AT AN INSTANT costs more when versions
-	// exist" from "building costs more when a writer is running for any other reason".
-	phaseBuildAtPresent
 	// phaseFull adds step 3: exec.Run and materialise. The whole read.
 	phaseFull
 )
@@ -246,15 +237,11 @@ func (e *Engine) runReadPrefix(ctx context.Context, phase readPhase, query strin
 		return nil
 	}
 
-	buildAt := snap
-	if phase == phaseBuildAtPresent {
-		buildAt = nil
-	}
-	op, cols, err := e.buildReadPhysical(ctx, entry, plan, params, queryReg, nil, buildAt, nil)
+	op, cols, err := e.buildReadPhysical(ctx, entry, plan, params, queryReg, nil, snap, nil)
 	if err != nil {
 		return err
 	}
-	if phase == phaseBuild || phase == phaseBuildAtPresent {
+	if phase == phaseBuild {
 		return nil
 	}
 
@@ -383,7 +370,6 @@ func BenchmarkReadPhaseAttribution(b *testing.B) {
 		{"1parse", phaseParse},
 		{"2snapshot", phaseSnapshot},
 		{"3build", phaseBuild},
-		{"3xbuild_at_present", phaseBuildAtPresent},
 		{"4full", phaseFull},
 	}
 	for _, ph := range phases {
