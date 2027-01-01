@@ -236,6 +236,7 @@ func (g *gen) merge(sc scope, d int) (clause, scope) {
 		var out []row
 		for _, w := range ws {
 			hits := find(t, w)
+			reorder(t, hits) // ON MATCH writes them one by one, and can read what it wrote
 			if len(hits) == 0 {
 				h := make1(t, w)
 				t.g.set(h[target.name], kc, ec.f(t, w))

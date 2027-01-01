@@ -472,6 +472,11 @@ func (p *projection) rows(t *run, ws []row) []row {
 		out = unique(out, p.names())
 	}
 	if len(p.keys) > 0 {
+		for _, w := range out { // the engine reads every key, also of a single row, which is never compared
+			for _, k := range p.keys {
+				k.f(w)
+			}
+		}
 		slices.SortStableFunc(out, func(a, b row) int {
 			for _, k := range p.keys {
 				if c := k.compare(a, b); c != 0 {
