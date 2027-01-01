@@ -18,6 +18,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
   has none. The exchange made such a statement about 20 times slower (rmp #4268).
 - A range on the statistics of a sample counts the error of the sample before it changes the order of a Cartesian product
   (rmp #4269).
+- A range over texts counts the texts of more than 1,024 bytes, which the statistics do not hold, before it changes the order of
+  a Cartesian product (rmp #4271).
 
 ### Fixed
 

@@ -99,7 +99,7 @@ type pagedStatsReport struct {
 	// bundle of such a refresh is marked stats.Stats.Sampled (bundleFlags
 	// SAMPLED, §12.8).
 	Scaled bool
-	// samples has, for a store that was sampled, what the bounds of an equality need
+	// samples has what the bounds of an estimate need and the bundles do not hold
 	// (stats_sample_bound.go).
 	samples sampledColumns
 }
@@ -271,9 +271,7 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 	}
 
 	out := make(map[stats.Key]*stats.Stats[expr.Value], len(byKey))
-	if rep.Scaled {
-		rep.samples = make(sampledColumns, len(byKey))
-	}
+	rep.samples = make(sampledColumns, len(byKey))
 	for k, acc := range byKey {
 		factor := 1.0
 		if rep.Scaled {
@@ -285,10 +283,10 @@ func buildPagedStats(ctx context.Context, src *pagedStatsSource, s mvcc.Snapshot
 		st := acc.finalize(s.StartTS, labelN[k.Label])
 		if rep.Scaled {
 			st = st.AsSampled()
-			rep.samples[st] = sampledColumn{
-				pages: rep.PagesRead, total: rep.TotalPages, factor: factor,
-				fullest: acc.fullest, outside: acc.mostOutside(st.MCV, factor), skipped: skipped[k],
-			}
+		}
+		rep.samples[st] = sampledColumn{
+			pages: rep.PagesRead, total: rep.TotalPages, factor: factor,
+			fullest: acc.fullest, outside: acc.mostOutside(st.MCV, factor), skipped: skipped[k],
 		}
 		out[k] = st
 	}

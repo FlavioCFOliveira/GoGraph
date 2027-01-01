@@ -563,7 +563,8 @@ func statsRangeEstimateWith(src statsSource, label, prop string, op stats.Op, bo
 // observability. It is called only after the caller has confirmed a present
 // collector.
 //
-// For statistics of a sample the error is that of the interval of [sampledColumn.rangeBound], and the estimate is
+// A refresh does not read a long text, so the histogram does not hold it: the error of a range over texts has the number of
+// those that were not read (rmp #4271). For statistics of a sample the error is that of the interval of [sampledColumn.rangeBound], and the estimate is
 // estHeuristic when the sample is not known.
 //
 // It returns the estimate, the certified absolute selectivity error, and — when
@@ -625,6 +626,8 @@ func statsRangeEstimateInner(src statsSource, label, prop string, op stats.Op, b
 		} else {
 			source = estHeuristic
 		}
+	} else if dom == statsDomainString {
+		absErr += float64(unreadTexts(src, st)) / n
 	}
 
 	// Staleness -> veto (design section 3): the firing region closes as the

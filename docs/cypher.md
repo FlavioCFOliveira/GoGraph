@@ -2169,6 +2169,8 @@ of the rows:
   higher where equal values lie together. For an equality this rests on an assumption: no part of the store has the value
   closer together than the sample met any value of the property. A range assumes nothing, so its bounds are wide: more than
   10,000 rows in such a store.
+* A refresh does not read a text of more than 1,024 bytes. The bounds of a range over texts count each of them as a possible match.
+  After a store is opened again, a node without a text in that property counts as one too, until the next refresh.
 * When only the second pattern has an index for its condition, and the first has a condition too, the written order is compared with
   the cost of that seek.
 * The bounds are in memory: after a store is opened again there are none until the next refresh.

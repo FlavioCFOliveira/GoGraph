@@ -84,7 +84,7 @@ import (
 const statsBoundRisk = 1.0 / 40
 
 // sampledColumn is what the interval needs of the sample behind one bundle of statistics and the bundle does not
-// hold. It is immutable.
+// hold. A refresh that read every page has one too, for skipped. It is immutable.
 //
 // It is in memory only, like the statistics of relationships (rel_stats.go): the format of a persisted bundle has no
 // place for it (docs/storage-format-v1.md §12.8). After an open there is no interval until the next refresh.
@@ -93,7 +93,7 @@ type sampledColumn struct {
 	factor       float64 // the counts of the bundle are those of the sample times this
 	fullest      int64   // the most nodes with one value on one page of the sample
 	outside      int64   // no value that is not in the MCV list has more nodes in the sample
-	skipped      int64   // the nodes of the sample whose value was not read, because it is long
+	skipped      int64   // the nodes of the sample whose value was not read, because it is long ([statsInlineValue])
 }
 
 // sampledColumns has the sample of each bundle of one refresh. The key is the bundle itself, so a bundle of
@@ -153,6 +153,22 @@ func sampleOf(src statsSource, st *stats.Stats[expr.Value]) (sampledColumn, bool
 		return known.sampledColumn(st)
 	}
 	return sampledColumn{}, false
+}
+
+// unreadTexts returns how many nodes of the label of st can have a text that the refresh did not read, when it read every
+// page. A bundle that came from the store does not say so. Then it is every node that no histogram holds, be it that its
+// text is long, that it has no value or one of another kind.
+func unreadTexts(src statsSource, st *stats.Stats[expr.Value]) int64 {
+	if col, ok := sampleOf(src, st); ok {
+		return col.skipped
+	}
+	unread := st.LabelCount()
+	for _, dom := range [...]stats.Domain{statsDomainNumeric, statsDomainString} {
+		if h, ok := st.Histogram(dom); ok {
+			unread -= h.Total()
+		}
+	}
+	return max(unread, 0)
 }
 
 // statsSampledEquality returns the interval of the number of nodes with label whose prop equals literal, from the
