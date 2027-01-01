@@ -207,6 +207,9 @@ type Clock struct {
 	// waiter visible (rmp #2328, #4226). See await.go.
 	waiting visibleWaiters
 
+	// voids are the timestamps that are not commits ([Clock.NewestCommit]).
+	voids voidRuns
+
 	// topo is the newest commit timestamp recorded as a TOPOLOGY commit, raised
 	// before that commit can become visible (rmp #3167). See topo_commit.go.
 	topo atomic.Uint64
@@ -409,6 +412,74 @@ func (c *Clock) PublishCommitTS(ts uint64) { c.finishCommitTS(ts, nil) }
 // registered for ts is ignored, and the lookup is used instead.
 func (c *Clock) PublishCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts, info) }
 
+// PublishGroup is [Clock.PublishCommit] for several commits, whose records infos were registered with
+// [Clock.AllocateFor] and are stamped, in ascending order of their timestamps. It moves the frontier
+// once over each run of timestamps without a gap that begins right above it, and wakes the callers of
+// [Clock.AwaitVisible] once. A commit of the group above one that is still in flight stays invisible
+// until that one has finished, as with PublishCommit (rmp #4250).
+//
+// Safe for concurrent use.
+func (c *Clock) PublishGroup(infos []*CommitInfo) {
+	moved, late := false, false
+	top := uint64(0)
+	for len(infos) > 0 {
+		lo, n := infos[0].claim.Load(), 1
+		for n < len(infos) && infos[n].claim.Load() == lo+uint64(n) {
+			n++
+		}
+		top = lo + uint64(n) - 1
+		if c.visible.CompareAndSwap(lo-1, top) {
+			// As in finishCommitTS, in order: nobody passes these records any more.
+			moved = true
+			if h := c.afterInOrderPublish; h != nil {
+				h(top)
+			}
+			if c.reg.linked.Load() != 0 {
+				for _, rec := range infos[:n] {
+					c.reg.unlink(rec)
+				}
+			}
+		} else {
+			for i, rec := range infos[:n] {
+				if c.finishLate(rec, lo+uint64(i)) {
+					late = true
+				}
+			}
+		}
+		infos = infos[n:]
+	}
+	if late || c.reg.pending.Load() != 0 { // the pairing of finishCommitTS
+		moved = c.advance(top, late) || moved
+	}
+	if moved {
+		c.wakeVisible() // after the frontier is stored (await.go)
+	}
+}
+
+// finishLate marks the record rec of ts finished, unless the frontier has passed ts, and counts it in,
+// for the publication that closes the gap below it. It reports whether it did.
+//
+// The mark is a compare-and-swap from finishedNone, and only its winner
+// counts the record in: a timestamp finished twice would otherwise be
+// counted in twice and settled once, leaving pending above zero for ever,
+// and a second store would move a record already counted out back to
+// marked. A party that passes the record between the mark and the count
+// counts it out first, which leaves pending at -1 for that instant and
+// correct once the count lands.
+func (c *Clock) finishLate(rec *CommitInfo, ts uint64) bool {
+	if ts <= c.visible.Load() || !rec.finished.CompareAndSwap(finishedNone, finishedMarked) {
+		return false
+	}
+	c.reg.pending.Add(1)
+	c.reg.outOfOrder.Add(1)
+	// A helper may have passed ts between the check above and the mark;
+	// then nobody will pass it again, so take it back out here.
+	if c.visible.Load() >= ts {
+		c.reg.settle(rec)
+	}
+	return true
+}
+
 // AbandonCommitTS records that ts was allocated but will never be published —
 // the transaction failed after taking a timestamp and nothing it wrote will
 // ever be visible under it.
@@ -427,7 +498,17 @@ func (c *Clock) PublishCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts
 // operation an allocate-THEN-fail path would owe the frontier, and it has no
 // caller — which is the honest state to record rather than deleting it and
 // leaving the obligation undocumented for whoever next writes such a path.
-func (c *Clock) AbandonCommitTS(ts uint64) { c.finishCommitTS(ts, nil) }
+func (c *Clock) AbandonCommitTS(ts uint64) { c.abandon(ts, c.reg.find(ts)) }
+
+// abandon finishes ts, whose record is rec or nil, as a timestamp without a commit. It changes nothing
+// when ts has finished already, as a commit perhaps.
+func (c *Clock) abandon(ts uint64, rec *CommitInfo) {
+	if ts <= c.visible.Load() || rec != nil && rec.claim.Load() == ts && rec.finished.Load() != finishedNone {
+		return
+	}
+	c.voids.note(ts, &c.visible)
+	c.finishCommitTS(ts, rec)
+}
 
 // Tick advances the visible frontier past one empty timestamp: it allocates
 // the next commit timestamp and finishes it at once, with no commit behind it.
@@ -450,7 +531,7 @@ func (c *Clock) Tick() uint64 {
 
 // AbandonCommit is [Clock.AbandonCommitTS] for an owner that holds the record it
 // registered for ts, for the reason [Clock.PublishCommit] gives.
-func (c *Clock) AbandonCommit(info *CommitInfo, ts uint64) { c.finishCommitTS(ts, info) }
+func (c *Clock) AbandonCommit(info *CommitInfo, ts uint64) { c.abandon(ts, info) }
 
 // finishCommitTS marks ts finished and republishes the frontier.
 //
@@ -521,29 +602,12 @@ func (c *Clock) finishCommitTS(ts uint64, own *CommitInfo) {
 	if ts > c.visible.Load() {
 		// OUT OF ORDER: an earlier commit is still in flight. Mark it finished,
 		// count it in, then read the frontier — the pairing that guarantees
-		// whoever closes the gap sees it (see [Clock.AllocateFor]).
-		//
-		// The mark is a compare-and-swap from finishedNone, and only its winner
-		// counts the record in: a timestamp finished twice would otherwise be
-		// counted in twice and settled once, leaving pending above zero for ever,
-		// and a second store would move a record already counted out back to
-		// marked. A party that passes the record between the mark and the count
-		// counts it out first, which leaves pending at -1 for that instant and
-		// correct once the count lands.
+		// whoever closes the gap sees it (see [Clock.AllocateFor], [Clock.finishLate]).
 		rec := own
 		if rec == nil {
 			rec = c.reg.find(ts)
 		}
-		if rec != nil && rec.finished.CompareAndSwap(finishedNone, finishedMarked) {
-			c.reg.pending.Add(1)
-			c.reg.outOfOrder.Add(1)
-			outOfOrder = true
-			// A helper may have passed ts between the check above and the mark;
-			// then nobody will pass it again, so take it back out here.
-			if c.visible.Load() >= ts {
-				c.reg.settle(rec)
-			}
-		}
+		outOfOrder = rec != nil && c.finishLate(rec, ts)
 	}
 	if c.advance(ts, outOfOrder) {
 		c.wakeVisible() // after the frontier is stored (await.go)

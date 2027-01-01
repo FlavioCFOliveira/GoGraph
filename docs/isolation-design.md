@@ -99,18 +99,21 @@ registers; it is not stored in versions.
 3. `Clock.AllocateFor(t.info, false)` allocates commit ts `c` and registers
    the stream's `CommitInfo` as its owner. `ready` is false, so no helper ever
    publishes a paged commit (`Clock.advance` helps only ready records).
-4. `undo.Tx.LogCommit` appends the COMMIT record; `wal.Writer.SyncGroup`
-   waits until it is durable.
+4. `undo.Tx.LogCommit` appends the COMMIT record; `wal.Writer.SyncMember`
+   waits until it is durable. When the fsync covers several commits, the leader of the round
+   does steps 5 and 6 for all of them, in the order of their timestamps, before it wakes
+   their owners (`commitMember.PublishGroup`, [design](design-group-publication.md), rmp #4250).
 5. `CommitStatus.Commit(txid, c)`: stamps `CommitInfo` (CAS from the txid),
    then stores COMMITTED(c) in the entry with one atomic store.
-6. `count.Store.Apply`, then `Clock.PublishCommit(info, c)`.
+6. `count.Store.Apply`, then `Clock.PublishCommit(info, c)`, or `Clock.PublishGroup` for a round.
 7. `CommitStatus.Release`, `WaitTable.Leave` (wakes waiters), purge notified.
 
 **Lemma 4.1 — the frontier passes `c` only after step 5.** The frontier
-moves from `c−1` to `c` only in `Clock.finishCommitTS` (own publication, step
-6) or in `Clock.advance` over a record that is `finished` (set only by the
-owner's `finishCommitTS`) or ready (never, step 3). Both follow step 5 in the
-owner's program order. Go atomics are sequentially consistent, so a reader
+passes `c` only in `Clock.finishCommitTS` (own publication, step
+6), in `Clock.PublishGroup` over a run of timestamps that all belong to the group, or in
+`Clock.advance` over a record that is `finished` (set only by one of the two) or ready (never,
+step 3). All follow step 5 of `c` in the program order of the goroutine that publishes it: the
+owner, or the leader of its round while the owner sleeps. Go atomics are sequentially consistent, so a reader
 whose `Clock.ReadTS` returns `≥ c` observes COMMITTED(c) or a later state.
 
 **Lemma 4.2 — a reader's snapshot is registered before it is read.**
@@ -536,14 +539,14 @@ transaction to end and then checks what is stored.
 
 ### 11.1 Commit acknowledgement
 
-`Tx.CommitTS` returns success only after `wal.Writer.SyncGroup` covers the
-COMMIT record's LSN (step 4 of §4), and publishes only after that (step 5).
+`Tx.CommitTS` returns success only after `wal.Writer.SyncMember` covers the
+COMMIT record's LSN (step 4 of §4), and the commit is published only after that (step 5).
 Hence: durable before acknowledged, and durable before visible.
 
 ### 11.2 Group commit and the fsync primitive
 
-- `SyncGroup` on the paged log (`store/wal/insert_v5.go` `pagedLog.syncTo`,
-  `leadLocked`): the first caller to take `writeMu` writes every completed
+- `SyncGroup` and `SyncMember` on the paged log (`store/wal/insert_v5.go` `pagedLog.syncTo`,
+  `leadLocked`, `endRound`): the first caller to take `writeMu` writes every completed
   frame and syncs; others park and return once the durable position covers
   their target. Durability is tested before the sticky error, so a later
   failed round never fails a caller already durable.

@@ -127,7 +127,8 @@ type RollbackStats struct {
 	// Workers is the number of background goroutines alive; Queued the
 	// rollbacks waiting for one.
 	Workers, Queued int
-	// Completed counts rollbacks that ended with END; HandedOff runtime
+	// Completed counts rollbacks that ended, with END unless the transaction had
+	// logged nothing; HandedOff runtime
 	// rollbacks handed to the pool; Losers recovery losers queued;
 	// Abandoned rollbacks left to the next Open by Close; Failed rollbacks
 	// that fail-stopped the store.
@@ -288,7 +289,8 @@ func (p *RollbackPool) Stats() RollbackStats {
 // Rollback rolls the transaction of tx back: its commit-status entry becomes
 // ABORTING (conflicting writers keep waiting on it, readers see none of its
 // writes), its active-transaction entry ABORTING, every undo record from its
-// newest to its TXHDR is undone as one CLR, END closes it, tx is released and
+// newest to its TXHDR is undone as one CLR, END closes it (a transaction that logged
+// nothing needs neither), tx is released and
 // the entry becomes ABORTED, releasing the waiters. The caller holds no latch
 // and must not use tx after Rollback returns, whatever it returns, except
 // when the error wraps [ErrTxState] (tx was not rolled back and is still the
@@ -332,6 +334,9 @@ func (p *RollbackPool) Rollback(ctx context.Context, tx *Tx) error {
 	if err := p.s.Err(); err != nil {
 		p.failJob(&j, err)
 		return err
+	}
+	if tx.hdrDue {
+		return p.endUnbegun(&j)
 	}
 	if err := p.setAborting(tx, 0); err != nil {
 		p.failJob(&j, err)
@@ -684,6 +689,26 @@ func (p *RollbackPool) step(ctx context.Context, j *rollbackJob, lg *CLRLogger, 
 	err := p.restorer.Restore(ctx, rec, lg)
 	restored = err == nil
 	return err
+}
+
+// endUnbegun ends a transaction that has logged no undo record, and so no TXHDR ([Tx.LogHeader]).
+// The log does not know it and no record carries its txid, so there is nothing to undo and nothing to
+// log. Purge would find its commit-status entry by the TXHDR, so the entry goes here (rmp #3973).
+func (p *RollbackPool) endUnbegun(j *rollbackJob) error {
+	txid := j.tx.txid
+	j.ended = true
+	j.tx.Release()
+	j.tx = nil
+	err := p.status.Abort(txid, p.clock.ReadTS())
+	if err == nil {
+		err = p.status.Forget(txid)
+	}
+	if err != nil {
+		return p.s.fail(fmt.Errorf("end %#x, which logged nothing: %w", txid, err))
+	}
+	p.completed.Add(1)
+	metrics.IncCounter("undo.rollback.completed", 1)
+	return nil
 }
 
 // end logs END — the TXHDR set ROLLED_BACK, the active-transaction entry

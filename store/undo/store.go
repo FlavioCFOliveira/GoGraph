@@ -184,9 +184,8 @@ type Store struct {
 	// stream si. Test-only seam (task 4127).
 	loadStep atomic.Pointer[func(si int)]
 
-	counts     txCounters
-	pagesInit  atomic.Uint64
-	overwrites atomic.Uint64
+	counts    txCounters
+	pagesInit atomic.Uint64
 
 	// cuts counts the back-links that purge cut, lastCut is the record of the last one
 	// ([Purger.takeCuts]).
@@ -267,7 +266,7 @@ func (s *Store) Streams() int { return len(s.streams) }
 
 // Stats returns a point-in-time view of the store's utilisation. It takes no
 // lock: one atomic load per stream and per counter bank. The totals of Records, Bytes,
-// Transactions and Commits are exact while no transaction is running.
+// Transactions, Commits and Overwrites are exact while no transaction is running.
 func (s *Store) Stats() Stats {
 	held := 0
 	for i := range s.streams {
@@ -279,7 +278,6 @@ func (s *Store) Stats() Stats {
 		StreamsHeld:      held,
 		Streams:          len(s.streams),
 		PagesInitialised: s.pagesInit.Load(),
-		Overwrites:       s.overwrites.Load(),
 	}
 	s.counts.addTo(&st)
 	return st

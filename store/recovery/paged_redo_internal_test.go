@@ -22,7 +22,7 @@ type openGate struct{}
 
 func (openGate) EnsureDurable(uint64) error { return nil }
 
-// redoCache is a page cache over one file of nodes, with a redoer.
+// redoCache is a page cache over a file of nodes and one of undo, with a redoer.
 type redoCache struct {
 	*redoer
 	file  pagefile.File
@@ -52,9 +52,13 @@ func newRedoCache(t *testing.T, dir string, copies bool) *redoCache {
 	if err != nil {
 		t.Fatal(err)
 	}
+	undoFile, err := pagefile.NewOSFS(nil).OpenFile(filepath.Join(dir, "undo.bin"), os.O_RDWR|os.O_CREATE, pagefile.Buffered)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pager, err := pagecache.NewPager(&pagecache.PagerConfig{
 		Arena: arena, Frames: ft, Pages: pt, Source: ev, WAL: openGate{},
-		Files: map[pagefile.FileKind]pagefile.File{pagefile.FileKindNodes: file},
+		Files: map[pagefile.FileKind]pagefile.File{pagefile.FileKindNodes: file, pagefile.FileKindUndo: undoFile},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +68,7 @@ func newRedoCache(t *testing.T, dir string, copies bool) *redoCache {
 	}
 	t.Cleanup(func() {
 		ev.Close()
-		if err := errors.Join(pager.Close(), file.Close()); err != nil {
+		if err := errors.Join(pager.Close(), file.Close(), undoFile.Close()); err != nil {
 			t.Error(err)
 		}
 		ft.Close()

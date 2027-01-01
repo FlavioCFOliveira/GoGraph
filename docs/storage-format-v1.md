@@ -1019,8 +1019,8 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 
 | Type | Name | txid | Blocks | Main data |
 |---|---|---|---|---|
-| 0x01 | WRITE | T | data page (+ its dynamic page) + undo tail page (`APPEND`); no undo block for the in-place rewrite of a node or relationship version T wrote with the same cid [D570, 3426] | `cid u32`, reserved u32, `undoPtr u64` (new undo record; without an undo block, T's newest undo record, unchanged) |
-| 0x02 | TX_BEGIN | T | undo tail page (`APPEND` TXHDR) | `stream u16`, reserved, `txHdrPtr u64` |
+| 0x01 | WRITE | T | data page (+ its dynamic page) + undo tail page (`APPEND`); no undo block for the in-place rewrite of a node or relationship version T wrote with the same cid [D570, 3426]. The first undo record of T brings its TXHDR: see below [4252] | `cid u32`, reserved u32, `undoPtr u64` (new undo record; without an undo block, T's newest undo record, unchanged) |
+| 0x02 | TX_BEGIN | T | undo tail page (`APPEND` TXHDR) | `stream u16`, reserved, `txHdrPtr u64`. Only for a T that commits without an undo record; earlier builds log it for every T [4252] |
 | 0x03 | COMMIT | T | TXHDR page (`PUT` state, commitTS) | `commitTS u64`, `txHdrPtr u64`, `deltaCount u32`, reserved u32, `deltaCount × (key 24 B, delta i64)` |
 | 0x04 | CLR | T | restored page(s) (+ space-map/dynamic pages for frees) | `undoNxtPtr u64` (next record to undo; TXHDR pointer when none) |
 | 0x05 | END | T | TXHDR page (`PUT` state ROLLED_BACK) | `txHdrPtr u64` |
@@ -1029,6 +1029,8 @@ A block carries `IMAGE` iff the page's LSN ≤ the FPI horizon at reservation ti
 | 0x08 | SYS | 0 or T | per kind | `sysKind u8`: 1 TOKEN_CREATE, 2 META_SET, 3 ID_TAKE, 4 COUNT_FOLD, 5 STATS_PUT (STATS leaf insert or delete; for a chained bundle's insert also the props.bin meta page clearing `statsPendingChain`, §12.8) [D545, 3443], 6 OVF_WRITE (chain pages, `INIT` with payload; for a statistics chain also the props.bin meta page moving `statsPendingChain`, §12.8 [D545, 3443]; the head run of a packed chain with its dynamic page's run ops and space-class `MAP_SET`, §10.5 [D629, 3524]), 7 PAGE_FREE (RETIRED → FREE), 8 ID_RETURN (never-used ids returned to a free-id tree; free-id leaf blocks; empty body) [D542, 3436], 9 PAGE_RETIRE (SPACE_MAP blocks with `MAP_SET` ALLOCATED → RETIRED, in dense.bin, index.bin, and props.bin for statistics chains [D545, 3443]; empty body) [D542, 3436]. Every statistics record has an empty body |
 | 0x09 | PURGE | purged T | per kind | `purgeKind u8`: 1 REMOVE (slot clear, free-id bit (with the free slot's `epoch` increment for a rolled-back insert, §15.6 [D558, 3436]), run/chain free, `DYN_RETIRE` of an emptied dynamic page, stale index entries, dead dense entry, user-key entries and KEY_BY_ID purge cursor (§12.4) [D544, 3424]; guarded by "head still denotes T's version", or — for a version superseded before purge — by the back-link of the superseding undo record, which it cuts, §13.3) [D542], 2 ADVANCE (directory entry — `headPtr` and `headPageSeq` when the head moves, `freeFromPage` always [D614, 3523] — + freed undo pages; or the `headPtr` of several entries of one directory page and nothing else [4221]; or, for a purged transaction whose advance is deferred, only `HAS_PURGE_WORK` of its TXHDR, cleared [4111]) |
 | 0x0A | CHECKPOINT | 0 | none | §14.6 |
+
+**Begin of a transaction** [rmp #4252]. The first record of T that appends an undo record, a WRITE or a transactional SYS, appends the TXHDR of T right before it, on the same undo page: its block has `APPEND` TXHDR, for the first TXHDR of the page `PUT firstTxHdrOff`, then `APPEND` of the undo record. So an undo record directly behind the TXHDR of its transaction begins that transaction. Under an image of the page the same is read from the image, by the size in the trailer of the record before, its kind and its txid; a TX_BEGIN record may have come before it then, and the second begin changes nothing. A transaction that ends before its first undo record logs no record of its own but, at most, the `UNDO_PAGE_INIT` of a page it linked ([design](design-header-with-change.md)).
 
 ### 14.6 CHECKPOINT main data
 
@@ -1124,9 +1126,9 @@ A write that returns short breaks the writer rule; the writer then stops. A powe
 After step 2, min recLSN over dirty frames ≥ P0, so 3390 C7's `min(P0, min recLSN)` equals P0 (FINDING 4271).
 
 ### 15.4 Commit
-Commit ts allocated before the WAL force; COMMIT record (with count deltas) appended; `SyncGroup`; commit-status entry stored COMMITTED(ts) with one atomic store; `PublishCommit`. A commit never waits after the force (3390 C9 back-pressure points are stream acquisition and before `AllocateCommitTS`).
+Commit ts allocated before the WAL force; COMMIT record (with count deltas) appended; `SyncGroup`; commit-status entry stored COMMITTED(ts) with one atomic store; `PublishCommit`. The leader of an fsync round does the last two for all commits of the round ([design](design-group-publication.md)) [4250]. A commit never waits after the force (3390 C9 back-pressure points are stream acquisition and before `AllocateCommitTS`).
 
-A transaction that opened a writer but changed nothing writes no COMMIT record: it ends as a rollback does, with END, and waits for no sync. A new token (label, type or property key) is a change.
+A transaction that opened a writer but changed nothing logs neither COMMIT nor END, and waits for no sync [4252]. A new token (label, type or property key) is a change.
 
 **Transaction size limit [D654, rmp #4060].** The main data of a COMMIT record is 24 bytes, then 32 bytes per count delta: one per distinct counter the transaction changed. A transaction may change 524 288 counters (`count.MaxTxDeltas`, a record of 16 MiB), whatever the size of the WAL buffer. The write that would cross the limit fails with `paged.ErrTxTooLarge` before memory is taken for it, and the transaction can only roll back. The deltas are charged to the memory budget and to the running statement as they grow, so a refusal by one of these comes at the same place.
 

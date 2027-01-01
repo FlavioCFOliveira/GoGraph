@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/internal/metrics"
@@ -99,39 +100,68 @@ const (
 // The waiting queue holds one entry per blocked caller goroutine; its length
 // is the caller's own concurrency and costs one small element per waiter.
 //
-// Safe for concurrent use. Acquire and release take one short mutex hold.
+// Safe for concurrent use. Without a waiter, acquire and release are one atomic operation each
+// (rmp #4250): every write transaction does both, so a lock here is one that all writers share.
+//
+// No slot is lost between the two ways. A writer that queues raises waiting and then looks for a free slot; a
+// release adds its slot and then reads waiting. Atomics are sequentially consistent, so one of
+// them sees the other, and whichever does hands the free slots to the oldest waiters under mu.
 type admission struct {
-	limit   int
-	ended   <-chan struct{} // closed when the store stops waiting for its transactions; nil for never
-	wait    time.Duration   // the longest wait while no slot is given back
+	limit int
+	ended <-chan struct{} // closed when the store stops waiting for its transactions; nil for never
+	wait  time.Duration   // the longest wait while no slot is given back
+	// slots holds the number of free slots in its low half, and above it how many were given
+	// back so far, modulo 2^32: the progress a waiter looks at.
+	slots   atomic.Uint64
+	waiting atomic.Int64 // len(waiters); raised before the waiter looks for a free slot
+
 	mu      sync.Mutex
-	free    int
-	waiters list.List // of chan struct{}, oldest first
-	back    uint64    // slots given back, the progress a waiter looks at
-	// refusedAt is back+1 when the last writer was refused, 0 before the first
-	// refusal: writers are refused now while no slot has been given back since.
-	refusedAt uint64
+	waiters list.List // of chan struct{}, oldest first; guarded by mu
+	// refused reports that a writer has been refused, and refusedAt is back when the last one was:
+	// writers are refused now while no slot has been given back since. Both guarded by mu.
+	refused   bool
+	refusedAt uint32
+}
+
+// A slot given back is one more free and one more given back.
+const slotBack = 1<<32 | 1
+
+// free returns the number of free slots.
+func (a *admission) free() int { return int(uint32(a.slots.Load())) }
+
+// back returns how many slots were given back, modulo 2^32.
+func (a *admission) back() uint32 { return uint32(a.slots.Load() >> 32) }
+
+// take takes a free slot, if there is one.
+func (a *admission) take() bool {
+	for {
+		s := a.slots.Load()
+		if uint32(s) == 0 {
+			return false
+		}
+		if a.slots.CompareAndSwap(s, s-1) {
+			return true
+		}
+	}
 }
 
 // newAdmission returns a gate of n slots, n ≥ 1.
 func newAdmission(n int) *admission {
 	n = max(n, 1)
-	return &admission{limit: n, free: n, wait: DefaultAdmissionWait}
+	a := &admission{limit: n, wait: DefaultAdmissionWait}
+	a.slots.Store(uint64(n))
+	return a
 }
 
 // held returns the number of slots held now.
-func (a *admission) held() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.limit - a.free
-}
+func (a *admission) held() int { return a.limit - a.free() }
 
 // refusing reports whether writers are refused now: every slot is held, and none has
 // been given back since the last refusal.
 func (a *admission) refusing() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.free == 0 && a.refusedAt == a.back+1
+	return a.refused && a.free() == 0 && a.refusedAt == a.back()
 }
 
 // acquire takes a slot, waiting in arrival order while none is free. It
@@ -163,27 +193,26 @@ func (a *admission) acquire(ctx context.Context) error {
 }
 
 // tryAcquire takes a free slot when nobody waits for one.
-func (a *admission) tryAcquire() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.free == 0 || a.waiters.Len() > 0 {
-		return false
+func (a *admission) tryAcquire() bool { return a.waiting.Load() == 0 && a.take() }
+
+// grantLocked gives the free slots to the oldest waiters. The caller holds mu.
+func (a *admission) grantLocked() {
+	for front := a.waiters.Front(); front != nil && a.take(); front = a.waiters.Front() {
+		a.waiters.Remove(front)
+		a.waiting.Add(-1)
+		ready, _ := front.Value.(chan struct{}) // only chan struct{} is queued
+		close(ready)
 	}
-	a.free--
-	return true
 }
 
 // queue is acquire past its first attempt. done is ctx's Done channel.
 func (a *admission) queue(ctx context.Context, done <-chan struct{}) error {
-	a.mu.Lock()
-	if a.free > 0 && a.waiters.Len() == 0 {
-		a.free--
-		a.mu.Unlock()
-		return nil
-	}
 	ready := make(chan struct{})
+	a.mu.Lock()
+	a.waiting.Add(1)
 	elem := a.waiters.PushBack(ready)
-	seen := a.back
+	a.grantLocked()
+	seen := a.back()
 	a.mu.Unlock()
 
 	timer := time.NewTimer(a.wait)
@@ -204,20 +233,17 @@ func (a *admission) queue(ctx context.Context, done <-chan struct{}) error {
 			return ErrClosed
 		case <-timer.C:
 		}
-		a.mu.Lock()
-		if a.back != seen {
+		if b := a.back(); b != seen {
 			// Transactions end: this writer's turn comes.
-			seen = a.back
-			a.mu.Unlock()
+			seen = b
 			timer.Reset(a.wait)
 			continue
 		}
-		a.mu.Unlock()
 		if a.giveUp(elem, ready) {
 			return nil // granted at the last moment
 		}
 		a.mu.Lock()
-		a.refusedAt = a.back + 1
+		a.refused, a.refusedAt = true, a.back()
 		a.mu.Unlock()
 		return fmt.Errorf("%w: %d slots, and none was given back for %v", ErrNoWriteSlot, a.limit, a.wait)
 	}
@@ -233,6 +259,7 @@ func (a *admission) giveUp(elem *list.Element, ready <-chan struct{}) bool {
 		return true
 	default:
 		a.waiters.Remove(elem)
+		a.waiting.Add(-1)
 		return false
 	}
 }
@@ -240,7 +267,7 @@ func (a *admission) giveUp(elem *list.Element, ready <-chan struct{}) bool {
 // publish sets the gate's gauges.
 func (a *admission) publish() {
 	a.mu.Lock()
-	inUse, waiting := a.limit-a.free, a.waiters.Len()
+	inUse, waiting := a.limit-a.free(), a.waiters.Len()
 	a.mu.Unlock()
 	metrics.SetGauge(metricAdmissionCapacity, float64(a.limit))
 	metrics.SetGauge(metricAdmissionInUse, float64(inUse))
@@ -249,14 +276,10 @@ func (a *admission) publish() {
 
 // release returns a slot: the oldest waiter takes it, else it becomes free.
 func (a *admission) release() {
-	a.mu.Lock()
-	a.back++
-	if front := a.waiters.Front(); front != nil {
-		a.waiters.Remove(front)
-		ready, _ := front.Value.(chan struct{}) // only chan struct{} is queued
-		close(ready)
-	} else {
-		a.free++
+	a.slots.Add(slotBack)
+	if a.waiting.Load() > 0 {
+		a.mu.Lock()
+		a.grantLocked()
+		a.mu.Unlock()
 	}
-	a.mu.Unlock()
 }

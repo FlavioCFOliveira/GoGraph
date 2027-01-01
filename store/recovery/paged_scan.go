@@ -206,10 +206,12 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		st.maxSeq = max(st.maxSeq, mvcc.TxIDSeq(txid))
 	}
 
-	// Redo, and the undo pages' append positions.
+	// Redo, and the undo pages' append positions. tail is the undo page to which the record
+	// appended: a record appends to one at most.
 	var (
 		ptr   uint64
 		state = appendNone
+		tail  wal.BlockView
 	)
 	bc := rv.Blocks()
 	for b, ok := bc.Next(); ok; b, ok = bc.Next() {
@@ -224,7 +226,7 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 			return err
 		}
 		if s != appendNone {
-			ptr, state = p, s
+			ptr, state, tail = p, s, b
 		}
 	}
 
@@ -250,6 +252,11 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		}
 		if state == appendKnown && ptr != m.UndoPtr {
 			return pagedCorrupt(pos, "WRITE undo pointer disagrees with its undo append", nil)
+		}
+		if state != appendNone && beginsTx(tail, m.UndoPtr, txid) {
+			if err := sc.begin(stream, txid, m.UndoPtr-undo.TxHdrBytes, pos); err != nil {
+				return err
+			}
 		}
 		return sc.appendUndo(stream, txid, m.UndoPtr, pos)
 	case wal.RecCLR:
@@ -298,6 +305,11 @@ func (sc *pagedScan) record(ctx context.Context, f wal.Frame) error {
 		if txid != 0 {
 			switch state {
 			case appendKnown, appendImage:
+				if beginsTx(tail, ptr, txid) {
+					if err := sc.begin(stream, txid, ptr-undo.TxHdrBytes, pos); err != nil {
+						return err
+					}
+				}
 				return sc.appendUndo(stream, txid, ptr, pos)
 			case appendUnknown:
 				return pagedCorrupt(pos, "transactional SYS record whose undo record is not on its undo page, or on one with no image or INIT since the redo position", nil)
@@ -404,6 +416,39 @@ func chainAllocOfImage(b wal.BlockView, lower uint16, txid uint64) (ptr uint64, 
 		return 0, false
 	}
 	return uint64(undo.MakePtr(b.PageNo, uint16(off))), true
+}
+
+// beginsTx reports whether the WAL record that appended the undo record at ptr, on the undo page of
+// block b, begins the transaction txid: the TXHDR of txid lies right before the undo record. The
+// first undo record of a transaction is logged together with its TXHDR (storage format §14.5,
+// rmp #4252). Under an image of the page nothing tells whether the TXHDR came with this record or in a TX_BEGIN
+// record just before it, as earlier builds log it. To begin the transaction a second time, before its
+// first undo record is noted, changes nothing.
+func beginsTx(b wal.BlockView, ptr, txid uint64) bool {
+	p := undo.Ptr(ptr)
+	if p.Page() != b.PageNo || int(p.Offset()) < undo.PageHeaderBytes+undo.TxHdrBytes {
+		return false
+	}
+	var hdr []byte
+	if b.Flags&wal.BlockImage != 0 {
+		off := p.Offset()
+		if int(off) > pagefile.PageSize || b.HoleBytes > 0 && b.HoleOffset < off {
+			return false
+		}
+		hdr = b.Image[off-undo.TxHdrBytes : off]
+	} else {
+		c := wal.NewOpCursor(b.Ops, 0)
+		op, ok, err := c.Next()
+		if err != nil || !ok || op.Code != wal.OpAppend { // [pagedScan.trackUndo] has read them all
+			return false
+		}
+		hdr = op.Data
+	}
+	// The trailer first: in an image the bytes before the undo record are the end of the record before it, of any
+	// size, and the before-image of an UPDATE may hold anything. The size in the trailer, as in the backward walk
+	// (§13.3), says that this record is as long as a TXHDR, so hdr is a whole record and its first byte a kind.
+	return len(hdr) == undo.TxHdrBytes && binary.LittleEndian.Uint64(hdr[undo.TxHdrBytes-8:]) == undo.TxHdrBytes &&
+		undo.Kind(hdr[0]) == undo.KindTxHdr && binary.LittleEndian.Uint64(hdr[8:]) == txid
 }
 
 // checkpoint loads the CHECKPOINT record whose redo LSN is P0. Every

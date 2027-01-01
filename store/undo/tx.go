@@ -35,8 +35,8 @@ type Tx struct {
 	st *stream
 
 	txid     uint64
-	txHdr    Ptr    // the transaction's TXHDR
-	last     Ptr    // newest record (ATT lastUndoPtr)
+	txHdr    Ptr    // the transaction's TXHDR; 0 while hdrDue
+	last     Ptr    // newest record (ATT lastUndoPtr); 0 while hdrDue
 	bytes    int64  // undo bytes appended
 	writes   uint64 // changes logged (Writes)
 	undoNxt  Ptr    // the record its rollback undoes next; 0 before the rollback (CLRLogger.Tx)
@@ -46,6 +46,7 @@ type Tx struct {
 	stream   uint16
 
 	pinned    bool
+	hdrDue    bool // the TXHDR is not appended yet: the first record brings it ([Tx.header])
 	purgeWork bool // an UPDATE carried FlagPurgeAction
 	pastLimit bool // not refused for undo space ([Store.BeginPastLimit])
 	committed bool
@@ -62,21 +63,26 @@ type Tx struct {
 	changes []pagecache.PageChange
 	prec    pagecache.PageRecord
 	log     pagecache.LogBuffer
+	hdr     [TxHdrBytes]byte
 	rec     [MaxRecordBytes]byte
 }
 
+// The TXHDR and the largest record fit one undo page together ([Tx.ReserveHolding]).
+const _ = uint(pagefile.PageSize - PageHeaderBytes - TxHdrBytes - MaxRecordBytes)
+
 // Begin starts the undo side of the transaction txid, minted by
 // mvcc.CommitStatus.Begin at the transaction's first write: it takes txid's
-// stream in the undo store and appends the transaction's TXHDR (one TX_BEGIN
-// record), linking it to the stream's previous TXHDR (format §13.3, §14.5). It
-// may link a new undo page into the stream first (UNDO_PAGE_INIT). The caller
+// stream in the undo store. It logs nothing. The transaction's TXHDR, linked to
+// the stream's previous one (format §13.3), is appended and logged together with
+// its first undo record (§14.5, rmp #4252), or in a TX_BEGIN record by
+// [Tx.LogHeader] when a transaction without undo records commits. The caller
 // holds no latch; every wait honours ctx.
 //
 // It fails with [ErrInvalidTxID] for a txid that is not a transaction id or
 // names a stream beyond [Store.Streams], [ErrStreamHeld] when the stream's
 // previous holder has not called [Tx.Release], a *[CorruptError] for a
-// malformed directory entry or tail page, ctx's error, the page cache's and
-// allocator's errors, and the store's fail-stop error. On failure nothing was
+// malformed directory entry or tail page, ctx's error, the page cache's
+// errors, and the store's fail-stop error. On failure nothing was
 // appended and the stream is free again.
 func (s *Store) Begin(ctx context.Context, txid uint64) (*Tx, error) {
 	return s.beginTx(ctx, txid, false, true)
@@ -127,7 +133,7 @@ func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit, admit bool)
 	begun := false
 	defer func() {
 		if !begun {
-			// A panic while the TXHDR is appended (the store's metrics
+			// A panic while the stream is loaded (the store's metrics
 			// backend is called on that path): give the stream back, as on
 			// an error; the panic propagates (sprint 382 D653).
 			tx.Release()
@@ -142,14 +148,55 @@ func (s *Store) beginTx(ctx context.Context, txid uint64, pastLimit, admit bool)
 	return tx, nil
 }
 
-// begin appends the TXHDR.
+// begin loads the stream, and leaves the TXHDR to the first record.
 func (tx *Tx) begin(ctx context.Context) error {
-	s, st := tx.s, tx.st
-	if !st.loaded {
-		if err := s.loadStream(ctx, st, int(tx.stream)); err != nil {
+	if st := tx.st; !st.loaded {
+		if err := tx.s.loadStream(ctx, st, int(tx.stream)); err != nil {
 			return err
 		}
 	}
+	tx.hdrDue, tx.bytes, tx.writes = true, TxHdrBytes, 0
+	return nil
+}
+
+// header encodes the TXHDR for offset off of the tail page and adds to ops what appends it:
+// the APPEND and, for the first TXHDR of the page, the PUT of firstTxHdrOff.
+func (tx *Tx) header(ops *wal.OpBuffer, off uint16) (hdr []byte, first bool) {
+	st := tx.st
+	hdr, first = encodeTxHdr(tx.hdr[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0), !st.hasTxHdr
+	ops.Append(hdr)
+	if first {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], off)
+		ops.Put(offFirstTxHdr, b[:])
+	}
+	return hdr, first
+}
+
+// headerDone notes that the TXHDR is logged at ptr.
+func (tx *Tx) headerDone(ptr Ptr) {
+	st := tx.st
+	st.lower += TxHdrBytes
+	st.hasTxHdr, st.lastTxHdr = true, ptr
+	tx.txHdr, tx.last, tx.hdrDue = ptr, ptr, false
+	c := tx.s.counts.of(tx.stream)
+	c.appended(TxHdrBytes)
+	c.transactions.Add(1)
+}
+
+// LogHeader appends the transaction's TXHDR and logs it in a TX_BEGIN record of its own (format
+// §14.5), unless a record of the transaction has brought it. It is for a transaction that commits
+// without an undo record, one that only made tokens: the COMMIT record changes a TXHDR. It may link a
+// new undo page into the stream first (UNDO_PAGE_INIT). The caller holds no latch; every wait honours ctx. It fails
+// with [ErrTxState] while a record is prepared or after commit, and with the errors of [Tx.Reserve].
+func (tx *Tx) LogHeader(ctx context.Context) error {
+	if err := tx.canPrepare(); err != nil {
+		return err
+	}
+	if !tx.hdrDue {
+		return nil
+	}
+	s, st := tx.s, tx.st
 	if err := tx.ensureSpace(ctx, TxHdrBytes); err != nil {
 		return err
 	}
@@ -164,16 +211,9 @@ func (tx *Tx) begin(ctx context.Context) error {
 	defer s.frames.ExclusiveRelease(f)
 	off := st.lower
 	ptr := MakePtr(st.tailPage, off)
-	rec := encodeTxHdr(tx.rec[:0], tx.txid, 0, st.lastTxHdr, TxActive, 0)
-	first := !st.hasTxHdr
 	ops := &tx.ops[0]
 	s.logger.ResetOps(ops)
-	ops.Append(rec)
-	if first {
-		var b [2]byte
-		binary.LittleEndian.PutUint16(b[:], off)
-		ops.Put(offFirstTxHdr, b[:])
-	}
+	rec, first := tx.header(ops, off)
 	ob, err := ops.Bytes()
 	if err != nil {
 		return err
@@ -192,13 +232,7 @@ func (tx *Tx) begin(ctx context.Context) error {
 	if err != nil {
 		return s.fail(fmt.Errorf("log TX_BEGIN of %#x: %w", tx.txid, err))
 	}
-	st.lower += TxHdrBytes
-	st.hasTxHdr = true
-	st.lastTxHdr = ptr
-	tx.txHdr, tx.last, tx.bytes, tx.writes = ptr, ptr, TxHdrBytes, 0
-	c := s.counts.of(tx.stream)
-	c.appended(TxHdrBytes)
-	c.transactions.Add(1)
+	tx.headerDone(ptr)
 	return nil
 }
 
@@ -216,11 +250,11 @@ func (tx *Tx) TxID() uint64 { return tx.txid }
 // Stream returns the undo stream the transaction holds.
 func (tx *Tx) Stream() int { return int(tx.stream) }
 
-// TxHdr returns the pointer of the transaction's TXHDR.
+// TxHdr returns the pointer of the transaction's TXHDR, 0 before its first undo record.
 func (tx *Tx) TxHdr() Ptr { return tx.txHdr }
 
-// Last returns the pointer of the transaction's newest undo record (its
-// TXHDR before the first write): the lastUndoPtr of its active-transaction
+// Last returns the pointer of the transaction's newest undo record, 0 before the
+// first: the lastUndoPtr of its active-transaction
 // table entry and the start of its rollback (format §14.6, §15.5).
 func (tx *Tx) Last() Ptr { return tx.last }
 
@@ -230,7 +264,7 @@ func (tx *Tx) Last() Ptr { return tx.last }
 // logged nothing.
 func (tx *Tx) Writes() uint64 { return tx.writes }
 
-// Bytes returns the undo bytes the transaction has appended, TXHDR included.
+// Bytes returns the undo bytes the transaction has appended, its TXHDR included from the begin on.
 func (tx *Tx) Bytes() int64 { return tx.bytes }
 
 // usable reports whether tx may append.
@@ -248,7 +282,8 @@ func (tx *Tx) usable() error {
 // an upper bound of the record the caller is about to prepare —
 // [UpdateBytes], [IndexInsertBytes], [IndexBitBytes], [ChainAllocBytes] — at
 // most [MaxRecordBytes]; a caller that cannot bound its record passes
-// MaxRecordBytes. One reservation covers one record.
+// MaxRecordBytes. One reservation covers one record, and for the first record of the
+// transaction its TXHDR too, which must lie on the same page.
 //
 // The caller holds no latch; every wait honours ctx. It fails with
 // [ErrInvalidRecord] for n out of range, [ErrTxUndoLimit] when n would push the
@@ -281,13 +316,17 @@ func (tx *Tx) ReserveHolding(ctx context.Context, n int, held *wal.Credits) erro
 	if tx.bytes+int64(n) > tx.s.maxTxBytes && tx.undoNxt.IsNull() {
 		return ErrTxUndoLimit
 	}
+	space := n
+	if tx.hdrDue {
+		space += TxHdrBytes
+	}
 	var yielded int64
-	if held != nil && tx.needsLink(n) {
+	if held != nil && tx.needsLink(space) {
 		if yielded = held.Bytes(); yielded > 0 {
 			tx.s.wal.ReleaseCredits(held)
 		}
 	}
-	if err := tx.ensureSpace(ctx, n); err != nil {
+	if err := tx.ensureSpace(ctx, space); err != nil {
 		return err
 	}
 	if yielded > 0 {
@@ -491,7 +530,11 @@ func (tx *Tx) PrepareChainAlloc(ctx context.Context, first uint64, pages uint32)
 // prepare latches the tail for the n-byte record encoded in tx.rec.
 func (tx *Tx) prepare(ctx context.Context, n int, purge bool) (Ptr, error) {
 	st := tx.st
-	if n > tx.reserved || st.tailPage == 0 || pagefile.PageSize-int(st.lower) < n {
+	off := int(st.lower)
+	if tx.hdrDue {
+		off += TxHdrBytes // the TXHDR goes before it
+	}
+	if n > tx.reserved || st.tailPage == 0 || pagefile.PageSize-off < n {
 		return 0, fmt.Errorf("%w: record of %d bytes, %d reserved", ErrNotReserved, n, tx.reserved)
 	}
 	if tx.bytes+int64(n) > tx.s.maxTxBytes && tx.undoNxt.IsNull() {
@@ -501,7 +544,7 @@ func (tx *Tx) prepare(ctx context.Context, n int, purge bool) (Ptr, error) {
 	if err != nil {
 		return 0, err
 	}
-	p := MakePtr(st.tailPage, st.lower)
+	p := MakePtr(st.tailPage, uint16(off)) //nolint:gosec // G115: off < PageSize, checked above.
 	tx.pend = pending{ptr: p, n: n, frame: f, purge: purge, active: true}
 	tx.reserved = 0
 	return p, nil
@@ -510,7 +553,8 @@ func (tx *Tx) prepare(ctx context.Context, n int, purge bool) (Ptr, error) {
 // LogWrite appends the prepared undo record to the tail page and logs one
 // WRITE record (format §14.5) whose blocks are data — the caller's data-page
 // changes, in latch order, each with its op stream — followed by the undo tail
-// page, with main data (cid, undoPtr). It returns the record's LSN, which is
+// page, with main data (cid, undoPtr). The first record of the transaction also
+// appends its TXHDR, right before the undo record: that begins the transaction in the log. It returns the record's LSN, which is
 // then the page LSN of every page in the record, and releases the tail page's
 // latch. The caller holds the exclusive latch of every data page in data, has
 // called pagecache.PageLogger.BeginChange on each and applied its change, and
@@ -571,7 +615,7 @@ func (tx *Tx) LogOverwrite(c *wal.Credits, data []pagecache.PageChange, cid uint
 		return 0, tx.s.fail(fmt.Errorf("log undo-less WRITE of %#x: %w", tx.txid, err))
 	}
 	tx.writes++
-	tx.s.overwrites.Add(1)
+	tx.s.counts.of(tx.stream).overwrites.Add(1)
 	return lsn, nil
 }
 
@@ -631,7 +675,7 @@ func (tx *Tx) LogApplied(c *wal.Credits, typ wal.RecordType, main []byte, data [
 // ApplyPrepared appends the prepared record to the tail page in memory —
 // pagecache.PageLogger.BeginChange on the tail frame, then the bytes, lower
 // and itemCount that the APPEND op redoes — and returns the tail page's change
-// (one APPEND op), for a record that is not a WRITE, such as the chain-page
+// (one APPEND op, after that of the TXHDR for the transaction's first record), for a record that is not a WRITE, such as the chain-page
 // record of an overflow write that carries a CHAINALLOC (store/record
 // ChainUndo). The tail latch stays held: the caller latches the rest of the
 // record's pages (space maps) and logs it with [Tx.LogApplied], or, when it
@@ -654,6 +698,14 @@ func (tx *Tx) ApplyPrepared() (pagecache.PageChange, error) {
 	rec := tx.rec[:p.n]
 	ops := &tx.ops[0]
 	s.logger.ResetOps(ops)
+	var (
+		hdr   []byte
+		first bool
+		at    = tx.st.lower
+	)
+	if tx.hdrDue {
+		hdr, first = tx.header(ops, at)
+	}
 	ops.Append(rec)
 	ob, err := ops.Bytes()
 	if err != nil {
@@ -661,6 +713,10 @@ func (tx *Tx) ApplyPrepared() (pagecache.PageChange, error) {
 		return pagecache.PageChange{}, err
 	}
 	s.logger.BeginChange(p.frame)
+	if hdr != nil {
+		s.applyAppend(p.frame, at, hdr, first)
+		tx.headerDone(MakePtr(p.ptr.Page(), at)) // a failure to log it from here on stops the store
+	}
 	s.applyAppend(p.frame, p.ptr.Offset(), rec, false)
 	tx.pend.applied = true
 	tx.pendChange = pagecache.PageChange{Ops: ob, Frame: p.frame}
@@ -718,7 +774,7 @@ func (tx *Tx) Cancel() {
 	tx.pend = pending{}
 }
 
-// LogCommit marks the transaction's TXHDR committed at commitTS — state
+// LogCommit marks the transaction's TXHDR, which [Tx.LogHeader] appends when no record has, committed at commitTS — state
 // COMMITTED, the commit timestamp and, when any UPDATE carried
 // [FlagPurgeAction], txFlags HAS_PURGE_WORK — and logs it as the COMMIT record
 // (format §14.5), whose main data carries commitTS, the TXHDR pointer and the
@@ -744,6 +800,9 @@ func (tx *Tx) LogCommit(ctx context.Context, commitTS uint64, deltas []wal.Count
 	}
 	if commitTS == 0 || commitTS >= mvcc.TxIDBase {
 		return 0, fmt.Errorf("%w: commit timestamp %d", ErrInvalidRecord, commitTS)
+	}
+	if err := tx.LogHeader(ctx); err != nil {
+		return 0, err
 	}
 	var flags uint8
 	if tx.purgeWork {
@@ -916,7 +975,7 @@ func (tx *Tx) Release() {
 	tx.prec = pagecache.PageRecord{}
 	tx.s, tx.st = nil, nil
 	tx.txid, tx.txHdr, tx.last, tx.undoNxt, tx.bytes, tx.reserved = 0, 0, 0, 0, 0, 0
-	tx.stream, tx.purgeWork, tx.committed, tx.pastLimit = 0, false, false, false
+	tx.stream, tx.purgeWork, tx.committed, tx.pastLimit, tx.hdrDue = 0, false, false, false, false
 	s.txPool.Put(tx)
 }
 

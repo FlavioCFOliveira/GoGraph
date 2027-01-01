@@ -277,7 +277,7 @@ Purge frees undo pages, ids and pages once no snapshot needs them (format §15.6
 ## 6. Durability
 
 * **WAL first.** A page is written back only after the WAL is durable up to the page's LSN (`pagecache.Pager.WriteBack`, format §15.1).
-* **Group commit.** Concurrent committers share one fsync round (`wal.Writer.SyncGroup`): a committer whose target a round makes durable returns at once.
+* **Group commit.** Concurrent committers share one fsync round (`wal.Writer.SyncGroup`): a committer whose target a round makes durable returns at once, and the leader of the round has published its commit by then ([design](design-group-publication.md)).
 * **fsync primitives.** WAL: `fdatasync` on Linux, `os.File.Sync` elsewhere (`F_FULLFSYNC` on macOS). Data files: `os.File.Sync` per file at checkpoint (`pagecache.Pager.SyncFile`). An fsync failure fail-stops the store and is never retried.
 * **Failed fsync.** On Linux a failed fsync marks the pages it did not write as clean and reports the error once. They can still be read, by a later process too, and later fsyncs succeed without writing them. What holds here:
   * **Log.** Open does not trust the end of the log that it reads. It writes the records that nothing proves to be durable again and fsyncs them, before it changes anything else (format §14.8). A commit whose fsync failed returned an error, and its outcome is open: the next Open shows it or not, and what it shows stays.

@@ -11,7 +11,7 @@
 //     and undo records (§13.3: TXHDR, UPDATE, IDXINS, IDXBIT, CHAINALLOC),
 //     with bounds-checked encoders and decoders;
 //   - the undo pointer [Ptr] (§1.6) and its validation;
-//   - the append path of a writing transaction ([Tx]): its TXHDR (TX_BEGIN),
+//   - the append path of a writing transaction ([Tx]): its TXHDR (with its first record, or TX_BEGIN),
 //     the growth of its stream by one page (UNDO_PAGE_INIT), the undo half of
 //     every WRITE record, and the TXHDR state change of COMMIT;
 //   - reading a record back ([Store.Read]) and walking a stream backward and

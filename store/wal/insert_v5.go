@@ -59,6 +59,10 @@ import (
 //     wakes them all. A durable syncer so never waits behind a later round's
 //     fsync (task 3521; MariaDB group_commit_lock::release,
 //     storage/innobase/log/log0sync.cc).
+//   - Publication (rmp #4250). The leader of a round hands the commits that its fsync
+//     covered, its own among them, to [GroupMember.PublishGroup] after it has released
+//     writeMu, then wakes the followers, and last the next leader
+//     ([pagedLog.endRound]). See docs/design-group-publication.md.
 //   - Buffer space (credits). The WAL buffer is a fixed ring. A frame's ring
 //     bytes are taken from the free pool before it is reserved, and returned
 //     when the bytes are written, so the copy never waits. A page writer takes
@@ -227,19 +231,40 @@ type pagedLog struct {
 	// length is bounded by the number of goroutines inside syncTo.
 	waitMu   sync.Mutex
 	syncWait []*syncWaiter
+	grouped  uint64 // commits that the leader of their round published, its own included
 	// waiterPool recycles syncWaiters, so parking allocates nothing in the
 	// steady state.
 	waiterPool sync.Pool
+	roundPool  sync.Pool     // *groupRound
+	parks      atomic.Uint64 // how often a syncer slept
 
 	failed atomic.Pointer[error]
 }
 
-// syncWaiter is one syncTo caller parked in the wait list. ch has capacity 1
-// and is sent to only under waitMu, by the release that removes the waiter
-// from the list, so a send never blocks.
+// GroupMember is a commit that waits for the fsync of its record ([Writer.SyncMember]).
+type GroupMember interface {
+	// PublishGroup publishes the commits members, whose records are durable. The leader of the round
+	// calls it on its own member; members holds that one and at least one other, in no order, all given to the
+	// same Writer. Their owners are asleep until it has returned or panicked, so it may read and write
+	// what they own, and must leave there whether it has published each: an owner that was not
+	// reached publishes its commit itself. It holds no lock of the Writer. It must not append to the log
+	// nor wait for a commit. members is valid during the call only.
+	PublishGroup(members []GroupMember)
+}
+
+// syncWaiter is one syncTo caller parked in the wait list. ch has capacity 1.
+// Whoever takes the waiter out of the list sends to it, once, unless it is the waiter
+// itself; so a send never blocks, and a waiter that is no longer in the list has a send coming.
 type syncWaiter struct {
 	target int64
+	member GroupMember // nil when its owner publishes, or has nothing to publish
 	ch     chan struct{}
+}
+
+// groupRound is the working memory of [pagedLog.endRound].
+type groupRound struct {
+	waiters []*syncWaiter
+	members []GroupMember
 }
 
 // newPagedLog returns the insertion state of w, whose open-time scan has set
@@ -262,6 +287,7 @@ func newPagedLog(w *Writer, bufBytes int64) *pagedLog {
 	}
 	p.fill.end = w.activeOffset(p.written)
 	p.waiterPool.New = func() any { return &syncWaiter{ch: make(chan struct{}, 1)} }
+	p.roundPool.New = func() any { return new(groupRound) }
 	w.durableAt.Store(w.durablePos)
 	return p
 }
@@ -402,6 +428,61 @@ func (p *pagedLog) releaseWrite() {
 	p.wakeSyncers()
 }
 
+// endRound releases writeMu after a round that made the record of m durable. The commits that the round
+// covered are published together, on this goroutine, and their owners woken after that, so each of them
+// finds its commit published. With no such owner nothing is published: the caller does it.
+//
+// The next leader is woken last. A committer that is running may lead before that, and otherwise the next
+// round waits for the publication, a few microseconds, in which more commits come to share it: to wake
+// the leader first cost one fsync in sixteen commits more (docs/design-group-publication.md).
+func (p *pagedLog) endRound(m GroupMember) {
+	r, _ := p.roundPool.Get().(*groupRound)
+	p.writeMu.Unlock()
+	p.takeMembers(r)
+	defer func() { // also when PublishGroup panics
+		for _, sw := range r.waiters {
+			sw.ch <- struct{}{}
+		}
+		clear(r.waiters)
+		clear(r.members)
+		r.waiters, r.members = r.waiters[:0], r.members[:0]
+		p.roundPool.Put(r)
+		p.wakeSyncers()
+		if p.waiters.Load() > 0 {
+			p.notify()
+		}
+	}()
+	if len(r.waiters) == 0 {
+		return
+	}
+	r.members = append(r.members, m)
+	for _, sw := range r.waiters {
+		r.members = append(r.members, sw.member)
+	}
+	m.PublishGroup(r.members)
+}
+
+// takeMembers moves the durable syncers that are group members from the wait list to r. The caller, which
+// holds no lock, wakes them.
+func (p *pagedLog) takeMembers(r *groupRound) {
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	durable := p.w.durableEnd()
+	keep := p.syncWait[:0]
+	for _, sw := range p.syncWait {
+		if sw.member != nil && sw.target <= durable {
+			r.waiters = append(r.waiters, sw)
+		} else {
+			keep = append(keep, sw)
+		}
+	}
+	clear(p.syncWait[len(keep):])
+	p.syncWait = keep
+	if len(r.waiters) > 0 {
+		p.grouped += uint64(len(r.waiters)) + 1
+	}
+}
+
 // wakeSyncers wakes, and removes from the wait list, every parked syncer whose
 // target is durable and the oldest other one, which leads the next round
 // (MariaDB main 3527e3bc, storage/innobase/log/log0sync.cc
@@ -441,13 +522,18 @@ func (p *pagedLog) park(sw *syncWaiter) {
 	p.waitMu.Unlock()
 }
 
-// unpark removes sw from the wait list when a release has not already done so.
+// unpark takes sw, whose owner calls it, out of the wait list. When a release has already done so it
+// waits for the word of that release, which may be publishing the commit of sw meanwhile.
 func (p *pagedLog) unpark(sw *syncWaiter) {
 	p.waitMu.Lock()
-	if i := slices.Index(p.syncWait, sw); i >= 0 {
+	i := slices.Index(p.syncWait, sw)
+	if i >= 0 {
 		p.syncWait = slices.Delete(p.syncWait, i, i+1)
 	}
 	p.waitMu.Unlock()
+	if i < 0 {
+		<-sw.ch
+	}
 }
 
 // reservation is one reserved frame.
@@ -916,7 +1002,10 @@ func (p *pagedLog) poison(cause error) error {
 // durable position is published, so no wake-up is lost: a release either
 // precedes the registration, and the re-check or TryLock then sees its effect,
 // or it finds the caller listed.
-func (p *pagedLog) syncTo(target int64) error {
+//
+// m is nil, or the commit whose record ends at target: the leader of a round publishes those of the
+// round ([GroupMember]). m may have been published only when syncTo returns nil.
+func (p *pagedLog) syncTo(target int64, m GroupMember) error {
 	w := p.w
 	if w.closed.Load() {
 		return ErrWriterClosed
@@ -934,47 +1023,53 @@ func (p *pagedLog) syncTo(target int64) error {
 		return fmt.Errorf("%w: %d > %d", ErrLSNBeyondLog, target, end)
 	}
 	if p.writeMu.TryLock() {
-		return p.leadLocked(target)
+		return p.leadLocked(target, m)
 	}
 	sw, _ := p.waiterPool.Get().(*syncWaiter)
-	sw.target = target
-	defer p.recycle(sw)
+	sw.target, sw.member = target, m
+	defer func() { // sw is not in the list and its channel is empty on every way out
+		sw.member = nil
+		p.waiterPool.Put(sw)
+	}()
 	for {
 		p.park(sw)
-		if target <= w.durableAt.Load() {
-			// Durability is tested before the poison (rmp #2322): a round that
-			// fails after the one that covered target does not fail this caller.
+		if target > w.durableAt.Load() && p.err() == nil {
+			if p.writeMu.TryLock() {
+				p.unpark(sw)
+				return p.leadLocked(target, m)
+			}
+			p.parks.Add(1)
+			<-sw.ch
+		} else {
 			p.unpark(sw)
+		}
+		// Out of the list. Durability is tested before the poison (rmp #2322): a round that
+		// fails after the one that covered target does not fail this caller.
+		if target <= w.durableAt.Load() {
 			metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 			return nil
 		}
 		if err := p.err(); err != nil {
-			p.unpark(sw)
 			return err
 		}
 		if p.writeMu.TryLock() {
-			p.unpark(sw)
-			return p.leadLocked(target)
+			return p.leadLocked(target, m)
 		}
-		<-sw.ch
 	}
 }
 
-// recycle returns sw, no longer listed, to the pool, consuming the wake a
-// release may have sent between its last registration and its removal.
-func (p *pagedLog) recycle(sw *syncWaiter) {
-	select {
-	case <-sw.ch:
-	default:
-	}
-	p.waiterPool.Put(sw)
-}
-
-// leadLocked runs one group-commit round for target. The caller holds writeMu;
-// leadLocked releases it.
-func (p *pagedLog) leadLocked(target int64) error {
+// leadLocked runs one group-commit round for target, the end of the record of m when that is not nil.
+// The caller holds writeMu; leadLocked releases it.
+func (p *pagedLog) leadLocked(target int64, m GroupMember) error {
 	w := p.w
-	defer p.unlockWrite()
+	led := false
+	defer func() {
+		if led && m != nil {
+			p.endRound(m)
+			return
+		}
+		p.unlockWrite()
+	}()
 	if target <= w.durableAt.Load() {
 		metrics.IncCounter("store.wal.SyncGroup.coalesced", 1)
 		return nil
@@ -995,7 +1090,39 @@ func (p *pagedLog) leadLocked(target int64) error {
 	// writer's SyncGroup counts it, so leaders + coalesced followers account for
 	// every round on either writer kind.
 	metrics.IncCounter("store.wal.SyncGroup.leader", 1)
+	led = true
 	return nil
+}
+
+// GroupStats is what the group commits of a [PagedVersion] writer have done. It is a plain value.
+type GroupStats struct {
+	// Parks counts how often a caller of [Writer.SyncGroup] or [Writer.SyncMember] slept.
+	Parks uint64
+	// Published counts the commits that the leader of their round published
+	// ([GroupMember.PublishGroup]), its own included.
+	Published uint64
+}
+
+// GroupStats returns the counts since the open, zero for another kind of writer. Safe for concurrent use.
+func (w *Writer) GroupStats() GroupStats {
+	p := w.pl
+	if p == nil {
+		return GroupStats{}
+	}
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	return GroupStats{Parks: p.parks.Load(), Published: p.grouped}
+}
+
+// SyncMember is [Writer.SyncGroup] for the commit m, whose record ends at target. When an fsync covers
+// it together with others, the leader of the round publishes them all
+// ([GroupMember.PublishGroup]) before SyncMember returns nil; m knows then whether it was published. After an
+// error it was not. It returns [ErrNotPaged] on a writer that is not a [PagedVersion] writer.
+func (w *Writer) SyncMember(target int64, m GroupMember) error {
+	if w.pl == nil {
+		return ErrNotPaged
+	}
+	return w.pl.syncTo(target, m)
 }
 
 // appendRun is [Writer.AppendRun] on a paged writer: every emitted payload is

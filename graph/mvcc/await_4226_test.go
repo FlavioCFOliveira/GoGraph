@@ -146,7 +146,11 @@ func TestAwaitVisibleLosesNoWakeUp(t *testing.T) {
 					stop()
 					continue
 				}
-				if err := c.AwaitVisible(ctx, ts); err != nil {
+				await := c.AwaitVisible
+				if i%2 == 0 {
+					await = c.AwaitFinishing
+				}
+				if err := await(ctx, ts); err != nil {
 					t.Errorf("worker %d: the wait for %d, frontier %d: %v", w, ts, c.ReadTS(), err)
 					return
 				}
@@ -164,4 +168,35 @@ func TestAwaitVisibleLosesNoWakeUp(t *testing.T) {
 		t.Errorf("at rest: %d waiters, lowest floor %d, %d commits in flight", c.AwaitingVisible(), c.waiting.lowest.Load(), c.InFlightCommits())
 	}
 	t.Logf("%d waits cancelled, %d woken", cancelled.Load(), c.waiting.wokenSoFar())
+}
+
+// TestAwaitFinishingLooksFirst: a caller that knows the lower commits to be finishing takes no place among the waiters when they
+// end soon, and one when they do not. With one processor it does not look, and its context ends it as it
+// ends any wait.
+func TestAwaitFinishingLooksFirst(t *testing.T) {
+	testfw.Begin(t)
+	var c Clock
+	first, second := c.NextCommitTS(), c.NextCommitTS()
+	if c.comesSoon(second, 8) {
+		t.Fatal("a commit in flight counts as visible")
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.AwaitFinishing(context.Background(), second) }()
+	awaitBlocked(t, &c, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.AwaitFinishing(ctx, second); !errors.Is(err, context.Canceled) {
+		t.Errorf("a wait with an ended context: %v", err)
+	}
+	c.PublishCommitTS(second)
+	c.PublishCommitTS(first)
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	if !c.comesSoon(second, 2) || c.comesSoon(second, 1) {
+		t.Error("the frontier is at the floor: want it seen with two processors, and not looked at with one")
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = c.AwaitFinishing(ctx, second) }); n != 0 {
+		t.Errorf("%v allocations for a commit that is visible", n)
+	}
 }

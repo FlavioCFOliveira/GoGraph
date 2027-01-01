@@ -1590,7 +1590,7 @@ func (w *Writer) SyncCtx(ctx context.Context) error {
 		return err
 	}
 	if p := w.pl; p != nil {
-		if err := p.syncTo(w.insertPos.Load()); err != nil {
+		if err := p.syncTo(w.insertPos.Load(), nil); err != nil {
 			metrics.IncCounter("store.wal.SyncCtx.errors", 1)
 			return err
 		}
@@ -1692,7 +1692,7 @@ func (w *Writer) SyncCtx(ctx context.Context) error {
 // reserved frame returns an error wrapping [ErrLSNBeyondLog].
 func (w *Writer) SyncGroup(target int64) error {
 	if p := w.pl; p != nil {
-		return p.syncTo(target)
+		return p.syncTo(target, nil)
 	}
 	defer metrics.Time("store.wal.SyncGroup").Stop()
 	if w.closed.Load() {
@@ -1725,7 +1725,7 @@ func (w *Writer) SyncBuffered() error {
 		return ErrWriterClosed
 	}
 	if p := w.pl; p != nil {
-		return p.syncTo(w.insertPos.Load())
+		return p.syncTo(w.insertPos.Load(), nil)
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

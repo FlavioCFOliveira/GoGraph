@@ -1,6 +1,7 @@
 package paged
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -71,9 +72,6 @@ type Tx[N comparable, W any] struct {
 	// fate is what [Tx.CommitState] returns, and commitTS the timestamp of the commit.
 	fate     error
 	commitTS uint64
-	// readTS is, for a transaction that ended without a change ([Tx.endEmpty]), the newest
-	// commit it may have read.
-	readTS uint64
 }
 
 // txWork is the state and the working memory of one transaction at a time.
@@ -92,6 +90,8 @@ type txWork[N comparable, W any] struct {
 
 	info *mvcc.CommitInfo
 	utx  *undo.Tx
+	// member is the commit of the transaction in its fsync round (groupcommit.go).
+	member commitMember
 
 	claimant mvcc.Claimant
 	claims   *record.Claims
@@ -474,7 +474,7 @@ func (t *Tx[N, W]) ensureWriter(ctx context.Context) error {
 // beginWriter makes the transaction a writer, unless it is one, before its first change: it mints
 // the txid on an undo stream (mvcc.CommitStatus.Begin), enters the wait table when bounded
 // (before the first stamp reaches a page), binds the claim state and starts the undo side, whose
-// header is in the log before any other record of the transaction. It can wait for a stream and for
+// header the first undo record of the transaction brings into the log. It can wait for a stream and for
 // purge, so the caller holds no latch and no lock.
 func (t *Tx[N, W]) beginWriter(ctx context.Context) error {
 	if t.utx != nil {
@@ -749,20 +749,13 @@ func (t *Tx[N, W]) CommitTS(ctx context.Context) (uint64, error) {
 	return t.commit(ctx)
 }
 
-// awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one,
-// and notes it as acknowledged. For a transaction that ended without a change it does the same with
-// the newest commit it may have read: a bookmark taken next is then as new as what it read.
+// awaitVisible waits, after the end of the transaction, until its commit is visible, if it has one. What a
+// transaction without a change has read is visible already: a bookmark taken next is as new as that
+// ([Graph.LastAcknowledged]).
 func (t *Tx[N, W]) awaitVisible(ctx context.Context) {
-	ts := t.readTS
 	if t.fate == ErrCommitted { //nolint:errorlint // fate is one of two values
-		ts = t.commitTS
+		_ = t.g.awaitCommit(context.WithoutCancel(ctx), t.commitTS) // it fails only with its context
 	}
-	if ts == 0 {
-		return
-	}
-	c := t.g.c.Clock
-	_ = c.AwaitVisible(context.WithoutCancel(ctx), ts) // it fails only with its context
-	t.g.acknowledged(ts)
 }
 
 // commit is [Tx.CommitTS] without the wait, for [Graph.UpdateTS], which first retires the hand-off
@@ -832,6 +825,10 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
 	t.prepared = true
+	// Before the timestamp, for whose end all later commits wait: it can need a new undo page.
+	if err := t.utx.LogHeader(ctx); err != nil {
+		return 0, g.stopIfFatal(errors.Join(err, t.rollback(context.WithoutCancel(ctx))))
+	}
 	if err := g.c.Status.AwaitCommitSlot(ctx, g.c.Clock); err != nil {
 		return 0, errors.Join(err, t.rollback(context.WithoutCancel(ctx)))
 	}
@@ -858,7 +855,7 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 		return 0, err
 	}
 	stage = commitSyncing
-	if err := g.logDurable(lsn); err != nil {
+	if err := t.commitDurable(lsn); err != nil {
 		stage = commitPublished
 		t.abandonUndurable(ts)
 		return 0, t.ended(ErrCommitUnknown, storeerr.Map(g.failStop(fmt.Errorf("commit record not durable: %w", err))))
@@ -885,8 +882,6 @@ func (t *Tx[N, W]) commit(ctx context.Context) (uint64, error) {
 func (t *Tx[N, W]) endUnchanged() {
 	t.began = false
 	t.g.counters.Commit(uint64(t.slot))
-	// Every commit that the snapshot shows was noted here before it was published.
-	t.readTS = t.g.committed.Load()
 }
 
 // empty reports whether the transaction, which is a writer, changed nothing that outlives
@@ -906,9 +901,8 @@ func (t *Tx[N, W]) empty() bool {
 	return t.utx.Writes() == 0 && !t.tokens && t.deltas.Empty() && len(t.schema) == 0
 }
 
-// endEmpty ends a transaction that is [Tx.empty] as a commit that has nothing to say: an END record
-// closes its undo header, which nobody waits for. A crash that loses it leaves a transaction without
-// writes, which the next open rolls back.
+// endEmpty ends a transaction that is [Tx.empty] as a commit that has nothing to say. It has no undo
+// record, so its undo header was never logged either and nothing is ([undo.RollbackPool.Rollback]).
 //
 // Nothing the transaction read needs a wait either. A commit is published only after its record is
 // durable ([Tx.commit]), so all that a snapshot shows is on the disk already.
@@ -936,8 +930,6 @@ func (t *Tx[N, W]) endEmpty(ctx context.Context) error {
 		return g.stopIfFatal(err)
 	}
 	ended = true
-	// Every commit that the snapshot shows was noted here before it was published.
-	t.readTS = g.committed.Load()
 	return nil
 }
 
@@ -979,22 +971,25 @@ func (t *Tx[N, W]) abandonUndurable(ts uint64) {
 // the count store, the clock's frontier; then it releases the undo stream,
 // the waiters it blocked and the writer. A failure fail-stops the store. The
 // indexes and constraints the transaction drops leave the registries first
-// ([Tx.unapplyDrops]).
+// ([Tx.unapplyDrops]). It does only the rest when the leader of the fsync round has published the
+// commit ([commitMember.PublishGroup]).
 func (t *Tx[N, W]) publishCommit(txid, ts uint64) error {
-	g := t.g
-	t.enterCreated()
-	t.unapplyDrops()
-	if err := g.c.Status.Commit(txid, ts); err != nil {
+	g, m := t.g, &t.member
+	if m.state == unpublished {
+		t.enterCreated()
+		t.unapplyDrops()
+		m.enter()
+	}
+	if m.state != entered && m.state != announced {
+		// Refused, or the leader panicked while it entered this one.
 		g.c.Clock.AbandonCommit(t.info, ts) // else every later commit would wait for ever (rmp #4148)
-		return g.failStop(fmt.Errorf("publish commit: %w", err))
+		return g.failStop(fmt.Errorf("publish commit: %w", cmp.Or(m.err, errHalfPublished)))
 	}
-	g.c.Counts.Apply(t.utx.Stream(), ts, t.deltas)
 	t.prepared = false
-	raise(&g.committed, ts) // before the publication ([Tx.endEmpty])
-	if t.reshaped {
-		g.c.Clock.NoteTopologyCommit(ts) // before it too
+	if m.state == entered {
+		g.c.Clock.PublishCommit(t.info, ts)
+		m.state = announced
 	}
-	g.c.Clock.PublishCommit(t.info, ts)
 	t.utx.Release()
 	t.utx = nil
 	rerr := g.c.Status.Release(txid)
@@ -1185,6 +1180,7 @@ func (t *Tx[N, W]) finish() {
 	t.denseSeen.Reset()
 	t.spill = txSpill[N, W]{}
 	t.ukw = record.UserKeyWrite{} // it names the transaction
+	t.member = commitMember{infos: t.member.infos}
 	w := t.txWork
 	t.txWork = nil
 	t.g.txPool.Put(w)

@@ -23,7 +23,8 @@ type txCounterBank struct {
 	bytes        atomic.Uint64
 	transactions atomic.Uint64
 	commits      atomic.Uint64
-	_            [128 - 4*8]byte
+	overwrites   atomic.Uint64
+	_            [128 - 5*8]byte
 }
 
 // txCounters are the banks. The zero value is ready to use, by any number of goroutines.
@@ -48,5 +49,6 @@ func (c *txCounters) addTo(s *Stats) {
 		s.Bytes += b.bytes.Load()
 		s.Transactions += b.transactions.Load()
 		s.Commits += b.commits.Load()
+		s.Overwrites += b.overwrites.Load()
 	}
 }

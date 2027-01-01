@@ -302,7 +302,8 @@ func (c *checker) checkLog() ([]tailRecord, error) {
 
 // noteRecord folds one decoded record into info: the CHECKPOINT at the
 // control file's redo position resets the losers to its active-transaction
-// table; later TX_BEGIN, COMMIT and END records update them.
+// table; later records update them. The first record of a transaction can be any of those
+// that append undo (storage format §14.5), and COMMIT or END is its last.
 func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos int64) {
 	info.atCheckpoint = false
 	if txid := rv.TxID(); txid >= mvcc.TxIDBase {
@@ -331,7 +332,10 @@ func (c *checker) noteRecord(info *walInfo, rv wal.RecordView, p0 uint64, pos in
 				info.losers[e.TxID] = true
 			}
 		}
-	case wal.RecTxBegin:
+	case wal.RecTxBegin, wal.RecWrite, wal.RecSys, wal.RecCLR:
+		if rv.TxID() == 0 {
+			return // a system record
+		}
 		info.losers[rv.TxID()] = true
 	case wal.RecCommit:
 		if cv, err := wal.DecodeCommitMain(rv.Main()); err == nil {

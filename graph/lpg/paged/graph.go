@@ -119,11 +119,6 @@ type Graph[N comparable, W any] struct {
 	// page cache's own fail-stop ([Graph.failStopCause]); every later operation
 	// refuses with it.
 	failed atomic.Pointer[error]
-	// acked is what [Graph.LastAcknowledged] returns.
-	acked atomic.Uint64
-	// committed is the newest commit of this open that is durable, noted before it is
-	// published: a snapshot that shows a commit finds it, or a newer one, here.
-	committed atomic.Uint64
 
 	// building lists the property indexes whose build has begun and that
 	// are not yet registered (indexbuild.go): an immutable slice replaced
@@ -236,7 +231,6 @@ func New[N comparable, W any](c *Components, cfg Config[N, W]) (*Graph[N, W], er
 	g.unacked, c.populating = c.populating, nil
 	g.unackedTurn = make(chan struct{}, 1)
 	g.defineTurn = make(chan struct{}, 1)
-	g.acked.Store(c.Clock.ReadTS())
 	return g, nil
 }
 
@@ -831,10 +825,9 @@ func (g *Graph[N, W]) UpdateTS(ctx context.Context, fn func(tx *Tx[N, W]) error)
 				// committed transaction failed, and a retry would apply it
 				// twice (rmp #4002). The wait ends once the earlier commits
 				// have published or given up, which they do on their own.
-				if werr := g.c.Clock.AwaitVisible(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
+				if werr := g.awaitCommit(context.WithoutCancel(ctx), ts); werr != nil && err == nil {
 					err = fmt.Errorf("paged: commit %d is durable but not yet visible: %w: %w", ts, ErrCommitted, werr)
 				}
-				g.acknowledged(ts)
 			}
 			return ts, err
 		}
@@ -946,9 +939,6 @@ func (g *Graph[N, W]) attempt(ctx context.Context, fn func(tx *Tx[N, W]) error, 
 	}()
 	ts, err := tx.commit(ctx)
 	settled = true
-	if ts == 0 && err == nil {
-		tx.awaitVisible(ctx) // it changed nothing: for what it read
-	}
 	return ts, err
 }
 
@@ -964,21 +954,19 @@ func (g *Graph[N, W]) AwaitVisible(ctx context.Context, ts uint64) error {
 	return g.c.Clock.AwaitVisible(ctx, ts)
 }
 
-// acknowledged notes the commit at ts, which is visible, for [Graph.LastAcknowledged].
-func (g *Graph[N, W]) acknowledged(ts uint64) { raise(&g.acked, ts) }
-
-// raise makes a at least ts.
-func raise(a *atomic.Uint64, ts uint64) {
-	for {
-		cur := a.Load()
-		if ts <= cur || a.CompareAndSwap(cur, ts) {
-			return
-		}
+// awaitCommit is [Graph.AwaitVisible] for the owner of the commit at ts, which has ended. In memory the lower
+// commits wait for no disk, so they are about to end ([mvcc.Clock.AwaitFinishing]). In a store on a disk one of them may be in a
+// later fsync, and the leader of a round has nearly always published them all by now.
+func (g *Graph[N, W]) awaitCommit(ctx context.Context, ts uint64) error {
+	if g.InMemory() {
+		return g.c.Clock.AwaitFinishing(ctx, ts)
 	}
+	return g.c.Clock.AwaitVisible(ctx, ts)
 }
 
-// LastAcknowledged returns the timestamp of the newest commit whose caller was told of it, that a
-// transaction which changed nothing may have read before it ended, or that the open found. It
+// LastAcknowledged returns the timestamp of the newest visible commit. That is at least as new as every commit
+// whose caller was told of it, that a transaction which has ended may have read, or that the open found,
+// because a commit is visible before any of these can be. It
 // names a commit and no abandoned timestamp, so a later open of a durable store finds one at
 // least as new. Safe for concurrent use.
-func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.acked.Load() }
+func (g *Graph[N, W]) LastAcknowledged() uint64 { return g.c.Clock.NewestCommit() }
