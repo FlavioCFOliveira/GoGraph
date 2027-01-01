@@ -242,6 +242,9 @@ type pagedLog struct {
 }
 
 // GroupMember is a commit that waits for the fsync of its record ([Writer.SyncMember]).
+//
+// Concurrency: a member is not safe for concurrent use. Its owner has it until it calls SyncMember, and the
+// leader of the round until the owner wakes.
 type GroupMember interface {
 	// PublishGroup publishes the commits members, whose records are durable. The leader of the round
 	// calls it on its own member; members holds that one and at least one other, in no order, all given to the
@@ -1094,7 +1097,9 @@ func (p *pagedLog) leadLocked(target int64, m GroupMember) error {
 	return nil
 }
 
-// GroupStats is what the group commits of a [PagedVersion] writer have done. It is a plain value.
+// GroupStats is what the group commits of a [PagedVersion] writer have done.
+//
+// Concurrency: it is a plain value without references; copies are safe for concurrent use.
 type GroupStats struct {
 	// Parks counts how often a caller of [Writer.SyncGroup] or [Writer.SyncMember] slept.
 	Parks uint64
