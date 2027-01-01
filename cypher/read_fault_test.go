@@ -90,11 +90,13 @@ func readOfTheStore() bool {
 	})
 }
 
-// readAhead reports whether the read that calls it is one of the prefetcher: a statement may end
-// without the page, and reads it again itself when it needs it. Such a read is never the one that
+// readAhead reports whether the read that calls it is one of the prefetcher, or one of neighbouring pages
+// (store/pagecache, run.go): a statement may end without the page, and reads it again itself when it needs it. Such a read is never the one that
 // begins the failures. While all reads fail it fails too, and is not counted.
 func readAhead() bool {
-	return slices.ContainsFunc(readers(), func(f string) bool { return strings.HasSuffix(f, "/pagecache.(*Prefetcher).loop") })
+	return slices.ContainsFunc(readers(), func(f string) bool {
+		return strings.HasSuffix(f, "/pagecache.(*Prefetcher).loop") || strings.HasSuffix(f, "/pagecache.readRun")
+	})
 }
 
 // readers returns the functions of the module that wait for the read that calls it, innermost first.

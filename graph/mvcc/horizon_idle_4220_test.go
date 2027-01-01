@@ -1,7 +1,7 @@
 package mvcc
 
 import (
-	"runtime"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,11 +10,11 @@ import (
 )
 
 // sharedWords is what the readers of h have written into the words they share.
-func (h *Horizon) sharedWords() (counter uint64, bits [horizonWords]uint64) {
-	for w := range bits {
-		bits[w] = h.occ[w].bits.Load()
+func (h *Horizon) sharedWords() (counter uint64, words [horizonWords]uint64) {
+	for w := range words {
+		words[w] = h.occ[w].bits.Load()
 	}
-	return h.next.Load(), bits
+	return h.next.Load(), words
 }
 
 // TestHorizonIdle_WorkerWritesNoSharedWord: a worker that opens and closes snapshots one after the
@@ -39,17 +39,12 @@ func TestHorizonIdle_WorkerWritesNoSharedWord(t *testing.T) {
 			round(i + 2)
 		}
 		after, now := h.sharedWords()
-		// A sync.Pool drops one of four slots in a race build, and has a part for each processor
-		// that this goroutine moves to.
-		allowed := uint64(4 * runtime.GOMAXPROCS(0))
-		if poolDrops {
-			allowed = rounds
+		if after != before {
+			t.Errorf("nested %t: %d of %d snapshots looked for a slot", nested, after-before, rounds)
 		}
-		if after-before > allowed {
-			t.Errorf("nested %t: %d of %d snapshots looked for a slot, want at most %d", nested, after-before, rounds, allowed)
-		}
-		if after == before && now != occupied {
-			t.Errorf("nested %t: an occupancy word changed although no reader looked for a slot", nested)
+		// The runtime may move the stack of this goroutine, and with it the place where it looks first.
+		if grown := bits.OnesCount64(now[0]) + bits.OnesCount64(now[1]) - bits.OnesCount64(occupied[0]) - bits.OnesCount64(occupied[1]); grown > 4 {
+			t.Errorf("nested %t: %d more slots claimed by one goroutine", nested, grown)
 		}
 		if h.Active() != 0 || h.StaleLeaves() != 0 || h.Oldest(77) != 77 {
 			t.Errorf("nested %t: %d active, %d stale releases, oldest %d at rest", nested, h.Active(), h.StaleLeaves(), h.Oldest(77))
@@ -57,10 +52,10 @@ func TestHorizonIdle_WorkerWritesNoSharedWord(t *testing.T) {
 	}
 }
 
-// TestHorizonIdle_DroppedSlotsAreNotLost: garbage collections empty the pool. The idle slots stay idle:
-// they count as no reader and hold nothing back, and later readers take them before any slot past the
+// TestHorizonIdle_SlotsAreNotLost: idle slots
+// count as no reader and hold nothing back, and later readers take them before any slot past the
 // fixed ones is made.
-func TestHorizonIdle_DroppedSlotsAreNotLost(t *testing.T) {
+func TestHorizonIdle_SlotsAreNotLost(t *testing.T) {
 	testfw.Begin(t)
 	var h Horizon
 	for round := range 3 {
@@ -71,8 +66,6 @@ func TestHorizonIdle_DroppedSlotsAreNotLost(t *testing.T) {
 		for _, s := range slots {
 			h.Leave(s)
 		}
-		runtime.GC()
-		runtime.GC() // the second one drops what the first kept
 		if h.Active() != 0 || h.Oldest(5) != 5 {
 			t.Fatalf("round %d: %d active snapshots, oldest %d with no reader, want 0 and the fallback 5", round, h.Active(), h.Oldest(5))
 		}
@@ -99,17 +92,16 @@ func TestHorizonIdle_DroppedSlotsAreNotLost(t *testing.T) {
 	}
 }
 
-// TestHorizonIdle_SlotDecides: two readers hold a hint to the same slot. One gets it, the other finds a
+// TestHorizonIdle_SlotDecides: two readers look at the same slot first. One gets it, the other finds a
 // slot of its own, and the second release of a slot is reported.
 func TestHorizonIdle_SlotDecides(t *testing.T) {
 	testfw.Begin(t)
 	var h Horizon
 	first := h.Enter(10)
 	h.Leave(first)
-	h.mine.Put(h.slotAt(first)) // the hint twice, as after a reader without one has adopted the slot
 	a, b := h.Enter(20), h.Enter(30)
-	if a == b {
-		t.Fatalf("two readers have slot %d", a)
+	if a != first || a == b {
+		t.Fatalf("slots %d and %d after slot %d was left, want that one and another", a, b, first)
 	}
 	if got := h.Oldest(99); got != 20 {
 		t.Errorf("Oldest = %d, want 20", got)
@@ -127,6 +119,52 @@ func TestHorizonIdle_SlotDecides(t *testing.T) {
 		t.Errorf("StaleLeaves = %d after a slot was left twice, want 1", n)
 	}
 	h.Leave(b)
+}
+
+// TestHorizonIdle_PlacesSpread: goroutines that are alive together look at different slots first, whatever
+// the size of their stacks. If the runtime ever placed stacks so that their places met, readers
+// would share cache lines again.
+func TestHorizonIdle_PlacesSpread(t *testing.T) {
+	testfw.Begin(t)
+	const goroutines = 64
+	for _, depth := range []int{0, 40, 400} { // stacks of 2 KiB, 8 KiB or so, 64 KiB or so
+		places := make([]int, goroutines)
+		var ready, done sync.WaitGroup
+		end := make(chan struct{})
+		ready.Add(goroutines)
+		for i := range places {
+			done.Go(func() {
+				places[i] = placeAt(depth)
+				ready.Done()
+				<-end
+			})
+		}
+		ready.Wait()
+		close(end)
+		done.Wait()
+		seen := map[int]int{}
+		most := 0
+		for _, p := range places {
+			seen[p]++
+			most = max(most, seen[p])
+		}
+		t.Logf("depth %d: %d goroutines, %d places, at most %d on one", depth, goroutines, len(seen), most)
+		if len(seen) < goroutines/3 || most > goroutines/8 {
+			t.Errorf("depth %d: %d goroutines have %d places, %d of them the same", depth, goroutines, len(seen), most)
+		}
+	}
+}
+
+// placeAt returns the place of its goroutine after its stack has grown by depth frames of over 100 bytes.
+//
+//go:noinline
+func placeAt(depth int) int {
+	var pad [16]uint64
+	if depth > 0 {
+		pad[depth&15] = uint64(placeAt(depth - 1))
+		return int(pad[depth&15])
+	}
+	return slotHint()
 }
 
 // TestHorizonIdle_NoWatermarkPassesAReader: workers take their slots again while the watermark is

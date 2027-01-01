@@ -17,7 +17,7 @@ import (
 //
 // Once the page cache has had to evict pages, a scan of a label that is not small reads its
 // nodes through a pagecache.BulkRead ring, as [NodeCursor.Scan] does, and one that finds a page
-// absent hints the pages of its next candidates to the prefetcher.
+// absent reads the pages of its next candidates ahead ([readahead.Nodes]).
 //
 // A LabelScanCursor is owned by one goroutine and is not safe for concurrent use. It may be
 // re-initialised any number of times; [LabelScanCursor.Close] ends its use.

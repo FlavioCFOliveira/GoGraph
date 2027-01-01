@@ -73,17 +73,21 @@ func (h *Horizon) pageIfPresent(w int) *horizonPage {
 
 // slotAt returns slot's state. The caller holds the slot, or read its
 // occupancy bit as set, so its page exists.
-func (h *Horizon) slotAt(slot int) *horizonSlot {
-	if slot >= horizonSlots {
-		return h.overflowSlot(slot)
-	}
-	return &h.pageIfPresent(slot >> 6)[slot&63]
-}
+func (h *Horizon) slotAt(slot int) *horizonSlot { return h.slotIfPresent(slot) }
 
 // slotIfPresent is [Horizon.slotAt] for a slot number the caller does not
 // hold: it returns nil when the slot's page was never allocated, which means
-// the slot was never claimed and so reads as free.
+// the slot was never claimed and so reads as free. A slot of the inline pages takes no load, and
+// this much is inlined into the tests that every read makes.
 func (h *Horizon) slotIfPresent(slot int) *horizonSlot {
+	if slot < idleSlots {
+		return &h.inline[slot>>6][slot&63]
+	}
+	return h.pagedSlot(slot)
+}
+
+// pagedSlot is [Horizon.slotIfPresent] for a slot at or past idleSlots.
+func (h *Horizon) pagedSlot(slot int) *horizonSlot {
 	if slot >= horizonSlots {
 		return h.overflowSlot(slot)
 	}

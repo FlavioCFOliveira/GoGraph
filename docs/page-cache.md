@@ -12,7 +12,7 @@ The paged engine's bounded, off-heap cache of 16 KiB data-file pages (`store/pag
 | Pager | `pagecache.Pager` | Faults with de-duplicated, checksum-verified reads; zeroed new pages; write-back (one data-file write per frame at a time, a stale copy never overwrites a newer image); data-file fsync; the limiter that bounds concurrent data-file I/O. |
 | Evictor | `pagecache.Evictor` | CLOCK eviction: free list, background evictor, write-back workers, cooperative eviction of clean frames by faulting goroutines, `ErrCacheExhausted`. |
 | Rings | `pagecache.Ring` | Bounded frame rings for bulk reads, bulk writes and purge, so large sequential operations do not flush the shared pool. |
-| Prefetcher | `pagecache.Prefetcher` | Bounded pool that reads ahead of ring scans; hints dropped when saturated are counted. |
+| Prefetcher | `pagecache.Prefetcher` | Bounded pool that reads ahead of ring scans; hints dropped when saturated are counted. Scans of nodes and expansions read neighbouring pages themselves, up to eight with one read, and give the prefetcher only pages without neighbours on a medium whose reads take 50 µs or more. |
 | Page logger | `pagecache.PageLogger` | Dirties a frame with its recLSN, decides full-page images against the WAL's FPI horizon, stamps the page LSN. |
 
 Not owned: the page format (`store/pagefile`), the WAL (`store/wal`), which page a caller reads, and the metrics interval (the store's metrics publisher).

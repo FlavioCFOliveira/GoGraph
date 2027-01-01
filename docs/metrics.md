@@ -462,7 +462,7 @@ counters as deltas since the previous publication. See
 | --- | --- | --- |
 | `store.pagecache.hits` | counter | Faults that found the page resident. |
 | `store.pagecache.faults` | counter | Faults that read the page from its data file. |
-| `store.pagecache.bytes_read` / `.bytes_written` | counter | Data-file bytes read (faults and prefetch) / written (pages × 16 KiB). |
+| `store.pagecache.bytes_read` / `.bytes_written` | counter | Data-file bytes read (faults, prefetch and the runs of neighbouring pages that scans and expansions read ahead) / written (pages × 16 KiB). |
 | `store.pagecache.flushes` | counter | Page writes completed by `Pager.WriteBack` (write-back workers, rings, checkpoint). |
 | `store.pagecache.write.errors` | counter | Page writes that failed (`ENOSPC` included). |
 | `store.pagecache.evictions{state}` | counter | Evictions; `state` = `clean` or `dirty` (written back first). |

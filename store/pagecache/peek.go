@@ -7,6 +7,7 @@ import (
 
 func init() {
 	readseam.Register(readseam.PagePeek, peek)
+	readseam.Register(readseam.PageUse, pageUse)
 	readseam.Register(readseam.CacheFull, cacheFull)
 }
 
@@ -26,6 +27,17 @@ func peek(p *Pager, k pagefile.FileKind, page uint64, first int, dst []uint64) (
 	}
 	p.arena.CopyWords(f, first, dst)
 	return true, p.frames.Validate(f, v)
+}
+
+// pageUse reports whether page of data file k is still resident, and whether anybody has read it since it was
+// read ahead, with usage 1. A read through a ring does not raise the counter and is not seen. A sweep
+// of the evictor lowers it, so one answer proves little and the balance of many is what counts.
+func pageUse(p *Pager, k pagefile.FileKind, page uint64) (used, resident bool) {
+	f, ok := p.pages.Lookup(uint8(k), page)
+	if !ok || p.frames.Binding(f) != MakeBinding(uint8(k), page) {
+		return false, false
+	}
+	return p.frames.State(f).Usage() > 1, true
 }
 
 // cacheFull reports whether e has ever evicted a page to make room, and the frames of its cache.

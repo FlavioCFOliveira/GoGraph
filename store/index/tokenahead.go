@@ -7,7 +7,8 @@ import (
 
 // A scan of a label knows its next candidates from the bitsets before it reads their nodes
 // (rmp #4227). Once the page cache is full, it reads them through a scan ring, unless the label
-// is small, and hints their pages when it has found one absent.
+// is small, and reads the pages of neighbours together when it has found one absent. It decides so at its second
+// bitset: a scan that ends in the first one, of a few nodes or under a LIMIT, does nothing for it.
 
 func init() {
 	readseam.Register(readseam.TokenScan, func(c *TokenCursor, src *readahead.Source) { c.src = src })
@@ -43,7 +44,7 @@ func (a *tokenAhead) fill(c *tokenScan) bool {
 	for a.nodes.Active() && !c.done && a.nodes.Free() >= 64 {
 		for c.bits != 0 {
 			if id, in := c.candidate(); in {
-				a.nodes.Push(id)
+				a.nodes.Push(id, 0)
 			}
 		}
 		if !c.advance() && c.err != nil {

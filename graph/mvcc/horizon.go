@@ -29,10 +29,10 @@ package mvcc
 //
 // # Choosing a slot
 //
-// Go has no stable per-CPU identity (docs/design-reader-indicator.md). A sync.Pool gives a
-// worker the slot back that it left last, as a hint ([Horizon.take], horizon_idle.go): then a
-// reader writes no word that another reader writes. A reader without such a slot looks for one, from
-// a place that a rotating counter chooses. Correctness does not depend on which slot a reader
+// Go has no stable per-CPU identity (docs/design-reader-indicator.md). The address of its stack
+// leads a goroutine back to the slot that it left last, as a hint ([Horizon.take], horizon_idle.go):
+// then a reader writes no word that another reader writes. A reader that finds none there looks for one
+// from a place that a rotating counter chooses. Correctness does not depend on which slot a reader
 // takes, only on it taking one exclusively and giving it back.
 //
 // # What it deliberately does not do
@@ -118,14 +118,11 @@ const cacheLine = 128
 // known yet. A start timestamp of zero would be indistinguishable from that, so
 // [Horizon.Enter] stores startTS+1 and [Horizon.Oldest] subtracts it back; the clock
 // starts at 1 for its first commit, but a reader may legitimately start at 0 before
-// anything has been committed at all. [slotIdle] is a slot that waits for the worker
-// that left it.
+// anything has been committed at all. [slotIdle] is a slot that waits for the next
+// reader.
 type horizonSlot struct {
 	ts atomic.Uint64
-	// no is the number of the slot, for a reader that got it from [Horizon.mine]. The
-	// reader that has the slot writes and reads it.
-	no int32
-	_  [cacheLine - 12]byte
+	_  [cacheLine - 8]byte
 }
 
 // horizonOcc is one 64-slot occupancy word, alone on its cache line.
@@ -180,10 +177,7 @@ type Horizon struct {
 	// THE BIT SAYS WHERE TO LOOK. A slot's ts is meaningful only while its bit is
 	// set, which lets the scan skip a free slot without touching its cache line at
 	// all. A reader may have the slot of a set bit, or the slot is idle (horizon_idle.go).
-	occ [horizonWords]horizonOcc
-	// mine keeps idle slots (*horizonSlot) for the workers that left them.
-	mine sync.Pool
-	_    [cacheLine]byte
+	occ  [horizonWords]horizonOcc
 	next atomic.Uint64
 	_    [cacheLine - 8]byte
 	// ext is the list of overflow words, for the readers past the fixed slots
@@ -474,7 +468,7 @@ func (h *Horizon) StaleLeaves() int64 { return h.staleLeave.Load() }
 // but not yet published reads as (0, true), which is the hold-everything state.
 // A slot that was never handed out, or that its reader has left, reads as (0, false).
 //
-// Two atomic loads, no locks and no writes. It exists because the invariant "my
+// One or two atomic loads, no locks and no writes. It exists because the invariant "my
 // slot still holds MY instant for as long as I am reading" is the one the whole
 // reclamation design rests on, and until this accessor existed it could only be
 // checked from inside this package.
@@ -484,21 +478,22 @@ func (h *Horizon) SlotState(slot int) (startTS uint64, occupied bool) {
 	if slot < 0 {
 		return 0, false
 	}
-	occ := h.occupancy(slot)
-	if occ == nil {
-		return 0, false
-	}
-	occupied = occ.bits.Load()&(uint64(1)<<uint(slot&63)) != 0
 	sl := h.slotIfPresent(slot)
 	if sl == nil {
-		return 0, occupied
+		return 0, false // never claimed
 	}
 	v := sl.ts.Load()
-	switch v {
-	case 0:
-		return 0, occupied
-	case slotIdle:
+	switch {
+	case v == slotIdle:
 		return 0, false
+	case v != 0 && slot < idleSlots:
+		return (v &^ slotFlags) - 1, true // see [Horizon.leaveIdle]
+	}
+	if occ := h.occupancy(slot); occ != nil {
+		occupied = occ.bits.Load()&(uint64(1)<<uint(slot&63)) != 0
+	}
+	if v == 0 {
+		return 0, occupied
 	}
 	return (v &^ slotFlags) - 1, occupied
 }

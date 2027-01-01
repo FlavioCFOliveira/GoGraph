@@ -65,6 +65,14 @@ func newHubGraph(t *testing.T, cacheBytes int64, far int) *hubGraph {
 			t.Fatal(err)
 		}
 	}
+	// Purge reads pages too: it ends before anything is counted.
+	c := g.Components()
+	for end := time.Now().Add(time.Minute); c.Purger.Stats().History != 0 || c.Undo.LiveUndoBytes() != 0; time.Sleep(time.Millisecond) {
+		c.Purger.Notify()
+		if time.Now().After(end) {
+			t.Fatal("purge does not end")
+		}
+	}
 	snap := g.BeginRead()
 	t.Cleanup(func() {
 		g.EndRead(snap)
@@ -164,13 +172,17 @@ func (h *hubGraph) chunks(t *testing.T, read, admit bool) []string {
 	return out
 }
 
-func (h *hubGraph) hints() uint64 {
-	s := h.g.Components().Prefetch.Stats()
-	return s.Requests + s.DroppedQueueFull
+// ahead returns the number of pages that were read before a fault asked for them. A fault of the
+// purge of the store may count its page a moment before itself, so the number is exact to one.
+func (h *hubGraph) ahead() int64 {
+	s := h.g.Components().Pager.Stats()
+	return int64(s.PagesRead) - int64(s.Faults)
 }
 
+func (h *hubGraph) pagesRead() int64 { return int64(h.g.Components().Pager.Stats().PagesRead) }
+
 // Over a cache of a small part of the store, an expansion whose far nodes are read gives the same
-// rows with and without read-ahead, and the prefetcher reads pages for it.
+// rows with and without read-ahead, and pages are read ahead for it, several with one read.
 func TestPagedExpandReadsAhead_4228(t *testing.T) {
 	testfw.Begin(t)
 	h := newHubGraph(t, 2<<20, 6000)
@@ -188,20 +200,63 @@ func TestPagedExpandReadsAhead_4228(t *testing.T) {
 		{"chunks, read inside", func() []string { return h.chunks(t, false, true) }, 0},
 	} {
 		src.SwitchForTest(true, false)
-		before := h.hints()
+		before, pages := h.ahead(), h.pagesRead()
 		want := mode.run()
-		if n := h.hints() - before; n != 0 {
-			t.Errorf("%s: %d hints with the read-ahead off", mode.name, n)
+		if n := h.ahead() - before; n > 1 {
+			t.Errorf("%s: %d pages read ahead with the read-ahead off", mode.name, n)
 		}
+		without := h.pagesRead() - pages
 		src.SwitchForTest(true, true)
-		pages := h.g.Components().Prefetch.Stats().Pages
+		before, pages = h.ahead(), h.pagesRead()
 		got := mode.run()
 		if !slices.Equal(got, want) || (mode.rows != 0 && len(got) != mode.rows) {
 			t.Errorf("%s: %d rows with read-ahead, %d without, want %d and the same", mode.name, len(got), len(want), mode.rows)
 		}
-		if h.g.Components().Prefetch.Stats().Pages == pages {
-			t.Errorf("%s: no page was read ahead", mode.name)
+		n, all := h.ahead()-before, h.pagesRead()-pages
+		t.Logf("%s: %d pages read, %d of them ahead; %d without the read-ahead", mode.name, all, n, without)
+		if n < all/2 {
+			t.Errorf("%s: only %d of %d pages were read ahead", mode.name, n, all)
 		}
+		if all > without+without/8 {
+			t.Errorf("%s: %d pages read, %d without the read-ahead: some were read in vain or twice", mode.name, all, without)
+		}
+	}
+}
+
+// Far nodes that are read at first and then no more, as those of another label once their label is
+// known from its index, are not read ahead for long.
+func TestPagedExpandStopsWhatIsNotRead_4228(t *testing.T) {
+	testfw.Begin(t)
+	h := newHubGraph(t, 2<<20, 6000)
+	pages := int64(h.far / 11) // a node has more than a sixteenth of a page
+	exp := h.expand(&treeRowsOp{rows: []Row{{expr.IntegerValue(int64(h.hub))}}})
+	tested := 0
+	exp.WithDstAdmit(func(id graph.NodeID) bool {
+		tested++
+		if tested <= 1000 {
+			h.read(t, uint64(id))
+		}
+		return tested%100 == 0
+	})
+	if err := exp.Init(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := h.ahead()
+	var row Row
+	for {
+		ok, err := exp.Next(&row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+	}
+	if err := exp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.ahead() - before; tested != h.far || n < pages/20 || n > pages/2 {
+		t.Errorf("%d of %d nodes tested, %d of about %d pages read ahead for the 1000 that were read", tested, h.far, n, pages)
 	}
 }
 
@@ -214,24 +269,25 @@ func TestPagedExpandReadsAheadOnlyWhatIsRead_4228(t *testing.T) {
 		"rows, unread":   func() int { return len(h.rows(t, 0, false)) - h.far },
 		"chunks, unread": func() int { return len(h.chunks(t, false, false)) - h.far },
 	} {
-		before := h.hints()
+		before := h.ahead()
 		if d := run(); d != 0 {
 			t.Errorf("%s: %+d rows", name, d)
 		}
-		if n := h.hints() - before; n != 0 {
-			t.Errorf("%s: %d hints", name, n)
+		if n := h.ahead() - before; n > 1 {
+			t.Errorf("%s: %d pages read ahead", name, n)
 		}
 	}
 }
 
-// A store that fits in the cache gets no hint.
-func TestPagedExpandInMemoryHintsNothing_4228(t *testing.T) {
+// Nothing is read ahead in a store that fits in the cache.
+func TestPagedExpandInMemoryReadsNothingAhead_4228(t *testing.T) {
 	testfw.Begin(t)
 	h := newHubGraph(t, 64<<20, 2000)
+	before := h.ahead()
 	if n := len(h.rows(t, 0, true)) + len(h.chunks(t, true, false)); n != 2*h.far {
 		t.Fatalf("%d rows, want %d", n, 2*h.far)
 	}
-	if n := h.hints(); n != 0 {
-		t.Errorf("%d hints over a store that fits in the cache", n)
+	if n := h.ahead() - before; n > 1 {
+		t.Errorf("%d pages read ahead over a store that fits in the cache", n)
 	}
 }

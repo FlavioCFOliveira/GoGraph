@@ -115,10 +115,10 @@ func TestPlacementRandom(t *testing.T) {
 	grouped, tailed := 0, 0
 	for range 40 {
 		labels := testfw.IntBetween(r, 1, 100)
-		room := r.Int64N(4 * maxNodeGroups * groupCharge)
+		room := r.Int64N(4 * maxNodeGroups * groupCharge(maxSpoolExtentBytes))
 		if r.IntN(2) == 0 {
 			// Groups, and room for a few blocks only.
-			room = 2*minNodeGroups*groupCharge + r.Int64N(4*placeBlockCharge)
+			room = 2*minNodeGroups*groupCharge(minSpoolExtentBytes) + r.Int64N(4*placeBlockCharge)
 		}
 		p, nodes := placeAll(t, room, true, testfw.IntBetween(r, 0, 30_000), func(int) uint32 { return skewed(r, labels) })
 		checkPlacement(t, p, nodes)
@@ -136,7 +136,7 @@ func TestPlacementRandom(t *testing.T) {
 // above all other ids.
 func TestPlacementRoomEnds(t *testing.T) {
 	testfw.Begin(t)
-	room := int64(2*minNodeGroups*groupCharge + 2*labelCountCharge)
+	room := int64(2*minNodeGroups*groupCharge(minSpoolExtentBytes) + 2*labelCountCharge)
 	p, nodes := placeAll(t, room, true, 400_000, func(i int) uint32 { return uint32(i%2) + 1 })
 	if !p.tailed || len(p.groups) != 3 {
 		t.Fatalf("tailed %v with %d groups, want a tail and 3 groups", p.tailed, len(p.groups))
@@ -157,7 +157,7 @@ func TestPlacementStreamOrder(t *testing.T) {
 		draw  func(i int) uint32
 	}{
 		{"off", plenty, false, 5000, func(i int) uint32 { return uint32(i % 3) }},
-		{"no room", 2*minNodeGroups*groupCharge - 1, true, 5000, func(i int) uint32 { return uint32(i % 3) }},
+		{"no room", 2*minNodeGroups*groupCharge(minSpoolExtentBytes) - 1, true, 5000, func(i int) uint32 { return uint32(i % 3) }},
 		{"one label", plenty, true, 50_000, func(int) uint32 { return 7 }},
 		{"rare labels", plenty, true, 40 * nodesOwnGroup, func(i int) uint32 { return uint32(i % 40) }},
 	} {
@@ -208,7 +208,8 @@ func TestSpoolStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }() // read only by then
-	w := spoolFile{f: f}
+	w := spoolFile{f: f, extent: minSpoolExtentBytes << r.IntN(4)}
+	payload := w.extent - spoolLinkBytes
 	streams := make([]spoolStream, 5)
 	want := make([][]byte, len(streams))
 	put := func(i, n int) {
@@ -221,12 +222,12 @@ func TestSpoolStreams(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put(0, spoolPayloadBytes) // exactly one extent
-	put(1, 2*spoolPayloadBytes)
-	for range 300 {
+	put(0, payload) // exactly one extent
+	put(1, 2*payload)
+	for range 600 {
 		put(2+r.IntN(2), r.IntN(3000)) // stream 4 stays empty
 	}
-	put(3, 5*spoolExtentBytes)
+	put(3, 5*w.extent)
 	for i := range streams {
 		if err := w.flush(&streams[i]); err != nil {
 			t.Fatal(err)

@@ -1,30 +1,38 @@
 // Package readahead reads ahead the pages of nodes whose ids an operation knows before it reads
 // them: the candidates of a label scan, the neighbours of an expansion (rmp #4227, #4228).
 //
-// A node lies on two pages, that of its slot and that of the dynamic run of its body. [Nodes]
-// hints the slot pages of the next ids to the prefetcher of the store and, when a slot page has
-// arrived, the pages of the runs that its slots name. The hints are those of
-// [pagecache.Ring.Prefetch]: advisory, bounded, read by the goroutines of the prefetcher into the
-// frames of a ring, and every page passes its checksum there.
+// A node lies on two pages, that of its slot and that of the dynamic run of its body. When the
+// operation comes to a node with an absent page, [Nodes] looks which pages the next ids need, and
+// reads those that are neighbours of it with one read (store/pagecache, run.go), in the goroutine
+// of the operation. Every page passes its checksum there.
 //
-// # When it hints
+// # When it reads ahead
 //
 // Not while the store fits in the page cache: until the cache has evicted a page, an operation
 // asks for nothing but that ([Source.Crowded]). After that an operation looks at the pages it
-// comes to, and starts to hint only when it finds one absent. Only absent pages are hinted, and
-// an operation that finds many pages resident one after the other goes back to looking.
+// comes to, and starts only when it finds one absent. An operation that finds many pages
+// resident one after the other goes back to looking.
 //
 // # How far
 //
-// One page at first, twice as many each time the operation reaches a page hinted for it, and
-// never more than maxDepth pages that it has not reached. An operation that stops early, as one
-// under a LIMIT does, therefore leaves at most that many pages read in vain, however many ids it
-// knew.
+// One page at first, twice as many each time, and never more than maxDepth pages. An operation that
+// stops early, as one under a LIMIT does, therefore leaves at most that many pages read in vain,
+// however many ids it knew.
+//
+// # Hints
+//
+// Pages that are no neighbours need a read each. On a medium that answers slowly the reads are
+// then given to the goroutines of the prefetcher ([pagecache.Ring.Prefetch]), some at a time. Where
+// a read takes no longer than it takes to wake a goroutine (slowRead) that would only cost
+// processor time, and the operation reads each page when it comes to it.
 package readahead
 
 import (
 	"context"
+	"math/bits"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/FlavioCFOliveira/GoGraph/graph/mvcc"
 	"github.com/FlavioCFOliveira/GoGraph/internal/readseam"
@@ -36,13 +44,30 @@ import (
 const (
 	// Cap is the number of ids a [Nodes] holds at once.
 	Cap = 512
-	// maxDepth bounds the pages hinted and not yet reached: half a ring of 16 frames, so that
-	// no hinted page is recycled before it is reached.
+	// maxDepth bounds the pages of one kind read ahead and not yet reached: half a ring of 16
+	// frames, so that none is recycled before it is reached. It is the most that one read of
+	// neighbours takes (store/pagecache, runPages).
 	maxDepth = 8
-	// idlePages is the number of pages found resident in a row that ends the hints.
+	// idlePages is the number of pages found resident in a row that ends the read-ahead.
 	idlePages = 64
+	// slowRead is the time of a read of one page from which on a hint is worth its cost: a
+	// hand-over between goroutines costs 5 to 10 µs of processor time.
+	slowRead = 50 * time.Microsecond
+	// loneReads is the number of slow reads in a row, each of a page without a neighbour, after
+	// which the pages are hinted, and nearHints the number of neighbours hinted in a row after
+	// which they are read together again.
+	loneReads = 4
+	nearHints = 8
+	// maxSpans is the number of runs of neighbours that are followed at once: the nodes of one
+	// operation may take turns between places, as those that grew and moved and those that did not.
+	maxSpans = 4
+	// trust is the most by which the pages that were read after they had been read ahead may
+	// outnumber those that were not, and distrust the least by which the others must to end the
+	// read-ahead.
+	trust    = 3
+	distrust = -4
 	// confirmations is the number of watched nodes whose pages must have been read before
-	// an expansion hints, and watchTries the times a watched node is looked at.
+	// an expansion reads ahead, and watchTries the times a watched node is looked at.
 	confirmations = 2
 	watchTries    = 64
 	// watchMisses is the number of watched nodes in a row that were not read which ends the
@@ -60,6 +85,8 @@ const (
 
 var (
 	peek      = readseam.Func[func(*pagecache.Pager, pagefile.FileKind, uint64, int, []uint64) (bool, bool)](readseam.PagePeek)
+	pageRun   = readseam.Func[func(context.Context, *pagecache.Ring, pagefile.FileKind, uint64, uint8)](readseam.PageRun)
+	pageUse   = readseam.Func[func(*pagecache.Pager, pagefile.FileKind, uint64) (bool, bool)](readseam.PageUse)
 	cacheFull = readseam.Func[func(*pagecache.Evictor) (bool, uint32)](readseam.CacheFull)
 )
 
@@ -132,6 +159,12 @@ func (s *Source) ring() *pagecache.Ring {
 	return r
 }
 
+// span is a run of neighbouring pages: bit i of pages is for page first+i.
+type span struct {
+	first uint64
+	pages uint8
+}
+
 // Nodes is the read-ahead of one operation: a queue of the ids of the nodes that it is about to
 // read, in that order. While [Nodes.Active], the operation puts in the ids it knows
 // ([Nodes.Push]) and takes out the one that it reads next ([Nodes.Pop]), which moves the hints
@@ -143,21 +176,44 @@ func (s *Source) ring() *pagecache.Ring {
 type Nodes struct {
 	src  *Source
 	ring *pagecache.Ring // nil until active, unless the operation gave one
-	ids  *[Cap]uint64
+	// slots is a ring of its own for slot pages, each of which is needed for as long as many
+	// body pages.
+	slots *pagecache.Ring
+	q     *queue
 
 	// Positions in the sequence of all ids put in: [head, tail) are in the queue. The slot
 	// pages of the ids below slotAt and the run pages of those below bodyAt were looked at.
 	head, tail     uint64
 	slotAt, bodyAt uint64
-	// marks are the positions of the ids for which a page was hinted.
+	// slotWin and bodyWin are the pages that the next read of neighbours may span, and lone
+	// the slow reads of a page without a neighbour in a row.
+	slotWin, bodyWin int
+	lone             int
+
+	// The rest down to near is of the hints, which are given while hinting.
+	// marks are the positions of the ids for which a page was hinted, and marked those of the
+	// pages that hold bodies, 0 for a slot page.
 	marks  [maxDepth]uint64
+	marked [maxDepth]uint64
 	nmarks int
 	depth  int // the most marks at present
 	max    int
 
 	slotPage, bodyPage uint64 // looked at last; page 0 holds no record
-	idle               int    // pages found resident since the last hint
-	seen               uint64 // slot page looked at last while not active
+	near               int    // neighbours hinted in a row
+
+	idle int // pages found resident since the last read or hint
+
+	// An operation that only gives its nodes away ([Nodes.Watch]) goes on to ask whether they are
+	// read: spans are the body pages of the last read, those of ids below bodyAt; given is the
+	// position of the first id whose reader has not had its turn, and balance the pages found
+	// read less those found unread.
+	spans   [maxSpans]span
+	given   uint64
+	balance int
+	doubt   bool
+
+	seen uint64 // slot page looked at last while not active
 
 	watched  uint64 // id of a node with an absent page, plus 1; 0: none
 	tries    int
@@ -166,11 +222,18 @@ type Nodes struct {
 	skipped  int
 	slotGone bool // the absent page of watched was that of its slot
 
-	active bool
-	bodies bool // the operation reads the bodies of the nodes, not their slots alone
+	active  bool
+	hinting bool
+	bodies  bool // the operation reads the bodies of the nodes, not their slots alone
 
 	slot [record.NodeSlotWords]uint64 // scratch of body
 }
+
+// queue holds the ids of a [Nodes], each with a value of the operation, at their positions modulo Cap.
+type queue struct{ ids, values [Cap]uint64 }
+
+// queues holds queues between operations: ephemeral memory without logical state.
+var queues = sync.Pool{New: func() any { return new(queue) }}
 
 // Nodes returns the read-ahead of an operation that reads through ring r, or through no ring when
 // r is nil. Closing it closes r. s may be nil.
@@ -181,6 +244,13 @@ func (s *Source) Nodes(r *pagecache.Ring) Nodes {
 	return Nodes{src: s, ring: r}
 }
 
+// ShareRing makes the slot pages go through the ring that the operation gave, not one of their own.
+// It is for an operation that never puts in ids of more than one slot page at a time.
+func (n *Nodes) ShareRing() { n.slots = n.ring }
+
+// Given is told that the reader of the nodes has had its turn with all that were taken out.
+func (n *Nodes) Given() { n.given = n.head }
+
 // Active reports whether the operation is to put the ids it knows into the queue.
 func (n *Nodes) Active() bool { return n.active }
 
@@ -190,27 +260,27 @@ func (n *Nodes) Len() int { return int(n.tail - n.head) } //nolint:gosec // G115
 // Free returns the number of ids the queue has room for.
 func (n *Nodes) Free() int { return Cap - n.Len() }
 
-// Head returns the position of the next id to take out.
-func (n *Nodes) Head() uint64 { return n.head }
-
-// Tail returns the position of the next id to put in.
-func (n *Nodes) Tail() uint64 { return n.tail }
-
-// Push puts id into the queue, which must be active and have room.
-func (n *Nodes) Push(id uint64) {
-	n.ids[n.tail%Cap] = id
+// Push puts id into the queue, which must be active and have room, with a value that [Nodes.Pop]
+// gives back.
+func (n *Nodes) Push(id, value uint64) {
+	n.q.ids[n.tail%Cap], n.q.values[n.tail%Cap] = id, value
 	n.tail++
 }
 
-// Pop takes the next id out of the queue, which must hold one, and hints the pages of those
-// behind it.
-func (n *Nodes) Pop() uint64 {
-	id := n.ids[n.head%Cap]
+// Pop takes the next id out of the queue, which must hold one, with its value. While active it
+// first makes the pages of that node resident, and those of the nodes behind it as far as they are
+// neighbours; this waits for the read, or for ctx, as the read of the node would. A failure is left
+// to that read.
+func (n *Nodes) Pop(ctx context.Context) (id, value uint64) {
+	at := n.head
+	if n.active && !n.hinting && (at >= n.slotAt || n.bodies && at >= n.bodyAt) {
+		n.cover(ctx)
+	}
 	n.head++
-	if n.active {
+	if n.active && n.hinting {
 		n.step()
 	}
-	return id
+	return n.q.ids[at%Cap], n.q.values[at%Cap]
 }
 
 // Ready reports whether the pages of the next id were looked at, or the queue is empty.
@@ -235,12 +305,13 @@ func (n *Nodes) Missed(id uint64) {
 	n.seen = page
 	if slot, body := n.absent(id); slot || body {
 		n.activate(true)
+		n.doubt = false
 	}
 }
 
 // Watch is told of a node that the operation gives away, to a reader that may read it or not. It
 // becomes active when nodes whose pages were absent have been read by the time of a later call.
-// The body pages are hinted only if the bodies were read too.
+// The body pages are read ahead only if the bodies were read too.
 func (n *Nodes) Watch(id uint64) {
 	if n.src == nil || n.active {
 		return
@@ -295,7 +366,7 @@ func (n *Nodes) wasRead() (read, body bool) {
 	return !slot && !gone, true
 }
 
-// activate starts the hints with the next id taken out.
+// activate starts the read-ahead with the next id put in.
 func (n *Nodes) activate(bodies bool) {
 	if n.ring == nil {
 		n.ring = n.src.ring()
@@ -304,23 +375,35 @@ func (n *Nodes) activate(bodies bool) {
 		n.src = nil // no room for a page that is not read yet
 		return
 	}
-	if n.ids == nil {
-		n.ids = new([Cap]uint64)
+	if n.slots == nil {
+		if n.slots = n.src.ring(); n.slots == nil {
+			n.src = nil
+			return
+		}
 	}
-	n.active, n.bodies = true, bodies
-	n.slotAt, n.bodyAt, n.slotPage, n.bodyPage = n.tail, n.tail, 0, 0
-	n.depth, n.max, n.nmarks, n.idle = 1, min(maxDepth, n.ring.Len()/2), 0, 0
-	n.watched, n.hits = 0, 0
+	if n.q == nil {
+		n.q, _ = queues.Get().(*queue)
+	}
+	n.active, n.hinting, n.bodies = true, false, bodies
+	n.slotAt, n.bodyAt, n.slotWin, n.bodyWin = n.tail, n.tail, 1, 1
+	n.max, n.idle, n.lone = min(maxDepth, n.ring.Len()/2), 0, 0
+	n.watched, n.hits, n.balance, n.doubt = 0, 0, 0, true
+	n.spans = [maxSpans]span{}
 }
 
-// Disable ends the hints for good. Ids in the queue stay there.
+// Disable ends the read-ahead for good. Ids in the queue stay there.
 func (n *Nodes) Disable() { n.src, n.active, n.watched = nil, false, 0 }
 
 // Close ends the read-ahead: hints that wait are dropped, and the ring is closed. It is
 // idempotent.
 func (n *Nodes) Close() {
-	if n.ring != nil {
-		n.ring.Close()
+	for _, r := range [...]*pagecache.Ring{n.ring, n.slots} {
+		if r != nil {
+			r.Close()
+		}
+	}
+	if n.q != nil {
+		queues.Put(n.q)
 	}
 	*n = Nodes{}
 }
@@ -361,13 +444,160 @@ func (n *Nodes) run(id uint64) (page uint64, known bool) {
 	return s.DynRef.Page(), true
 }
 
+// cover looks at the pages of the next id, and at those of the ids behind it as far as they are
+// neighbours, and reads the absent ones.
+func (n *Nodes) cover(ctx context.Context) {
+	n.slotAt = max(n.slotAt, n.head)
+	if !n.bodies {
+		n.coverSlots(ctx)
+	} else {
+		n.bodyAt = max(n.bodyAt, n.head)
+		if n.doubt && !n.useful() {
+			n.active, n.seen = false, 0
+			return
+		}
+		n.coverBodies(ctx)
+	}
+	if n.idle >= idlePages {
+		n.active, n.seen = false, 0
+	}
+}
+
+// coverSlots reads the slot pages from that of the id at slotAt on.
+func (n *Nodes) coverSlots(ctx context.Context) {
+	var s span
+	for ; n.slotAt < n.tail; n.slotAt++ {
+		page, _, _ := record.NodeLocation(n.q.ids[n.slotAt%Cap]) // 0 for no node
+		if page == 0 {
+			continue
+		}
+		if s.first == 0 {
+			s.first = page
+		}
+		if page-s.first >= uint64(n.slotWin) { //nolint:gosec // G115: positive; a smaller page wraps
+			break
+		}
+		s.pages |= 1 << (page - s.first)
+	}
+	if s.pages != 0 && n.read(ctx, n.slots, pagefile.FileKindNodes, s) {
+		n.slotWin = min(2*n.slotWin, n.max)
+	}
+}
+
+// coverBodies reads the body pages from that of the id at bodyAt on, bodyWin of them at most.
+func (n *Nodes) coverBodies(ctx context.Context) {
+	n.spans = [maxSpans]span{}
+	pages, spans, last := 0, 0, uint64(0)
+	start := n.bodyAt
+	for ; n.bodyAt < n.tail; n.bodyAt++ {
+		if n.bodyAt == n.slotAt {
+			n.coverSlots(ctx)
+			if n.bodyAt == n.slotAt { // no more slot pages
+				break
+			}
+		}
+		page, known := n.run(n.q.ids[n.bodyAt%Cap])
+		if !known {
+			break // the slot page is latched, or could not be read
+		}
+		if page == 0 || page == last {
+			continue
+		}
+		at := 0
+		for at < spans && page-n.spans[at].first >= maxDepth { // a smaller page wraps
+			at++
+		}
+		if at < spans && n.spans[at].pages&(1<<(page-n.spans[at].first)) != 0 {
+			last = page
+			continue
+		}
+		if pages == n.bodyWin || at == maxSpans {
+			break
+		}
+		if at == spans {
+			n.spans[at].first = page
+			spans++
+		}
+		n.spans[at].pages |= 1 << (page - n.spans[at].first)
+		pages++
+		last = page
+	}
+	n.bodyAt = max(n.bodyAt, start+1)
+	if pages == 0 {
+		return
+	}
+	began := time.Now()
+	read, lone := 0, true
+	for i := range n.spans[:spans] {
+		lone = lone && n.spans[i].pages == 1
+		if n.read(ctx, n.ring, pagefile.FileKindProps, n.spans[i]) {
+			read++
+		}
+	}
+	if read == 0 {
+		return
+	}
+	n.lone++
+	if n.bodyWin == 1 || !lone || time.Since(began) < time.Duration(read)*slowRead {
+		n.lone = 0
+	}
+	if n.lone >= loneReads {
+		n.hinting = true
+		n.slotPage, n.bodyPage, n.depth, n.nmarks, n.near = 0, 0, 1, 0, 0
+	}
+	n.bodyWin = min(2*n.bodyWin, n.max)
+}
+
+// read reads the absent pages of s, of file k, at once, and reports whether there was one.
+func (n *Nodes) read(ctx context.Context, r *pagecache.Ring, k pagefile.FileKind, s span) bool {
+	absent := s.pages
+	for m := s.pages; m != 0; m &= m - 1 {
+		if i := bits.TrailingZeros8(m); n.resident(k, s.first+uint64(i)) { //nolint:gosec // G115: 0 to 7
+			absent &^= 1 << i
+		}
+	}
+	if absent == 0 {
+		n.idle += bits.OnesCount8(s.pages)
+		return false
+	}
+	n.idle = 0
+	pageRun(ctx, r, k, s.first, absent)
+	return true
+}
+
+// useful reports whether the body pages read ahead are worth it: whether most of them are read
+// once the reader of their nodes has had its turn.
+func (n *Nodes) useful() bool {
+	if n.given >= n.bodyAt {
+		for _, s := range n.spans {
+			for m := s.pages; m != 0; m &= m - 1 {
+				n.judge(s.first + uint64(bits.TrailingZeros8(m))) //nolint:gosec // G115: 0 to 7
+			}
+		}
+	}
+	return n.balance > distrust
+}
+
+// judge puts body page, whose nodes were given to their reader, on the balance.
+func (n *Nodes) judge(page uint64) {
+	switch used, resident := pageUse(n.src.pager, pagefile.FileKindProps, page); {
+	case !resident:
+	case used:
+		n.balance = min(n.balance+1, trust)
+	default:
+		n.balance--
+	}
+}
+
 // step hints pages for the ids in the queue until depth of them are not reached yet.
 func (n *Nodes) step() {
 	kept := 0
-	for _, at := range n.marks[:n.nmarks] {
+	for i, at := range n.marks[:n.nmarks] {
 		if at >= n.head {
-			n.marks[kept] = at
+			n.marks[kept], n.marked[kept] = at, n.marked[i]
 			kept++
+		} else if page := n.marked[i]; n.doubt && page != 0 && at < n.given {
+			n.judge(page)
 		}
 	}
 	if kept < n.nmarks {
@@ -377,7 +607,7 @@ func (n *Nodes) step() {
 	for n.nmarks < n.depth {
 		if n.bodies && n.bodyAt < n.slotAt {
 			// Nearer than the next slot page. Unknown: the slot page is being read.
-			if page, known := n.run(n.ids[n.bodyAt%Cap]); known {
+			if page, known := n.run(n.q.ids[n.bodyAt%Cap]); known {
 				n.bodyAt++
 				n.hint(pagefile.FileKindProps, page, &n.bodyPage, n.bodyAt-1)
 				continue
@@ -386,11 +616,11 @@ func (n *Nodes) step() {
 		if n.slotAt == n.tail {
 			break
 		}
-		page, _, _ := record.NodeLocation(n.ids[n.slotAt%Cap]) // 0 for no node
+		page, _, _ := record.NodeLocation(n.q.ids[n.slotAt%Cap]) // 0 for no node
 		n.slotAt++
 		n.hint(pagefile.FileKindNodes, page, &n.slotPage, n.slotAt-1)
 	}
-	if n.idle >= idlePages {
+	if n.idle >= idlePages || n.balance <= distrust {
 		n.active, n.seen = false, 0
 	}
 }
@@ -401,6 +631,13 @@ func (n *Nodes) hint(k pagefile.FileKind, page uint64, last *uint64, at uint64) 
 	if page == 0 || page == *last {
 		return
 	}
+	n.near++
+	if page != *last+1 {
+		n.near = 0
+	}
+	if n.near >= nearHints {
+		n.hinting, n.lone = false, 0
+	}
 	*last = page
 	if n.resident(k, page) {
 		n.idle++
@@ -408,7 +645,10 @@ func (n *Nodes) hint(k pagefile.FileKind, page uint64, last *uint64, at uint64) 
 	}
 	n.idle = 0
 	if n.ring.Prefetch(k, page, 1) {
-		n.marks[n.nmarks] = at
+		n.marks[n.nmarks], n.marked[n.nmarks] = at, 0
+		if k == pagefile.FileKindProps {
+			n.marked[n.nmarks] = page
+		}
 		n.nmarks++
 	}
 }

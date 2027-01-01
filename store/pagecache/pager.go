@@ -676,7 +676,19 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 	// Bytes past the end of the file read as zero (§1.8); a page cut short by
 	// a torn extension is then caught by its checksum.
 	clear(dst[n:])
-	img := (*[pagefile.PageSize]byte)(dst)
+	if err := p.check(dst, k, page); err != nil {
+		return err
+	}
+	if raceBuild {
+		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
+	}
+	return nil
+}
+
+// check verifies img, the PageSize bytes read from page of data file k (§4.3, §4.4, 3392 R8). A
+// failure fail-stops the Pager.
+func (p *Pager) check(b []byte, k pagefile.FileKind, page uint64) error {
+	img := (*[pagefile.PageSize]byte)(b)
 	empty, err := pagefile.VerifyCRC(img, page, k, p.seed)
 	if err != nil {
 		p.stats.checksumFailures.Add(1)
@@ -703,9 +715,6 @@ func (p *Pager) fillSlot(slot, f uint32, file pagefile.File, k pagefile.FileKind
 		if p.log != nil && h.LSN > uint64(p.log.DurablePos()) { //nolint:gosec // G115: log positions are non-negative
 			return p.fail(&pagefile.CorruptError{File: k, Page: page, Reason: "page is newer than the end of the write-ahead log: the log has lost its last records"})
 		}
-	}
-	if raceBuild {
-		p.arena.StoreWords(f, 0, p.scratch.Words(slot))
 	}
 	return nil
 }

@@ -53,12 +53,13 @@ const (
 	// placeBlockCharge is the budget charge of a block: itself, its pointer, and its share of the
 	// ranges it can open.
 	placeBlockCharge = placeBlockNodes + 4*maxNodeGroups + 64
-	// groupCharge is the budget charge of a group: its spool buffer, its dynamic page and the
-	// fixed rest.
-	groupCharge = spoolExtentBytes + pagefile.PageSize + 4<<10
 	// labelCountCharge is the budget charge of one counted label.
 	labelCountCharge = 32
 )
+
+// groupCharge is the budget charge of a group: its spool buffer of extent bytes, its dynamic page and
+// the fixed rest.
+func groupCharge(extent int) int64 { return int64(extent) + pagefile.PageSize + 4<<10 }
 
 // rangeStart returns the number of slots of a group before its range k.
 func rangeStart(k int) uint64 {
@@ -118,6 +119,7 @@ type placement struct {
 	tail      uint64           // first id of the range without an end
 	tailFrom  uint64           // nodes placed before it
 	room      int64            // budget the placement may still take
+	extent    int              // bytes of an extent of the spool, and so of a group's buffer
 	maxGroups int
 	mixed     bool // group 0 has seen two labels
 	tailed    bool
@@ -126,8 +128,12 @@ type placement struct {
 // newPlacement returns an empty placement that takes at most room bytes from acct. Without group
 // every id is the position in the stream; ids that the input preserves never go through take.
 func newPlacement(acct *memtrack.Account, room int64, group bool) *placement {
-	p := &placement{acct: acct, room: room, maxGroups: 1, groups: []*nodeGroup{{n: 1}}}
-	if n := room / 2 / groupCharge; group && n >= minNodeGroups {
+	p := &placement{acct: acct, room: room, maxGroups: 1, extent: maxSpoolExtentBytes, groups: []*nodeGroup{{n: 1}}}
+	// The groups come first: extents above the smallest size only while there is room for all.
+	for p.extent > minSpoolExtentBytes && room/2/groupCharge(p.extent) < maxNodeGroups {
+		p.extent /= 2
+	}
+	if n := room / 2 / groupCharge(p.extent); group && n >= minNodeGroups {
 		p.maxGroups = int(min(n, maxNodeGroups))
 		p.byLabel = make(map[uint32]uint8)
 		p.counts = make(map[uint32]uint8)
@@ -205,7 +211,7 @@ func (p *placement) groupOf(label uint32) int {
 		p.counts[label] = c + 1
 		return 0
 	}
-	if !p.mixed || !p.charge(groupCharge) {
+	if !p.mixed || !p.charge(groupCharge(p.extent)) {
 		return 0
 	}
 	if len(p.groups) == 1 {

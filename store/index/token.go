@@ -339,6 +339,8 @@ type tokenScan struct {
 	body  *record.NodeBody
 	whole bool
 	read  bool
+	// second says that a bitset was loaded before the present one.
+	second bool
 	// src is the read-ahead of the store, nil for none, and ahead the scan's own part of it,
 	// nil until the page cache is full (tokenahead.go).
 	src   *readahead.Source
@@ -358,15 +360,16 @@ func (c *tokenScan) Next() bool {
 			if !c.ahead.fill(c) {
 				return false
 			}
-			id = c.ahead.nodes.Pop()
+			id, _ = c.ahead.nodes.Pop(c.ctx)
 		} else {
 			if c.bits == 0 {
 				if !c.advance() {
 					return false
 				}
-				if c.ahead == nil && c.src.Crowded() {
+				if c.ahead == nil && c.second && c.src.Crowded() {
 					c.startAhead()
 				}
+				c.second = true
 				continue
 			}
 			var in bool

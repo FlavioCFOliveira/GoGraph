@@ -196,7 +196,7 @@ func (v *ReadView[N, W]) Close() {
 		return
 	}
 	if v.owns && v.slot >= 0 {
-		v.g.unpin(v.slot)
+		v.g.unpinAt(v.slot, v.snap.StartTS)
 	}
 }
 

@@ -612,7 +612,7 @@ func (b *builder) buildNodes(ctx context.Context) error {
 	}
 	b.spoolPath = f.path
 	b.place = newPlacement(b.env.acctDict, b.env.placeRoom, !b.cfg.preserveIDs)
-	sw := &spoolWriter{file: spoolFile{f: f}}
+	sw := &spoolWriter{file: spoolFile{f: f, extent: b.place.extent}}
 	err = b.nodeLoop(ctx, sw)
 	for i := 0; i < len(b.place.groups) && err == nil; i++ {
 		err = sw.file.flush(&b.place.groups[i].spool)
@@ -904,9 +904,24 @@ type spoolWriter struct {
 	buf  []byte
 }
 
-// write appends n to the stream of its group.
+// write appends n to the stream of its group: straight into the buffer of the stream, unless the
+// record goes over the end of an extent.
 func (s *spoolWriter) write(st *spoolStream, n *spoolNode) error {
-	b := binary.LittleEndian.AppendUint64(s.buf[:0], n.id)
+	most := spoolNodeBytes + 4*len(n.labels) + len(n.props)
+	if b := s.file.reserve(st, most); b != nil {
+		st.appended(n.append(b))
+		return nil
+	}
+	s.buf = n.append(s.buf[:0])
+	return s.file.write(st, s.buf)
+}
+
+// spoolNodeBytes is the most that a spool record holds beside its labels and its block.
+const spoolNodeBytes = 8 + 1 + 4 + 4 + 2*record.ChainRefBytes
+
+// append appends the spool record of n to b.
+func (n *spoolNode) append(b []byte) []byte {
+	b = binary.LittleEndian.AppendUint64(b, n.id)
 	var flags byte
 	if n.labelsChained {
 		flags |= spoolLabelsChained
@@ -925,8 +940,7 @@ func (s *spoolWriter) write(st *spoolStream, n *spoolNode) error {
 	if n.propsChained {
 		b = record.AppendChainRef(b, n.propsChain)
 	}
-	s.buf = b
-	return s.file.write(st, b)
+	return b
 }
 
 // spoolReader reads the spool written by step 1, in id order: segment by
@@ -938,6 +952,7 @@ type spoolReader struct {
 	streams []streamReader // by group
 	segs    segmentCursor
 	node    spoolNode
+	props   []byte // memory of a block that lies in two extents
 	left    uint64 // nodes of the segment not read yet
 	hdr     [17]byte
 }
@@ -1011,10 +1026,17 @@ func (s *spoolReader) next() bool {
 		s.err = fmt.Errorf("bulk: node spool record %d has a property block of %d bytes", n.id, np)
 		return false
 	}
-	n.props = slices.Grow(n.props[:0], int(np))[:np]
-	if _, err := io.ReadFull(s.r, n.props); err != nil {
-		s.err = fmt.Errorf("bulk: read node spool: %w", err)
-		return false
+	most := int(np)
+	if n.propsChained {
+		most += record.ChainRefBytes // the rest of the record, whose reading must not replace the block
+	}
+	if n.props = s.r.window(int(np), most); n.props == nil {
+		s.props = slices.Grow(s.props[:0], int(np))[:np]
+		n.props = s.props
+		if _, err := io.ReadFull(s.r, n.props); err != nil {
+			s.err = fmt.Errorf("bulk: read node spool: %w", err)
+			return false
+		}
 	}
 	if n.propsChained {
 		if n.propsChain, err = s.chainRef(); err != nil {

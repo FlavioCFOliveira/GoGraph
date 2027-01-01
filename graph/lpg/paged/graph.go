@@ -462,6 +462,12 @@ func (g *Graph[N, W]) pin() (int, mvcc.Snapshot) {
 // unpin releases a horizon slot and wakes purge if the slot's reader held it back.
 func (g *Graph[N, W]) unpin(slot int) {
 	startTS, _ := g.c.Horizon.SlotState(slot)
+	g.unpinAt(slot, startTS)
+}
+
+// unpinAt is unpin for a caller that knows the start timestamp of the reader, the one that
+// [Graph.pin] returned with the slot.
+func (g *Graph[N, W]) unpinAt(slot int, startTS uint64) {
 	g.c.Horizon.Leave(slot)
 	g.c.Purger.ReaderEnded(startTS)
 }
@@ -487,7 +493,7 @@ func (g *Graph[N, W]) EndRead(s *Snapshot) {
 		return
 	}
 	st.view.closed.Store(true)
-	g.unpin(st.slot)
+	g.unpinAt(st.slot, st.snap.startTS)
 }
 
 // MarkRevocable implements BackendRevocation: it opts the reader of s, a
@@ -554,7 +560,7 @@ func (g *Graph[N, W]) withRead(ctx context.Context, fn func(v *ReadView[N, W]) e
 		return err
 	}
 	slot, s := g.pin()
-	defer g.unpin(slot)
+	defer g.unpinAt(slot, s.StartTS)
 	return fn(&ReadView[N, W]{g: g, snap: s, slot: -1})
 }
 

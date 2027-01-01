@@ -99,6 +99,9 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 		metrics.IncCounter(metricColumnarExpandEngage, 1)
 	}
 	op.ahead.want = maxRows
+	if op.far != nil {
+		op.far.nodes.Given()
+	}
 	n := 0
 	for n < maxRows {
 		if n&4095 == 0 {
@@ -107,16 +110,19 @@ func (op *PagedExpand) fillChunk(dst *Chunk, maxRows int) (int, error) {
 			}
 		}
 		if op.active {
-			for n < maxRows && op.step() {
+			for n < maxRows {
+				rel, other, in, ok := op.step()
+				if !ok {
+					break
+				}
 				op.slots++
-				rel, other := op.cur.rel, op.cur.other
 				if (op.intoOn && other != op.intoDst) ||
 					!op.passesRelMorphismChunk(int64(rel)) ||
 					(op.dstAdmit != nil && !op.dstAdmit(graph.NodeID(other))) {
 					op.rejected++
 					continue
 				}
-				op.appendChunkRow(dst, rel, other, op.cur.in)
+				op.appendChunkRow(dst, rel, other, in)
 				n++
 				if op.far != nil && op.far.cut(n) {
 					dst.partial = true

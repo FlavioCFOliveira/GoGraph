@@ -145,7 +145,8 @@ type PagerStats struct {
 	Hits uint64
 	// Faults counts faults that read the page from its data file.
 	Faults uint64
-	// PagesRead counts page reads of every origin (faults and prefetch).
+	// PagesRead counts the pages read by every origin (faults, prefetch, and the
+	// runs of neighbouring pages that an operation reads ahead).
 	PagesRead uint64
 	// PagesWritten counts page writes completed by [Pager.WriteBack] (the
 	// evictor's write-back workers, rings, and the checkpoint).

@@ -17,9 +17,13 @@ const (
 	// PagePeek (store/pagecache) tells whether a page is resident and copies words of it,
 	// without recording an access.
 	PagePeek Slot = iota
+	// PageUse (store/pagecache) tells whether a page read ahead has been read by its operation.
+	PageUse
 	// CacheFull (store/pagecache) tells whether the cache has evicted a page and how many
 	// frames it has.
 	CacheFull
+	// PageRun (store/pagecache) reads neighbouring pages with one read.
+	PageRun
 	// NodeLabelsVia (store/record) reads the labels of a node through a scan ring.
 	NodeLabelsVia
 	// TokenScan (store/index) gives a scan of a token index the read-ahead of its store.
