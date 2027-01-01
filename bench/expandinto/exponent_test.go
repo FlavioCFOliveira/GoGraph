@@ -1,21 +1,21 @@
 package expandinto_test
 
-// exponent_test.go — the exponent fitter's own contract (#2152).
+// exponent_test.go — the growth of the closing hop in the out-degree (#2152), and the contract of
+// the fitter.
 //
-// Layer: short. The TIMING-based exponent sweeps live in exponent_soak_test.go,
-// gated to the soak layer, because `make ci` runs the short layer under `-race`
-// and a timing measurement there is not meaningful: race instrumentation inflates
-// every operation by roughly an order of magnitude and does not inflate the fixed
-// and the degree-dependent costs equally, so a fitted exponent shifts. Measured
-// directly — the triangle's exponent read 1.562 without `-race` and 1.332 with it,
-// on identical code — and the sweeps also took 163 s under `-race`, well over the
-// short layer's per-package budget.
+// Layer: short. The cost is the number of relationships and nodes that PROFILE counts, which is the
+// same in every run. It was wall time before, in the soak layer, and failed when other work ran on
+// the machine (rmp #4151). Time belongs to the benchmarks of this package.
 
 import (
 	"math"
 	"testing"
 
 	"github.com/FlavioCFOliveira/GoGraph/bench/expandinto"
+	"github.com/FlavioCFOliveira/GoGraph/bench/perf/fixture"
+	"github.com/FlavioCFOliveira/GoGraph/cypher"
+	"github.com/FlavioCFOliveira/GoGraph/cypher/exec"
+	"github.com/FlavioCFOliveira/GoGraph/graph/lpg"
 )
 
 // TestFitExponent_RejectsBadInput pins the fit's own contract: it must return NaN
@@ -49,5 +49,92 @@ func TestFitExponent_RejectsBadInput(t *testing.T) {
 	exp := expandinto.FitExponent([]int{2, 4, 8, 16}, []float64{4, 16, 64, 256})
 	if math.Abs(exp-2) > 1e-9 {
 		t.Fatalf("FitExponent on an exact d^2 series = %v, want 2", exp)
+	}
+}
+
+// exponentNodes is small because every count is a multiple of it, so the slope in log space does not
+// depend on it. It is more than twice the largest degree, so that the ring closes no cycle of its own.
+const exponentNodes = 100
+
+// storageReads returns the reads that PROFILE counts in the plan n.
+func storageReads(n *exec.PlanNode) (reads int64) {
+	if n.DbHitsKnown {
+		reads = n.DbHits
+	}
+	for i := range n.Children {
+		reads += storageReads(&n.Children[i])
+	}
+	return reads
+}
+
+// seedSweep returns one ring for each of degrees.
+func seedSweep(t *testing.T, degrees []int) []*lpg.Graph[string, float64] {
+	t.Helper()
+	gs := make([]*lpg.Graph[string, float64], len(degrees))
+	for i, d := range degrees {
+		g, err := expandinto.SeedRing(exponentNodes, d, true)
+		if err != nil {
+			t.Fatalf("SeedRing(%d, %d): %v", exponentNodes, d, err)
+		}
+		fixture.CloseAtCleanup(t, g)
+		gs[i] = g
+	}
+	return gs
+}
+
+// sweepExponent fits the growth of the storage reads of q over degrees, each with its graph in gs,
+// with the seek on or off.
+func sweepExponent(t *testing.T, q string, degrees []int, gs []*lpg.Graph[string, float64], seek bool) float64 {
+	t.Helper()
+	costs := make([]float64, 0, len(degrees))
+	for _, g := range gs {
+		eng := cypher.NewEngineWithOptions(g, cypher.EngineOptions{DisableExpandIntoSeek: !seek})
+		res, err := eng.Run(t.Context(), "PROFILE "+q, nil)
+		if err != nil {
+			t.Fatalf("Run(%q): %v", q, err)
+		}
+		for res.Next() { // drains
+		}
+		if err := res.Err(); err != nil {
+			t.Fatalf("Err(%q): %v", q, err)
+		}
+		costs = append(costs, float64(storageReads(res.Profile())))
+		_ = res.Close()
+	}
+	exp := expandinto.FitExponent(degrees, costs)
+	t.Logf("seek=%t degrees=%v reads=%v exponent=%.3f", seek, degrees, costs, exp)
+	if math.IsNaN(exp) {
+		t.Fatal("the fit gives NaN")
+	}
+	return exp
+}
+
+// TestClosingHopExponentFalls: the seek of a bound destination changes the KIND of growth of the
+// 2-cycle. The open hop gives n·d rows. The filter reads all d relationships of the bound end for each
+// of them, so its exponent goes to 2; the seek reads only those that match, and the open hop alone
+// is left, with an exponent of at most 1.
+func TestClosingHopExponentFalls(t *testing.T) {
+	t.Parallel()
+	degrees := []int{8, 16, 32}
+	gs := seedSweep(t, degrees)
+	filter := sweepExponent(t, expandinto.ClosingQuery, degrees, gs, false)
+	seek := sweepExponent(t, expandinto.ClosingQuery, degrees, gs, true)
+	if seek > 1 || filter < 1.7 {
+		t.Fatalf("the closing hop grows with an exponent of %.3f with the seek, want at most 1, and of %.3f "+
+			"with the filter, want nearly 2: the seek does not engage, or the hop enumerates again", seek, filter)
+	}
+}
+
+// TestTriangleExponentStaysAboveTheClosingHop pins the limit of the seek. The middle hop of a
+// triangle is open, so it gives n·d² rows however the closing hop runs, as in Neo4j.
+func TestTriangleExponentStaysAboveTheClosingHop(t *testing.T) {
+	t.Parallel()
+	degrees := []int{4, 8, 16}
+	gs := seedSweep(t, degrees)
+	triangle := sweepExponent(t, expandinto.TriangleQuery, degrees, gs, true)
+	cycle := sweepExponent(t, expandinto.ClosingQuery, degrees, gs, true)
+	if triangle < cycle+0.5 {
+		t.Fatalf("the triangle grows with an exponent of %.3f, the 2-cycle with %.3f: the open middle hop "+
+			"of the triangle is no longer read, or this test does not measure it", triangle, cycle)
 	}
 }
