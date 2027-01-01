@@ -32,12 +32,13 @@ package cypher
 //
 // For the same id at the same [mvcc.Snapshot], which is compared whole: start, transaction
 // and command. What a snapshot sees never changes, so the answer is the one a new read
-// would give. The source is asked for its snapshot before each read of the store, and not for
-// an answer of a kept node when the snapshot is known to be the same ([nodeReads.watch]): that of
-// a reader never changes, and that of a statement that writes only when it has written. What was
-// kept was read before a reader was revoked, or the read said so, and each row is checked before
-// it leaves the statement ([stmtLife.check]). Once a read of the statement has failed nothing is
-// kept.
+// would give. The source is not asked for its snapshot while that is known to be the same
+// ([nodeReads.watch]): that of a reader never changes, and that of a statement that writes only
+// when it has written. The question proves nothing about a reader that is revoked: what it read
+// counts only when the reader is found unrevoked after it, and the statement asks that before
+// its rows leave it and at their end ([stmtLife.check]). It is asked once in 256 reads of the
+// store all the same, so that a revoked statement does not go on to its end. Once a read of the
+// statement has failed nothing is kept.
 //
 // That holds for a statement that writes too (rmp #4231). Its writes carry the command id that
 // its snapshot has at that time, and a snapshot sees only what its transaction wrote under a
@@ -76,21 +77,32 @@ const (
 
 // nodeReads is the [expr.NodeResolver] of one build, with the nodes it read last.
 //
-// It is safe for concurrent use: idle hands the kept nodes to one reader at a time, and a
-// reader that finds them taken reads for itself.
+// It is safe for concurrent use: [nodeReads.hold] hands the kept nodes to one reader at a time, and
+// a reader that finds them taken reads for itself.
 type nodeReads struct {
-	ps   exec.PagedSource
-	idle atomic.Pointer[keptNodes] // nil while a reader holds the nodes, and when nothing is kept
-	own  keptNodes                 // what idle points at
+	ps  exec.PagedSource
+	own keptNodes
 	// scanned are the names whose integers need no test ([buildOpts.scannedNodes]).
 	scanned map[string]struct{}
 	// uses are those of the plan of the build, nil when it is not known.
 	uses *nodeUses
-	// fixed is that the source gives the snapshot at for all of its life, and clock, when not
-	// nil, counts what can make it give another one ([nodeReads.watch]).
-	fixed bool
-	at    mvcc.Snapshot
+}
+
+// readerView is the source of a statement that only reads.
+type readerView = paged.ReadView[string, float64]
+
+// sourceWatch is what a build knows of the snapshots of its source when the source can give more
+// than one, or does not hold every property that the build asks for. Most builds have none.
+type sourceWatch struct {
+	// clock, when not nil, counts what can make the source give another snapshot, and now is
+	// the one that it gave when clock stood at nowAt. timed is that the two are set.
 	clock *atomic.Uint64
+	now   mvcc.Snapshot
+	nowAt uint64
+	timed bool
+	// absentAt is the snapshot at which the names without a token were asked for last
+	// (node_keys.go).
+	absentAt mvcc.Snapshot
 }
 
 // watch finds out how n can tell without a question that its source would give the snapshot that
@@ -98,13 +110,13 @@ type nodeReads struct {
 func (n *nodeReads) watch() {
 	switch src := n.ps.(type) {
 	case *pagedStmtSource:
-		n.clock = &src.writes
+		n.own.watch = &sourceWatch{clock: &src.writes}
 	case *treeSource:
-		n.clock = &src.uses
-	case *paged.ReadView[string, float64]:
+		n.own.watch = &sourceWatch{clock: &src.uses}
+	case *readerView:
 		// The view of a reader. That of a transaction has a command id, which moves.
 		if s := src.Snapshot(); s.CID == 0 && s.TxID == 0 {
-			n.fixed, n.at = true, s
+			n.own.fixed, n.own.one.snap = true, s
 		}
 	}
 }
@@ -112,11 +124,11 @@ func (n *nodeReads) watch() {
 // current returns the snapshot that the source would give now, or false when only the source can
 // tell. The caller holds the kept nodes.
 func (n *nodeReads) current() (mvcc.Snapshot, bool) {
-	switch {
-	case n.fixed:
-		return n.at, true
-	case n.clock != nil && n.own.timed && n.own.nowAt == n.clock.Load():
-		return n.own.now, true
+	if n.own.fixed {
+		return n.own.one.snap, true
+	}
+	if w := n.own.watch; w != nil && w.timed && w.nowAt == w.clock.Load() {
+		return w.now, true
 	}
 	return mvcc.Snapshot{}, false
 }
@@ -125,20 +137,22 @@ func (n *nodeReads) current() (mvcc.Snapshot, bool) {
 // for it (own is false).
 func (r pagedRead) snapshot(own bool) mvcc.Snapshot {
 	r.countRead(readSnapshot)
-	if !own || r.reads.clock == nil {
+	if !own || r.reads.own.watch == nil || r.reads.own.watch.clock == nil {
 		return r.ps.PagedSnapshot()
 	}
-	ks := &r.reads.own
-	ks.nowAt = r.reads.clock.Load() // before the question: what is written after it counts anew
-	ks.now, ks.timed = r.ps.PagedSnapshot(), true
-	return ks.now
+	w := r.reads.own.watch
+	w.nowAt = w.clock.Load() // before the question: what is written after it counts anew
+	w.now, w.timed = r.ps.PagedSnapshot(), true
+	return w.now
 }
 
 // snapshotNow returns the snapshot that a reader of ps would get now, of the source only when n,
 // which may be nil, does not know that it is fixed.
 func (n *nodeReads) snapshotNow(ps exec.PagedSource) mvcc.Snapshot {
-	if n != nil && n.fixed {
-		return n.at
+	if n != nil && n.own.fixed {
+		if v, ok := n.ps.(*readerView); ok {
+			return v.Snapshot() // not that of a place, which belongs to the holder
+		}
 	}
 	countNodeRead(ps, readSnapshot)
 	return ps.PagedSnapshot()
@@ -158,19 +172,37 @@ func (n *nodeReads) bindsNode(name string) bool {
 // of one variable, so the others are made for the plans that need them.
 type keptNodes struct {
 	one    keptNode
-	more   *[maxKeptNodes - 1]keptNode // nil for one place
-	sought *soughtNodes                // nil until a seek hands a node on
-	clock  uint32                      // counts the uses; it only chooses the place that is given up
-	places uint8                       // in use, at least one
-	// table has the properties that the build reads, and absentAt is the snapshot at which the
-	// names in it without a token were asked for last (node_keys.go).
-	table    *keyTable
-	absentAt mvcc.Snapshot
-	// now is the snapshot that the source gave when the clock of [nodeReads] stood at nowAt.
-	now   mvcc.Snapshot
-	nowAt uint64
-	timed bool // now and nowAt are set
+	more   *moreNodes   // nil for one place
+	sought *soughtNodes // nil until a seek hands a node on
+	table  *keyTable    // the properties that the build reads (node_keys.go)
+	watch  *sourceWatch // nil for a source that needs none
+	free   atomic.Bool  // nobody holds the nodes; never set when nothing is kept
+	places uint8        // in use, at least one
+	// fixed is that the source gives one snapshot for all of its life. It is that of the
+	// place one, whatever that holds. It is set once, before the first read.
+	fixed bool
+	// unasked counts the reads of the store since a fixed source was asked. It is asked when the
+	// count comes back to 0, and then reports that its reader was revoked.
+	unasked uint8
 }
+
+// moreNodes are the places after the first.
+type moreNodes struct {
+	nodes [maxKeptNodes - 1]keptNode
+	clock uint32 // counts the uses of all places; it only chooses the place that is given up
+}
+
+// hold takes the kept nodes, or returns nil when somebody has them or nothing is kept. The caller gives
+// them back with release.
+func (n *nodeReads) hold() *keptNodes {
+	if n.own.free.Swap(false) {
+		return &n.own
+	}
+	return nil
+}
+
+// release gives back what [nodeReads.hold] returned.
+func (ks *keptNodes) release() { ks.free.Store(true) }
 
 // keptNode is a node and the cursor on its properties.
 type keptNode struct {
@@ -191,7 +223,7 @@ func (ks *keptNodes) at(i int) *keptNode {
 	if i == 0 {
 		return &ks.one
 	}
-	return &ks.more[i-1]
+	return &ks.more.nodes[i-1]
 }
 
 // find returns the place that holds node id, or nil.
@@ -210,7 +242,7 @@ func (ks *keptNodes) place(id uint64) *keptNode {
 	if ks.places == 1 {
 		return &ks.one
 	}
-	ks.clock++
+	ks.more.clock++
 	k := ks.find(id)
 	if k == nil {
 		k = &ks.one
@@ -225,7 +257,7 @@ func (ks *keptNodes) place(id uint64) *keptNode {
 			}
 		}
 	}
-	k.used = ks.clock
+	k.used = ks.more.clock
 	return k
 }
 
@@ -238,9 +270,9 @@ func newNodeReads(ps exec.PagedSource, places int) *nodeReads {
 	if places > 0 {
 		n.own.places = uint8(min(places, maxKeptNodes))
 		if places > 1 {
-			n.own.more = new([maxKeptNodes - 1]keptNode)
+			n.own.more = new(moreNodes)
 		}
-		n.idle.Store(&n.own)
+		n.own.free.Store(true)
 	}
 	return n
 }
@@ -297,28 +329,33 @@ func (n *nodeReads) ReleaseReads() {
 	if n == nil {
 		return
 	}
-	ks := n.idle.Swap(nil)
+	ks := n.hold()
 	if ks == nil {
 		return // nothing is kept, or a reader holds it
 	}
 	for i := range int(ks.places) {
 		if k := ks.at(i); k.open {
 			k.pc.Close()
-			*k = keptNode{}
+			s := k.snap
+			if !ks.fixed { // it holds on to its reader, which a tree that waits for its next use must not
+				s = mvcc.Snapshot{}
+			}
+			*k = keptNode{snap: s}
 		}
 	}
 	ks.sought.release()
 	ks.sought = nil
-	// A snapshot holds on to its reader, which a tree that waits for its next use must not.
-	ks.now, ks.timed, ks.absentAt = mvcc.Snapshot{}, false, mvcc.Snapshot{}
-	n.idle.Store(ks)
+	if w := ks.watch; w != nil {
+		*w = sourceWatch{clock: w.clock}
+	}
+	ks.release()
 }
 
 // propertyCursor returns a cursor for one read of the properties of node id, and the kept
 // node it belongs to or nil. The caller gives both to doneWith.
 func (r pagedRead) propertyCursor(id uint64) (*kernel.PropertyCursor, *keptNode) {
 	if r.reads != nil {
-		if ks := r.reads.idle.Swap(nil); ks != nil {
+		if ks := r.reads.hold(); ks != nil {
 			k := ks.place(id)
 			k.take(r.ps)
 			return &k.pc, k
@@ -337,7 +374,7 @@ func (k *keptNode) take(ps exec.PagedSource) {
 // doneWith ends the read that propertyCursor began.
 func (r pagedRead) doneWith(pc *kernel.PropertyCursor, k *keptNode) {
 	if k != nil {
-		r.reads.idle.Store(&r.reads.own)
+		r.reads.own.release()
 		return
 	}
 	pc.Close()
@@ -373,24 +410,31 @@ func (r pagedRead) nodeProperties(pc *kernel.PropertyCursor, k *keptNode, id uin
 	return exists, err
 }
 
-// onNode is [pagedRead.nodeProperties] for a caller that does not iterate. A kept node answers
-// without a question to the source when the snapshot is known to be the same as before.
+// onNode is [pagedRead.nodeProperties] for a caller that does not iterate. It asks the source for
+// its snapshot only when that is not known.
 func (r pagedRead) onNode(pc *kernel.PropertyCursor, k *keptNode, id uint64) (exists bool, err error) {
-	var known mvcc.Snapshot
-	asked := true
-	if k != nil {
-		var ok bool
-		if known, ok = r.reads.current(); ok {
-			if r.holds(k, id, known) {
-				return k.exists, nil
-			}
-			asked = false
-		}
+	if k == nil {
+		return r.readNode(pc, nil, id, r.snapshot(false))
 	}
-	s := r.snapshot(k != nil)
-	if k != nil && (asked || s != known) && r.holds(k, id, s) {
+	own := &r.reads.own
+	s, known := r.reads.current()
+	if !known {
+		s = r.snapshot(true)
+	}
+	if k.held && k.id == id && r.answers(k, id, s) || own.sought != nil && r.takeSought(k, id, s) {
 		return k.exists, nil
 	}
+	if own.fixed {
+		own.unasked++
+		if own.unasked == 0 {
+			s = r.snapshot(true)
+		}
+	}
+	return r.readNode(pc, k, id, s)
+}
+
+// readNode puts pc, the cursor of k, which may be nil, on the version of node id that s sees.
+func (r pagedRead) readNode(pc *kernel.PropertyCursor, k *keptNode, id uint64, s mvcc.Snapshot) (exists bool, err error) {
 	k.drop()
 	r.countRead(readWholeNode)
 	exists, err = pc.InitNode(r.ctx, s, id)
@@ -401,22 +445,17 @@ func (r pagedRead) onNode(pc *kernel.PropertyCursor, k *keptNode, id uint64) (ex
 	return exists, nil
 }
 
-// holds reports whether k is the node id at s, which a seek may have handed on.
-func (r pagedRead) holds(k *keptNode, id uint64, s mvcc.Snapshot) bool {
-	return r.answers(k, id, s) || r.takeSought(k, id, s)
-}
-
 // keptLabels appends the label tokens of node id to dst when the kept node is id at the
 // snapshot; known is false when it is another, and exists whether the node exists.
 func (r pagedRead) keptLabels(id uint64, dst []uint32) (toks []uint32, exists, known bool, err error) {
 	if r.reads == nil {
 		return dst, false, false, nil
 	}
-	ks := r.reads.idle.Swap(nil)
+	ks := r.reads.hold()
 	if ks == nil {
 		return dst, false, false, nil
 	}
-	defer r.reads.idle.Store(ks)
+	defer ks.release()
 	k := ks.find(id)
 	if k == nil && ks.sought == nil {
 		return dst, false, false, nil
@@ -447,11 +486,11 @@ func (r pagedRead) keptExistence(id uint64) (exists, known bool) {
 	if r.reads == nil {
 		return false, false
 	}
-	ks := r.reads.idle.Swap(nil)
+	ks := r.reads.hold()
 	if ks == nil {
 		return false, false
 	}
-	defer r.reads.idle.Store(ks)
+	defer ks.release()
 	k := ks.find(id)
 	if k == nil {
 		return false, false

@@ -55,6 +55,35 @@ func operandOf(e *record.PropEntry) (o storedOperand, ok bool) {
 	return o, ok
 }
 
+// compareEntry is [compareStoredScalar] for the value of e, read where it lies. inline is false for a
+// value of the kind of c that lies in a chain and must be read boxed. Two values of different kinds are
+// undecided wherever the stored one lies.
+func compareEntry(op string, e *record.PropEntry, c expr.Value) (keep, decided, inline bool) {
+	switch c := c.(type) {
+	case expr.IntegerValue:
+		if e.Kind == record.KindInt64 {
+			a, ok := e.Int64()
+			return ok && cmpKeepOrdered(op, a, int64(c)), ok, ok
+		}
+	case expr.StringValue:
+		if e.Kind == record.KindString {
+			a, ok := e.Text()
+			return ok && cmpKeepText(op, a, string(c)), ok, ok
+		}
+	case expr.FloatValue:
+		if e.Kind == record.KindFloat64 {
+			a, ok := e.Float64()
+			return ok && cmpKeepOrdered(op, a, float64(c)), ok, ok
+		}
+	case expr.BoolValue:
+		if e.Kind == record.KindBool {
+			a, ok := e.Bool()
+			return ok && cmpKeepOrdered(op, boolToInt64(a), boolToInt64(bool(c))), ok, ok
+		}
+	}
+	return false, false, true
+}
+
 // compare is [compareStoredScalar] for o.
 func (o *storedOperand) compare(op string, c expr.Value) (keep, decided bool) {
 	if !o.isText {
@@ -87,6 +116,19 @@ func cmpKeepText(op string, a []byte, b string) bool {
 		return len(a) >= len(b) && string(a[:len(b)]) == b
 	}
 	return false
+}
+
+// holdsInline is [typedPred.holdsFor] for the value of e; ok is false for one that must be read boxed.
+func (tp *typedPred) holdsInline(e *record.PropEntry) (verdict triState, ok bool) {
+	if tp.kind != typedPredIn {
+		keep, decided, inline := compareEntry(tp.op, e, tp.cv)
+		return verdictOf(keep, decided), inline
+	}
+	o, ok := operandOf(e)
+	if !ok {
+		return triUndecided, false
+	}
+	return tp.holdsFor(&o), true
 }
 
 // holdsFor returns the verdict of tp, a comparison with a constant or an IN over constants,
@@ -211,15 +253,14 @@ func (r pagedRead) testNodeProperty(id uint64, tp *typedPred) (triState, error) 
 
 // holdsForEntry is [typedPred.holdsFor] for e, the entry that pc is on.
 func (tp *typedPred) holdsForEntry(pc *kernel.PropertyCursor, e *record.PropEntry) (triState, error) {
-	o, ok := operandOf(e)
-	if !ok {
-		pv, err := pc.Value()
-		if err != nil {
-			return triNull, err
-		}
-		o = storedOperand{scalar: lpg.ScalarOf(pv)}
+	if verdict, ok := tp.holdsInline(e); ok {
+		return verdict, nil
 	}
-	return tp.holdsFor(&o), nil
+	pv, err := pc.Value()
+	if err != nil {
+		return triNull, err
+	}
+	return tp.holdsFor(&storedOperand{scalar: lpg.ScalarOf(pv)}), nil
 }
 
 // test is [pagedRead.testNodeProperty] for a node that [rowEval.nodeID] returned, through the
@@ -250,8 +291,8 @@ func (tp *typedPred) testChunk(src *exec.Chunk, row int, g *lpg.ReadView[string,
 		case exec.KeptAbsent:
 			return triNull
 		case exec.KeptValue:
-			if o, ok := operandOf(&e); ok {
-				return tp.holdsFor(&o)
+			if verdict, ok := tp.holdsInline(&e); ok {
+				return verdict
 			}
 		}
 	}
@@ -360,11 +401,10 @@ func (t *scanTest) Rejects(v *nodeseam.Version, toks []uint32) bool {
 				return false // the filter reads the node again and reports the damage
 			}
 			if found {
-				o, ok := operandOf(&t.ent)
-				if !ok {
+				var ok bool
+				if verdict, ok = tp.holdsInline(&t.ent); !ok {
 					return false // read boxed: the filter decides
 				}
-				verdict = tp.holdsFor(&o)
 			}
 		}
 		switch verdict {
@@ -398,10 +438,14 @@ func (n *nodeReads) writesNow() (count uint64, known bool) {
 	switch {
 	case n == nil:
 		return 0, false
-	case n.fixed:
+	case n.own.fixed:
 		return 0, true
-	case n.clock != nil:
-		return n.clock.Load(), true
+	}
+	if src, ok := n.ps.(*pagedStmtSource); ok {
+		return src.writes.Load(), true
+	}
+	if src, ok := n.ps.(*treeSource); ok {
+		return src.uses.Load(), true
 	}
 	return 0, false
 }

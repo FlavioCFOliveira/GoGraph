@@ -204,9 +204,15 @@ func KeepNodeProperties(op Operator, keys ...string) {
 		case *ColumnarFilter:
 			op = o.scanChild
 		case *PagedNodeScan:
+			if len(keys) == 0 {
+				return
+			}
+			if o.keep == nil {
+				o.keep = new([]string)
+			}
 			for _, k := range keys {
-				if len(o.keep) < maxKeptKeys && !slices.Contains(o.keep, k) {
-					o.keep = append(o.keep, k)
+				if len(*o.keep) < maxKeptKeys && !slices.Contains(*o.keep, k) {
+					*o.keep = append(*o.keep, k)
 				}
 			}
 			return

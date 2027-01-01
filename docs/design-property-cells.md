@@ -21,7 +21,7 @@ comparison, and the filter above it then decided every row that came through onc
 | Work for one row that passes, `k` properties read above | Before | Now |
 |---|---:|---:|
 | Questions for the snapshot, node of a scan or a seek | `k` | 0; one for each execution of a kept tree, and one after each write of the statement |
-| The same, far node of an expansion | `k` | 1, for the read of the node |
+| The same, far node of an expansion | `k` | 0, but for one in 256 nodes read by a reader, which then learns that it was revoked |
 | Questions for a token, for each execution | one for each name | 0 for names that have a token |
 | Questions for a token of a name that is no key, for each row | one for each read | 0; one for each snapshot |
 | Searches of the block | from its start | from where the last one stopped, for a property that lies there or behind |

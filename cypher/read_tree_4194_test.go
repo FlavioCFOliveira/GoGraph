@@ -526,7 +526,8 @@ func TestOnlyACleanEndKeepsATree_4194(t *testing.T) {
 		}},
 		{"a panic", false, func(res *Result, _ context.CancelFunc) {
 			res.life.tree.src.PagedSource = panicSource4194{res.life.tree.src.PagedSource}
-			for res.Next() { // drains
+			res.life.tree.src.uses.Add(1) // as another source counts: its snapshot is not known
+			for res.Next() {              // drains
 			}
 			if res.Err() == nil {
 				t.Error("a panic ends without an error")
@@ -1033,8 +1034,7 @@ func TestReadTreeFields_4194(t *testing.T) {
 		}},
 		{scalarPropFillItem{}, map[string]string{"of the tree": "g reads", "constant": "eval fused propName nodeCol bound"}},
 		{nodeReads{}, map[string]string{
-			"of the tree": "ps clock", "constant": "scanned uses", "given back by ReleaseReads": "idle own",
-			"never set for the source of a tree": "fixed at",
+			"of the tree": "ps", "constant": "scanned uses", "given back by ReleaseReads": "own",
 		}},
 		{rowTypedPredicate{}, map[string]string{
 			"set by refresh, emptied by forget": "tp", "of the tree": "bp params reg ps reads", "constant": "expr",

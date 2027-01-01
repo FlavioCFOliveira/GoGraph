@@ -15,11 +15,14 @@ import (
 
 // TakeScanned implements [nodeseam.Taker]: the node becomes a kept one.
 func (n *nodeReads) TakeScanned(id uint64, s mvcc.Snapshot, v *nodeseam.Version) {
-	ks := n.idle.Swap(nil)
+	ks := n.hold()
 	if ks == nil {
 		return // nothing is kept, or a reader holds the nodes
 	}
-	defer n.idle.Store(ks)
+	defer ks.release()
+	if ks.fixed && s != ks.one.snap {
+		return // the scan reads another source
+	}
 	r := n.reader(n.ps)
 	k := ks.place(id)
 	if r.answers(k, id, s) {
@@ -36,17 +39,17 @@ func (n *nodeReads) TakeScanned(id uint64, s mvcc.Snapshot, v *nodeseam.Version)
 
 // BeginSeek implements [nodeseam.Taker].
 func (n *nodeReads) BeginSeek() {
-	if ks := n.idle.Swap(nil); ks != nil {
+	if ks := n.hold(); ks != nil {
 		if ks.sought != nil && ks.sought.full {
 			ks.sought.reset()
 		}
-		n.idle.Store(ks)
+		ks.release()
 	}
 }
 
 // TakeSought implements [nodeseam.Taker]: the node waits until an expression reads it.
 func (n *nodeReads) TakeSought(id uint64, s mvcc.Snapshot, v *nodeseam.Version) {
-	ks := n.idle.Swap(nil)
+	ks := n.hold()
 	if ks == nil {
 		return
 	}
@@ -57,7 +60,7 @@ func (n *nodeReads) TakeSought(id uint64, s mvcc.Snapshot, v *nodeseam.Version) 
 		}
 	}
 	kept := ks.sought.add(id, s, v)
-	n.idle.Store(ks)
+	ks.release()
 	if kept {
 		n.reader(n.ps).countRead(readNodeHandedOn)
 	}

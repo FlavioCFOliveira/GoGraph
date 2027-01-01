@@ -267,6 +267,59 @@ func TestWritesAreSeen_4171(t *testing.T) {
 	}
 }
 
+// TestKeptNodesRevoked_4228: the reads of a reader do not ask the source for its snapshot each time,
+// and find out that the reader was revoked all the same, after 256 reads of the store at most; then
+// nothing is read any more. A release between them does not lose the snapshot.
+func TestKeptNodesRevoked_4228(t *testing.T) {
+	testfw.Begin(t)
+	e := NewEngine(lpgtest.StringFloat64(t))
+	seed4171(t, e)
+	s := e.g.BeginReadRevocable()
+	defer e.g.EndRead(s)
+	ps := pagedOf(e.g.ReadAt(s))
+	var ids []uint64
+	pagedWalkLabel(ps, "L", func(n graph.NodeID) bool { ids = append(ids, uint64(n)); return true })
+	if len(ids) < 2 {
+		t.Fatalf("%d nodes", len(ids))
+	}
+	c := countNodeReads(t, e)
+	reads := newNodeReads(ps, 1)
+	failed := func() error {
+		v, _ := ps.(pagedViewErr)
+		return v.Err()
+	}
+	const reading = 1000
+	for i := range reading {
+		if _, ok := reads.NodeProperty(ids[i%2], "a"); !ok || failed() != nil {
+			t.Fatalf("read %d: found %t (%v)", i, ok, failed())
+		}
+		if i == reading/2 {
+			reads.ReleaseReads()
+		}
+	}
+	if whole, asked := c.whole.Load(), c.snapshots.Load(); whole != reading || asked > reading/256+1 {
+		t.Errorf("%d reads of the store and %d questions for the snapshot for %d nodes", whole, asked, reading)
+	}
+	pc := pagedGraphOf(e.g).Components()
+	if _, err := rows4171(t.Context(), e, "MATCH (n:L) SET n.b = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := pc.Horizon.RevokeOldest(pc.Clock.ReadTS()); res != mvcc.RevokeDone {
+		t.Fatalf("RevokeOldest = %v", res)
+	}
+	n := 0
+	for ; failed() == nil && n <= 256; n++ {
+		reads.NodeProperty(ids[n%2], "a")
+	}
+	if err := failed(); !errors.Is(err, mvcc.ErrSnapshotTooOld) {
+		t.Fatalf("after %d reads at a revoked snapshot: %v, want %v", n, err, mvcc.ErrSnapshotTooOld)
+	}
+	before := c.whole.Load()
+	if _, ok := reads.NodeProperty(ids[n%2], "a"); ok {
+		t.Errorf("a property was read after the failure, in %d reads", c.whole.Load()-before)
+	}
+}
+
 // movingSource is a view whose snapshot the test moves, as a write of the statement does.
 type movingSource struct {
 	exec.PagedSource

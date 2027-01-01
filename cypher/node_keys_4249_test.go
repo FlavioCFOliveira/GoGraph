@@ -54,8 +54,9 @@ func TestOneReadForEachRow_4249(t *testing.T) {
 			}
 			// What a scan or a seek handed on costs no question. The question whether a node
 			// exists, which id(h) asks of a node that nothing else reads, costs one.
-			if got, reads := c.snapshots.Load(), whole-handed+c.existence.Load(); got < reads || got > reads+1 {
-				t.Errorf("%s: %d questions for the snapshot, %d nodes read or looked for by an expression", tc.name, got, reads)
+			// A read costs none either, but for one in 256.
+			if got, asks := c.snapshots.Load(), c.existence.Load()+(whole-handed)/256; got < asks || got > asks+1 {
+				t.Errorf("%s: %d questions for the snapshot, want %d, for %d nodes read by an expression", tc.name, got, asks, whole-handed)
 			}
 			if got := c.names.Load(); !first && got != 0 || got > 8 {
 				t.Errorf("%s: %d questions for a name (first execution: %v)", tc.name, got, first)

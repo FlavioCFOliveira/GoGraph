@@ -112,7 +112,7 @@ func init() {
 		}
 	}, func(op any, t nodeseam.Test) {
 		if scan, ok := op.(*PagedNodeScan); ok {
-			scan.test = t
+			scan.test = &scanTesting{test: t}
 		}
 	})
 }

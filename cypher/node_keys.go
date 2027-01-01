@@ -73,10 +73,18 @@ func (n *nodeReads) bindKey(name string) uint8 {
 // moves its snapshot. So the names without a token are asked for once at each snapshot.
 func (r pagedRead) keyTable(s mvcc.Snapshot) (*keyTable, error) {
 	own := &r.reads.own
-	if t := own.table; !t.absent || own.absentAt == s {
+	if t := own.table; !t.absent || own.watch != nil && own.watch.absentAt == s {
 		return t, nil
 	}
 	return r.resolveKeys(s)
+}
+
+// askedAt records that the names without a token were asked for at s.
+func (ks *keptNodes) askedAt(s mvcc.Snapshot) {
+	if ks.watch == nil {
+		ks.watch = &sourceWatch{}
+	}
+	ks.watch.absentAt = s
 }
 
 // resolveKeys asks for the tokens that the table of the build does not have.
@@ -96,7 +104,7 @@ func (r pagedRead) resolveKeys(s mvcc.Snapshot) (*keyTable, error) {
 			toks[i], found = tok, true
 		}
 	}
-	own.absentAt = s
+	own.askedAt(s)
 	if found {
 		r.reads.setTable(newKeyTable(t.names, toks))
 	}
@@ -131,7 +139,8 @@ func (r pagedRead) learn(t *keyTable, name string, s mvcc.Snapshot) (*keyTable, 
 	if ok {
 		r.reads.setTable(more)
 	} else {
-		r.reads.own.table, r.reads.own.absentAt = more, s
+		r.reads.own.table = more
+		r.reads.own.askedAt(s)
 	}
 	return more, at, nil
 }

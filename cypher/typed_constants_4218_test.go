@@ -8,6 +8,7 @@ package cypher
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -137,6 +138,52 @@ func TestCompareText_4217(t *testing.T) {
 				t.Fatalf("a string %s an integer was decided", op)
 			}
 		}
+	}
+}
+
+// TestCompareEntry_4217 compares the operators on stored entries with those on the values: each kind with
+// constants of each kind, and values that lie in a chain.
+func TestCompareEntry_4217(t *testing.T) {
+	testfw.Begin(t)
+	vals := []lpg.PropertyValue{
+		lpg.Int64Value(0), lpg.Int64Value(7), lpg.Int64Value(-1 << 62), lpg.Float64Value(7), lpg.Float64Value(0.5), lpg.Float64Value(math.NaN()),
+		lpg.StringValue(""), lpg.StringValue("a"), lpg.StringValue("ab"), lpg.BoolValue(true), lpg.BoolValue(false), lpg.BytesValue([]byte("a")),
+		lpg.ListValue([]lpg.PropertyValue{lpg.Int64Value(7)}),
+	}
+	consts := []expr.Value{
+		expr.IntegerValue(0), expr.IntegerValue(7), expr.FloatValue(7), expr.FloatValue(0.5), expr.FloatValue(math.NaN()),
+		expr.StringValue(""), expr.StringValue("a"), expr.StringValue("ab"), expr.BoolValue(true), expr.BoolValue(false), expr.Null,
+	}
+	decided := 0
+	for _, v := range vals {
+		block, err := record.EncodeProps(t.Context(), nil, []record.Prop{{Key: 3, Value: v}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, found, err := record.FindProp(block, 3)
+		if err != nil || !found {
+			t.Fatalf("%v: found %t (%v)", v, found, err)
+		}
+		far := e
+		far.OutOfLine, far.Data = true, nil
+		for _, c := range consts {
+			for _, op := range []string{"<", "<=", ">", ">=", "=", "<>", startsWithOp} {
+				want, wantDecided := compareStoredScalar(op, lpg.ScalarOf(v), c)
+				if got, ok, inline := compareEntry(op, &e, c); got != want || ok != wantDecided || !inline {
+					t.Errorf("%v %s %v: %t, %t, inline %t; want %t, %t", v, op, c, got, ok, inline, want, wantDecided)
+				}
+				if wantDecided {
+					decided++
+				}
+				// A value in a chain is never decided here, and is asked for when its kind is that of the constant.
+				if got, ok, inline := compareEntry(op, &far, c); got || ok || inline == wantDecided {
+					t.Errorf("%v in a chain %s %v: %t, %t, inline %t", v, op, c, got, ok, inline)
+				}
+			}
+		}
+	}
+	if decided == 0 {
+		t.Error("nothing was decided")
 	}
 }
 

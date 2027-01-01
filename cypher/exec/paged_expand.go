@@ -98,8 +98,13 @@ type PagedExpand struct {
 	// for the current row, valid when intoOn is set.
 	intoFilter bool
 	intoOn     bool
-	intoDst    uint64
-	dstAdmit   DstAdmit
+	// noType is set when the hop names types and none of them exists: no
+	// relationship can match.
+	noType   bool
+	active   bool // the cursor is positioned on the current input row's node
+	emitted  bool // the current input row has produced a row
+	intoDst  uint64
+	dstAdmit DstAdmit
 	// intoSeeks and intoSeeksRev count the bound-destination seeks of the
 	// outgoing and incoming segments since the last Close, which adds them to
 	// [ExpandIntoSeekCount] and [ExpandIntoSeekReverseCount], as [Expand]
@@ -111,9 +116,6 @@ type PagedExpand struct {
 	snap  mvcc.Snapshot
 	tc    *kernel.RelTraversalCursor
 	types []uint32
-	// noType is set when the hop names types and none of them exists: no
-	// relationship can match.
-	noType bool
 	// far is the read-ahead of the far nodes, nil until the page cache is full.
 	far *expandFar
 
@@ -123,8 +125,6 @@ type PagedExpand struct {
 	srcVal   expr.Value
 	srcID    uint64
 	box      idBoxer
-	active   bool // the cursor is positioned on the current input row's node
-	emitted  bool // the current input row has produced a row
 
 	slots    int64 // relationships read, for the db-hits cell
 	rejected int64 // relationships read and discarded
