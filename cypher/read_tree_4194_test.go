@@ -204,10 +204,20 @@ func idle4194(entry *planCacheEntry) *readTree {
 	return nil
 }
 
+// needKeptTrees skips a test that needs a statement to keep its operators. The invariant build wraps
+// every operator to check its rows, and readTree.judge keeps no wrapped one: every statement is built.
+func needKeptTrees(t *testing.T) {
+	t.Helper()
+	if invariantsOn {
+		t.Skip("the invariant build keeps no operator tree")
+	}
+}
+
 // TestTreesOfShapes_4194: a tree of each admitted statement is kept and used again, with the rows of
 // a new build, and none of any other. The engine checks itself as well.
 func TestTreesOfShapes_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	e.checkTrees = true
 	for _, streamed := range []bool{false, true} {
@@ -288,6 +298,7 @@ func TestKindsOfTheSeek_4194(t *testing.T) {
 // indexes, now and at older snapshots, and compares them with new builds at the same snapshot.
 func TestTreeHistories_4194(t *testing.T) {
 	env := testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	rnd := env.Rand()
 	var olds []*ExplicitTx
@@ -363,6 +374,7 @@ func TestTreeHistories_4194(t *testing.T) {
 // indexes. It must not use a tree of that entry.
 func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	const q = "MATCH (p:Person {name: $n}) RETURN p.age AS a"
 	entry := entry4194(t, e, q)
@@ -391,6 +403,7 @@ func TestTreeOfAnOldCatalogue_4194(t *testing.T) {
 // count is refused with the error of a new build. The next execution is right again.
 func TestCountsOfATree_4212(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	e.checkTrees = true
 	const people = "MATCH (p:Person {name: 'n3'})-[:KNOWS]-(x)-[:KNOWS]-(y)-[:KNOWS]-(f) RETURN f.name AS n "
@@ -453,6 +466,7 @@ func TestLastRowBelowALimit_4212(t *testing.T) {
 // that charge none, so a statement with one does not use it.
 func TestAccountedTreesApart_4212(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	pool := memtrack.NewPool(64 << 20)
 	const q = "MATCH (p:Person {id: $i})-[:KNOWS]-(f) RETURN collect(f.big) AS l"
@@ -498,6 +512,7 @@ func (panicSource4194) PagedSnapshot() mvcc.Snapshot { panic("a read that panics
 // empty; one that is not still holds its source.
 func TestOnlyACleanEndKeepsATree_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	broken := errors.New("a read that fails")
 	const q = "MATCH (p:Person {id: $i})-[:KNOWS]->(f) RETURN f.id AS i, f.name AS n"
@@ -605,7 +620,8 @@ func TestWhatLeavesATree_4194(t *testing.T) {
 		if got := fmt.Sprintf("%#v", res.ValueAt(1)); got != row {
 			t.Errorf("the last row became %s after another statement, it was %s", got, row)
 		}
-		if i%2 == 0 && held.c.reads != nil {
+		// Without a kept tree (see needKeptTrees) the nodes are of this execution alone.
+		if i%2 == 0 && !invariantsOn && held.c.reads != nil {
 			t.Error("the entity still reads through the nodes that the tree keeps")
 		}
 		if i%2 == 0 && held.ID() != id {
@@ -619,6 +635,7 @@ func TestWhatLeavesATree_4194(t *testing.T) {
 // kept. Weak pointers see through closures.
 func TestIdleTreeHoldsNothing_4194(t *testing.T) {
 	testfw.Begin(t)
+	needKeptTrees(t)
 	e := seed4194(t)
 	type key struct{}
 	pool := memtrack.NewPool(64 << 20)
@@ -820,9 +837,7 @@ func TestKeptTreesAllocateLess_4194(t *testing.T) {
 	if raceOn {
 		t.Skip("the race detector drops trees from the pool and allocates")
 	}
-	if invariantsOn {
-		t.Skip("the invariant build wraps every operator to check its rows, and readTree.judge keeps no wrapped one: every statement is built")
-	}
+	needKeptTrees(t)
 	e := seed4194(t)
 	for _, q := range []string{
 		"RETURN 1 AS x",
