@@ -285,6 +285,14 @@ pattern of `=~` is an error. A null operand gives null, and so do `=~`, `CONTAIN
 `ENDS WITH` with a left operand that is no string. An error does not hide a result that another operand
 decides: `error OR true` is true, and `error AND false` is false.
 
+**A condition is evaluated only for the nodes that the plan reads.** An index that serves one condition of an `AND`
+gives fewer nodes than a label scan, and the other conditions never see the rest. With an index on `k`,
+`n.k > 5 AND 1/n.v > 2` does not fail for a node that has no `k` and a `v` of 0; without the index it does, because
+`null AND error` is an error. The rows are the same in both plans when no error occurs. openCypher 9 permits this
+(*MATCH*: conditions "can be evaluated before pattern matching, during pattern matching, or after finding matches"),
+and Neo4j does the same. To exclude such a node on every plan, state a condition that is false for it:
+`n.v <> 0 AND 1/n.v > 2`.
+
 A slice `list[from..to]` needs a list and Integer bounds. `'abc'[0..1]` and `[1, 2][0.5..2]` raise
 `InvalidArgumentType`, before the statement runs when the text shows the type. A null list and a null bound give null.
 
@@ -1113,8 +1121,9 @@ seek, whatever the order in which it is written. The condition for the index can
 range; of several, the one with the fewest index entries is taken, and it must clear the cost
 gate of a range seek. The other conditions must be of forms that cannot fail: comparisons,
 string tests, `IN` and `IS NULL` over properties of the node and constants, and `NOT`, `AND`,
-`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them the plan is a label
-scan, because the scan reports their errors on every node.
+`OR`, `XOR` of these. With arithmetic, a function call or `=~` among them only a numeric equality or range
+is sought, and the other kinds of condition are answered by a label scan. An error of such a condition can
+therefore depend on the plan (see [WHERE](#where)).
 
 **Conjunctions of indexed properties compose.** `WHERE n.a > 1 AND n.b < 9` uses
 **both** indexes: each conjunct's index yields a bitmap and the planner intersects
